@@ -1,0 +1,102 @@
+{
+  "at": "2026-11-12T04:38:55.766Z",
+  "chapter_count": 4,
+  "manifest_chapters": 4,
+  "deliverable_artifacts": 9,
+  "chapters": [
+    {
+      "id": "001",
+      "files": [
+        "commit.json",
+        "commit.md",
+        "contract.json",
+        "draft.md",
+        "review.json"
+      ],
+      "has_contract": true,
+      "has_draft": true,
+      "has_review": true,
+      "has_commit": true,
+      "contract_errors": 0,
+      "review_qa_ok": true,
+      "commit_matches_draft": true,
+      "source_refs": [
+        "SRC-001"
+      ],
+      "manifest_ok": true,
+      "in_deliverable": true
+    },
+    {
+      "id": "002",
+      "files": [
+        "commit.json",
+        "commit.md",
+        "contract.json",
+        "draft.md",
+        "review.json"
+      ],
+      "has_contract": true,
+      "has_draft": true,
+      "has_review": true,
+      "has_commit": true,
+      "contract_errors": 0,
+      "review_qa_ok": true,
+      "commit_matches_draft": true,
+      "source_refs": [
+        "SRC-001"
+      ],
+      "manifest_ok": true,
+      "in_deliverable": true
+    },
+    {
+      "id": "003",
+      "files": [
+        "commit.json",
+        "commit.md",
+        "contract.json",
+        "draft.md",
+        "review.json"
+      ],
+      "has_contract": true,
+      "has_draft": true,
+      "has_review": true,
+      "has_commit": true,
+      "contract_errors": 0,
+      "review_qa_ok": true,
+      "commit_matches_draft": true,
+      "source_refs": [
+        "SRC-001"
+      ],
+      "manifest_ok": true,
+      "in_deliverable": true
+    },
+    {
+      "id": "004",
+      "files": [
+        "commit.json",
+        "commit.md",
+        "contract.json",
+        "draft.md",
+        "review.json"
+      ],
+      "has_contract": true,
+      "has_draft": true,
+      "has_review": true,
+      "has_commit": true,
+      "contract_errors": 0,
+      "review_qa_ok": true,
+      "commit_matches_draft": true,
+      "source_refs": [
+        "SRC-001"
+      ],
+      "manifest_ok": true,
+      "in_deliverable": true
+    }
+  ],
+  "assert_committed": true,
+  "draft_only_rejected": {
+    "thrown": true,
+    "code": "DRAFT_NOT_COMMITTED"
+  },
+  "ok": true
+}

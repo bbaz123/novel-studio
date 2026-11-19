@@ -1,21 +1,21 @@
 {
-  "job_id": "job-1df085112b1a",
+  "job_id": "job-39825f44a299",
   "chain_length": 20,
-  "chain_head": "f3e1ad15979d1c572a3b80a7a96b0fc29e5b8b9082eca2c11756fffe3bea6a87",
+  "chain_head": "634b7668eda50b5d1279bdaae347a7f02cd40bd16a3f29eef91fafb9f0631854",
   "artifacts": [
     {
       "path": "过程记录.md",
-      "sha256": "7fb90dc8c908e2845b4f7a2e488399145cacc3a3f7113028e73aa6d0ef8c4e15",
+      "sha256": "cebef248ece2637785b0d6ee7104d54f47db11b76c2853af81610d7d54baad0c",
       "bytes": 1020
     },
     {
       "path": "book-bible.json",
-      "sha256": "34354c126e8292607b3d24062e39d1247ccc0b6c50e796b992a9d46dd6c293cc",
+      "sha256": "d3edc6138ed73d5ee06311e315c2eec02c9e84a6f79256e663cab90284ef7e62",
       "bytes": 586
     },
     {
       "path": "chapters/001/commit.json",
-      "sha256": "4bfa3937046fd0153a564282bfda401494a41cb093257fe5145bd6c1b3d53ecf",
+      "sha256": "63d3dba80a0a1c8c4ba09c88becd148470cd5fe5bba7a0734aca7a337793a409",
       "bytes": 290
     },
     {
@@ -25,7 +25,7 @@
     },
     {
       "path": "chapters/001/contract.json",
-      "sha256": "f1167b11c275e404a6c1936f07b0582850bb00ba9200451ed61d357e4f44b9bd",
+      "sha256": "ad2fdd0172e488a55005be94f68d24c7458e8ae223c0b96cbc7bdad0158202f4",
       "bytes": 725
     },
     {
@@ -35,12 +35,12 @@
     },
     {
       "path": "chapters/001/review.json",
-      "sha256": "3e935c6781821b1587de13cabf5fe9e552b981eb691526a54f524bc0f0047119",
+      "sha256": "4c22a31125476de4f4a456fc86849b4765690f06365c025e3bb83cd340aa9874",
       "bytes": 224
     },
     {
       "path": "chapters/002/commit.json",
-      "sha256": "137c4cc2ecde3cb52f996784411c6e1c3e0515b7e41a7b8c77bb5467dfa0dea6",
+      "sha256": "1d20e1e16efdb2eecd7a355e292e2eb6def3626299078582bdde07a69191d781",
       "bytes": 290
     },
     {
@@ -50,7 +50,7 @@
     },
     {
       "path": "chapters/002/contract.json",
-      "sha256": "da09cf67d2b99a466325da698b96615b0361a17093c3699833cd4ade91b865a6",
+      "sha256": "55e518629ecf3be97a6db902fc028214d50da96c82eaab850a044edc444b09ed",
       "bytes": 618
     },
     {
@@ -60,12 +60,12 @@
     },
     {
       "path": "chapters/002/review.json",
-      "sha256": "df88e3cca8335c866c406d2a0532b1f80572fc640b3fc6e427402422eb7e21a1",
+      "sha256": "49bb8ed461e8b2b678b26bfcbe569868330ce4c38d91bffe756a7ca31a2f6f02",
       "bytes": 224
     },
     {
       "path": "chapters/003/commit.json",
-      "sha256": "77a7d6f12ebada90430cb0af03304282c088a1c675ca3fbfd807f6eb504d0478",
+      "sha256": "d1814039b7a619c9da0878527c08dbeb8abd329c7ea95fb43f7e9d37f32409ef",
       "bytes": 290
     },
     {
@@ -75,7 +75,7 @@
     },
     {
       "path": "chapters/003/contract.json",
-      "sha256": "dec1f947aedd2dad565e2e81db98c7318abc90c72ea31a869332004618dd7595",
+      "sha256": "258018983acde4441b2a2ec6701a3cf274870c608cf6df4643db6a211e22df09",
       "bytes": 615
     },
     {
@@ -85,12 +85,12 @@
     },
     {
       "path": "chapters/003/review.json",
-      "sha256": "1392cc8bfff17115bc55fc46a3c1cc318cdacc6c9e201bf6929b270bd4dd8af1",
+      "sha256": "53799de9976ece60c547b0046a0403f0a3275510e1d51cb2a0ede896224f0bec",
       "bytes": 224
     },
     {
       "path": "chapters/004/commit.json",
-      "sha256": "b2a84cdbc9658432ae5bd743cf6dd6a749b57b1d8e221bbf702e8db7271a1556",
+      "sha256": "a0328e622b7c2e09348dfa42c925433b4903ec480f51f62d681f4a1ee3548565",
       "bytes": 290
     },
     {
@@ -100,7 +100,7 @@
     },
     {
       "path": "chapters/004/contract.json",
-      "sha256": "6b002ea20038ef8763f3fcfd27dca8360e5738d106cde5bee0f31ee96e8c794c",
+      "sha256": "1cc6ab0d17dbe9374c9eaf20c61fd5c47b5789a7dd8d06e370993e870b6a9ca9",
       "bytes": 678
     },
     {
@@ -110,38 +110,33 @@
     },
     {
       "path": "chapters/004/review.json",
-      "sha256": "bacbac5a40bd2d77d8fda49497ce55e06d73ac9cc4f2dc15b79a409f5ee4d362",
+      "sha256": "14f2711652f8d94aeb4a44bb6c1221c7f135641780bab7429357000a359b3ba0",
       "bytes": 224
     },
     {
       "path": "contract/book-requirements.json",
-      "sha256": "7cc6a1019e32bee28a05404c1b0fe1129a04d13e9f752aaa648e526a21ef29f7",
+      "sha256": "dd1145ccca3aa0f72ed6e1535e8911111c02fc6c60786a360381c7eb06fc7349",
       "bytes": 2292
     },
     {
       "path": "contract/task-contract.json",
-      "sha256": "593312c3e738d62b490022ba55ce23957a0a03f611ac69ce919a0ef75fa1a58a",
+      "sha256": "286a4f3f959dd261e18dcaca507b7c8b905bfcf144630e27938764beb3dec539",
       "bytes": 6530
     },
     {
       "path": "export/book.docx",
-      "sha256": "936bbf6fc41dbc2666c363fde9bac75f791880dd1c8baf641db4306778793d58",
+      "sha256": "8c56e50f86bb3411b353bd2ce62e18d18343f46d14ab27034aeb0a55c5c89250",
       "bytes": 2216
     },
     {
       "path": "export/book.epub",
-      "sha256": "24afc74c13f2d47c65aa1f04363d0dd35561cd49fab838afd921ef61a287fbfa",
+      "sha256": "3653d98462c5126f14abd69fbdaf38d991c5882ed17ed6c5377d40d6dc2b4770",
       "bytes": 3593
     },
     {
       "path": "export/book.md",
       "sha256": "44bfe792048e786719ea149cf87780d545467e138c8d54114f0e7718d94011f0",
       "bytes": 1249
-    },
-    {
-      "path": "export/book.pdf",
-      "sha256": "624f0a049a1b4ec6624690feeaf5106d38234ea865bf09b657bdfdb96d306ae0",
-      "bytes": 56563
     },
     {
       "path": "export/candidate.md",
@@ -170,12 +165,12 @@
     },
     {
       "path": "manifest/chapter-manifest.json",
-      "sha256": "5c8bf9eb472e8415f6755a9a75bee4a80c19a2481e715ad0d5dbf7707f12ad17",
+      "sha256": "9a636f62feb58ad44fa532eea1c2a532a0fdf589c1175aef5dc4255d684ce8c5",
       "bytes": 1100
     },
     {
       "path": "manifest/source-manifest.json",
-      "sha256": "4f0e95813dc2f08f988cd1ee84f6c201ba7bfdddd6bebdec2dbff48fe2a1afba",
+      "sha256": "2c6f4400cab24794a7703e14e3074b1d5349f5abc16abf89cbc4204e8eafafe0",
       "bytes": 539
     },
     {
@@ -190,12 +185,12 @@
     },
     {
       "path": "review/full-book-report.json",
-      "sha256": "fa6cced1ec0ffc33c8d7b5d12926498454c75cf344948b9a0ae695a8b1b3d442",
+      "sha256": "704f74ff858839bc75ec24cacad9e11de824319eebba91719b59b9ddb8fbaee5",
       "bytes": 247
     },
     {
       "path": "review/style-traceability.json",
-      "sha256": "10cd951d5783c774fdef62116f8736df4f7faeb264327a2534e94df7cb6b777b",
+      "sha256": "6467894fd79471243ddecb6a9dbb1ac23c37fe25154ae5aaab509717c993d258",
       "bytes": 661
     },
     {

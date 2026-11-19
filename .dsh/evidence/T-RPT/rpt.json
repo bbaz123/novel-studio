@@ -1,0 +1,91 @@
+{
+  "at": "2026-11-12T04:52:56.316Z",
+  "sections_present": [
+    "scope",
+    "design",
+    "changes",
+    "tests",
+    "security",
+    "performance",
+    "cost",
+    "risks_and_handoff"
+  ],
+  "sections_missing_keys": [],
+  "acceptance_count": 24,
+  "acceptance_ids": [
+    "AC-01",
+    "AC-02",
+    "AC-03",
+    "AC-04",
+    "AC-05",
+    "AC-06",
+    "AC-07",
+    "AC-08",
+    "AC-09",
+    "AC-10",
+    "AC-11",
+    "AC-12",
+    "AC-13",
+    "AC-14",
+    "AC-15",
+    "AC-16",
+    "AC-17",
+    "AC-18",
+    "AC-19",
+    "AC-20",
+    "AC-21",
+    "AC-22",
+    "AC-23",
+    "AC-24"
+  ],
+  "deliverables": [
+    {
+      "path": "chapters/001/commit.md",
+      "exists": true,
+      "sha256_match": true
+    },
+    {
+      "path": "chapters/002/commit.md",
+      "exists": true,
+      "sha256_match": true
+    },
+    {
+      "path": "chapters/003/commit.md",
+      "exists": true,
+      "sha256_match": true
+    },
+    {
+      "path": "chapters/004/commit.md",
+      "exists": true,
+      "sha256_match": true
+    },
+    {
+      "path": "export/book.md",
+      "exists": true,
+      "sha256_match": true
+    },
+    {
+      "path": "export/book.docx",
+      "exists": true,
+      "sha256_match": true
+    },
+    {
+      "path": "export/book.epub",
+      "exists": true,
+      "sha256_match": true
+    },
+    {
+      "path": "export/book.pdf",
+      "exists": true,
+      "sha256_match": true
+    },
+    {
+      "path": "manifest/source-manifest.json",
+      "exists": true,
+      "sha256_match": true
+    }
+  ],
+  "report_json": "reports/eight-part-report.json",
+  "report_md": "reports/eight-part-report.md",
+  "ok": true
+}

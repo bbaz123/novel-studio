@@ -1,0 +1,60 @@
+{
+  "at": "2026-11-12T04:39:21.826Z",
+  "full_book_report": {
+    "ok": true,
+    "checks": {
+      "toc_match": true,
+      "provenance_covered": true
+    },
+    "findings": 0,
+    "ledger": {
+      "ok": true,
+      "chapters": 4,
+      "events": 10
+    }
+  },
+  "style_traceability": {
+    "notes": 3,
+    "all_ok": true,
+    "with_chapters": 0,
+    "with_reason": 3
+  },
+  "adversarial_probes": {
+    "normal": {
+      "ok": true,
+      "findings": []
+    },
+    "toc_broken": [
+      "TOC_MISMATCH"
+    ],
+    "provenance_broken": [
+      "PROVENANCE_BROKEN"
+    ],
+    "cross_duplicate": [
+      "CROSS_CHAPTER_DUPLICATE",
+      "CROSS_CHAPTER_DUPLICATE",
+      "CROSS_CHAPTER_DUPLICATE",
+      "CROSS_CHAPTER_DUPLICATE"
+    ]
+  },
+  "impact": {
+    "graph": {
+      "target": "002",
+      "downstream": [
+        "003",
+        "004"
+      ],
+      "rebuild": [
+        "FULL_REVIEW",
+        "EXPORT"
+      ],
+      "rollback": "保留旧版本于 versions/，10 分钟内可撤销"
+    },
+    "old_version_kept": true,
+    "status_after": "FULL_REVIEW",
+    "full_review_approval_reset": true,
+    "export_approval_reset": true,
+    "impact_graph_file": true
+  },
+  "ok": true
+}

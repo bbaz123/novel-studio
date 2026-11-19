@@ -1,0 +1,56 @@
+{
+  "at": "2026-11-12T04:38:11.751Z",
+  "contract_errors": [],
+  "requirement_errors": [],
+  "acceptance_ids": [
+    "AC-01",
+    "AC-02",
+    "AC-03",
+    "AC-04",
+    "AC-05",
+    "AC-06",
+    "AC-07",
+    "AC-08",
+    "AC-09",
+    "AC-10",
+    "AC-11",
+    "AC-12",
+    "AC-13",
+    "AC-14",
+    "AC-15",
+    "AC-16",
+    "AC-17",
+    "AC-18",
+    "AC-19",
+    "AC-20",
+    "AC-21",
+    "AC-22",
+    "AC-23",
+    "AC-24"
+  ],
+  "duplicate_ids": 0,
+  "missing_plan_ids": [],
+  "extra_ids": [
+    "AC-21",
+    "AC-22",
+    "AC-23",
+    "AC-24"
+  ],
+  "mapping_keys": 13,
+  "frozen_plan": "C:\\Users\\a1941\\Desktop\\DeepSeek\\novel-studio\\.dsh\\worktrees\\ocb-plan-ad9f75c12fbb\\.dsh\\frozen-plan.json",
+  "frozen_sha256": "b68db5eea59eb9cc51d501a373d87932a628b7e39e1e6ecbb1805487d8a279d9",
+  "source_files": {
+    "markdown": {
+      "path": "C:/Users/a1941/Desktop/dsh-one-click-book-plan.md",
+      "exists": true,
+      "sha256": "9b9ee4c8d185fd9180ea110acac3808adb0c6d56dbc0ee3fb61a47b26fee8d5c"
+    },
+    "yaml": {
+      "path": "C:/Users/a1941/Desktop/dsh-one-click-book.plan.yaml",
+      "exists": true,
+      "sha256": "316a6f99f31db3fff88c04e226cf7681d53ed42ca2bacdb002a4e2b2ede2313d"
+    }
+  },
+  "snapshot_sha256": "eaae52722b26e2bfe43a09c2689969de85570a348254abf7f10c102165c6529e",
+  "ok": true
+}

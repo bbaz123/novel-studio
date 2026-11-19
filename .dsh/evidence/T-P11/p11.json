@@ -1,0 +1,62 @@
+{
+  "at": "2026-11-12T04:52:28.201Z",
+  "finalize_recovery": {
+    "schema_version": "1.0.0",
+    "generated_at": "2026-11-12T04:51:39.121Z",
+    "steps": {
+      "process_1_stop": {
+        "exit": 1,
+        "status": "FULL_REVIEW"
+      },
+      "process_2_resume": {
+        "exit": 1,
+        "status": "EXPORT_READY"
+      },
+      "process_3_complete": {
+        "exit": 0,
+        "status": "COMPLETED"
+      },
+      "cancelled": {
+        "status": "CANCELLED"
+      },
+      "replay_idempotent": {
+        "stage_history": [
+          "RECEIVED",
+          "PREFLIGHT",
+          "INGESTING",
+          "NORMALIZED",
+          "OUTLINED",
+          "EXEMPLAR_REVIEW",
+          "DRAFTING",
+          "QA",
+          "FULL_REVIEW",
+          "EXPORT_READY",
+          "EXPORTING",
+          "COMPLETED"
+        ],
+        "committed": 13
+      }
+    },
+    "ok": true
+  },
+  "idempotent_rerun": {
+    "cli_status": "COMPLETED",
+    "same_job": true,
+    "hash_before": "824624f2647662b85035226f31f6d3c70ca884c454322b75bb47eb2dc99ec6f5",
+    "hash_after": "824624f2647662b85035226f31f6d3c70ca884c454322b75bb47eb2dc99ec6f5",
+    "hash_stable": true,
+    "updated_at_unchanged": true,
+    "resume_noop_events": 2,
+    "events_added": 2
+  },
+  "cleanup": {
+    "removed": [],
+    "remaining": []
+  },
+  "degraded": {
+    "memory": "ABSENT",
+    "chime": "ABSENT",
+    "note": "OpenViking/提示音失败只写 DEGRADED，不改变 review.ok；chime 当前未挂载（P0 记录）"
+  },
+  "ok": true
+}

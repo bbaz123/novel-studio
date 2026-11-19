@@ -1,0 +1,96 @@
+{
+  "at": "2026-11-12T04:38:30.348Z",
+  "source_manifest": {
+    "exists": true,
+    "citation_policy": "每个可核验主张必须回指 SRC-*；无法回指即阻断",
+    "sources": [
+      {
+        "id": "SRC-001",
+        "path": "fixtures/ocb/source.md",
+        "sha256_match": true,
+        "fetched_at": "2026-10-25T10:37:06.063Z",
+        "location": "whole-document",
+        "parse_errors": []
+      }
+    ]
+  },
+  "book_bible": {
+    "exists": true,
+    "title": "旧书修复室的四季",
+    "style_guide_notes": 3,
+    "chapter_count": 4
+  },
+  "outline": {
+    "exists": true,
+    "bytes": 179,
+    "chapter_titles": [
+      "春：第一本被救活的书",
+      "夏：浆糊、棉线与一张借书卡",
+      "秋：把顺序记下来",
+      "冬：修复不是复原"
+    ]
+  },
+  "chapter_contracts": [
+    {
+      "id": "001",
+      "title": "春：第一本被救活的书",
+      "errors": [],
+      "in_outline": true
+    },
+    {
+      "id": "002",
+      "title": "夏：浆糊、棉线与一张借书卡",
+      "errors": [],
+      "in_outline": true
+    },
+    {
+      "id": "003",
+      "title": "秋：把顺序记下来",
+      "errors": [],
+      "in_outline": true
+    },
+    {
+      "id": "004",
+      "title": "冬：修复不是复原",
+      "errors": [],
+      "in_outline": true
+    }
+  ],
+  "ledgers": {
+    "facts": {
+      "count": 4,
+      "chapters": [
+        "001",
+        "002",
+        "003",
+        "004"
+      ]
+    },
+    "terminology": {
+      "count": 4,
+      "chapters": [
+        "001",
+        "002",
+        "003",
+        "004"
+      ]
+    },
+    "timeline": {
+      "count": 4,
+      "chapters": [
+        "001",
+        "002",
+        "003",
+        "004"
+      ]
+    },
+    "foreshadow": {
+      "count": 2,
+      "chapters": [
+        "001",
+        "004"
+      ]
+    }
+  },
+  "ok": true
+}

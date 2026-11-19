@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0.0",
+  "run_id": "run-16ec1b258e5f",
+  "work_id": 51,
+  "title": "雾港旧档·终稿",
+  "created_at": "2026-11-17T05:23:18.416Z",
+  "producer": "novel-studio/one-click-book/autopilot",
+  "tool_version": "ocb-ai-export-v1",
+  "candidate_sha256": "49b91d6fd8cc66992adc3a53a9237a8e56dd938c8e128f26693360859c47cc60",
+  "deliverable_hash": "5e111938b5733a5e221830c0f8f721eb373dcf7d07d6eaf93a7bb929808ae7a4",
+  "gates": {
+    "redline_total": 2,
+    "secrets": 0,
+    "continuity_blocked": false,
+    "chapter_hashes_verified": 3
+  },
+  "formats": [
+    {
+      "format": "md",
+      "path": "C:\\Users\\a1941\\Desktop\\DeepSeek\\novel-studio\\book-project\\ai-runs\\run-16ec1b258e5f\\export\\book.md",
+      "sha256": "49b91d6fd8cc66992adc3a53a9237a8e56dd938c8e128f26693360859c47cc60",
+      "producer": "novel-studio-core",
+      "tool_version": "ocb-markdown-v1",
+      "format_ok": true,
+      "bytes": 26747
+    },
+    {
+      "format": "txt",
+      "path": "C:\\Users\\a1941\\Desktop\\DeepSeek\\novel-studio\\book-project\\ai-runs\\run-16ec1b258e5f\\export\\book.txt",
+      "sha256": "a15fbb5a97d285a820fe11bc8cb77d73eaeeb5892cba7507b639127703ca0b6f",
+      "producer": "novel-studio-core",
+      "tool_version": "ocb-txt-v1",
+      "format_ok": true,
+      "bytes": 26758
+    },
+    {
+      "format": "docx",
+      "path": "C:\\Users\\a1941\\Desktop\\DeepSeek\\novel-studio\\book-project\\ai-runs\\run-16ec1b258e5f\\export\\book.docx",
+      "sha256": "7a9192fd4797811bb312a8f57bd9db416881453dbd5da39f282998a1d921bf7a",
+      "producer": "zero-dep-ooxml",
+      "tool_version": "novel-studio/one-click-book docx v1",
+      "format_ok": true,
+      "bytes": 14206
+    },
+    {
+      "format": "epub",
+      "path": "C:\\Users\\a1941\\Desktop\\DeepSeek\\novel-studio\\book-project\\ai-runs\\run-16ec1b258e5f\\export\\book.epub",
+      "sha256": "6a6c2e4e7e9eaea6b1d03cb33a6e364064d2c695e56d24499250779c595e1781",
+      "producer": "zero-dep-epub",
+      "tool_version": "novel-studio/one-click-book epub v1",
+      "format_ok": true,
+      "bytes": 16335
+    }
+  ],
+  "unsupported": []
+}

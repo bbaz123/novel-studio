@@ -1,0 +1,154 @@
+{
+  "at": "2026-11-12T04:35:45.715Z",
+  "repo": "C:\\Users\\a1941\\Desktop\\DeepSeek\\novel-studio",
+  "head": "fda67b0a19b9819c8e61ea62a06a4f9ea456ada2",
+  "capabilities": {
+    "contract.schema_validator": {
+      "verdict": "PASS",
+      "valid_contract_errors": [],
+      "invalid_contract_errors": [
+        "$.id: 不匹配 ^\\d{3}$"
+      ],
+      "plan_acceptance_count": 24
+    },
+    "network.egress_deny_default": {
+      "verdict": "PASS",
+      "deny_code": "EGRESS_DENIED",
+      "loopback_allowed": true,
+      "allowlisted_allowed": true,
+      "summary": {
+        "policy": "deny-by-default",
+        "allowlist": [],
+        "attempts": 2,
+        "allowed": 1,
+        "denied": 1
+      }
+    },
+    "evidence.tamper_evident": {
+      "verdict": "PASS",
+      "verify_ok": true,
+      "tampered_rejected": true,
+      "chain_head": "7bb5e264e5c29eac723c399a1a60e835e510d6a3c20b9958cc0980b5dc5bb47e"
+    },
+    "secrets.broker_or_read_block": {
+      "verdict": "PASS",
+      "forbidden_path": {
+        "status": "BLOCKED",
+        "reason": "FORBIDDEN_SOURCE_PATH"
+      },
+      "credential_content": {
+        "status": "BLOCKED",
+        "reason": "CREDENTIAL_IN_SOURCE"
+      },
+      "chapters_written": false
+    }
+  },
+  "plugins": {
+    "dsh-plugin-auto-plan-executor": {
+      "installed": true,
+      "version": "0.1.0",
+      "bundle_field": true,
+      "cordis_line": 1373
+    },
+    "dsh-plugin-verification": {
+      "installed": true,
+      "version": "0.1.0",
+      "bundle_field": true,
+      "cordis_line": 1299
+    },
+    "dsh-plugin-confirmation-resolution": {
+      "installed": true,
+      "version": "1.1.0",
+      "bundle_field": true,
+      "cordis_line": 1236
+    },
+    "dsh-operation-security": {
+      "installed": true,
+      "version": "0.1.0",
+      "bundle_field": true,
+      "cordis_line": 1383
+    },
+    "dsh-self-plugin-manager": {
+      "installed": true,
+      "version": "0.1.0",
+      "bundle_field": true,
+      "cordis_line": 1364
+    },
+    "dsh-openviking-autostart": {
+      "installed": true,
+      "version": "0.1.0",
+      "bundle_field": true,
+      "cordis_line": 1281
+    },
+    "@local/dsh-turn-chime": {
+      "installed": true,
+      "version": "1.0.0",
+      "bundle_field": true,
+      "cordis_line": null
+    }
+  },
+  "book": {
+    "status": "COMPLETED",
+    "job_id": "job-1df085112b1a",
+    "idempotency_key": "cli-旧书修复室的四季",
+    "stage_history": [
+      "RECEIVED",
+      "PREFLIGHT",
+      "INGESTING",
+      "NORMALIZED",
+      "OUTLINED",
+      "EXEMPLAR_REVIEW",
+      "DRAFTING",
+      "QA",
+      "FULL_REVIEW",
+      "EXPORT_READY",
+      "EXPORTING",
+      "COMPLETED"
+    ],
+    "files": {
+      "sources/normalized/source.txt": true,
+      "manifest/source-manifest.json": true,
+      "manifest/chapter-manifest.json": true,
+      "book-bible.json": true,
+      "outline/outline.md": true,
+      "review/full-book-report.json": true,
+      "review/style-traceability.json": true,
+      "manifest/deliverable-manifest.json": true,
+      "reports/eight-part-report.json": true
+    },
+    "chapters": [
+      "001",
+      "002",
+      "003",
+      "004"
+    ],
+    "export_formats": [
+      "book.docx",
+      "book.epub",
+      "book.md",
+      "book.pdf",
+      "candidate.md"
+    ],
+    "ledger_counts": {
+      "facts": 4,
+      "terminology": 4,
+      "timeline": 4,
+      "foreshadow": 2
+    },
+    "evidence_chain_ok": true
+  },
+  "exports": {
+    "export/book.docx": {
+      "head": "PK",
+      "zip": true
+    },
+    "export/book.epub": {
+      "head": "PK",
+      "zip": true
+    },
+    "export/book.pdf": {
+      "head": "%PDF-",
+      "pdf": true
+    }
+  }
+}

@@ -1,52 +1,52 @@
 {
   "schema_version": "1.0.0",
-  "job_id": "job-1df085112b1a",
+  "job_id": "job-39825f44a299",
   "stage": "PREFLIGHT",
-  "at": "2026-10-25T10:37:06.054Z",
+  "at": "2026-11-15T07:57:34.486Z",
   "artifacts": [
     {
       "path": ".dsh/checkpoints/01-PREFLIGHT.json",
-      "sha256": "a67b7c2e977f4b230df454926663c0faa729f914db477029931e7c5a9aeb93bf"
+      "sha256": "990b015094ca9897437fae680a3fb74e114c049a3a58811dca4d67005e161b11"
     },
     {
       "path": ".dsh/checkpoints/03-NORMALIZED.json",
-      "sha256": "c09c6928dbcbd90ceb517f44a8c54722b0b5a1812603352ec8623c5a2363577d"
+      "sha256": "88b41a725ddf35d0d48fe2f4b0d382957bf1da0ed9cc869c276c864c8b982c1d"
     },
     {
       "path": ".dsh/checkpoints/04-OUTLINED.json",
-      "sha256": "e645d816bb2d0a15767658d956e0b2c0eca3b881bb111348f25aabac7f067ce8"
+      "sha256": "bf0db68f0f94b3ba778cc564346310e6240c503828b6552a55148e4ca2c73341"
     },
     {
       "path": ".dsh/checkpoints/05-EXEMPLAR_REVIEW.json",
-      "sha256": "786abd008923b7bc1565590e080a4ce9b8a7daca86301f47514994d2c83c83b3"
+      "sha256": "19d393806037dfa83f5d8fd22a0385f555dbe98ebfe12e93f41e62d72713f1d8"
     },
     {
       "path": ".dsh/checkpoints/06-DRAFTING.json",
-      "sha256": "ba6c5e06ec1609f06b155a8f3a5520204d28794779395c888777b8f42570daaf"
+      "sha256": "fdef684bd8f9d1f90258e386b9cf230903a6aa8aa74f00f35290adb60b5d2a28"
     },
     {
       "path": ".dsh/checkpoints/07-QA.json",
-      "sha256": "30685ffe2eb4e22a4ad423c43b5ca99174397fbe82538fadda2848a2085ee841"
+      "sha256": "309d9d5fc5761931e5286d99be05b2538380b56d1a3c58732a72394a1cecdef6"
     },
     {
       "path": ".dsh/checkpoints/08-FULL_REVIEW.json",
-      "sha256": "be49f476697c6d3526404f94a5dbb772e8bf0a2fbd9b1520c3fa85b03366afa6"
+      "sha256": "a5229bd064200ff3b88249f362b84633e2ab5fa9a5abd4170cd6a9d05249a97b"
     },
     {
       "path": ".dsh/checkpoints/09-EXPORT_READY.json",
-      "sha256": "6e125257e76eadc89688875456443ed2eb9f77de6ba16ae5dc44fbba39ac07a5"
+      "sha256": "45c49c4acb970bff49d8ca4cfb8a361b4678d049f2fa45a17efab1f88768877a"
     },
     {
       "path": "过程记录.md",
-      "sha256": "7fb90dc8c908e2845b4f7a2e488399145cacc3a3f7113028e73aa6d0ef8c4e15"
+      "sha256": "cebef248ece2637785b0d6ee7104d54f47db11b76c2853af81610d7d54baad0c"
     },
     {
       "path": "book-bible.json",
-      "sha256": "56b06ac1532e6ac2b42048b699ff4e3a1864bcac9d07402efc747b2e340889d8"
+      "sha256": "b5e6358a5b67e720f79af17207909ea902ee42db7fd73e650b0e61fedaed21e9"
     },
     {
       "path": "chapters/001/commit.json",
-      "sha256": "4bfa3937046fd0153a564282bfda401494a41cb093257fe5145bd6c1b3d53ecf"
+      "sha256": "63d3dba80a0a1c8c4ba09c88becd148470cd5fe5bba7a0734aca7a337793a409"
     },
     {
       "path": "chapters/001/commit.md",
@@ -54,7 +54,7 @@
     },
     {
       "path": "chapters/001/contract.json",
-      "sha256": "f1167b11c275e404a6c1936f07b0582850bb00ba9200451ed61d357e4f44b9bd"
+      "sha256": "ad2fdd0172e488a55005be94f68d24c7458e8ae223c0b96cbc7bdad0158202f4"
     },
     {
       "path": "chapters/001/draft.md",
@@ -62,11 +62,11 @@
     },
     {
       "path": "chapters/001/review.json",
-      "sha256": "8f2541ade9485feb4357de4823a805d4df7a1ad3474d11e1196c44dc26ea48f2"
+      "sha256": "e9497fc175323384b62aa63939b130c893cd6563c3d0d1fae2d22a84b7d035e6"
     },
     {
       "path": "chapters/002/commit.json",
-      "sha256": "137c4cc2ecde3cb52f996784411c6e1c3e0515b7e41a7b8c77bb5467dfa0dea6"
+      "sha256": "1d20e1e16efdb2eecd7a355e292e2eb6def3626299078582bdde07a69191d781"
     },
     {
       "path": "chapters/002/commit.md",
@@ -74,7 +74,7 @@
     },
     {
       "path": "chapters/002/contract.json",
-      "sha256": "da09cf67d2b99a466325da698b96615b0361a17093c3699833cd4ade91b865a6"
+      "sha256": "55e518629ecf3be97a6db902fc028214d50da96c82eaab850a044edc444b09ed"
     },
     {
       "path": "chapters/002/draft.md",
@@ -82,11 +82,11 @@
     },
     {
       "path": "chapters/002/review.json",
-      "sha256": "aa423af3bab2a7e65cc3f651b0df30bc2cb14fdb36267821498ee1bc11cf6747"
+      "sha256": "8eccb15e0d7a227330d461dc6751d2928b443f40cb5a331d9e6285f9d165b183"
     },
     {
       "path": "chapters/003/commit.json",
-      "sha256": "77a7d6f12ebada90430cb0af03304282c088a1c675ca3fbfd807f6eb504d0478"
+      "sha256": "d1814039b7a619c9da0878527c08dbeb8abd329c7ea95fb43f7e9d37f32409ef"
     },
     {
       "path": "chapters/003/commit.md",
@@ -94,7 +94,7 @@
     },
     {
       "path": "chapters/003/contract.json",
-      "sha256": "dec1f947aedd2dad565e2e81db98c7318abc90c72ea31a869332004618dd7595"
+      "sha256": "258018983acde4441b2a2ec6701a3cf274870c608cf6df4643db6a211e22df09"
     },
     {
       "path": "chapters/003/draft.md",
@@ -102,11 +102,11 @@
     },
     {
       "path": "chapters/003/review.json",
-      "sha256": "d7fc1c9483f6d72d6a38c88c69ead402bd8203844e564b0404686b5c5a9bfccd"
+      "sha256": "2852942cd851f5000d7fafe94015d205c0927cbb70953a7c4a1a8ffd55399e45"
     },
     {
       "path": "chapters/004/commit.json",
-      "sha256": "b2a84cdbc9658432ae5bd743cf6dd6a749b57b1d8e221bbf702e8db7271a1556"
+      "sha256": "a0328e622b7c2e09348dfa42c925433b4903ec480f51f62d681f4a1ee3548565"
     },
     {
       "path": "chapters/004/commit.md",
@@ -114,7 +114,7 @@
     },
     {
       "path": "chapters/004/contract.json",
-      "sha256": "6b002ea20038ef8763f3fcfd27dca8360e5738d106cde5bee0f31ee96e8c794c"
+      "sha256": "1cc6ab0d17dbe9374c9eaf20c61fd5c47b5789a7dd8d06e370993e870b6a9ca9"
     },
     {
       "path": "chapters/004/draft.md",
@@ -122,15 +122,15 @@
     },
     {
       "path": "chapters/004/review.json",
-      "sha256": "96444a0ff8579da08aad0bc37c78af7fc2d9a3c30502b5405cc59bc2b5348c5a"
+      "sha256": "aa43cdf3f37116b2477f904e3040e060e9a5ba72e05a65ea0e74bb28f57a2ef5"
     },
     {
       "path": "contract/book-requirements.json",
-      "sha256": "355b1feab51997b0cb6dddea6ac6bfa92fde368981d8537e4c07f3bcf56838bc"
+      "sha256": "38ee3326e27d2b6888d5ad31527ca3ea5ed491eca1d66c4a7b434d9863287b32"
     },
     {
       "path": "contract/task-contract.json",
-      "sha256": "840a7259854b3a29ccd8c80e72c92137b4e5d831e3bd2f6904e6f8660fca74ed"
+      "sha256": "776bc6fd9804a3787ec038ed0d234b03907171d4e2ed52f4c83565e1ff548ec6"
     },
     {
       "path": "export/candidate.md",
@@ -154,11 +154,11 @@
     },
     {
       "path": "manifest/chapter-manifest.json",
-      "sha256": "5c8bf9eb472e8415f6755a9a75bee4a80c19a2481e715ad0d5dbf7707f12ad17"
+      "sha256": "9a636f62feb58ad44fa532eea1c2a532a0fdf589c1175aef5dc4255d684ce8c5"
     },
     {
       "path": "manifest/source-manifest.json",
-      "sha256": "6bef6be743c29d3391fcc47704a5bce46a2903ffb66d958096abaa983e2cd518"
+      "sha256": "8dd5a97a6c9336ad00dbddfaefb4945475d264d476fc87d01f8152a79d212277"
     },
     {
       "path": "outline/outline.md",
@@ -170,11 +170,11 @@
     },
     {
       "path": "review/full-book-report.json",
-      "sha256": "a2bafe4b30edd872e5c21514c82a5a99b193cbfcb93fa56731091f1a98704352"
+      "sha256": "a1e7169634a1b52bbaa288083aa16d0358586a431478bfc5f4dbc6f05cc3bf12"
     },
     {
       "path": "review/style-traceability.json",
-      "sha256": "ca35324810b8f048d3fbf504c1ab499661162b3e390c4733b0dd9cce154e4bd5"
+      "sha256": "b4d03c881aeef804ef7f74ad43fd4f51bd2147e3169114c7465ba399b8085eca"
     },
     {
       "path": "sources/normalized/source.txt",

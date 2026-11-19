@@ -1,0 +1,39 @@
+{
+  "schema_version": "1.0.0",
+  "generated_at": "2026-11-12T04:51:39.121Z",
+  "steps": {
+    "process_1_stop": {
+      "exit": 1,
+      "status": "FULL_REVIEW"
+    },
+    "process_2_resume": {
+      "exit": 1,
+      "status": "EXPORT_READY"
+    },
+    "process_3_complete": {
+      "exit": 0,
+      "status": "COMPLETED"
+    },
+    "cancelled": {
+      "status": "CANCELLED"
+    },
+    "replay_idempotent": {
+      "stage_history": [
+        "RECEIVED",
+        "PREFLIGHT",
+        "INGESTING",
+        "NORMALIZED",
+        "OUTLINED",
+        "EXEMPLAR_REVIEW",
+        "DRAFTING",
+        "QA",
+        "FULL_REVIEW",
+        "EXPORT_READY",
+        "EXPORTING",
+        "COMPLETED"
+      ],
+      "committed": 13
+    }
+  },
+  "ok": true
+}

@@ -1,0 +1,89 @@
+{
+  "ok": true,
+  "elapsed_ms": 30196,
+  "preflight": {
+    "verdict": "PASS",
+    "summary": {
+      "total": 7,
+      "passed": 7,
+      "warnings": 0,
+      "blocking": 0
+    }
+  },
+  "estimate": {
+    "status": "unknown",
+    "model": "",
+    "calls": {
+      "p50": 3,
+      "p90": 3,
+      "max": 3
+    },
+    "cost_cny": {
+      "p50": null,
+      "p90": null,
+      "max": null
+    },
+    "price_table_version": "builtin-2026-11-15"
+  },
+  "run": {
+    "run_id": "run-0d07c4bd3a1d",
+    "work_id": 1,
+    "status": "EXPORT_READY",
+    "stage": "EXPORT_READY",
+    "failure_code": null,
+    "failure_message": null,
+    "chapters_done": 1,
+    "chapters_total": 1,
+    "calls": 2,
+    "cost": {
+      "actual_cny": null,
+      "estimated_cny": null,
+      "status": "unknown",
+      "unknown_reason": "部分调用 provider 未返回 usage",
+      "spent_cny": "0",
+      "budget_cny": "2"
+    },
+    "committed": 1
+  },
+  "usage_summary": {
+    "calls": 2,
+    "succeeded": 2,
+    "failed": 0,
+    "retried": 0,
+    "prompt_tokens": 0,
+    "completion_tokens": 0,
+    "reasoning_tokens": 0,
+    "prompt_cache_hit_tokens": 0,
+    "prompt_cache_miss_tokens": 0,
+    "total_tokens": 0,
+    "actual_cost_micros": 0,
+    "unverified_cost_micros": 0,
+    "unknown_cost_calls": 2,
+    "usage_missing_calls": 2,
+    "max_retry_index": 0,
+    "spent_micros": 0,
+    "actual_cost_cny": "0",
+    "unverified_cost_cny": "0",
+    "spent_cny": "0",
+    "budget_cny": "2",
+    "api_call_limit": 3
+  },
+  "harness_calls": 2,
+  "harness_providers": [
+    "dsh (novel-writing)"
+  ],
+  "preview": {
+    "chapters_total": 1,
+    "committed": 1,
+    "draft_only": 0,
+    "skipped": 0,
+    "pending": 0,
+    "chars": 531
+  },
+  "security": {
+    "key_leak": false,
+    "reasoning_content": false,
+    "prompt_field": false
+  },
+  "server_log_tail": "[logger:server] 工具配置已加载（OpenViking 凭证来源：配置文件/环境变量；dsh 仓库覆盖：未设置）\n[logger:server] Novel Studio 服务启动\n[logger:server] 追踪时钟自检通过（单调与纪元相差 20769 天）\nNovel Studio is running at http://localhost:3643（ready）\n[logger:ai] 上下文贡献记录：12 层 / 1517 字（预算 26000）；来源 12 条，其中未使用 0 条\n[logger:harness] 写作任务使用专用 DSH_HOME：C:\\Users\\a1941\\Desktop\\DeepSeek\\dsh-novel-live（覆盖了环境里继承来的 C:\\Users\\a1941\\.dsh）\n[logger:harness] Harness 任务开始\n[logger:harness] 预构建产物启动（省掉每任务现场转译，实测冷启动 12.6s → 1.9s）：C:\\Users\\a1941\\Desktop\\DeepSeek\\deepseek-harness\\apps\\cli\\lib\\bin.js\n[logger:harness] Harness 任务完成（输出 535 字符）\n[logger:harness] Harness 任务完成（输出 559 字符）\n"
+}

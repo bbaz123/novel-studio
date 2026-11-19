@@ -1,0 +1,28 @@
+{
+  "at": "2026-11-12T04:37:08.435Z",
+  "brief_source": "fixtures/ocb/brief.json",
+  "validate_brief": {
+    "ok": true,
+    "missing": [],
+    "unsupported": [],
+    "state": "PREFLIGHT"
+  },
+  "snapshot_hash": "a8ede336cdbebd7a111b8e2646a7cc9d3b106a2a64d84fe2ebb26f9fc89a2ff5",
+  "negative": {
+    "status": "WAITING_CONFIRMATION",
+    "missing": [
+      "book_kind",
+      "goal",
+      "sources"
+    ]
+  },
+  "idempotency_key": "cli-旧书修复室的四季",
+  "job_id": "job-1df085112b1a",
+  "approvals": [
+    "exemplar",
+    "full_review",
+    "export"
+  ],
+  "export_approval_hash": "44bfe792048e786719ea149cf87780d545467e138c8d54114f0e7718d94011f0",
+  "ok": true
+}

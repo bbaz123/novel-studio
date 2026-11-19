@@ -1,0 +1,17 @@
+{
+  "schema_version": "1.0.0",
+  "generated_at": "2026-11-15T08:10:00Z",
+  "channel": "harness",
+  "run_id": "run-0d07c4bd3a1d",
+  "usage_source": "dsh headless 不回传 token usage（harness.js 注释已记载）",
+  "actual_cost": "unknown",
+  "actual_cost_note": "ocb_usage 两行 usage_available=0、actual_cost=null；按设计不得当成 0",
+  "estimate_method": "输出字符 535 + 559；输入按服务端上下文 1517 字符 + 提示词约 600 字符、1.6 token/字符保守估算",
+  "estimated_tokens": { "input": 7000, "output": 1800, "note": "按 1.6 token/字符的保守上界" },
+  "estimated_cost_cny_at_builtin_reference": "0.02",
+  "budget_authorized_cny": 2,
+  "budget_cap_enforced": true,
+  "api_call_limit": 3,
+  "api_calls_used": 2,
+  "hard_stop": "超过 2 元或 3 次调用即 BLOCKED（本次未触发）"
+}

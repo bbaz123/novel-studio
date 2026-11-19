@@ -2,15 +2,15 @@
   "chain": [
     {
       "stage": "PREFLIGHT",
-      "at": "2026-10-25T10:37:05.942Z",
+      "at": "2026-11-15T07:57:34.353Z",
       "verdict": "PASS",
       "budget_cny": 0,
       "prev": "",
-      "hash": "1a12a6c361869c15935ba2d2a9ef35bb0c4cc4296ff2f9867663c18ce55a498f"
+      "hash": "127db4fe265020f49f80d708bcae8b249113f4cbcb2da4451bc5070e9a96064e"
     },
     {
       "stage": "INGESTING",
-      "at": "2026-10-25T10:37:05.944Z",
+      "at": "2026-11-15T07:57:34.356Z",
       "verdict": "PASS",
       "sources": [
         {
@@ -20,75 +20,75 @@
       ],
       "errors": [],
       "credential_hits": [],
-      "prev": "1a12a6c361869c15935ba2d2a9ef35bb0c4cc4296ff2f9867663c18ce55a498f",
-      "hash": "32e5bcb33e3dbb77fb99e79bfb4364649167554877733ecdafae90933e2f3ec8"
+      "prev": "127db4fe265020f49f80d708bcae8b249113f4cbcb2da4451bc5070e9a96064e",
+      "hash": "46030d99c4216f73d2632855da08cd974bf601780fef86c496073f7da55a2e64"
     },
     {
       "stage": "NORMALIZED",
-      "at": "2026-10-25T10:37:05.948Z",
+      "at": "2026-11-15T07:57:34.361Z",
       "verdict": "PASS",
       "bytes": 575,
-      "prev": "32e5bcb33e3dbb77fb99e79bfb4364649167554877733ecdafae90933e2f3ec8",
-      "hash": "fe1491c9f5fca64234c1c07e8a25961618ab2d7716d67a0d79b45fea928dbb6e"
+      "prev": "46030d99c4216f73d2632855da08cd974bf601780fef86c496073f7da55a2e64",
+      "hash": "65ad8a1a125e7b83b7c7a7a69053d4859411e7661154732ba411b28b50802b64"
     },
     {
       "stage": "OUTLINED",
-      "at": "2026-10-25T10:37:05.972Z",
+      "at": "2026-11-15T07:57:34.387Z",
       "verdict": "PASS",
       "chapters": 4,
-      "prev": "fe1491c9f5fca64234c1c07e8a25961618ab2d7716d67a0d79b45fea928dbb6e",
-      "hash": "23277af76502625330249cb6666157202b96ca01f2fcf4b0c861cd762774dd9a"
+      "prev": "65ad8a1a125e7b83b7c7a7a69053d4859411e7661154732ba411b28b50802b64",
+      "hash": "af2222f85b9111ba070bfe25de75ba283f33ba042c43a6b68f18c85f0c60675c"
     },
     {
       "stage": "EXEMPLAR_REVIEW",
-      "at": "2026-10-25T10:37:05.985Z",
+      "at": "2026-11-15T07:57:34.404Z",
       "verdict": "PASS",
       "chapter": "001",
-      "prev": "23277af76502625330249cb6666157202b96ca01f2fcf4b0c861cd762774dd9a",
-      "hash": "92b8b1b5ea7eb33a8817ed193d94f0013ad6bda32b71d22ef0bc5e3681a1e994"
+      "prev": "af2222f85b9111ba070bfe25de75ba283f33ba042c43a6b68f18c85f0c60675c",
+      "hash": "23a0f804bb0a12c448393232e85a66485dde5870d4a583a35c9cea3e467dcc95"
     },
     {
       "stage": "DRAFTING",
-      "at": "2026-10-25T10:37:05.994Z",
+      "at": "2026-11-15T07:57:34.413Z",
       "verdict": "PASS",
       "chapters": 4,
-      "prev": "92b8b1b5ea7eb33a8817ed193d94f0013ad6bda32b71d22ef0bc5e3681a1e994",
-      "hash": "af4267c76f9cd772b94a6780f6c41339f9e9d4aa3d233cc34e116817a36d8d13"
+      "prev": "23a0f804bb0a12c448393232e85a66485dde5870d4a583a35c9cea3e467dcc95",
+      "hash": "cf95bdad5da4a0004c5f92ac9f70f6e0715cf640b540fa3d378bbe3026e8aaad"
     },
     {
       "stage": "QA",
-      "at": "2026-10-25T10:37:06.002Z",
+      "at": "2026-11-15T07:57:34.421Z",
       "verdict": "PASS",
-      "prev": "af4267c76f9cd772b94a6780f6c41339f9e9d4aa3d233cc34e116817a36d8d13",
-      "hash": "2d6addcea4147eb6f0c966c32d987b7176a4d2c87dcc0d456d227462cca230b7"
+      "prev": "cf95bdad5da4a0004c5f92ac9f70f6e0715cf640b540fa3d378bbe3026e8aaad",
+      "hash": "f8b6f9c744295a93345eb78108e2ae67dbe607ea268a0c7fba377dc3a31e8aa3"
     },
     {
       "stage": "FULL_REVIEW",
-      "at": "2026-10-25T10:37:06.020Z",
+      "at": "2026-11-15T07:57:34.443Z",
       "verdict": "PASS",
       "ledger_events": 10,
-      "prev": "2d6addcea4147eb6f0c966c32d987b7176a4d2c87dcc0d456d227462cca230b7",
-      "hash": "beab4ca86b6748633153813433d3a3af0c338f97d60513dc1cfafd7961284f04"
+      "prev": "f8b6f9c744295a93345eb78108e2ae67dbe607ea268a0c7fba377dc3a31e8aa3",
+      "hash": "dd4a4badadfa8561e455f4b472b3f43a0e0a16e76b44c6f09b270a0fd267d402"
     },
     {
       "stage": "EXPORT_READY",
-      "at": "2026-10-25T10:37:06.041Z",
+      "at": "2026-11-15T07:57:34.469Z",
       "verdict": "PENDING_APPROVAL",
       "candidate_hash": "44bfe792048e786719ea149cf87780d545467e138c8d54114f0e7718d94011f0",
-      "prev": "beab4ca86b6748633153813433d3a3af0c338f97d60513dc1cfafd7961284f04",
-      "hash": "3d86ee51f74208682128f0905bba6ee89ffed6137601a4892513d9ebfed9e203"
+      "prev": "dd4a4badadfa8561e455f4b472b3f43a0e0a16e76b44c6f09b270a0fd267d402",
+      "hash": "9746b400d9f44729f71ca5f71216a4945ba6e54954f65b8c4159318666962382"
     },
     {
       "stage": "PREFLIGHT",
-      "at": "2026-10-25T10:37:06.054Z",
+      "at": "2026-11-15T07:57:34.486Z",
       "verdict": "PASS",
       "budget_cny": 0,
-      "prev": "3d86ee51f74208682128f0905bba6ee89ffed6137601a4892513d9ebfed9e203",
-      "hash": "32767532fa4064020896eefa4df10f503184cc5a52a6ebd862b283521d258e71"
+      "prev": "9746b400d9f44729f71ca5f71216a4945ba6e54954f65b8c4159318666962382",
+      "hash": "741bb1415b622ae3ceb5da1a574c6553f74d98792be3651e68e8e1b5add19469"
     },
     {
       "stage": "INGESTING",
-      "at": "2026-10-25T10:37:06.063Z",
+      "at": "2026-11-15T07:57:34.496Z",
       "verdict": "PASS",
       "sources": [
         {
@@ -98,87 +98,86 @@
       ],
       "errors": [],
       "credential_hits": [],
-      "prev": "32767532fa4064020896eefa4df10f503184cc5a52a6ebd862b283521d258e71",
-      "hash": "a7dccb7b618e08cf05978ac00619e51b4e74af9eceeec44aea04f135cf41c431"
+      "prev": "741bb1415b622ae3ceb5da1a574c6553f74d98792be3651e68e8e1b5add19469",
+      "hash": "c1f17f082e6d62fb970c7ff46ff6db050b19693d66862fb8a367b6249d37eb74"
     },
     {
       "stage": "NORMALIZED",
-      "at": "2026-10-25T10:37:06.067Z",
+      "at": "2026-11-15T07:57:34.502Z",
       "verdict": "PASS",
       "bytes": 575,
-      "prev": "a7dccb7b618e08cf05978ac00619e51b4e74af9eceeec44aea04f135cf41c431",
-      "hash": "2042c0864f54907323d2acf1ee2934bb4b7c27e0f5f0aa816412d5850a762383"
+      "prev": "c1f17f082e6d62fb970c7ff46ff6db050b19693d66862fb8a367b6249d37eb74",
+      "hash": "d50605e8bee3e9b9b70fe016a9b957831cc5afea57b3b81d8c01ef7bdd54a0ad"
     },
     {
       "stage": "OUTLINED",
-      "at": "2026-10-25T10:37:06.088Z",
+      "at": "2026-11-15T07:57:34.527Z",
       "verdict": "PASS",
       "chapters": 4,
-      "prev": "2042c0864f54907323d2acf1ee2934bb4b7c27e0f5f0aa816412d5850a762383",
-      "hash": "140a4579b3d42a0436ba515112cf399bb4d3513adba2244771207c2339aeb9e9"
+      "prev": "d50605e8bee3e9b9b70fe016a9b957831cc5afea57b3b81d8c01ef7bdd54a0ad",
+      "hash": "721eceb0dad73091d88b8d4bb8508fc4e4015f816060bf775407822da825cad7"
     },
     {
       "stage": "EXEMPLAR_REVIEW",
-      "at": "2026-10-25T10:37:06.109Z",
+      "at": "2026-11-15T07:57:34.551Z",
       "verdict": "PASS",
       "chapter": "001",
-      "prev": "140a4579b3d42a0436ba515112cf399bb4d3513adba2244771207c2339aeb9e9",
-      "hash": "f96d55c24c03c9367fa35963ca98b07d4898778cf4f6a45895770954e2185f32"
+      "prev": "721eceb0dad73091d88b8d4bb8508fc4e4015f816060bf775407822da825cad7",
+      "hash": "c339dfb85153530ec6b6fe67fec4c9a80a9aaaee8effa81adf1a9f8b62e7d3ee"
     },
     {
       "stage": "DRAFTING",
-      "at": "2026-10-25T10:37:06.117Z",
+      "at": "2026-11-15T07:57:34.559Z",
       "verdict": "PASS",
       "chapters": 4,
-      "prev": "f96d55c24c03c9367fa35963ca98b07d4898778cf4f6a45895770954e2185f32",
-      "hash": "7dc8a355372dcad28ba2e498ed94dbc946359a9b5cb558370a87575ca50ba394"
+      "prev": "c339dfb85153530ec6b6fe67fec4c9a80a9aaaee8effa81adf1a9f8b62e7d3ee",
+      "hash": "52280956e41ec9f64dc094ae9607dd1c9923076e0a798d64cc61e2d426c64426"
     },
     {
       "stage": "QA",
-      "at": "2026-10-25T10:37:06.130Z",
+      "at": "2026-11-15T07:57:34.569Z",
       "verdict": "PASS",
-      "prev": "7dc8a355372dcad28ba2e498ed94dbc946359a9b5cb558370a87575ca50ba394",
-      "hash": "9e32f7885f729684b2ad2611faa7aabed7b6e75e43a150d4909ab2075ca7cea0"
+      "prev": "52280956e41ec9f64dc094ae9607dd1c9923076e0a798d64cc61e2d426c64426",
+      "hash": "588fb0b787a6ce85800c4af84d4ed3f380fcb91fcf60db6a1ebaf80539fad7ad"
     },
     {
       "stage": "FULL_REVIEW",
-      "at": "2026-10-25T10:37:06.146Z",
+      "at": "2026-11-15T07:57:34.584Z",
       "verdict": "PASS",
       "ledger_events": 10,
-      "prev": "9e32f7885f729684b2ad2611faa7aabed7b6e75e43a150d4909ab2075ca7cea0",
-      "hash": "05e8c52796f3ea97400375bf9a669047c0120072e9975a2952f171606076a1e9"
+      "prev": "588fb0b787a6ce85800c4af84d4ed3f380fcb91fcf60db6a1ebaf80539fad7ad",
+      "hash": "0ac8df5f6280a505de18bbb48a44e2e276da90f45234a249045fcede23aaa103"
     },
     {
       "stage": "EXPORTING",
-      "at": "2026-10-25T10:37:07.544Z",
+      "at": "2026-11-15T07:57:34.608Z",
       "verdict": "PASS",
       "export_hash": "44bfe792048e786719ea149cf87780d545467e138c8d54114f0e7718d94011f0",
       "formats": [
         "docx",
-        "epub",
-        "pdf"
+        "epub"
       ],
-      "prev": "05e8c52796f3ea97400375bf9a669047c0120072e9975a2952f171606076a1e9",
-      "hash": "2e08a9a7460c699d0158bfb3c71f91d1857f7f763dd67930b791c86b99d18dcc"
+      "prev": "0ac8df5f6280a505de18bbb48a44e2e276da90f45234a249045fcede23aaa103",
+      "hash": "266fd7381ce90caaed57a28321ab1559999a3f5f1931d4778a534c0170d7d5d5"
     },
     {
       "stage": "EGRESS",
-      "at": "2026-10-25T10:37:07.561Z",
+      "at": "2026-11-15T07:57:34.618Z",
       "policy": "deny-by-default",
       "allowlist": [],
       "attempts": 0,
       "allowed": 0,
       "denied": 0,
-      "prev": "2e08a9a7460c699d0158bfb3c71f91d1857f7f763dd67930b791c86b99d18dcc",
-      "hash": "3ad214b5ba07fca6a7a81c4cd309c1e2408acdc88298ecd3da7984ede0d376f7"
+      "prev": "266fd7381ce90caaed57a28321ab1559999a3f5f1931d4778a534c0170d7d5d5",
+      "hash": "407628af515f851056b104506c3139b86aebb005f05e1ee2f2a180a37d91e88d"
     },
     {
       "stage": "COMPLETED",
-      "at": "2026-10-25T10:37:07.563Z",
+      "at": "2026-11-15T07:57:34.620Z",
       "verdict": "PASS",
       "export_hash": "44bfe792048e786719ea149cf87780d545467e138c8d54114f0e7718d94011f0",
-      "prev": "3ad214b5ba07fca6a7a81c4cd309c1e2408acdc88298ecd3da7984ede0d376f7",
-      "hash": "f3e1ad15979d1c572a3b80a7a96b0fc29e5b8b9082eca2c11756fffe3bea6a87"
+      "prev": "407628af515f851056b104506c3139b86aebb005f05e1ee2f2a180a37d91e88d",
+      "hash": "634b7668eda50b5d1279bdaae347a7f02cd40bd16a3f29eef91fafb9f0631854"
     }
   ],
   "verified": {

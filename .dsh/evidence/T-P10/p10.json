@@ -1,0 +1,117 @@
+{
+  "at": "2026-11-12T04:51:54.784Z",
+  "deliverable": {
+    "artifacts": [
+      {
+        "path": "chapters/001/commit.md",
+        "kind": null,
+        "exists": true,
+        "sha256_match": true
+      },
+      {
+        "path": "chapters/002/commit.md",
+        "kind": null,
+        "exists": true,
+        "sha256_match": true
+      },
+      {
+        "path": "chapters/003/commit.md",
+        "kind": null,
+        "exists": true,
+        "sha256_match": true
+      },
+      {
+        "path": "chapters/004/commit.md",
+        "kind": null,
+        "exists": true,
+        "sha256_match": true
+      },
+      {
+        "path": "export/book.md",
+        "kind": null,
+        "exists": true,
+        "sha256_match": true
+      },
+      {
+        "path": "export/book.docx",
+        "kind": "docx",
+        "exists": true,
+        "sha256_match": true
+      },
+      {
+        "path": "export/book.epub",
+        "kind": "epub",
+        "exists": true,
+        "sha256_match": true
+      },
+      {
+        "path": "export/book.pdf",
+        "kind": "pdf",
+        "exists": true,
+        "sha256_match": true
+      },
+      {
+        "path": "manifest/source-manifest.json",
+        "kind": null,
+        "exists": true,
+        "sha256_match": true
+      }
+    ],
+    "all_hashes_match": true
+  },
+  "approval": {
+    "hash": "44bfe792048e786719ea149cf87780d545467e138c8d54114f0e7718d94011f0",
+    "matches_book_md": true,
+    "job_id": "job-1df085112b1a"
+  },
+  "formats": {
+    "docx": true,
+    "epub": true,
+    "pdf": true,
+    "unsupported": []
+  },
+  "docs": {
+    "readme": true,
+    "process_log": true
+  },
+  "eight_part": {
+    "sections": [
+      "scope",
+      "design",
+      "changes",
+      "tests",
+      "security",
+      "performance",
+      "cost",
+      "risks_and_handoff"
+    ],
+    "present": [
+      "scope",
+      "design",
+      "changes",
+      "tests",
+      "security",
+      "performance",
+      "cost",
+      "risks_and_handoff"
+    ],
+    "missing": []
+  },
+  "completion": {
+    "plan_id": "plan-ad9f75c12fbb",
+    "gates": true,
+    "recovery": true,
+    "acceptance": 24,
+    "chapter_count": 4
+  },
+  "frozen_plan": {
+    "plan_id": "plan-ad9f75c12fbb",
+    "snapshot_sha256": "eaae52722b26e2bfe43a09c2689969de85570a348254abf7f10c102165c6529e"
+  },
+  "contract_amendment": {
+    "by": "owner (a1941)",
+    "at": "2026-10-25T12:57:28+08:00",
+    "change": "取消 agent_contract.allowed_paths 白名单；其余门禁、证据与审批要求不变"
+  },
+  "ok": true
+}

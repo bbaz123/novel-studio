@@ -1,0 +1,74 @@
+{
+  "schema_version": "1.0.0",
+  "generated_at": "2026-11-12T04:42:02.820Z",
+  "target": "ai/one-click-book/core.mjs",
+  "threshold": 0.8,
+  "mutation_ran": true,
+  "mutants": 12,
+  "killed": 11,
+  "invalid": 0,
+  "score": 0.917,
+  "pass": true,
+  "results": [
+    {
+      "id": "M1-placeholder-severity",
+      "verdict": "KILLED",
+      "detail": "node:internal/modules/esm/load:193\r\n    throw new ERR_UNSUPPORTED_ESM_URL_SCHEME(parsed, schemes);\r\n          ^\r\n\r\nError [ERR_UNSUPPORTED_ESM_URL_SCHEME]: Only URLs with a scheme in: file, data, and n"
+    },
+    {
+      "id": "M2-quality-gate-invert",
+      "verdict": "KILLED",
+      "detail": "node:internal/modules/esm/load:193\r\n    throw new ERR_UNSUPPORTED_ESM_URL_SCHEME(parsed, schemes);\r\n          ^\r\n\r\nError [ERR_UNSUPPORTED_ESM_URL_SCHEME]: Only URLs with a scheme in: file, data, and n"
+    },
+    {
+      "id": "M3-word-short-check-removed",
+      "verdict": "KILLED",
+      "detail": "node:internal/modules/esm/load:193\r\n    throw new ERR_UNSUPPORTED_ESM_URL_SCHEME(parsed, schemes);\r\n          ^\r\n\r\nError [ERR_UNSUPPORTED_ESM_URL_SCHEME]: Only URLs with a scheme in: file, data, and n"
+    },
+    {
+      "id": "M4-export-approval-removed",
+      "verdict": "KILLED",
+      "detail": "node:internal/modules/esm/load:193\r\n    throw new ERR_UNSUPPORTED_ESM_URL_SCHEME(parsed, schemes);\r\n          ^\r\n\r\nError [ERR_UNSUPPORTED_ESM_URL_SCHEME]: Only URLs with a scheme in: file, data, and n"
+    },
+    {
+      "id": "M5-chain-prev-check-removed",
+      "verdict": "KILLED",
+      "detail": "node:internal/modules/esm/load:193\r\n    throw new ERR_UNSUPPORTED_ESM_URL_SCHEME(parsed, schemes);\r\n          ^\r\n\r\nError [ERR_UNSUPPORTED_ESM_URL_SCHEME]: Only URLs with a scheme in: file, data, and n"
+    },
+    {
+      "id": "M6-egress-check-disabled",
+      "verdict": "KILLED",
+      "detail": ""
+    },
+    {
+      "id": "M7-attest-signature-always-true",
+      "verdict": "KILLED",
+      "detail": "[eval]:3\r\n      let chain = core.appendEvidence([], { stage: 'A' });\r\n                       ^\r\n\r\nTypeError: core.appendEvidence is not a function\r\n    at [eval]:3:24\r\n\r\nNode.js v24.19.0\r\n"
+    },
+    {
+      "id": "M8-ingest-credential-scan-disabled",
+      "verdict": "KILLED",
+      "detail": ""
+    },
+    {
+      "id": "M9-forbidden-dotfile-disabled",
+      "verdict": "KILLED",
+      "detail": ""
+    },
+    {
+      "id": "M10-completion-evidence-check-disabled",
+      "verdict": "KILLED",
+      "detail": ""
+    },
+    {
+      "id": "M11-book-id-validation-disabled",
+      "verdict": "SURVIVED",
+      "detail": ""
+    },
+    {
+      "id": "M12-publish-hash-check-disabled",
+      "verdict": "KILLED",
+      "detail": ""
+    }
+  ]
+}

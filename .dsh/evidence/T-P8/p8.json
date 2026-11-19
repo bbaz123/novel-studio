@@ -1,0 +1,75 @@
+{
+  "at": "2026-11-12T04:40:39.650Z",
+  "port": 3987,
+  "created": {
+    "status": "EXEMPLAR_REVIEW",
+    "job_id": "job-647e309bd1ac"
+  },
+  "endpoints": {
+    "status": {
+      "http": 200,
+      "status": "EXEMPLAR_REVIEW",
+      "job_id": "job-647e309bd1ac",
+      "progress": {
+        "stage": "EXEMPLAR_REVIEW",
+        "chapters_done": 0,
+        "chapters_total": 4,
+        "blocked_reason": null,
+        "next_action": "批准范例章后继续（approve kind=exemplar）"
+      }
+    },
+    "artifacts": {
+      "http": 200,
+      "ok": true,
+      "count": 18
+    },
+    "jobs": {
+      "http": 200,
+      "keys": [
+        "ok",
+        "current",
+        "history"
+      ]
+    },
+    "pause": {
+      "http": 200,
+      "control": {
+        "paused": true,
+        "cancelled": false
+      }
+    },
+    "resume": {
+      "http": 200,
+      "control": {
+        "paused": false,
+        "cancelled": false
+      }
+    },
+    "approve_bad_hash": {
+      "http": 409,
+      "code": "APPROVAL_HASH_MISMATCH"
+    },
+    "same_key_start": {
+      "http": 200,
+      "job_id": "job-647e309bd1ac",
+      "status": "EXEMPLAR_REVIEW"
+    },
+    "start_missing_inputs_while_job_active": {
+      "http": 409,
+      "code": "JOB_ACTIVE"
+    },
+    "cancel": {
+      "http": 200,
+      "control": {
+        "paused": false,
+        "cancelled": true
+      }
+    }
+  },
+  "ui": {
+    "script_exists": true,
+    "script_has_toggle": true,
+    "index_includes": true
+  },
+  "ok": true
+}

@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0.0",
-  "generated_at": "2026-11-12T05:18:36.170Z",
+  "generated_at": "2026-11-15T08:02:10.944Z",
   "target": "ai/one-click-book/{core,egress,attest,books,job}.mjs",
   "threshold": 0.8,
   "mutation_ran": true,

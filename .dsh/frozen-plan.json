@@ -4,14 +4,14 @@
   "source_files": [
     {
       "path": "C:\\Users\\a1941\\Desktop\\dsh-one-click-book-plan.md",
-      "exists": true,
-      "sha256": "9b9ee4c8d185fd9180ea110acac3808adb0c6d56dbc0ee3fb61a47b26fee8d5c"
+      "exists": false,
+      "sha256": null
     },
     {
       "path": "C:\\Users\\a1941\\Desktop\\dsh-one-click-book.plan.yaml",
-      "exists": true,
-      "sha256": "316a6f99f31db3fff88c04e226cf7681d53ed42ca2bacdb002a4e2b2ede2313d"
+      "exists": false,
+      "sha256": null
     }
   ],
-  "frozen_at": "2026-10-25T10:37:30.009Z"
+  "frozen_at": "2026-11-15T07:57:37.776Z"
 }
