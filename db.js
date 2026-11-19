@@ -7,6 +7,9 @@ import { fileURLToPath } from 'node:url';
 import { MODELS, LEGACY_MODEL_NAMES } from './ai/policy.mjs';
 // P13：迁移失败必须 fail-fast；判据是纯函数，可离线单测（见 ai/db-migration-failfast.mjs）。
 import { migrationFailureError } from './ai/db-migration-failfast.mjs';
+// 一键成书 · AI 模式：8 张附加表（wizard/runs/steps/events/usage/decisions/pricing/exports）。
+// DDL 单点在 autopilot/schema.mjs，离线测试用同一份函数建到临时库，避免两处 DDL 漂移。
+import { ensureAutopilotSchema } from './ai/one-click-book/autopilot/schema.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 // NOVELSTUDIO_DATA_DIR：冒烟测试/多实例部署时重定向数据库目录（默认 data/）。
@@ -1341,6 +1344,14 @@ try {
   db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS library_index_fts USING fts5(tokens, doc_id UNINDEXED, tokenize='unicode61');`);
 } catch (e) {
   console.warn(`[db] FTS5 不可用：library_index 词法检索将按 index_unavailable 降级（${e.message}）`);
+}
+
+// 一键成书 · AI 模式表：附加式，不触碰任何既有表。
+// 失败必须响亮（fail-fast）：半建表会让向导/账本在运行期以奇怪的方式失败。
+try {
+  ensureAutopilotSchema(db);
+} catch (e) {
+  throw new Error(`一键成书表初始化失败（拒绝带病启动）：${e.message}`);
 }
 
 // 兼容旧数据库：给已存在的表补充新增列；「列已存在」是预期情况静默跳过，其余错误告警（不再全吞）。

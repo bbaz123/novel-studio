@@ -7,6 +7,7 @@
 > - [`host-contract.md`](host-contract.md) — the host / plugin / server boundary and the actual load paths
 > - [`phase-map.md`](phase-map.md) — which phase changed which files, and how each one can be rolled back
 > - [`pending-decisions.md`](pending-decisions.md) — the open backlog
+> - [`one-click-book/ai-mode.md`](one-click-book/ai-mode.md) — one-click book, AI autopilot: wizard, preflight, per-chapter pipeline, run-scoped consent, cost ledger, SSE, export gates, and known limits (Chinese)
 > - Project overview: [**README.md**](../README.md) · `README.zh-CN.md`
 >
 > Everything else in this folder is a **Chinese-language** verification report or design note.

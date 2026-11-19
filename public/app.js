@@ -1180,8 +1180,9 @@ function updateNavVisibility() {
     if (v === 'works' || v === 'ai-create' || v === 'thanks') {
       // 「我的作品」「✨ AI 创作」「🙏 借鉴与致谢」只在未进入作品时显示
       b.classList.toggle('hidden', !!state.workId);
-    } else if (v === 'logs' || v === 'trace' || v === 'library') {
-      // 日志页 / 运行追踪页 / 资料库在作品内外都可访问：调试工具与跨作品资料都不属于某个作品
+    } else if (v === 'logs' || v === 'trace' || v === 'library' || v === 'one-click-book') {
+      // 日志页 / 运行追踪页 / 资料库 / 一键成书在作品内外都可访问：
+      // 调试工具与跨作品资料都不属于某个作品；一键成书本身要支持"先选作品再预检"。
       b.classList.remove('hidden');
     } else {
       b.classList.toggle('hidden', !state.workId);
@@ -1209,6 +1210,10 @@ function setActiveNav() {
 
 async function renderView() {
   const content = $('#content');
+  // 离开「一键成书」视图时关闭它自己的 SSE/轮询，避免在别的页面后台空转。
+  if (state.view !== 'one-click-book' && typeof window !== 'undefined' && window.OneClickBookView) {
+    try { window.OneClickBookView.destroy() } catch (_) { /* 清理失败不影响导航 */ }
+  }
   if (state.view !== 'logs') {
     // F-31：离开日志页时清理自动刷新定时器，避免在其它页面空轮询。
     if (logsAutoTimer) { clearInterval(logsAutoTimer); logsAutoTimer = null; }
@@ -1233,6 +1238,17 @@ async function renderView() {
       updateSidebarTitle();
       setTopbarTitle('🐞 运行追踪');
       return renderTrace(content);
+    }
+    // 一键成书是独立全屏视图：未进入作品时也要能打开（先选作品或新建）。
+    if (state.view === 'one-click-book') {
+      setActiveNav();
+      updateSidebarTitle();
+      setTopbarTitle('⚡ 一键成书');
+      if (typeof window.OneClickBookView === 'undefined') {
+        content.innerHTML = '<div class="empty">一键成书界面模块未加载（/one-click-book-view.js）</div>';
+        return;
+      }
+      return window.OneClickBookView.render(content, { workId: null });
     }
     // R06：借鉴与致谢是首页独占视图（进入作品后入口隐藏，见 updateNavVisibility）
     if (state.view === 'thanks') {
@@ -1292,6 +1308,14 @@ async function renderView() {
       case 'works': return renderWorks();
       case 'logs': return renderLogs(content);
       case 'trace': return renderTrace(content);
+      case 'one-click-book': {
+        // 作品内打开：把当前作品作为候选带给向导（仍由作者自己确认/预检）。
+        if (typeof window.OneClickBookView === 'undefined') {
+          content.innerHTML = '<div class="empty">一键成书界面模块未加载（/one-click-book-view.js）</div>';
+          return;
+        }
+        return window.OneClickBookView.render(content, { workId: state.workId });
+      }
       default: return renderOverview(content);
     }
   } catch (e) {
@@ -22212,7 +22236,7 @@ async function init() {
     // R06：首页视图（含「借鉴与致谢」）刷新后恢复；没有记录或记录非法时回到「我的作品」。
     let homeView = '';
     try { homeView = sessionStorage.getItem('ns_home_view') || ''; } catch (_) { /* 存储不可用时静默 */ }
-    state.view = ['works', 'ai-create', 'ai', 'thanks', 'library'].includes(homeView) ? homeView : 'works';
+    state.view = ['works', 'ai-create', 'ai', 'thanks', 'library', 'one-click-book'].includes(homeView) ? homeView : 'works';
   }
   await render();
   // 深链接：地址里有 #review/<chapterId> 时尝试恢复本地运行记录；取不到会清 hash 并提示。

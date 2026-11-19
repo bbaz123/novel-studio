@@ -1,0 +1,610 @@
+#!/usr/bin/env node
+/**
+ * 一键成书 · 向导规划（纯函数：校验、归一化、预算估算、run-scoped 授权）。
+ *
+ * 为什么把"计划"与"执行"分开：向导阶段**不能**产生付费调用，也不能写作品正文；
+ * 它只产出两样东西——一份可复核的 plan 和一个可验证的 consent（含 hash）。
+ * 执行器只认数据库里那条 run 的 plan/consent，不认浏览器再传的布尔值。
+ *
+ * 纯函数模块（不读环境、不碰数据库、不发请求），便于离线断言。
+ */
+import { createHash } from 'node:crypto'
+import { computeCostMicros, estimateTokensFromChars, formatCny, PRICING_VERSION_DEFAULT } from './pricing.mjs'
+
+export const WIZARD_VERSION = 'ocb-wizard-v1'
+export const CONSENT_VERSION = 'ocb-consent-v1'
+
+export const NEW_STEPS = Object.freeze(['name', 'basis', 'world', 'cast', 'plot', 'style', 'automation', 'confirm'])
+export const EXISTING_STEPS = Object.freeze(['work', 'preflight', 'style', 'automation', 'confirm'])
+
+export const STEP_META = Object.freeze({
+  name: { title: '作品名称', hint: '先给作品起名；名称为空时不会创建作品、不会调用 AI' },
+  basis: { title: '基础设定', hint: '世界时代、尺度、章节规模与叙事视角' },
+  world: { title: '世界观与设定', hint: '世界规则 / 地点 / 阵营 / 术语；AI 候选必须确认后才入正典' },
+  cast: { title: '角色与关系', hint: '主要角色、别名、阵营与知识边界' },
+  plot: { title: '剧情线与大纲', hint: '主线/支线、卷结构、每章目标与必含情节点' },
+  style: { title: '文风与编辑规则', hint: '复用作品现有的正向文风、红线与作者意图' },
+  automation: { title: '自动托管策略', hint: '明确本次运行的授权范围与上限' },
+  confirm: { title: '预计费用与最终确认', hint: '只有最终确认后才允许进入付费生成' },
+  work: { title: '选择作品', hint: '从正式作品库选择目标作品' },
+  preflight: { title: '完整性检测', hint: '先确定性体检，再补齐缺失项' },
+})
+
+export function stepsForMode(mode) {
+  return mode === 'existing' ? EXISTING_STEPS.slice() : NEW_STEPS.slice()
+}
+
+export function normalizeMode(mode) {
+  return mode === 'existing' ? 'existing' : 'new'
+}
+
+/** 稳定序列化：键排序后输出，保证同一份授权内容永远同一 hash。 */
+export function stableStringify(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value)
+  if (Array.isArray(value)) return `[${value.map((v) => stableStringify(v)).join(',')}]`
+  const keys = Object.keys(value).sort()
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(value[k])}`).join(',')}}`
+}
+
+export function sha256(text) {
+  return createHash('sha256').update(String(text)).digest('hex')
+}
+
+// ── 归一化 ────────────────────────────────────────────────────────────────
+
+function str(v, max = 4000) {
+  return String(v === undefined || v === null ? '' : v).replace(/\u0000/g, '').slice(0, max)
+}
+
+function bool(v, fallback = false) {
+  return v === undefined || v === null ? fallback : v === true || v === 'true' || v === 1 || v === '1'
+}
+
+function int(v, fallback, min, max) {
+  const n = Number(v)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(max, Math.max(min, Math.round(n)))
+}
+
+function array(v, maxItems) {
+  return Array.isArray(v) ? v.slice(0, maxItems) : []
+}
+
+export function normalizeWizardData(input = {}) {
+  const d = input && typeof input === 'object' ? input : {}
+  const name = d.name && typeof d.name === 'object' ? d.name : {}
+  const basis = d.basis && typeof d.basis === 'object' ? d.basis : {}
+  const style = d.style && typeof d.style === 'object' ? d.style : {}
+  const plot = d.plot && typeof d.plot === 'object' ? d.plot : {}
+  const automation = d.automation && typeof d.automation === 'object' ? d.automation : {}
+
+  return {
+    version: WIZARD_VERSION,
+    // 元字段必须在归一化后保留：`channel/config_id` 决定执行通道，
+    // `accepted_warning_ids` 决定作者接受了哪些风险，`terms` 是候选暂存。
+    channel: ['auto', 'direct', 'harness'].includes(d.channel) ? d.channel : 'auto',
+    config_id: Number(d.config_id) > 0 ? Number(d.config_id) : null,
+    accepted_warning_ids: Array.isArray(d.accepted_warning_ids) ? d.accepted_warning_ids.map((x) => String(x)).slice(0, 200) : [],
+    name: {
+      title: str(name.title, 120).trim(),
+      subtitle: str(name.subtitle, 120).trim(),
+      genre: str(name.genre, 80).trim(),
+      language: str(name.language, 40).trim() || 'zh-CN',
+      audience: str(name.audience, 120).trim(),
+      premise: str(name.premise, 1200).trim(),
+      goal: str(name.goal, 2000).trim(),
+    },
+    basis: {
+      era: str(basis.era, 400).trim(),
+      geography: str(basis.geography, 800).trim(),
+      society: str(basis.society, 800).trim(),
+      rules: str(basis.rules, 1200).trim(),
+      taboos: str(basis.taboos, 1200).trim(),
+      pov: str(basis.pov, 80).trim(),
+      person: str(basis.person, 40).trim(),
+      scale: str(basis.scale, 120).trim(),
+      total_chapters: int(basis.total_chapters, 12, 1, 500),
+      volumes: int(basis.volumes, 1, 1, 50),
+      words_min: int(basis.words_min, 1800, 300, 20000),
+      words_max: int(basis.words_max, 2600, 300, 20000),
+      allow_variance: bool(basis.allow_variance, true),
+    },
+    world: array(d.world, 200).map((w) => ({
+      title: str(w?.title, 120).trim(),
+      content: str(w?.content, 4000).trim(),
+      keywords: str(w?.keywords, 300).trim(),
+      priority: int(w?.priority, 50, 0, 100),
+      source: str(w?.source, 40).trim() || 'author',
+    })).filter((w) => w.title || w.content),
+    cast: array(d.cast, 200).map((c) => ({
+      name: str(c?.name, 120).trim(),
+      aliases: str(c?.aliases, 200).trim(),
+      identity: str(c?.identity, 300).trim(),
+      personality: str(c?.personality, 800).trim(),
+      goal: str(c?.goal, 800).trim(),
+      background: str(c?.background, 1200).trim(),
+      status: str(c?.status, 400).trim(),
+      faction: str(c?.faction, 200).trim(),
+      knowledge: str(c?.knowledge, 1200).trim(),
+      must_not_know: str(c?.must_not_know, 1200).trim(),
+      relations: str(c?.relations, 800).trim(),
+      source: str(c?.source, 40).trim() || 'author',
+    })).filter((c) => c.name),
+    terms: array(d.terms, 200).map((t) => ({
+      title: str(t?.title || t?.name, 120).trim(),
+      content: str(t?.content || t?.description, 4000).trim(),
+      keywords: str(t?.keywords || t?.tags, 300).trim(),
+      source: str(t?.source, 40).trim() || 'author',
+    })).filter((t) => t.title),
+    plot: {
+      lines: array(plot.lines, 100).map((l) => ({
+        title: str(l?.title, 120).trim(),
+        kind: l?.kind === 'sub' ? 'sub' : 'main',
+        goal: str(l?.goal, 1000).trim(),
+        start: str(l?.start, 1000).trim(),
+        midpoint: str(l?.midpoint, 1000).trim(),
+        end: str(l?.end, 1000).trim(),
+        conflict: str(l?.conflict, 1000).trim(),
+        foreshadow: str(l?.foreshadow, 1000).trim(),
+        payoff_chapter: str(l?.payoff_chapter, 80).trim(),
+        source: str(l?.source, 40).trim() || 'author',
+      })).filter((l) => l.title),
+      volumes: array(plot.volumes, 60).map((v) => ({
+        title: str(v?.title, 120).trim(),
+        summary: str(v?.summary, 2000).trim(),
+        from: int(v?.from, 1, 1, 500),
+        to: int(v?.to, 1, 1, 500),
+      })).filter((v) => v.title),
+      chapters: array(plot.chapters, 500).map((c, i) => ({
+        index: int(c?.index, i + 1, 1, 500),
+        title: str(c?.title, 120).trim(),
+        goal: str(c?.goal, 1200).trim(),
+        must_include: str(c?.must_include, 2000).trim(),
+        hook: str(c?.hook, 400).trim(),
+        target_words: int(c?.target_words, 0, 0, 20000),
+        source: str(c?.source, 40).trim() || 'author',
+      })).filter((c) => c.title || c.goal),
+    },
+    style: {
+      narrative_style: str(style.narrative_style, 1000).trim(),
+      syntax: str(style.syntax, 600).trim(),
+      dialogue_ratio: str(style.dialogue_ratio, 40).trim(),
+      pace: str(style.pace, 80).trim(),
+      banned_ai_phrases: str(style.banned_ai_phrases, 2000).trim(),
+      banned_words: str(style.banned_words, 1000).trim(),
+      keep_features: str(style.keep_features, 1000).trim(),
+      style_positive: str(style.style_positive, 4000).trim(),
+      samples: str(style.samples, 8000).trim(),
+      auto_review: bool(style.auto_review, false),
+      auto_repair: bool(style.auto_repair, true),
+      allow_partial_rewrite: bool(style.allow_partial_rewrite, true),
+      author_intent: str(style.author_intent, 2000).trim(),
+    },
+    automation: normalizeAutomation(automation),
+  }
+}
+
+export function normalizeAutomation(input = {}) {
+  const a = input && typeof input === 'object' ? input : {}
+  const words = int(a.words_hint, 2000, 300, 20000)
+  return {
+    generate_empty_chapters: bool(a.generate_empty_chapters, true),
+    skip_existing_content: bool(a.skip_existing_content, true),
+    overwrite_existing_content: bool(a.overwrite_existing_content, false),
+    chapter_range: (() => {
+      const r = a.chapter_range
+      if (!r || typeof r !== 'object') return null
+      const from = int(r.from, 1, 1, 500)
+      const to = int(r.to, from, 1, 500)
+      return { from: Math.min(from, to), to: Math.max(from, to) }
+    })(),
+    auto_propose_events: bool(a.auto_propose_events, true),
+    auto_propose_memory: bool(a.auto_propose_memory, true),
+    auto_commit_events: bool(a.auto_commit_events, false),
+    auto_commit_memory: bool(a.auto_commit_memory, false),
+    auto_repair: bool(a.auto_repair, true),
+    max_repairs_per_chapter: int(a.max_repairs_per_chapter, 2, 0, 5),
+    review_enabled: bool(a.review_enabled, false),
+    pause_near_budget: bool(a.pause_near_budget, true),
+    enter_export_ready: bool(a.enter_export_ready, true),
+    budget_cny: Math.min(2, Math.max(0.01, Number(a.budget_cny) || 2)),
+    api_call_limit: int(a.api_call_limit, 120, 1, 10000),
+    words_hint: words,
+    // 未定价模型的显式接受位：必须进授权对象，否则执行器无法证明"作者已知费用未知"。
+    accept_unpriced: bool(a.accept_unpriced, false),
+    notes: str(a.notes, 1000).trim(),
+  }
+}
+
+// ── 步骤校验 ──────────────────────────────────────────────────────────────
+
+/**
+ * 校验单个步骤。返回 `{ok, errors, data}`：errors 是逐字段人话，
+ * data 是该步归一化后的补丁（服务端用它合并，而不是整份覆盖）。
+ */
+export function validateStep(step, rawData, ctx = {}) {
+  const errors = []
+  const field = (name, message) => errors.push({ field: name, message })
+  const raw = rawData && typeof rawData === 'object' ? rawData : {}
+
+  if (step === 'name') {
+    const title = str(raw.title ?? raw.data?.title, 120).trim()
+    if (!title) field('title', '作品名称必填：名称为空时不会创建作品、也不会调用 AI')
+    if (str(raw.genre, 80).length > 80) field('genre', '题材最多 80 字')
+    if (errors.length) return { ok: false, errors, data: null }
+    return { ok: true, errors, data: { name: { title, subtitle: str(raw.subtitle, 120), genre: str(raw.genre, 80), language: str(raw.language, 40) || 'zh-CN', audience: str(raw.audience, 120), premise: str(raw.premise, 1200), goal: str(raw.goal, 2000) } } }
+  }
+
+  if (step === 'basis') {
+    const total = Number(raw.total_chapters)
+    if (raw.total_chapters !== undefined && (!Number.isInteger(total) || total < 1 || total > 500)) {
+      field('total_chapters', '总章节数必须是 1–500 的整数')
+    }
+    const wordsMin = Number(raw.words_min ?? 1800)
+    const wordsMax = Number(raw.words_max ?? 2600)
+    if (!Number.isFinite(wordsMin) || wordsMin < 300) field('words_min', '每章最少字数不得低于 300')
+    if (!Number.isFinite(wordsMax) || wordsMax > 20000) field('words_max', '每章最多字数不得高于 20000')
+    if (Number.isFinite(wordsMin) && Number.isFinite(wordsMax) && wordsMin > wordsMax) field('words_max', '每章最多字数不能小于最少字数')
+    if (errors.length) return { ok: false, errors, data: null }
+    return {
+      ok: true, errors,
+      data: {
+        basis: {
+          era: str(raw.era, 400), geography: str(raw.geography, 800), society: str(raw.society, 800),
+          rules: str(raw.rules, 1200), taboos: str(raw.taboos, 1200), pov: str(raw.pov, 80),
+          person: str(raw.person, 40), scale: str(raw.scale, 120),
+          total_chapters: int(raw.total_chapters, 12, 1, 500),
+          volumes: int(raw.volumes, 1, 1, 50),
+          words_min: int(wordsMin, 1800, 300, 20000), words_max: int(wordsMax, 2600, 300, 20000),
+          allow_variance: bool(raw.allow_variance, true),
+        },
+      },
+    }
+  }
+
+  if (step === 'world') {
+    const entries = array(raw.entries, 200)
+    const clean = []
+    entries.forEach((e, i) => {
+      const title = str(e?.title, 120).trim()
+      if (!title) { field(`entries[${i}].title`, '第 ' + (i + 1) + ' 条设定缺少标题'); return }
+      clean.push({ title, content: str(e?.content, 4000), keywords: str(e?.keywords, 300), priority: int(e?.priority, 50, 0, 100), source: str(e?.source, 40) || 'author' })
+    })
+    if (errors.length) return { ok: false, errors, data: null }
+    return { ok: true, errors, data: { world: clean } }
+  }
+
+  if (step === 'cast') {
+    const entries = array(raw.entries, 200)
+    const clean = []
+    entries.forEach((c, i) => {
+      const name = str(c?.name, 120).trim()
+      if (!name) { field(`entries[${i}].name`, '第 ' + (i + 1) + ' 个角色缺少姓名'); return }
+      clean.push({
+        name, aliases: str(c?.aliases, 200), identity: str(c?.identity, 300),
+        personality: str(c?.personality, 800), goal: str(c?.goal, 800),
+        background: str(c?.background, 1200), status: str(c?.status, 400),
+        faction: str(c?.faction, 200), knowledge: str(c?.knowledge, 1200),
+        must_not_know: str(c?.must_not_know, 1200), relations: str(c?.relations, 800),
+        source: str(c?.source, 40) || 'author',
+      })
+    })
+    if (errors.length) return { ok: false, errors, data: null }
+    return { ok: true, errors, data: { cast: clean } }
+  }
+
+  if (step === 'plot') {
+    const chapterCount = int(ctx.chapterCount, 0, 0, 500)
+    const lines = array(raw.lines, 100).map((l) => ({
+      title: str(l?.title, 120).trim(), kind: l?.kind === 'sub' ? 'sub' : 'main',
+      goal: str(l?.goal, 1000), start: str(l?.start, 1000), midpoint: str(l?.midpoint, 1000),
+      end: str(l?.end, 1000), conflict: str(l?.conflict, 1000), foreshadow: str(l?.foreshadow, 1000),
+      payoff_chapter: str(l?.payoff_chapter, 80), source: str(l?.source, 40) || 'author',
+    })).filter((l) => l.title)
+    const chapters = array(raw.chapters, 500).map((c, i) => ({
+      index: int(c?.index, i + 1, 1, 500), title: str(c?.title, 120).trim(), goal: str(c?.goal, 1200),
+      must_include: str(c?.must_include, 2000), hook: str(c?.hook, 400),
+      target_words: int(c?.target_words, 0, 0, 20000), source: str(c?.source, 40) || 'author',
+    })).filter((c) => c.title || c.goal)
+    if (chapters.length > 0 && chapterCount > 0 && chapters.length > chapterCount) {
+      field('chapters', `章节计划 ${chapters.length} 条，超过总章节数 ${chapterCount}`)
+    }
+    const volumes = array(raw.volumes, 60).map((v) => ({
+      title: str(v?.title, 120).trim(), summary: str(v?.summary, 2000),
+      from: int(v?.from, 1, 1, 500), to: int(v?.to, 1, 1, 500),
+    })).filter((v) => v.title)
+    if (errors.length) return { ok: false, errors, data: null }
+    return { ok: true, errors, data: { plot: { lines, chapters, volumes } } }
+  }
+
+  if (step === 'style') {
+    const autoReview = bool(raw.auto_review, false)
+    const autoRepair = bool(raw.auto_repair, true)
+    if (autoReview && autoRepair) {
+      // 允许：审稿 + 修复是最完整的质量闭环；只是提醒成本会更高（不拦）。
+    }
+    return {
+      ok: true, errors,
+      data: {
+        style: {
+          narrative_style: str(raw.narrative_style, 1000), syntax: str(raw.syntax, 600),
+          dialogue_ratio: str(raw.dialogue_ratio, 40), pace: str(raw.pace, 80),
+          banned_ai_phrases: str(raw.banned_ai_phrases, 2000), banned_words: str(raw.banned_words, 1000),
+          keep_features: str(raw.keep_features, 1000), style_positive: str(raw.style_positive, 4000),
+          samples: str(raw.samples, 8000), auto_review: autoReview, auto_repair: autoRepair,
+          allow_partial_rewrite: bool(raw.allow_partial_rewrite, true),
+          author_intent: str(raw.author_intent, 2000),
+        },
+      },
+    }
+  }
+
+  if (step === 'automation') {
+    const a = normalizeAutomation(raw)
+    if (raw.overwrite_existing_content === true && raw.skip_existing_content === true) {
+      field('overwrite_existing_content', '「跳过已有正文」与「允许覆盖已有正文」不能同时打开')
+    }
+    if (errors.length) return { ok: false, errors, data: null }
+    return { ok: true, errors, data: { automation: a } }
+  }
+
+  if (step === 'work') {
+    const workId = Number(raw.work_id)
+    if (!Number.isInteger(workId) || workId <= 0) field('work_id', '必须从作品列表里选择一个真实作品')
+    if (errors.length) return { ok: false, errors, data: null }
+    return { ok: true, errors, data: { work_id: workId } }
+  }
+
+  if (step === 'preflight') {
+    return { ok: true, errors, data: {} }
+  }
+
+  return { ok: false, errors: [{ field: 'step', message: `未知向导步骤：${step}` }], data: null }
+}
+
+// ── 授权（run-scoped consent） ─────────────────────────────────────────────
+
+/**
+ * 构造本次运行的授权对象与 hash。
+ * 关键点：hash 覆盖**所有会改变花钱/写正典行为的字段**；确认时服务端要求回传同一个 hash，
+ * 于是"估算时看到的范围"与"实际执行的范围"必须逐字一致（中间改过就 409）。
+ */
+export function buildConsent({ data, workId, mode, channel, configId, model, estimate }) {
+  const automation = normalizeAutomation(data?.automation || {})
+  const consent = {
+    version: CONSENT_VERSION,
+    scope: 'one_run',
+    work_id: Number(workId) || 0,
+    mode: normalizeMode(mode),
+    channel: String(channel || 'auto'),
+    config_id: configId === null || configId === undefined ? null : Number(configId),
+    model: String(model || ''),
+    budget_micros: Math.round(automation.budget_cny * 1_000_000),
+    api_call_limit: automation.api_call_limit,
+    flags: {
+      generate_empty_chapters: automation.generate_empty_chapters,
+      skip_existing_content: automation.skip_existing_content,
+      overwrite_existing_content: automation.overwrite_existing_content,
+      auto_propose_events: automation.auto_propose_events,
+      auto_propose_memory: automation.auto_propose_memory,
+      auto_commit_events: automation.auto_commit_events,
+      auto_commit_memory: automation.auto_commit_memory,
+      auto_repair: automation.auto_repair,
+      review_enabled: automation.review_enabled,
+      pause_near_budget: automation.pause_near_budget,
+      enter_export_ready: automation.enter_export_ready,
+      allow_partial_rewrite: data?.style ? data.style.allow_partial_rewrite !== false : true,
+    },
+    chapter_range: automation.chapter_range,
+    max_repairs_per_chapter: automation.max_repairs_per_chapter,
+    // 估算覆盖的章节数也进授权：估算后偷偷改"跳过/章节范围"会让费用口径失真。
+    estimate_chapters: Number(estimate?.chapters) || 0,
+    estimate_version: estimate?.version || null,
+    price_table_version: estimate?.price_table_version || PRICING_VERSION_DEFAULT,
+    accepted_unpriced: data?.automation?.accept_unpriced === true,
+    accepted_warning_ids: Array.isArray(data?.accepted_warning_ids) ? data.accepted_warning_ids.map(String).slice(0, 200) : [],
+    accepted_at: null,
+  }
+  // `accepted_unpriced` 是作者在**确认页**追加的风险接受，不是范围扩张：
+  // 它不参与 hash（否则估算时还没有这个勾选，确认必然 hash 不一致），
+  // 但仍写进 run 的 consent_json，供执行器判断"未知费用是否被接受"。
+  const { accepted_unpriced: _acceptUnpriced, ...hashable } = consent
+  const canonical = stableStringify(hashable)
+  return { consent, canonical, hash: sha256(canonical) }
+}
+
+// ── 预算估算 ──────────────────────────────────────────────────────────────
+
+const CALL_SHAPES = Object.freeze({
+  blueprint: { input: 6000, output: 900 },
+  prose: { input: 12000, output: 2200 },
+  proposals: { input: 7000, output: 500 },
+  review: { input: 11000, output: 1200 },
+  repair: { input: 11000, output: 2200 },
+})
+
+function usageOf(shape) {
+  const input = Math.max(1, Math.round(shape.input))
+  const output = Math.max(1, Math.round(shape.output))
+  return {
+    usage_available: true,
+    prompt_tokens: input,
+    completion_tokens: output,
+    reasoning_tokens: Math.round(output * 0.35),
+    prompt_cache_hit_tokens: 0,
+    prompt_cache_miss_tokens: input,
+    total_tokens: input + output,
+  }
+}
+
+/**
+ * 估算一次 run 的调用次数与费用。
+ *
+ * 三个口径**必须分开**（方案 §8 要求）：
+ *   P50 —— 正常路径（每章：蓝图 + 正文 + 提案；少量修复）
+ *   P90 —— 约 1/3 章节触发一次修复 + 部分章节启用审稿
+ *   MAX —— 每章都跑满 max_repairs + 审稿 + 提案（预算上限用）
+ * 未定价模型：所有金额返回 null + `unknown_reason`，绝不 return 0。
+ */
+export function estimateRun({ chapters, wordsPerChapter = 2000, model, priceTable, automation, channel = 'direct', mode = 'new' }) {
+  const chapterCount = Math.max(0, Math.min(500, Number(chapters) || 0))
+  const words = Math.max(300, Math.min(20000, Number(wordsPerChapter) || 2000))
+  const a = normalizeAutomation(automation || {})
+  const propose = a.auto_propose_events || a.auto_propose_memory
+  const review = a.review_enabled
+  const repairsMax = a.auto_repair ? a.max_repairs_per_chapter : 0
+  const proseShape = { ...CALL_SHAPES.prose, output: Math.max(600, Math.round(words * 1.1)) }
+
+  const price = (shape) => computeCostMicros(model, usageOf(shape), priceTable)
+  const costOf = (shape) => price(shape).cost_micros
+  // 只有**实际会发生的调用形态**都定了价，估算才是"已知"；少一个就是 unknown。
+  const shapesInPlay = [
+    CALL_SHAPES.blueprint,
+    proseShape,
+    ...(propose ? [CALL_SHAPES.proposals] : []),
+    ...(review ? [CALL_SHAPES.review] : []),
+    ...(repairsMax > 0 ? [CALL_SHAPES.repair] : []),
+  ]
+  const priced = shapesInPlay.every((shape) => price(shape).status === 'known')
+
+  const baseCallsPerChapter = 2 + (propose ? 1 : 0) + (review ? 1 : 0)
+  const p50CallsPerChapter = baseCallsPerChapter + (repairsMax > 0 ? 0.15 : 0)
+  const p90CallsPerChapter = baseCallsPerChapter + (repairsMax > 0 ? 0.6 : 0) + (review ? 0.2 : 0)
+  const maxCallsPerChapter = baseCallsPerChapter + repairsMax + (review ? Math.min(2, repairsMax) : 0)
+
+  const callsP50 = Math.ceil(chapterCount * p50CallsPerChapter)
+  const callsP90 = Math.ceil(chapterCount * p90CallsPerChapter)
+  const callsMax = Math.ceil(chapterCount * maxCallsPerChapter)
+
+  const perChapterCost = (repairs) => {
+    let total = 0n
+    const add = (shape) => {
+      const c = costOf(shape)
+      if (c === null) return false
+      total += BigInt(c)
+      return true
+    }
+    if (!add(CALL_SHAPES.blueprint)) return null
+    if (!add(proseShape)) return null
+    if (propose && !add(CALL_SHAPES.proposals)) return null
+    if (review && !add(CALL_SHAPES.review)) return null
+    for (let i = 0; i < repairs; i += 1) if (!add(CALL_SHAPES.repair)) return null
+    return total
+  }
+
+  let p50 = null, p90 = null, max = null
+  if (priced && chapterCount > 0) {
+    const base = perChapterCost(0)
+    const p50RepairCost = repairsMax > 0 ? perChapterCost(1) : base
+    const p90RepairCost = repairsMax > 0 ? perChapterCost(Math.min(repairsMax, 1)) : base
+    const maxRepairCost = perChapterCost(repairsMax)
+    if (base !== null && p50RepairCost !== null && p90RepairCost !== null && maxRepairCost !== null) {
+      // 用"每章期望 = base + 触发概率 × 单次修复增量"计算，避免把小数章节四舍五入成整章。
+      const repairDelta50 = p50RepairCost - base
+      const repairDelta90 = p90RepairCost - base
+      p50 = (base * BigInt(chapterCount) + repairDelta50 * BigInt(Math.round(chapterCount * 0.15))).toString()
+      p90 = (base * BigInt(chapterCount) + repairDelta90 * BigInt(Math.ceil(chapterCount * 0.6))).toString()
+      max = (maxRepairCost * BigInt(chapterCount)).toString()
+    }
+  }
+
+  const inputTokens = chapterCount * (CALL_SHAPES.blueprint.input + proseShape.input + (propose ? CALL_SHAPES.proposals.input : 0) + (review ? CALL_SHAPES.review.input : 0))
+  const outputTokens = chapterCount * (CALL_SHAPES.blueprint.output + proseShape.output + (propose ? CALL_SHAPES.proposals.output : 0) + (review ? CALL_SHAPES.review.output : 0))
+  const reasoningTokens = Math.round(outputTokens * 0.35)
+  const unknownReason = priced ? null : 'MODEL_NOT_PRICED'
+  return {
+    version: 'ocb-estimate-v1',
+    mode: normalizeMode(mode),
+    channel: String(channel || 'direct'),
+    model: String(model || ''),
+    chapters: chapterCount,
+    words_per_chapter: words,
+    calls: { p50: callsP50, p90: callsP90, max: callsMax },
+    tokens: {
+      input: inputTokens,
+      output: outputTokens,
+      reasoning: reasoningTokens,
+      cache_hit_effect: '估算不含缓存命中收益（P50/P90 按未命中价算，实际可能更低）',
+    },
+    cost_micros: { p50, p90, max },
+    cost_cny: { p50: formatCny(p50), p90: formatCny(p90), max: formatCny(max) },
+    price_table_version: String(priceTable?.version || ''),
+    price_table_effective_at: String(priceTable?.effective_at || ''),
+    price_source: String(priceTable?.source || ''),
+    status: priced ? 'known' : 'unknown',
+    unknown_reason: unknownReason,
+    uncertainty: [
+      '上下文实际长度取决于装配预算与作品规模（本估算按满预算上界）',
+      '重试与自动修复的触发次数取决于质量闸门结果',
+      priced ? '实际费用以 provider 返回的 usage 为准' : '当前价格表没有该模型价格：费用未知，不能当成 0',
+    ],
+    generated_at: new Date().toISOString(),
+  }
+}
+
+/**
+ * 由向导数据 + 章节清单生成执行计划（确认时快照进 run.plan_json）。
+ */
+export function buildRunPlan({ data, mode, workId, chapters, channel, configId, model, reasoningEffort, estimate, preflightDigest }) {
+  const automation = normalizeAutomation(data?.automation || {})
+  return {
+    version: 'ocb-plan-v1',
+    mode: normalizeMode(mode),
+    work_id: Number(workId) || 0,
+    channel: String(channel || 'auto'),
+    config_id: configId === null || configId === undefined ? null : Number(configId),
+    model: String(model || ''),
+    reasoning_effort: String(reasoningEffort || ''),
+    chapters: (chapters || []).map((c) => ({
+      chapter_id: Number(c.chapter_id ?? c.id) || 0,
+      title: String(c.title || ''),
+      index: Number(c.index) || 0,
+      target_words: Number(c.target_words) || 0,
+      skip: c.skip === true,
+      skip_reason: c.skip_reason || '',
+    })),
+    automation,
+    style: data?.style ? { ...data.style } : null,
+    estimate,
+    preflight: preflightDigest || null,
+    created_at: new Date().toISOString(),
+  }
+}
+
+/** 计划里真正要写的章节（跳过项不进入执行队列）。 */
+export function runnableChapters(plan) {
+  return (plan?.chapters || []).filter((c) => !c.skip && c.chapter_id > 0)
+}
+
+/** 按授权规则筛选已有作品章节（已有正文默认跳过；越界覆盖必须显式授权）。 */
+export function selectExistingChapters({ chapters, automation, contentOf }) {
+  const a = normalizeAutomation(automation)
+  const range = a.chapter_range
+  const selected = []
+  for (const c of chapters || []) {
+    const index = Number(c.index) || 0
+    let skip = false
+    let reason = ''
+    if (range && (index < range.from || index > range.to)) { skip = true; reason = 'OUT_OF_RANGE' }
+    else if (contentOf(c) && a.skip_existing_content && !a.overwrite_existing_content) { skip = true; reason = 'HAS_CONTENT' }
+    else if (contentOf(c) && !a.overwrite_existing_content && !a.skip_existing_content) { skip = true; reason = 'NEEDS_OVERWRITE_CONSENT' }
+    selected.push({ chapter_id: c.chapter_id ?? c.id, title: c.title || '', index, target_words: Number(c.target_words) || 0, skip, skip_reason: reason })
+  }
+  return selected
+}
+
+/** 完成度百分比：只按真实完成量算（章 + 章内阶段），绝不用时间动画。 */
+export function progressPercent({ chaptersDone = 0, chaptersTotal = 0, stageIndex = 0, stageCount = 10, finalStage = '' }) {
+  const total = Math.max(0, Number(chaptersTotal) || 0)
+  if (finalStage === 'COMPLETED') return 100
+  if (total <= 0) {
+    const stagePct = finalStage === 'FINAL_REVIEW' ? 90 : finalStage === 'EXPORT_READY' ? 95 : 0
+    return stagePct
+  }
+  const done = Math.min(total, Math.max(0, Number(chaptersDone) || 0))
+  const fraction = done >= total ? 1 : Math.min(0.95, Math.max(0, Number(stageIndex) || 0) / Math.max(1, Number(stageCount) || 10))
+  let pct = Math.round(((done + (done >= total ? 0 : fraction)) / total) * 100)
+  if (finalStage === 'FINAL_REVIEW') pct = Math.max(pct, 96)
+  if (finalStage === 'EXPORT_READY') pct = Math.max(pct, 98)
+  return Math.min(100, Math.max(0, pct))
+}

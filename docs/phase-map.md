@@ -1933,10 +1933,15 @@
 
 - **回滚方式**：只能整体回滚
 - **阻断原因（推导得出）**：
-  - ai/one-click-book/http.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19）import——撤掉会打断线上路径
-- **说明**：**目的**：一次触发、可恢复、带门禁的成书流水线；增强层增加来源回指、章节契约、一致性账本、独立复审与证据链。**生成方式**：抽取式确定性组装（零模型调用、零计费），所以可离线复现；不新增事实。**回滚**：删 `ai/one-click-book/`、`book-project/`、`fixtures/ocb/`、`docs/one-click-book/` 与本组报告，再撤 `server.js` 的路由块与 `index.html` 的一行 script。**边界**：docx/pdf/epub 标 UNSUPPORTED（无适配器时不伪造成功）；不自动发布。
+  - ai/one-click-book/autopilot/schema.mjs 被**生产代码** db.js（P5/Z3/L/Z6/TT/SE6/V12/V13/V14）import——撤掉会打断线上路径
+  - ai/one-click-book/autopilot/service.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19）import——撤掉会打断线上路径
+  - ai/one-click-book/autopilot/store.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19）import——撤掉会打断线上路径
+  - ai/one-click-book/core.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19）import——撤掉会打断线上路径
+  - ai/one-click-book/export/docx.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19）import——撤掉会打断线上路径
+  - ai/one-click-book/export/epub.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19）import——撤掉会打断线上路径
+- **说明**：**目的**：一次触发、可恢复、带门禁的成书流水线；增强层增加来源回指、章节契约、一致性账本、独立复审与证据链。**生成方式**：抽取式确定性组装（零模型调用、零计费），所以可离线复现；不新增事实。**AI 模式（autopilot）**：新增 `ai/one-click-book/autopilot/`、`public/one-click-book-view.js|css` 与两条离线套件；复用既有 `buildNovelContext` / `callAIStream` / 提案与章节版本原语，正文写入正式 SQLite 作品库；旧离线状态机、端点与审批 hash 不变。**回滚**：删 `ai/one-click-book/`、`book-project/`、`fixtures/ocb/`、`docs/one-click-book/` 与本组报告，再撤 `server.js` 的路由块与 `index.html` 的一行 script。**边界**：docx/epub 必出；pdf 视 Edge 能力（缺则 UNSUPPORTED，不伪造成功）；不自动发布。
 - **验收证据**：`docs/one-click-book/task-contract.json`、`docs/one-click-book/book-requirements.json`、`reports/quality-gates.json`、`reports/recovery-test.json`、`book-project/.job/evidence.json`、`book-project/manifest/deliverable-manifest.json`
-- **本阶段认领的文件**（143 个）：
+- **本阶段认领的文件**（168 个）：
   - `.dsh/baseline.json`
   - `.dsh/capability-smoke.json`
   - `.dsh/checkpoints/T-P2/baseline.json`
@@ -1970,6 +1975,9 @@
   - `.dsh/evidence/T-P9/p9.json`
   - `.dsh/evidence/T-RPT/rpt.json`
   - `.dsh/evidence/T-RPT/rpt.mjs`
+  - `.dsh/evidence/harness-live-cost-note.json`
+  - `.dsh/evidence/harness-live-report.json`
+  - `.dsh/evidence/harness-live-run.mjs`
   - `.dsh/evidence/plan-ad9f75c12fbb/dsh/capability-smoke.json`
   - `.dsh/evidence/plan-ad9f75c12fbb/dsh/cleanup-receipt.json`
   - `.dsh/evidence/plan-ad9f75c12fbb/dsh/completion.json`
@@ -1987,6 +1995,14 @@
   - `.dsh/one-click-book-capability-report.md`
   - `.dsh/plugin-inventory.json`
   - `ai/one-click-book/attest.mjs`
+  - `ai/one-click-book/autopilot/engine.mjs`
+  - `ai/one-click-book/autopilot/preflight.mjs`
+  - `ai/one-click-book/autopilot/pricing.mjs`
+  - `ai/one-click-book/autopilot/provision.mjs`
+  - `ai/one-click-book/autopilot/schema.mjs`
+  - `ai/one-click-book/autopilot/service.mjs`
+  - `ai/one-click-book/autopilot/store.mjs`
+  - `ai/one-click-book/autopilot/wizard.mjs`
   - `ai/one-click-book/books.mjs`
   - `ai/one-click-book/core.mjs`
   - `ai/one-click-book/egress.mjs`
@@ -1997,8 +2013,8 @@
   - `ai/one-click-book/export/zip.mjs`
   - `ai/one-click-book/http.mjs`
   - `ai/one-click-book/job.mjs`
+  - `book-project/.dsh/anchors/634b7668eda50b5d.json`
   - `book-project/.dsh/anchors/anchor-log.jsonl`
-  - `book-project/.dsh/anchors/f3e1ad15979d1c57.json`
   - `book-project/.dsh/checkpoints/01-PREFLIGHT.json`
   - `book-project/.dsh/checkpoints/03-NORMALIZED.json`
   - `book-project/.dsh/checkpoints/04-OUTLINED.json`
@@ -2019,6 +2035,16 @@
   - `book-project/.job/secret-scan.json`
   - `book-project/.job/state.json`
   - `book-project/README.md`
+  - `book-project/ai-runs/run-16ec1b258e5f/export/book.docx`
+  - `book-project/ai-runs/run-16ec1b258e5f/export/book.epub`
+  - `book-project/ai-runs/run-16ec1b258e5f/export/book.md`
+  - `book-project/ai-runs/run-16ec1b258e5f/export/book.txt`
+  - `book-project/ai-runs/run-16ec1b258e5f/manifest/export-manifest.json`
+  - `book-project/ai-runs/run-36cfeda8ed60/export/book.docx`
+  - `book-project/ai-runs/run-36cfeda8ed60/export/book.epub`
+  - `book-project/ai-runs/run-36cfeda8ed60/export/book.md`
+  - `book-project/ai-runs/run-36cfeda8ed60/export/book.txt`
+  - `book-project/ai-runs/run-36cfeda8ed60/manifest/export-manifest.json`
   - `book-project/book-bible.json`
   - `book-project/chapters/001/commit.json`
   - `book-project/chapters/001/commit.md`
@@ -2045,7 +2071,6 @@
   - `book-project/export/book.docx`
   - `book-project/export/book.epub`
   - `book-project/export/book.md`
-  - `book-project/export/book.pdf`
   - `book-project/export/candidate.md`
   - `book-project/ledgers/facts.jsonl`
   - `book-project/ledgers/foreshadow.jsonl`
@@ -2060,6 +2085,7 @@
   - `book-project/review/style-traceability.json`
   - `book-project/sources/normalized/source.txt`
   - `book-project/过程记录.md`
+  - `docs/one-click-book/ai-mode.md`
   - `docs/one-click-book/audit-fixes-20261025.md`
   - `docs/one-click-book/book-requirements.json`
   - `docs/one-click-book/egress-host-layer.md`
@@ -2067,6 +2093,8 @@
   - `docs/one-click-book/task-contract.json`
   - `fixtures/ocb/brief.json`
   - `fixtures/ocb/source.md`
+  - `public/one-click-book-view.js`
+  - `public/one-click-book.css`
   - `public/one-click-book.js`
   - `reports/quality-gates-mutation.json`
   - `reports/quality-gates.json`
@@ -2075,6 +2103,8 @@
   - `scripts/one-click-book-finalize.mjs`
   - `scripts/one-click-book-mutation.mjs`
   - `scripts/test-ocb-egress.mjs`
+  - `scripts/test-one-click-book-ai-http.mjs`
+  - `scripts/test-one-click-book-ai.mjs`
   - `scripts/test-one-click-book.mjs`
   - `方案执行完整流程图.md`
   - `方案执行完整流程图.png`
@@ -2083,7 +2113,7 @@
 
 ## 三、归属核对
 
-- 真实改动集：**1054** 个文件
+- 真实改动集：**1079** 个文件
 - 未被任何阶段认领：**0** 个
 
 ✓ 全部改动都有归属。

@@ -51,6 +51,7 @@ On Windows, you can also download the repository and double-click `start-novel-s
 | **Context-aware AI assistance** | Assemble a budget-aware context from 14 base layers, with retrieval hints for content trimmed from the prompt. Semantic recall is optional. |
 | **Review & revision safeguards** | Apply deterministic checks, surface review evidence, constrain targeted repairs, and keep author approval between suggestions and committed prose. |
 | **Offline-first and scriptable** | Write without AI; optionally use OpenAI-compatible endpoints or DeepSeek Harness. A local HTTP API supports automation. |
+| **⚡ One-click book (AI autopilot)** | After one full setup pass and an explicit authorization, it runs chapter by chapter: context → blueprint → prose → redline/continuity/quality gates → bounded repair → state proposals → commit. Budget and call limits, pause/resume/cancel/retry, restart recovery, a completion page with preview, and hash-verified export are preserved. It is a dedicated full-screen view, not a corner widget. |
 
 AI suggestions are **not guaranteed to be correct**. A check can miss a contradiction or surface a false positive; the writer remains responsible for the manuscript.
 
@@ -141,6 +142,19 @@ Create a work, volume, and chapter. Write in the editor; content autosaves. Use 
 Go to **✨ AI 创作 → ⚙️ AI 设置** and enter an OpenAI-compatible **Base URL**, **API Key**, and **model**. In the writing desk, use **✍️ AI 写作** to describe what you need before a model call. AI-generated facts and memories are proposed for review rather than silently becoming canon.
 
 For the optional **DeepSeek Harness** creation pipeline, see [AI core documentation](docs/ai-core.md) and the included [`harness-plugins/novel-writing/`](harness-plugins/novel-writing/) integration. It requires additional setup; it is **not** needed for ordinary writing.
+
+### One-click book (AI autopilot, optional)
+
+The **⚡ One-click book** entry in the sidebar opens a dedicated full-screen view (available with or without an active work):
+
+1. **Pick a work channel** — create a new work step by step, or select an existing work from the real SQLite library and run a deterministic completeness scan (metadata / structure / world / story state / AI tooling).
+2. **Pick an AI channel** — auto (existing model routes), direct streaming, or DeepSeek Harness. Model, reasoning effort, and prices come from server-side configuration; the browser never submits a Base URL or API key.
+3. **Wizard** — title → baseline → world → cast → plot → style/editing → automation policy → estimate and final confirmation. AI-generated setting/character suggestions are candidates until you confirm them.
+4. **Final confirmation** — chapters, calls, tokens, P50/P90/max cost, price-table version, and uncertainty sources. A run is created only after you confirm.
+5. **While running** — real chapter-level progress, stage timeline, API calls, tokens, estimated vs actual cost, event log, and pause/resume/cancel/retry. Refreshing the page or restarting the server resumes from the last safe checkpoint; completed steps are not billed twice.
+6. **Completion page** — only committed chapters count as formal content; choose Markdown / TXT / DOCX / EPUB / PDF export. Export runs per-chapter hash, secret scan, and continuity gates first, and reports unsupported formats honestly instead of creating empty files.
+
+The older **offline deterministic one-click pipeline** (`book-project/`, zero model calls) remains available and is kept separate in state, cost, and export evidence. Implementation and API contract: [One-click book · AI mode (Chinese)](docs/one-click-book/ai-mode.md).
 
 ### Use the local HTTP API
 

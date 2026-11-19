@@ -454,7 +454,8 @@ export function runJob({ root, idempotencyKey, brief, approvals = {}, options = 
     return finish('EXEMPLAR_REVIEW', { pending_approval: 'exemplar' })
   }
   commitChapter({ root, store, jobId, chapter: first, text: exemplar.text, qa: exemplarQa, sourceMap: exemplar.source_map })
-  state.committed = [...(state.committed ?? []), first.id]
+  // 两段式导出/续跑会重入同一阶段：committed 必须去重，否则进度会显示 8/4。
+  state.committed = [...new Set([...(state.committed ?? []), String(first.id)])]
 
   // ── DRAFTING：逐章生成（每章检查控制面）+ 账本增量 ─────────────────────────
   const drafts = [{ chapter: first, ...exemplar, qa: exemplarQa }]
@@ -536,7 +537,7 @@ export function runJob({ root, idempotencyKey, brief, approvals = {}, options = 
   }
   for (const item of drafts.slice(1)) {
     commitChapter({ root, store, jobId, chapter: item.chapter, text: item.text, qa: item.qa, sourceMap: item.source_map })
-    state.committed = [...(state.committed ?? []), item.chapter.id]
+    state.committed = [...new Set([...(state.committed ?? []), String(item.chapter.id)])]
   }
 
   // ── EXPORT_READY / EXPORTING：审批绑定候选稿 hash ──────────────────────────

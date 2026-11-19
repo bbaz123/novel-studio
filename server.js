@@ -85,7 +85,17 @@ import { checkWriteOrigin, isLocalHostname } from './ai/http/origin.mjs';
 // P16：provider 地址的信任边界（纯函数，可离线断言）。
 import { validateProviderBaseUrl, assertModelChannelProvider, checkAgentMessages } from './ai/provider-url.mjs';
 // 一键成书（方案 P8）：Job 生命周期与产物清单由独立模块持有，这里只做协议入口。
-import { handleOneClickBookAPI } from './ai/one-click-book/http.mjs';
+import { handleOneClickBookAPI, ocbRoot } from './ai/one-click-book/http.mjs';
+// 一键成书 · AI 模式（autopilot）：向导 / 运行 / SSE / 用量 / 预览 / 导出。
+// 与旧离线端点并存；本组依赖全部用注入方式复用现有 callAIStream / buildNovelContext 等原语。
+import * as OcbCore from './ai/one-click-book/core.mjs';
+// 导出写出器：只按作者选择的格式构建。**不要**为了省事一上来就调 exportAllFormats——
+// 它会无条件尝试 PDF（本机没装 Edge 时会卡在进程探测上），而"没选 PDF"时那一步本来就不该发生。
+import { buildDocx as ocbBuildDocx } from './ai/one-click-book/export/docx.mjs';
+import { buildEpub as ocbBuildEpub } from './ai/one-click-book/export/epub.mjs';
+import { buildPrintHtml as ocbBuildPrintHtml, renderPdf as ocbRenderPdf } from './ai/one-click-book/export/pdf.mjs';
+import { AutopilotStore as OcbAutopilotStore } from './ai/one-click-book/autopilot/store.mjs';
+import { createAutopilotService as createOcbAutopilotService } from './ai/one-click-book/autopilot/service.mjs';
 // R01：真实 SDK 子进程通道（默认关闭；未设 NOVELSTUDIO_SDK_ROUTE 时行为与改造前逐字一致）。
 import { runSdkAnalysis, routeShapeFor } from './ai/runtime/sdk-route.mjs';
 import { recordIntent as recordAnalysisIntent } from './ai/jobs/queue-store.mjs';
@@ -5977,7 +5987,15 @@ async function handleAPI(req, res, pathname, query) {
     if (mutating) {
       const author = requireAuthorChannel(req, '一键成书');
       if (!author.ok) return sendError(res, author.status, author.message);
+      // 跨源写请求一律拒绝（与其它写路径同一条边界）。旧离线端点也走这里，
+      // 因此"只加作者通道、漏掉 Origin/Host 检查"的历史缺口在本轮一并补齐。
+      if (!isLocalRequest(req)) return sendError(res, 403, '跨源请求被拒绝：写操作仅允许本机工坊页面发起');
     }
+    // AI 模式（autopilot）先接管新路径；不认识的路径返回 false，继续走旧离线端点。
+    // ⚠️ 不能只看返回值：sendJSON 返回 undefined，若只判返回值会**再走一遍旧路由器**，
+    // 造成同一请求写两次响应（实测日志 "Cannot write headers after they are sent"）。
+    const handledByAutopilot = await autopilot.handle(req, res, segments.slice(2), query, method);
+    if (handledByAutopilot || res.headersSent || res.writableEnded) return;
     await handleOneClickBookAPI(req, res, segments.slice(2), query, method);
     return;
   }
@@ -11023,6 +11041,461 @@ function narrativeStyleDiagnosis(text, { characters = [], genre = 'general' } = 
   };
 }
 
+// ── 一键成书 · AI 模式（autopilot）的宿主侧依赖 ────────────────────────────
+// 为什么把实现放在 server.js 而不是 ai/ 里：这些能力（callAIStream / buildNovelContext /
+// saveChapterVersion / 提案与连续性判据）本来就住在宿主，autopilot 只通过依赖注入使用它们。
+// 这样引擎在离线测试里可以换成 fake，生产路径却**只有一份**模型客户端与上下文装配器。
+const ocbAutopilotStore = new OcbAutopilotStore(db);
+
+/** 解析本次运行该用哪个 api_config（不把 key 返回给任何事件/响应）。 */
+function ocbAutopilotResolveConfig(run) {
+  if (run?.config_id) {
+    const row = prepare('SELECT * FROM api_configs WHERE id = ?').get(Number(run.config_id));
+    if (row) return row;
+  }
+  try {
+    const route = ModelBroker.resolveRoute(db, { workId: Number(run?.work_id) || 0, purpose: 'writing' });
+    if (route && route.ok && route.config) return route.config;
+  } catch (_) { /* 路由缺失时按"没有配置"处理 */ }
+  return null;
+}
+
+async function ocbAutopilotCallModel(args) {
+  if (args?.run?.channel === 'harness') return ocbAutopilotCallHarness(args);
+  return ocbAutopilotCallDirect(args);
+}
+
+async function ocbAutopilotCallDirect({ run, chapterId, prompt, system, maxTokens, signal, onDelta, reasoningEffort }) {
+  const config = ocbAutopilotResolveConfig(run);
+  if (!config) {
+    const err = new Error('没有可用的 AI 配置：请先在 AI 设置里配置模型，或为写作用途设置路由');
+    err.code = 'CONFIG_MISSING';
+    throw err;
+  }
+  const messages = [];
+  if (system) messages.push({ role: 'system', content: String(system) });
+  messages.push({ role: 'user', content: String(prompt || '') });
+  const model = normalizeModel(run.model || config.model || MODELS.fast);
+  let usage = null;
+  let finish = null;
+  const t0 = Date.now();
+  const text = await callAIStream({ ...config, model }, messages, {
+    max_tokens: Number(maxTokens) || 4096,
+    temperature: 0.85,
+    // 结构类阶段（蓝图/状态提案）由引擎显式降为 off，避免思考 token 吃掉输出预算；
+    // prose/repair 不传，沿用本次运行质量档（high）。
+    reasoning_effort: reasoningEffort || run.reasoning_effort || undefined,
+    signal,
+    onUsage: (u) => { usage = u; },
+    onFinish: (f) => { finish = f; },
+  }, (delta, acc) => { if (typeof onDelta === 'function') onDelta(delta, acc); });
+  return {
+    text,
+    usage,
+    finish_reason: finish && finish.finish_reason != null ? String(finish.finish_reason) : null,
+    model,
+    channel: 'direct',
+    provider: String(config.name || ''),
+    duration_ms: Date.now() - t0,
+    chapter_id: chapterId,
+  };
+}
+
+/**
+ * Harness 通道：走现有 dsh 子进程与 novel-writing 插件，**不另造队列**。
+ * 工具循环的 token 用量 dsh 不回传，因此 usage 记为「未知」（绝不当 0）；
+ * 预算按调用前的字符估算做保守预占，完成页会如实显示"实际费用未知"。
+ */
+async function ocbAutopilotCallHarness({ run, chapterId, prompt, system, signal, reasoningEffort }) {
+  if (!isHarnessAvailable()) {
+    const err = new Error('DeepSeek Harness 不可用：请先安装/配置 dsh，或切回直连通道');
+    err.code = 'HARNESS_UNAVAILABLE';
+    throw err;
+  }
+  const fullPrompt = system ? `${system}\n\n${prompt}` : String(prompt || '');
+  const t0 = Date.now();
+  const env = {
+    NOVELSTUDIO_BASE_URL: `http://127.0.0.1:${PORT}`,
+    NOVELSTUDIO_PROPOSE_MODE: '1',
+  };
+  if (run.work_id) env.NOVELSTUDIO_WORK_ID = String(run.work_id);
+  if (chapterId) env.NOVELSTUDIO_CHAPTER_ID = String(chapterId);
+  const text = await runHarnessTaskWithProgress(fullPrompt, {
+    model: run.model || undefined,
+    reasoningEffort: reasoningEffort || run.reasoning_effort || undefined,
+    timeout: LONG_AI_TIMEOUT_MS,
+    signal,
+    workId: run.work_id,
+    chapterId,
+    env,
+  });
+  return {
+    text: String(text || ''),
+    usage: null,
+    finish_reason: null,
+    model: String(run.model || ''),
+    channel: 'harness',
+    provider: 'dsh (novel-writing)',
+    duration_ms: Date.now() - t0,
+    chapter_id: chapterId,
+  };
+}
+
+/** 复用服务端唯一装配器：一次装配 → assembled / manifest / context_id / integrity。 */
+async function ocbAutopilotBuildContext({ run, chapterId }) {
+  const workId = Number(run.work_id) || 0;
+  const chapter = prepare('SELECT * FROM chapters WHERE id = ?').get(Number(chapterId));
+  if (!chapter) {
+    const err = new Error('章节不存在');
+    err.code = 'CHAPTER_NOT_FOUND';
+    throw err;
+  }
+  if (Number(chapter.work_id) !== workId) {
+    const err = new Error('跨作品章节读取被拒绝：章节不属于本次运行的作品');
+    err.code = 'CROSS_WORK_CHAPTER';
+    throw err;
+  }
+  const built = await buildNovelContext(workId, Number(chapterId), 'full', {
+    requestId: `ocb:${run.run_id}:${chapterId}`.slice(0, 120),
+    toolsAvailable: run.channel === 'harness',
+  });
+  if (!built || !String(built.assembled || '').trim()) {
+    const err = new Error('上下文装配失败：装配器没有返回 assembled');
+    err.code = 'CONTEXT_EMPTY';
+    throw err;
+  }
+  const work = prepare('SELECT * FROM works WHERE id = ?').get(workId);
+  const targetWords = Number(chapter.target_words) > 0
+    ? Number(chapter.target_words)
+    : (Number(work && work.default_chapter_words) || 2000);
+  const manifest = Array.isArray(built.context_manifest) ? built.context_manifest : [];
+  const sources = [];
+  for (const layer of manifest) {
+    for (const id of (layer.sourceIds || [])) {
+      if (id !== null && id !== undefined && sources.length < 200) sources.push(String(id));
+    }
+  }
+  return {
+    text: String(built.assembled || ''),
+    context_id: String(built.context_id || ''),
+    manifest: manifest.map((m) => ({
+      id: m.id, original_chars: m.original_chars ?? m.originalChars ?? null,
+      adopted_chars: m.adopted_chars ?? m.adoptedChars ?? null,
+      trimmed_chars: m.trimmed_chars ?? m.trimmedChars ?? 0,
+      retrieval: m.retrieval || null,
+    })),
+    integrity: built.context_integrity || null,
+    envelope: built.context_envelope || null,
+    sources,
+    target_words: targetWords,
+    volume_id: chapter.volume_id === null ? null : Number(chapter.volume_id),
+  };
+}
+
+function ocbAutopilotScanRedlines({ run, text }) {
+  const rows = listRedlines(Number(run.work_id) || null);
+  const hits = scanAgainstRedlines(rows, String(text || ''));
+  return { enabled: rows.length > 0, total: hits.reduce((sum, h) => sum + (Number(h.count) || 0), 0), hits };
+}
+
+/** 连续性预检：与 /api/novel/continuity_guard 同一份确定性实现与同一份作者阈值/豁免。 */
+function ocbAutopilotContinuityCheck({ run, chapterId, text }) {
+  try {
+    const workId = Number(run.work_id) || 0;
+    const computed = computeContinuityGuard(CONTINUITY_GUARD_DEPS, {
+      workId,
+      chapterId: Number(chapterId),
+      text: String(text || ''),
+      thresholds: getContinuityThresholds(workId),
+      exemptions: Object.keys(getContinuityExemptions(workId)),
+    });
+    if (!computed || computed.ok === false) {
+      return { ok: true, findings: [], checked: [], skipped_reason: computed?.reason || 'INPUT_UNAVAILABLE' };
+    }
+    const findings = (computed.result.findings || []).map((f) => ({
+      code: String(f.category || f.code || 'continuity'),
+      severity: String(f.severity || 'warning'),
+      message: String(f.message || f.detail || f.note || f.category || ''),
+      chapter: f.chapter ?? null,
+    }));
+    const critical = findings.filter((f) => f.severity === 'critical').length;
+    return { ok: critical === 0, findings, checked: computed.result.checked || [], summary: computed.result.summary || null };
+  } catch (e) {
+    // 预检本身不可用时不伪造"通过"：如实标记 skipped_reason，由报告显示。
+    return { ok: true, findings: [], checked: [], skipped_reason: `CONTINUITY_GUARD_ERROR:${e.message}` };
+  }
+}
+
+function ocbAutopilotChapterMeta({ run, chapterId }) {
+  const chapter = prepare('SELECT id, work_id, title, content, blueprint_json, target_words FROM chapters WHERE id = ?').get(Number(chapterId));
+  if (!chapter || Number(chapter.work_id) !== Number(run.work_id)) {
+    const err = new Error('章节不存在或不属于本次运行的作品');
+    err.code = 'CROSS_WORK_CHAPTER';
+    throw err;
+  }
+  return {
+    chapter_id: Number(chapter.id),
+    title: chapter.title,
+    has_content: String(chapter.content || '').trim() !== '',
+    blueprint_json: chapter.blueprint_json || '',
+    target_words: Number(chapter.target_words) || 0,
+  };
+}
+
+function ocbAutopilotSaveDraft({ run, chapterId, text }) {
+  const chapter = prepare('SELECT * FROM chapters WHERE id = ?').get(Number(chapterId));
+  if (!chapter || Number(chapter.work_id) !== Number(run.work_id)) {
+    const err = new Error('跨作品草稿写入被拒绝');
+    err.code = 'CROSS_WORK_CHAPTER';
+    throw err;
+  }
+  const version = saveChapterVersion(Number(chapterId), chapter.title, '', String(text || ''), 'draft');
+  return { draft_id: Number(version.id) || null };
+}
+
+function ocbAutopilotReadDraft({ draftId }) {
+  const row = prepare('SELECT * FROM chapter_save_versions WHERE id = ?').get(Number(draftId));
+  if (!row) return null;
+  // 保留段落边界（htmlToPlain 而非 plainText）：恢复后要重新过同一套段落/篇幅门禁。
+  return { text: htmlToPlain(row.content || '') };
+}
+
+function ocbAutopilotSaveBlueprint({ run, chapterId, blueprint, targetWords }) {
+  const chapter = prepare('SELECT * FROM chapters WHERE id = ?').get(Number(chapterId));
+  if (!chapter || Number(chapter.work_id) !== Number(run.work_id)) {
+    const err = new Error('跨作品蓝图写入被拒绝');
+    err.code = 'CROSS_WORK_CHAPTER';
+    throw err;
+  }
+  saveChapterBlueprint(Number(chapterId), Number(run.work_id), blueprint, Number(targetWords) || 0);
+  return { ok: true };
+}
+
+/**
+ * 章提交：与手动/采纳路径同一批原语（历史版本 → 覆盖正文 → 时态修订 → 草稿标记 → touch/notify）。
+ * 空正文护栏仍然生效；已有正文覆盖由 run-scoped 授权控制，且**永远先留版本**。
+ */
+function ocbAutopilotCommitChapter({ run, chapterId, text, gates }) {
+  const chapter = prepare('SELECT * FROM chapters WHERE id = ?').get(Number(chapterId));
+  if (!chapter || Number(chapter.work_id) !== Number(run.work_id)) {
+    const err = new Error('跨作品章节提交被拒绝');
+    err.code = 'CROSS_WORK_CHAPTER';
+    throw err;
+  }
+  const html = contentToEditorHtml(String(text || ''));
+  const storedSha = OcbCore.sha256(html);
+  if (!html.trim()) {
+    const err = new Error('拒绝提交空正文');
+    err.code = 'EMPTY_COMMIT';
+    throw err;
+  }
+  const result = withTx(() => {
+    const block = checkEmptyOverwrite(chapter.content, html, { confirmEmpty: false });
+    if (block) {
+      const err = new Error(block.message);
+      err.status = block.status;
+      err.code = block.code;
+      throw err;
+    }
+    const version = saveChapterVersion(Number(chapterId), chapter.title, chapter.summary, chapter.content);
+    prepare('UPDATE chapters SET content = ?, updated_at = ? WHERE id = ?').run(html, now(), Number(chapterId));
+    afterTemporalContentSave(Number(run.work_id), Number(chapterId), html, 'one_click_book');
+    // 把本章**本次运行产生过的草稿**（含修复中间稿）都标记为已应用：
+    // 只标最新一份会让更早的修复稿永远挂在"有未应用的生成稿"提示里。
+    const committedDraftId = Number(gates && gates.draft_id) || 0;
+    markDraftsApplied(Number(chapterId), committedDraftId ? [committedDraftId] : null, { mode: 'up-to' });
+    touchWork(Number(run.work_id));
+    return { version_id: Number(version && version.id) || null };
+  });
+  touchWork(Number(run.work_id));
+  notifyChange('chapters', { workId: Number(run.work_id), id: Number(chapterId) });
+  try { maybeAutoCompressMemory(Number(run.work_id)); } catch (_) { /* 压缩是旁路，不阻断提交 */ }
+  return { sha256: OcbCore.sha256(String(text || '')), stored_sha256: storedSha, version_id: result.version_id, gates: gates ? { quality_ok: gates.quality?.ok === true } : null };
+}
+
+/** 事件/记忆一律先落 pending 提案；自动提交只在 run-scoped 授权下、走既有 settleProposals。 */
+function ocbAutopilotProposeEvents({ run, chapterId, events }) {
+  const refs = [];
+  const allowedKinds = new Set(['event', 'foreshadow', 'relationship', 'state']);
+  for (const e of (Array.isArray(events) ? events : []).slice(0, 8)) {
+    const summary = String(e?.summary || '').replace(/\s+/g, ' ').trim().slice(0, 500);
+    if (!summary) continue;
+    const kind = allowedKinds.has(e?.kind) ? e.kind : 'event';
+    const dedup = `ocb:${run.run_id}:${chapterId}:${OcbCore.sha256(`${kind}:${summary}`).slice(0, 16)}`;
+    // 崩溃恢复/重试可能回到同一阶段：同 dedup_key 的提案已存在就不再插一条。
+    const existing = prepare('SELECT id FROM story_event_proposals WHERE work_id = ? AND dedup_key = ? LIMIT 1').get(Number(run.work_id), dedup);
+    if (existing) { refs.push({ type: 'event', id: Number(existing.id) }); continue; }
+    const created = addEventProposal(Number(run.work_id), {
+      chapterId: Number(chapterId), kind, summary,
+      payload: { source: 'one_click_book', run_id: run.run_id, note: String(e?.note || '').slice(0, 300) },
+      foreshadowStatus: e?.foreshadow_status || (kind === 'foreshadow' ? 'open' : ''),
+      dedupKey: dedup,
+      note: `one-click-book run ${run.run_id}`,
+    });
+    if (created && created.proposal_id) refs.push({ type: 'event', id: created.proposal_id });
+  }
+  return refs;
+}
+
+function ocbAutopilotProposeMemory({ run, chapterId, summary }) {
+  const text = String(summary || '').trim().slice(0, 4000);
+  if (!text) return null;
+  const note = `one-click-book run ${run.run_id} · chapter ${chapterId}`;
+  // 同一次运行/同一章的恢复重跑不重复开记忆提案（note 是运行内稳定标识）。
+  const existing = prepare('SELECT id FROM story_memory_proposals WHERE work_id = ? AND note = ? AND status = ? LIMIT 1')
+    .get(Number(run.work_id), note, 'pending');
+  if (existing) return { type: 'memory', id: Number(existing.id) };
+  const created = addMemoryProposal(Number(run.work_id), {
+    summary: text, delta: '',
+    note,
+  });
+  return created && created.proposal_id ? { type: 'memory', id: created.proposal_id } : null;
+}
+
+function ocbAutopilotSettleProposals({ run, chapterId, refs, allowEvents, allowMemory }) {
+  const list = (Array.isArray(refs) ? refs : []).filter((r) => (
+    (r.type === 'event' && allowEvents) || (r.type === 'memory' && allowMemory)
+  ));
+  if (!list.length) return { ok: true, applied: 0, rejected: 0, selected: 0, note: '没有获得授权的提案' };
+  const result = settleProposals(Number(run.work_id), { refs: list, action: 'apply' });
+  // 零损失/知识边界等护栏拒绝时，提案会保留 pending：这不是"已提交"，必须让运行停住。
+  if (Array.isArray(result.guard_failed) && result.guard_failed.length > 0) {
+    const err = new Error(`提案被护栏拦下 ${result.guard_failed.length} 条：${result.guard_failed.map((g) => `#${g.proposal_id}`).join('、')}`);
+    err.code = 'PROPOSAL_GUARD_FAILED';
+    err.detail = { guard_failed: result.guard_failed, pending: result.pending };
+    throw err;
+  }
+  return { ...result, chapter_id: Number(chapterId) };
+}
+
+/**
+ * 导出：只接受已提交章节；写 md/txt 并复用现有 docx/epub/pdf 写出器。
+ * 每种产物都校验结构（非空 + 魔数），并写入带 sha256 的 manifest。
+ */
+async function ocbAutopilotExportBook({ run, title, chapters, formats, gates = null }) {
+  const bookDir = path.join(ocbRoot(), 'ai-runs', String(run.run_id));
+  fs.mkdirSync(path.join(bookDir, 'export'), { recursive: true });
+  const mdChapters = (chapters || []).map((c) => ({ id: c.id, title: c.title, text: c.text }));
+  const markdown = OcbCore.buildMarkdown({ title, chapters: mdChapters });
+  const candidateSha = OcbCore.sha256(markdown);
+  const records = [];
+  const unsupported = [];
+  const writeOne = (format, rel, buffer, producer, toolVersion) => {
+    const abs = path.join(bookDir, rel);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, buffer);
+    const bytes = Buffer.byteLength(buffer);
+    let formatOk = bytes > 0;
+    if (format === 'docx' || format === 'epub') formatOk = formatOk && buffer.slice(0, 2).toString('latin1') === 'PK';
+    if (format === 'pdf') formatOk = formatOk && buffer.slice(0, 4).toString('latin1') === '%PDF';
+    records.push({
+      format, path: abs, sha256: OcbCore.sha256(buffer), producer, tool_version: toolVersion,
+      format_ok: formatOk, bytes,
+    });
+  };
+  if (formats.includes('md')) writeOne('md', 'export/book.md', Buffer.from(markdown, 'utf8'), 'novel-studio-core', 'ocb-markdown-v1');
+  if (formats.includes('txt')) {
+    const txt = [`${title}`, '', ...mdChapters.map((c, i) => `第 ${i + 1} 章 ${c.title}\n\n${c.text}`)].join('\n\n');
+    writeOne('txt', 'export/book.txt', Buffer.from(txt, 'utf8'), 'novel-studio-core', 'ocb-txt-v1');
+  }
+  if (formats.includes('docx')) {
+    const buffer = ocbBuildDocx({ title, chapters: mdChapters, language: 'zh-CN' });
+    writeOne('docx', 'export/book.docx', buffer, 'zero-dep-ooxml', 'novel-studio/one-click-book docx v1');
+  }
+  if (formats.includes('epub')) {
+    const buffer = ocbBuildEpub({ title, chapters: mdChapters, language: 'zh-CN' });
+    writeOne('epub', 'export/book.epub', buffer, 'zero-dep-epub', 'novel-studio/one-click-book epub v1');
+  }
+  if (formats.includes('pdf')) {
+    try {
+      const pdf = ocbRenderPdf({
+        html: ocbBuildPrintHtml({ title, chapters: mdChapters, language: 'zh-CN' }),
+        workDir: path.join(bookDir, '.job/pdf-work'), title,
+      });
+      writeOne('pdf', 'export/book.pdf', pdf.buffer, 'edge-headless-print', pdf.tool_version);
+    } catch (error) {
+      if (error?.code !== 'UNSUPPORTED_EXPORT') throw error;
+      // 明确记"不支持 + 缺什么 + 为什么"：不创建空文件、不把这次导出标成成功。
+      unsupported.push({
+        kind: 'pdf', reason: 'PDF_UNAVAILABLE',
+        missing: '本机 Microsoft Edge 无头打印（或已被 NOVELSTUDIO_DISABLE_PDF=1 关闭）',
+        why: `${error.message}：没有创建空文件，请安装/修复 Edge，或改用其它格式`,
+      });
+    }
+  }
+  const deliverableHash = OcbCore.sha256(records.map((r) => `${r.format}:${r.sha256}`).sort().join('\n'));
+  const manifest = {
+    schema_version: '1.0.0',
+    run_id: run.run_id,
+    work_id: run.work_id,
+    title,
+    created_at: new Date().toISOString(),
+    producer: 'novel-studio/one-click-book/autopilot',
+    tool_version: 'ocb-ai-export-v1',
+    candidate_sha256: candidateSha,
+    deliverable_hash: deliverableHash,
+    gates: gates || null,
+    formats: records.map((r) => ({
+      format: r.format, path: r.path, sha256: r.sha256, producer: r.producer,
+      tool_version: r.tool_version, format_ok: r.format_ok, bytes: r.bytes,
+    })),
+    unsupported,
+  };
+  const manifestPath = path.join(bookDir, 'manifest/export-manifest.json');
+  fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+  return {
+    formats: records, unsupported, manifest_path: manifestPath,
+    deliverable_hash: deliverableHash, candidate_sha256: candidateSha,
+  };
+}
+
+const autopilot = createOcbAutopilotService({
+  db, withTx,
+  store: ocbAutopilotStore,
+  logger: (level, kind, message, context) => log({ level: level === 'warn' ? 'warn' : level === 'error' ? 'error' : 'info', layer: 'ai', kind, message, context }),
+  deps: {
+    priceTable: () => ocbAutopilotStore.getPriceTable(),
+    resolveRoute: (args) => ModelBroker.resolveRoute(db, args),
+    getConfig: (id) => prepare('SELECT * FROM api_configs WHERE id = ?').get(Number(id)) || null,
+    modelForConfig: (config) => normalizeModel(config?.model || MODELS.fast),
+    reasoningEffortFor: () => effortForTier('quality') || '',
+    harnessAvailable: () => { try { return isHarnessAvailable(); } catch { return false; } },
+    /**
+     * 新作品落库后的宿主后处理：通知界面刷新，并异步建 OpenViking 索引。
+     * 索引失败不阻断建书（语义召回是可降级能力），但必须留日志。
+     */
+    afterWorkCreated: (workId) => {
+      try { notifyChange('works', { workId: Number(workId), id: Number(workId) }); } catch (_) { /* 通知失败不影响建书 */ }
+      try {
+        syncWorkFull(Number(workId)).then(() => {}).catch((e) => {
+          log({ level: 'warn', layer: 'sync', kind: 'ocb_sync_error', message: `新建作品索引失败（work ${workId}）：${e.message}`, context: { work_id: Number(workId) } });
+        });
+      } catch (e) {
+        log({ level: 'warn', layer: 'sync', kind: 'ocb_sync_error', message: `新建作品索引启动失败（work ${workId}）：${e.message}`, context: { work_id: Number(workId) } });
+      }
+    },
+    callModel: ocbAutopilotCallModel,
+    buildContext: ocbAutopilotBuildContext,
+    scanRedlines: ocbAutopilotScanRedlines,
+    continuityCheck: ocbAutopilotContinuityCheck,
+    saveDraft: ocbAutopilotSaveDraft,
+    readDraft: ocbAutopilotReadDraft,
+    saveBlueprint: ocbAutopilotSaveBlueprint,
+    getChapterMeta: ocbAutopilotChapterMeta,
+    workTitle: (workId) => prepare('SELECT title FROM works WHERE id = ?').get(Number(workId))?.title || '',
+    commitChapter: ocbAutopilotCommitChapter,
+    proposeEvents: ocbAutopilotProposeEvents,
+    proposeMemory: ocbAutopilotProposeMemory,
+    settleProposals: ocbAutopilotSettleProposals,
+    looksLikeBlueprint: (text) => looksLikeBlueprintText(text),
+    plainText: (html) => htmlToPlain(html),
+    rawContent: (chapterId) => prepare('SELECT content FROM chapters WHERE id = ?').get(Number(chapterId))?.content || '',
+    scanSecrets: (text) => OcbCore.scanSecrets(text),
+    exportBook: ocbAutopilotExportBook,
+  },
+});
+
 const server = http.createServer(async (req, res) => {
   const startedAt = performance.now();
   let pathname = '';
@@ -11119,6 +11592,21 @@ server.listen(PORT, '127.0.0.1', () => {
     } else {
       markServiceReady();
       console.log(`Novel Studio is running at http://localhost:${PORT}（ready）`);
+    }
+    // 一键成书 · AI 模式：服务重启后继续未完成的运行。
+    // 只恢复「活动态」；PAUSED 保持暂停（作者没说继续就不能自己跑），BLOCKED/FAILED 等作者重试。
+    try {
+      const resumed = autopilot.recover();
+      if (resumed.resumed.length) {
+        log({
+          level: 'warn', layer: 'ai', kind: 'ocb_ai_recovered',
+          message: `服务重启：恢复 ${resumed.resumed.length} 个未完成的一键成书运行`,
+          context: { runs: resumed.resumed.slice(0, 20) },
+        });
+      }
+    } catch (e) {
+      // 恢复失败不能把服务拖进未就绪：如实记录，界面会显示该 run 的断点状态。
+      log({ level: 'error', layer: 'ai', kind: 'ocb_ai_recover_failed', message: `一键成书恢复失败：${e.message}` });
     }
   } catch (e) {
     console.error(`[Novel Studio] 启动初始化失败，服务不会进入可写状态：${(e && e.message) || e}`);

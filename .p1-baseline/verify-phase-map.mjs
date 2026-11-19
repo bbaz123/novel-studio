@@ -2263,8 +2263,12 @@ export const PHASES = [
       'scripts/one-click-book-finalize.mjs',
       'scripts/one-click-book-mutation.mjs',
       'scripts/test-one-click-book.mjs',
+      'scripts/test-one-click-book-ai.mjs',
+      'scripts/test-one-click-book-ai-http.mjs',
       'scripts/test-ocb-egress.mjs',
       'public/one-click-book.js',
+      'public/one-click-book-view.js',
+      'public/one-click-book.css',
       'docs/one-click-book/',
       'book-project/',
       'reports/quality-gates.json',
@@ -2280,6 +2284,7 @@ export const PHASES = [
       '.dsh/input-snapshot.json',
       '.dsh/confirmation-export.json',
       '.dsh/evidence/',
+      '.dsh/tmp/',
       '方案执行完整流程图.md',
       '方案执行完整流程图.png',
       '方案执行插件改造完整方案.md',
@@ -2298,8 +2303,11 @@ export const PHASES = [
     rollback: 'shared',
     note: '**目的**：一次触发、可恢复、带门禁的成书流水线；增强层增加来源回指、章节契约、一致性账本、独立复审与证据链。'
       + '**生成方式**：抽取式确定性组装（零模型调用、零计费），所以可离线复现；不新增事实。'
+      + '**AI 模式（autopilot）**：新增 `ai/one-click-book/autopilot/`、`public/one-click-book-view.js|css` 与两条离线套件；'
+      + '复用既有 `buildNovelContext` / `callAIStream` / 提案与章节版本原语，正文写入正式 SQLite 作品库；'
+      + '旧离线状态机、端点与审批 hash 不变。'
       + '**回滚**：删 `ai/one-click-book/`、`book-project/`、`fixtures/ocb/`、`docs/one-click-book/` 与本组报告，再撤 `server.js` 的路由块与 `index.html` 的一行 script。'
-      + '**边界**：docx/pdf/epub 标 UNSUPPORTED（无适配器时不伪造成功）；不自动发布。',
+      + '**边界**：docx/epub 必出；pdf 视 Edge 能力（缺则 UNSUPPORTED，不伪造成功）；不自动发布。',
   },
 ];
 

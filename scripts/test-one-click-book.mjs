@@ -254,6 +254,10 @@ test('P2-8 真实子进程重启：三进程续跑到 COMPLETED 且 hash 稳定'
   const state = new JobStore({ root }).state()
   assert.equal(state.status, 'COMPLETED')
   assert.deepEqual(state.stage_history.slice(-4), ['FULL_REVIEW', 'EXPORT_READY', 'EXPORTING', 'COMPLETED'])
+  // 三段式重入会重复经过 COMMIT：committed 必须去重，否则进度显示 8/4、章节数对不上。
+  const uniqueCommitted = new Set((state.committed ?? []).map(String)).size
+  assert.equal(state.committed.length, uniqueCommitted, `committed 不得重复：${state.committed.length} 条 / ${uniqueCommitted} 唯一`)
+  assert.equal(uniqueCommitted, state.chapter_manifest.chapters.length, 'committed 必须覆盖且仅覆盖全部章节')
 })
 
 // ══ 降级与审批 ═════════════════════════════════════════════════════════════

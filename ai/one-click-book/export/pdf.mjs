@@ -101,6 +101,13 @@ function waitForStableFile(file, timeoutMs = 30_000) {
 
 /** @returns {{buffer: Buffer, tool_version: string}} */
 export function renderPdf({ html, workDir, title = 'book' }) {
+  // 显式环境开关：无头 CI / 受限 shell 里 Edge 可能根本无法启动（会挂到超时）。
+  // 语义与"找不到 Edge"相同（UNSUPPORTED_EXPORT）——调用方如实登记 unsupported，绝不生成空文件。
+  if (String(process.env.NOVELSTUDIO_DISABLE_PDF || '') === '1') {
+    const err = new Error('PDF 导出已被环境开关关闭（NOVELSTUDIO_DISABLE_PDF=1）');
+    err.code = 'UNSUPPORTED_EXPORT';
+    throw err;
+  }
   const edge = findEdge()
   if (!edge) {
     const err = new Error('本机未找到 Edge，PDF 导出不可用')

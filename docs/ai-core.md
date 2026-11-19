@@ -209,7 +209,38 @@ node .p1-baseline/verify-all.mjs        # 一键跑完全部验证并输出汇�
 
 ---
 
-## 八、已知缺口（诚实清单）
+## 八、一键成书 · AI 托管（autopilot）
+
+**位置**：`ai/one-click-book/autopilot/`（服务层）+ `server.js` 的宿主依赖注入 + `public/one-click-book-view.js`（独立全屏界面）。
+**边界**：只给现有 **AI 写作** 链路增加"逐章自动托管"，不新造第二套上下文/模型客户端/导出器。
+
+```
+向导（8 步） ── 预检（确定性） ── 预算估算 ── 最终确认（consent hash）
+   └→ ocb_runs / ocb_steps / ocb_events / ocb_usage / ocb_decisions
+        └→ 逐章：CONTEXT → BLUEPRINT → PROSE → REDLINE → CONTINUITY → QUALITY
+                 → (BOUNDED_REPAIR → 重跑门禁)* → STATE_PROPOSALS → COMMIT
+                     └→ FINAL_REVIEW → EXPORT_READY（作者选择格式后才 EXPORTING/COMPLETED）
+```
+
+复用的**唯一实现**（不复制）：
+
+| 能力 | 复用点 |
+| --- | --- |
+| 上下文装配 | `buildNovelContext()`（`ai/context/assembler.mjs`）；记录 `context_id` / manifest / integrity |
+| 模型客户端 | `callAIStream()`（直连）与 `runHarnessTaskWithProgress()`（Harness） |
+| 章节落库 | `saveChapterVersion` + `chapters` 更新 + `afterTemporalContentSave` + touch/notify |
+| 红线 | `listRedlines()` + `scanAgainstRedlines()` |
+| 连续性 | `computeContinuityGuard(CONTINUITY_GUARD_DEPS, …)` 与作者阈值/豁免 |
+| 提案 | `addEventProposal` / `addMemoryProposal` / `settleProposals(action='apply')` |
+| 导出写出器 | `export/docx.mjs`、`export/epub.mjs`、`export/pdf.mjs`（按作者选择逐个调用） |
+
+**入口**：侧栏 `⚡ 一键成书`（`data-view="one-click-book"`）；旧浮动面板与旧离线端点保留兼容。
+**验证**：`scripts/test-one-click-book-ai.mjs`（单元/引擎）与 `scripts/test-one-click-book-ai-http.mjs`
+（隔离实例 + 本机 fake provider，零计费）。详见 [一键成书 AI 模式](one-click-book/ai-mode.md)。
+
+---
+
+## 九、已知缺口（诚实清单）
 
 | 缺口 | 影响 | 归属 |
 |---|---|---|
