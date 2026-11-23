@@ -10,10 +10,11 @@ Novel Studio is an open-source, **local-first AI novel writing studio** for long
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node.js 22.13+](https://img.shields.io/badge/Node.js-%E2%89%A522.13-339933?logo=node.js&logoColor=white)](package.json)
 [![Zero npm dependencies](https://img.shields.io/badge/npm%20dependencies-0-2ea44f)](package.json)
+[![Version 1.2.7](https://img.shields.io/badge/version-1.2.7-blue)](https://github.com/bbaz123/novel-studio/releases/tag/v1.2.7)
 
 **English** · [简体中文](README.zh-CN.md) · [Getting started (中文)](docs/新手入门.md) · [Changelog](docs/CHANGELOG.md)
 
-> **Development status:** This README describes the repository's default branch, `Experimental-Version-v1.0`. It is an experimental development line, not the older `main` branch. Check [`package.json`](package.json) and [Releases](https://github.com/bbaz123/novel-studio/releases) for version information.
+> **Release status:** the current release is **v1.2.7 (stable)** — see [Releases](https://github.com/bbaz123/novel-studio/releases/tag/v1.2.7) and [`package.json`](package.json). This README describes the repository's default branch, `Experimental-Version-v1.0`, which is the ongoing development line for it (not the older `main` branch).
 
 ## 🚀 Quick Start
 
