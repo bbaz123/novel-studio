@@ -191,7 +191,7 @@
         status: c.status,
         quote: still[0],
         still_present: still.length,
-        // ⚠️ 这里**不是**"确定性层已经判定问题解决"，而是"覆盖表声明已处理"。
+        // ️ 这里**不是**"确定性层已经判定问题解决"，而是"覆盖表声明已处理"。
         //    两者必须分开读（§4）：claimed_resolved 只转述处置状态，最终结论要过 coverageVerdict。
         claimed_resolved: c.status === 'patched',
         note: `本条声称已处理（${c.status}），但它当初的逐字证据在修后正文里仍原样存在`
@@ -415,7 +415,7 @@
 
   /**
    * 生成不可变正文快照。
-   * ⚠️ 口径：`body_text` 就是**实际作为模型输入的那份文本**，逐字保存；
+   * ️ 口径：`body_text` 就是**实际作为模型输入的那份文本**，逐字保存；
    * `body_hash` 对它直接计算，不做 trim / 不删空行 / 不归一标点 —— 一旦"顺手清理"，
    * 补丁偏移就会与授权范围错位（§6.1）。
    * `sha256` 可选注入（Node 侧用 node:crypto）；浏览器没有同步 sha256 时如实标注 hash_alg。
@@ -680,7 +680,7 @@
       const replacementRaw = legacy ? pickField(p, ['revised', 'replacement', 'new']) : pickField(p, ['replacement']);
       const opRaw = 'op' in p ? p.op : (legacy ? undefined : undefined);
 
-      // ⚠️ 顺序很重要：`op` 必须在"original 非空"检查**之前**解析出来，
+      // ️ 顺序很重要：`op` 必须在"original 非空"检查**之前**解析出来，
       // 因为 `insert` 的 original 按定义就是空串（零宽插入点）。
       // 旧实现在这里就先要求非空，等于从语法上封死了插入 —— 这正是 R07 无合法路径的原因。
       let op = opRaw;
@@ -791,7 +791,7 @@
     });
 
     if (dropped) {
-      // ⚠️ 这就是 2026-10-08 的事故形态：旧实现把坏元素丢光后返回 `[]`，
+      // ️ 这就是 2026-10-08 的事故形态：旧实现把坏元素丢光后返回 `[]`，
       //    而 `[]` 是合法 noop —— 一次解析事故被显示成"模型判断无需修改"。
       return { ok: false, error_code: ERROR_CODES.SCHEMA_ERROR, mode, errors };
     }
@@ -918,7 +918,7 @@
       if (!allowed.includes('insert')) return false;
       return String(entry.span_id == null ? '' : entry.span_id) === String(resolved.span_id);
     }
-    // ⚠️ 2026-10-10（分段命名空间）：Host 登记了**逐字原文**时，身份以原文为准 ——
+    // ️ 2026-10-10（分段命名空间）：Host 登记了**逐字原文**时，身份以原文为准 ——
     //    `span_id` 与偏移在"整章"和"分片"两种命名空间下含义不同（分片的 p2s1 与整章的 p2s1
     //    是两句不同的话）。若还让 span_id 单独放行，就会在分片里把 A 句的授权用到 B 句上。
     //    位置仍由下方既有的 `p.original === text.slice(start,end)` 逐字校验兜住，
@@ -976,7 +976,7 @@
    * `patch.original === entry.text`，且这段原文在当前底稿里**唯一可定位**。
    * 也就是说"能不能改这里"仍然完全由 Host 数据决定，模型无法凭自造 span_id 获得位置。
    *
-   * ⚠️ 为什么用"逐字原文 + 唯一性"定位、而**不**直接采信 entry 的 start/end：
+   * ️ 为什么用"逐字原文 + 唯一性"定位、而**不**直接采信 entry 的 start/end：
    * 分段修稿的校验底稿是**片**（`seg.target.text`），而 Host 计划登记的是**整章**偏移 ——
    * 两个命名空间不同，直接拿整章偏移切片必然错位，会把**合法授权全判成越权**，
    * 而片段级授权恰恰是分段修稿唯一能用的那类补丁。逐字原文 + "在底稿里唯一"
@@ -1003,7 +1003,7 @@
     if (!authorization || !p.span_id) return null;
     const table = authorizationTable(authorization);
     const want = String(p.original == null ? '' : p.original);
-    // ⚠️ `op === 'insert'` 时 original 按定义就是空串，**不能**在这里提前返回 null ——
+    // ️ `op === 'insert'` 时 original 按定义就是空串，**不能**在这里提前返回 null ——
     //    否则插入永远走不到下面那条"授权插入点"分支（本函数的第一个实现就是这么错的：
     //    授权写对了却报 out_of_scope，等于新能力一上线就是死的）。
     if (!want && p.op !== 'insert') return null;
@@ -1014,7 +1014,7 @@
         // 2026-10-13（P0-B 第三重授权）：授权表一直带 `ops`，但引擎从没读过它 ——
         // "授权了这个跨度"被当成了"这个跨度上想做什么都行"。现在按 op 逐条校验。
         // 字段名同时接受 `allowed_ops`（方案 §2 P0-B 的写法）与 `ops`（既有授权表写法）。
-        // ⚠️ 两者都缺的历史条目**保持放行**（08/11 号套件里就有一批不带 ops 的写法）：
+        // ️ 两者都缺的历史条目**保持放行**（08/11 号套件里就有一批不带 ops 的写法）：
         //    新约束只能收紧显式声明过的授权，不能把老条目一并判死。
         const declaredOps = entryAllowedOps(e);
         if (declaredOps.length && !declaredOps.includes(p.op)) {
@@ -1083,7 +1083,7 @@
     }
 
     const spans = new Map();
-    // ⚠️ 跨度必须按**快照所属章**打标（2026-10-09 审查修复）：此前用的是调用方传进来的
+    // ️ 跨度必须按**快照所属章**打标（2026-10-09 审查修复）：此前用的是调用方传进来的
     // `opts.chapter_id`，于是下面那条"别章跨度"判据恒成立（跨度章 == 调用章），永远不触发。
     // 现在跨度带的是快照的章号，调用方只有在编辑**同一章**时才通得过 —— 判据才真的可判。
     const spanChapter = String((snapshot && snapshot.chapter_id) || '') || (opts.chapter_id == null ? '' : String(opts.chapter_id));
@@ -1126,7 +1126,7 @@
         }
         spanObj = declared || { span_id: p.span_id || `${start}-${end}`, kind: 'explicit', start, end, text: text.slice(start, end), chapter_id: spanChapter };
       } else if (opts.authorization) {
-        // ⚠️ 有授权表时，位置**一律**由 Host 登记（span_id + 逐字原文）决定，
+        // ️ 有授权表时，位置**一律**由 Host 登记（span_id + 逐字原文）决定，
         //    **不**采信 buildSpans 的原生 id —— 分段修稿的底稿是"片"，
         //    片内的 `p2s1` 与整章的 `p2s1` 是两句不同的话，认 id 就等于认错位置。
         const authorized = resolveAuthorizedRange(opts.authorization, p, text, paraSpans);
@@ -1562,7 +1562,7 @@
     const rows = [];
     for (let i = 0; i < spans.length; i += 1) {
       const sp = spans[i];
-      // ⚠️ 坐标系必须统一（2026-10-09 审查修复）：`sp.text` 是**原始**段落文本（可能带前导空白），
+      // ️ 坐标系必须统一（2026-10-09 审查修复）：`sp.text` 是**原始**段落文本（可能带前导空白），
       // 而 plan 的 start/end 也是相对原文的。此前先用 trimmed 文本、又拿原始偏移去切，
       // 段落一带缩进就会切错位 → 重建与候选不符 → 组合核验直接 early return 并给作者一条假警告。
       const rawPara = String(sp.text == null ? '' : sp.text);
@@ -1662,7 +1662,7 @@
    *   "命中的那一条补丁**不进差异稿**"是既有产品语义（frontend-test 94b/94d/94e/94k），
    *   全部命中时正文必须**原样保留**、且**不产生整章重写**。
    *
-   * ⚠️ 2026-10-09（审查修复，高）：门禁的定位/应用模型是**段落级**（patch-safety 的
+   * ️ 2026-10-09（审查修复，高）：门禁的定位/应用模型是**段落级**（patch-safety 的
    *   `locateParagraph` + `applyOne` 里 `next[at] = revised` / `splice(at,1)`），因此**不能**
    *   把"跨度原文/跨度替换"当 anchor/revised 递进去 —— 那等于告诉门禁"整段被换成了这一句"，
    *   于是"段内只改一句"会被按"整段被删"误判（实测：`object_provenance` 误拦，作者看到
@@ -1673,7 +1673,7 @@
    * 门禁不可用/抛错 → **fail-closed：`allowed: []`** + `safety_unavailable`
    * （2026-10-12，0731 增补方案 P0-C）。
    *
-   * ⚠️ 为什么这里从"放行全部"改成"全部不放行"：旧行为在门禁缺失或抛错时返回
+   * ️ 为什么这里从"放行全部"改成"全部不放行"：旧行为在门禁缺失或抛错时返回
    *   `allowed: patches.slice()`，虽然界面会显示"未验证 / 安全阻断"，但**候选文本仍被形成**，
    *   于是"安全门禁没跑"这件事的实际后果是"补丁照常可被采纳"——门禁失灵时保护恰好消失，
    *   这是最坏的一种默认值。改成 fail-closed 后：拿不到安全结论就不产出可应用候选，
@@ -1780,7 +1780,7 @@
         text: baseText, applied: [], unresolved: [], coverage: [], noop: false,
       };
     }
-    // ⚠️ 2026-10-11（S05-1，§6.3 双重授权）：期望 v2 的作业**必须**带 Host 授权表。
+    // ️ 2026-10-11（S05-1，§6.3 双重授权）：期望 v2 的作业**必须**带 Host 授权表。
     //   授权表缺失时 `planPatchApplication` 会退到"只认 issue 在已选集合里 + 采信模型自报的
     //   span_id/span 偏移"这条**弱校验**路径 —— 那正是"选中 ≠ 授权"的越权面。
     //   fail-closed：这里在规划之前就拒绝，而不是让它带着一半校验跑完。
@@ -1844,7 +1844,7 @@
     //    a) 门禁不可用/抛错 → fail-closed：正文不变，状态如实是 `safety_unavailable`；
     //    b) 补丁全部被门禁拦下 → 正文不变，状态如实是 `blocked`；
     //    c) 模型本来就都是 keep → 才是真正的 `unchanged`（"没有需要核验的改动"）。
-    //    ⚠️ 旧实现在这里只问 `result.text === baseText` 就返回 `unchanged`：于是 a)/b) 两件
+    //    ️ 旧实现在这里只问 `result.text === baseText` 就返回 `unchanged`：于是 a)/b) 两件
     //    **安全事件**被降级成 c) 那句"没有需要核验的改动"——把一次门禁失效说成无事发生。
     if (!activePlan.patches.length) {
       const noop = !gate.blocked.length;

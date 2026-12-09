@@ -380,9 +380,26 @@ try {
 
     const versionsOf4 = async () => ((await versionsOf(ch4)).length || 0);
 
+    // P2-01（2026-12-09 作者授权）：修稿合并通道现在**服务端强制**复验回执。
+    // 下面这些用例测的是 CAS / 原子性 / 幂等，不是闸门本身，所以先把"这份候选已复验"
+    // 如实上报（带候选正文，服务端存 sha16，合并时按同一口径自证），再测各自要测的东西。
+    // 闸门本身的正负向断言在 M10b（无回执必须 409）。
+    const verifyCandidate = async (chapter, content) => {
+      const r = await req('/api/novel/revision/verified', {
+        method: 'POST',
+        body: {
+          work_id: work4, chapter_id: chapter,
+          candidate_hash: `cand-${chapter}-${Date.now().toString(36)}`,
+          verdict: 'VERIFIED_CANDIDATE', content,
+        },
+      });
+      ok(`前置：上报候选复验回执（chapter ${chapter}）`, r.status === 200, `${r.status} ${JSON.stringify(r.data).slice(0, 120)}`);
+    };
+
     // M1 基线一致 + 普通合并 → 写入
     {
       const before = await versionsOf4();
+      await verifyCandidate(ch4, '<p>合并后的正文一</p>');
       const r = await req('/api/novel/adopt', {
         method: 'POST',
         body: {
@@ -404,6 +421,7 @@ try {
     // M2 基线不一致 + 普通合并 → 409，一个字节都不写
     {
       const before = await versionsOf4();
+      await verifyCandidate(ch4, '<p>不该写进去的覆盖</p>');
       const opKey = `merge-M2-${Date.now().toString(36)}`;
       const r = await req('/api/novel/adopt', {
         method: 'POST',
@@ -509,6 +527,7 @@ try {
       ok('M7 同 key 原样重放 → 200 replayed，且没有多写一个历史版本',
         replay.status === 200 && replay.data.replayed === true && (await versionsOf4()) === versionsNow,
         `${replay.status} ${JSON.stringify(replay.data).slice(0, 120)}`);
+      await verifyCandidate(ch4, '<p>作者确认覆盖后的正文</p>');
       const switched = await req('/api/novel/adopt', {
         method: 'POST',
         body: {
@@ -526,6 +545,7 @@ try {
       const c5 = await req('/api/chapters', { method: 'POST', body: { work_id: work4, title: '空章' } });
       const ch5 = c5.data.id;
       const emptyRow = await getChapter(ch5);
+      await verifyCandidate(ch5, '<p>第一次写进空章</p>');
       const r = await req('/api/novel/adopt', {
         method: 'POST',
         body: {
@@ -539,8 +559,10 @@ try {
         `${r.status} ${JSON.stringify(r.data && r.data.code)}`);
     }
 
-    // M10 不带 expected 的老路径：语义不变（不做 CAS），但不许假装保护过
+    // M10 不带 expected 的老路径：仍然不做 CAS（不假装保护过），但**复验闸同样适用**
+    // ——2026-12-09 作者授权：旧审稿/补丁路径也必须先复验，少带字段不能绕过闸门。
     {
+      await verifyCandidate(ch4, '<p>老路径写入</p>');
       const r = await req('/api/novel/adopt', {
         method: 'POST',
         body: {
@@ -550,6 +572,20 @@ try {
       });
       ok('M10 不带基线（老客户端）仍按原语义写入 —— 保护只在"声明了基线"时生效（如实但不假装）',
         r.status === 200 && (await getChapter(ch4)).content.includes('老路径写入'), `实际 ${r.status}`);
+    }
+
+    // M10b（P2-01 回归）：同一条老路径**不许再靠"少带一个字段"绕过复验闸**。
+    {
+      const r = await req('/api/novel/adopt', {
+        method: 'POST',
+        body: {
+          work_id: work4, chapter_id: ch4, content: '<p>无回执写入</p>',
+          operation_key: `merge-M10b-${Date.now().toString(36)}`, adopt_kind: 'review_merge',
+        },
+      });
+      ok('M10b 不回复验回执的修稿合并一律 409 REVISION_NOT_VERIFIED（闸门不再依赖客户端字段）',
+        r.status === 409 && r.data && r.data.code === 'REVISION_NOT_VERIFIED', `${r.status} ${JSON.stringify(r.data).slice(0, 160)}`);
+      ok('M10b2 被闸门挡回时不写正文', !(await getChapter(ch4)).content.includes('无回执写入'));
     }
   }
 

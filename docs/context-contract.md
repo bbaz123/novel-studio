@@ -79,17 +79,25 @@
 
 **门控层（默认不存在，不计入可执行下限）**：下面 4 层由作品开关或作者显式打开；关闭时该层**根本不存在**（也不进 `excluded`、不计入下限），因此上表 1–14 的编号与预算核算不受影响：
 
-| 门控层 | 位置 | cap | 打开条件 | 数据来源 |
+| 门控层 | 位置 | cap / floor | 打开条件 | 数据来源 |
 |---|---|---|---|---|
-| 参考资料（非本书事实） `library` | `recall` 之后 | 1200 | 作品开关 `library_enabled:<workId>`（缺省即关闭） | OpenViking 共享资料根 `novel-studio-library`；条目 canon 记 `reference`，**永不 canon** |
-| 故事状态（正典/时间线/契约/知识边界） `story_state` | `terms` 之后 | 2400 | 作品开关（确定性故事状态，既有作品默认 `0`） | `story_facts` / `story_timeline_entries` / `character_knowledge` / `chapter_contracts` 等 |
-| 编辑规则（保护规则 / 档位 / 能力 / 题材档） `edit_rules` | `story_state` 之后 | 2400 | 作者在「创作上下文 → 编辑规则」里显式打开 | `ai/editing/rules.mjs`（`EDITING_RULE_VERSION` + `ruleHash`） |
-| 作者意图与文风证据 `author_intent` / 样文统计 | `edit_rules` 之后 | 2400 | 作品里有作者意图，或启用过样文时 | `author_intents` / `author_samples` / `style_profiles`（`ai/style/`）；样文只作证据，不进事实 |
+| 参考资料（非本书事实） `library` | `recall` 之后 | 1200 / **600** | 作品开关 `library_enabled:<workId>`（缺省即关闭） | OpenViking 共享资料根 `novel-studio-library`；条目 canon 记 `reference`，**永不 canon** |
+| 故事状态（正典/时间线/契约/知识边界） `story_state` | `terms` 之后 | 2400 / **800** | 作品开关（确定性故事状态，既有作品默认 `0`） | `story_facts` / `story_timeline_entries` / `character_knowledge` / `chapter_contracts` 等 |
+| 编辑规则（保护规则 / 档位 / 能力 / 题材档） `edit_rules` | `story_state` 之后 | 2400 / **800** | 作者在「创作上下文 → 编辑规则」里显式打开 | `ai/editing/rules.mjs`（`EDITING_RULE_VERSION` + `ruleHash`） |
+| 作者意图与文风证据 `author_intent` / 样文统计 | `edit_rules` 之后 | 2400 / **800** | 作品里有作者意图，或启用过样文时 | `author_intents` / `author_samples` / `style_profiles`（`ai/style/`）；样文只作证据，不进事实 |
+
+> **门控层的类型（2026-12-06 M1 校正）**：4 层都是 `kind:'flex'`——打开后可以被总预算收缩
+> （不然开满时 `computeFloor` 会把 4 层 cap 全算成 fixedBody，下限 29,875 远超 26,000），
+> `floor` 是保底、收敛循环不得压穿它。`FLEX_ORDER` 把它们排在核心层（`story_tail`/`outline`/`world`）
+> **之前**：预算不够时先压可选层，核心层最后才动。未打开时 `assembled`/`manifest` 逐字节不变。
 
 > **门控层的验收口径**：关闭时 `assembled` / `manifest` 与接入前**逐字节一致**——`library` 有 `.p1-baseline/verify-library-identity.mjs` 的 4/4 对照；故事状态与编辑规则由 `verify-all` 的装配回归 + `capture-baseline` / `compare-baseline` 逐字节对照覆盖（见 `docs/phase-map.md` 对应阶段）。
 
-**弹性层顺序**：`ai/context/layers.mjs` 的 `FLEX_ORDER` —— `story_tail`、`outline`、`world`
-（即「前文衔接」「大纲」「世界观」）。
+**弹性层顺序**：`ai/context/layers.mjs` 的 `FLEX_ORDER` —— 门控层 `library`、`story_state`、
+`edit_rules`、`author_intent` 在前，核心层 `story_tail`、`outline`、`world` 在后
+（即「先压可选层，前文衔接/大纲/世界观最后压」）。门控层未启用时收缩循环按 id 跳过；
+`manifest` 的 `trimPriority` 只在**本次实际出现**的弹性层之间排名，因此未开门控的作品里
+`story_tail` 仍是 1。
 
 **角色卡的隐藏边界**：层 cap 声明为 `Infinity`（层渲染不做二次截断），真实边界在
 `buildCharacterCards(chars, 4000)`（`server.js:1169`）：5 级字段降级
@@ -103,23 +111,39 @@
 
 > **P5 校正**：下列常量与算法现在都在 `ai/context/`，不在 `server.js`。
 
-- **总预算**：`layers.mjs` 的 `TOTAL_BUDGET` —— `full/continuation/fragment` = 26,000；`settings` = 19,000
-- **收缩档位**：`layers.mjs` 的 `FLEX_CAPS = [2400, 1600, 800, 400]`
+- **总预算**：`layers.mjs` 的 `TOTAL_BUDGET` —— `full/continuation/fragment` = 26,000；`settings` = 22,000（**上限**）。
+  实际传入由 `assembler.mjs` 的 `totalBudgetOf(mode, enabledGated)` 决定：未推进任何门控层时 settings 回落 **19,000**
+  （22,000 − 门控层 floor 合计 3,000），有任一门控层在场才用 22,000（M1b，2026-12-06）。
+- **收缩档位**：`layers.mjs` 的 `FLEX_CAPS = [2400, 1600, 800, 400]`；声明了 `floor` 的弹性层不会被压穿 floor
 - **收敛算法**：`assembler.mjs` 的 `assemble()` —— 按 `FLEX_ORDER` **顺序**逐个压到能压的最小档，
   超限才轮到下一层；压到下限仍超预算时产出 `context_overflow`（P2 新增，不再静默）
-- **可执行下限自动核算**：`layers.mjs` 的 `computeFloor(mode)`
+- **可执行下限自动核算**：`layers.mjs` 的 `computeFloor(mode, opts)`
+  - `computeFloor(mode)`：未开门控（默认，与旧值逐值一致）
+  - `computeFloor(mode, {enabledGated: ['story_state']})`：按**实际启用**的门控层核算
+  - `computeFloor(mode, {includeGated: true})`：全部 4 个门控层都打开
 
 **自动核算结果**：
 
-| 模式 | 总预算 | 不收缩层 | 弹性层下限 | 标题+分隔 | 截断提示 | **可执行下限** | 预算可达 |
-|---|---|---|---|---|---|---|---|
-| full / continuation / fragment | 26,000 | 19,800 | 1,200 | 196 | 168 | **21,364** | ✅ |
-| settings | 19,000 | 17,100 | 800 | 161 | 112 | **18,173** | ✅ |
+| 模式 | 口径 | 总预算 | 不收缩层 | 弹性层下限 | 标题+分隔 | 截断提示 | **可执行下限** | 预算可达 |
+|---|---|---|---|---|---|---|---|---|
+| full / continuation / fragment | 未开门控 | 26,000 | 19,800 | 1,200 | 196 | 168 | **21,364** | ✅ |
+| settings | 未开门控 | 19,000（运行时回落） | 17,100 | 800 | 161 | 112 | **18,173** | ✅ |
+| full | 开满 4 门控 | 26,000 | 19,800 | 4,200 | 307 | 392 | **24,699** | ✅ |
+| settings | 开满 4 门控 | 22,000 | 17,100 | 3,800 | 272 | 336 | **21,508** | ✅ |
 
 > **数字口径**：上表是**活规格** `ai/context/layers.mjs` 的 `computeFloor()` 输出。
 > P1 冻结快照 `.p1-baseline/context-floor.mjs` 给的是 **20,523 / 17,340**——
 > 差 24 / 16 字，因为那份快照产生于「截断提示语还不带查回工具名」的时候（每条提示语少算一个工具名的长度）。
 > 两者都不越预算，但**引用下限时请用活规格的数**。
+>
+> **2026-12-06 校正（M1 上下文预算账）**：4 个门控层从 `kind:'cond'` 改为 `kind:'flex'`
+> （floor 600/800/800/800）。改前 `computeFloor('full', {includeGated:true})` = **29,875**，
+> 因为门控层的 cap 被当成 fixedBody 全量计入——预算常量因此不可达。改后开满门控：
+> full = **24,699** ≤ 26,000；settings = **21,508**。settings 档下限已越过旧常量 19,000，
+> 按本文 §三 的规则（先算下限再定值、不压质量层迁就过期常量）抬到 **22,000**
+> （= 21,508 + 492 余量）。未开门控时下限仍为 **21,364 / 18,173**，逐值不变。
+> **M1b 回落**：`TOTAL_BUDGET.settings` 只是上限；`totalBudgetOf()` 对「零门控层」的作品传 **19,000**，
+> 只有推进了任一 gated 层才传 22,000——否则所有作品都会替不存在的四层空出 3,000 字额度。
 >
 > **2026-09-22 校正**：V 轮新增 `terms` 层（相关设定词条，cap 800）后，settings 档下限
 > 从 17,356 涨到 **18,173**，**越过了当时的预算常量 18,000**——「预算可达」从此为假，
@@ -146,7 +170,7 @@
 |---|---|---|---|
 | **I1** | 装配结果 ≤ 总预算；压不动时必须**显式标记溢出**，不得静默超限 | ❌ **违反** | 收敛循环（现 `assembler.mjs` 的 `assemble()`）结束时无最终断言 |
 | **I2** | 每层渲染长度 ≤ 该层 cap（cap 是硬上界） | ❌ **违反** | `layers.mjs` 的 `truncationNotice` 追加在 cap **之外**；被截断的层可超 cap ~40-60 字 |
-| **I3** | 零损失层永不参与收缩 | ✅ 成立 | `FLEX_ORDER` 只含 3 个 flex 层；红线/伏笔/角色卡/长期记忆/最近事件/作品均不在内 |
+| **I3** | 零损失层永不参与收缩 | ✅ 成立 | `FLEX_ORDER` 只含**可收缩层**（3 个核心 flex 层 + 4 个门控 flex 层）；红线/伏笔/角色卡/长期记忆/最近事件/作品均不在内 |
 | **I4** | **凡被裁剪的内容，模型必须能查回原文** | ❌ **违反** | 长期记忆超出 2200 字的尾部无检索路径（`search` 只覆盖 terms/chapters/characters/plotlines）；事件账本无对应工具；未激活世界词条连标题都不给；角色卡降级丢弃的字段 `novel_lookup` 取不到 |
 | **I5** | 同一份数据在不同路径上的渲染一致，或差异被显式记录 | ❌ **违反** | 角色卡：P1 走 `buildCharacterCards`（5 级降级 + 4000 上限），P3 走 `aiContextBlock`（background/性格/对话示例/系统提示**全文无上限**） |
 | **I6** | 所有调用 AI 的路径都走受预算约束的装配器 | ❌ **违反** | P3 的 `aiContextBlock` 零预算，覆盖 12 处提示词 |
@@ -404,3 +428,78 @@ node .p1-baseline/test-context-manifest.mjs
 node .p1-baseline/bench-context-build.mjs --base http://127.0.0.1:3739 --work 16 --chapter 108
 node .p1-baseline/bench-context-build.mjs --base http://127.0.0.1:3739 --work 16 --chapter 108 --cold   # 作废缓存后重测
 ```
+
+## 九、I5：必达约束（mandatory）的送达契约（2026-11-26 anti-drift）
+
+### 9.1 为什么需要第二层保证
+
+本文件的 I1/I2 都只保证**装配结果**满足预算与可核算；它们不保证"某条硬约束真的进了请求"。
+一键成书实测到三条独立的丢失路径，任何一条都能让设定静默缺席：
+
+| 丢失点 | 机制 | 结果 |
+|---|---|---|
+| 层内 cap | `renderSection` 按 cap 从**头部**截断正文 | 尾部内容消失（story_state 的契约块曾挂在末尾；2026-12-07 起契约与人物弧固定在层头，见 §9.5） |
+| 收敛循环 | `FLEX_ORDER = library → story_state → edit_rules → author_intent → story_tail → outline → world` 逐档压 cap（先压门控层，核心层最后） | 被压的层只剩开头（声明了 floor 的层停在 floor） |
+| 外层 slice | 手工写作路径已移除（2026-12-07）；一键成书引擎的 `buildBlueprintPrompt` / `buildProsePrompt` 仍对 `contextText` 做 `slice(0, 26000)` | 该路径下整层尾部可能被切掉；必达区块在 `slice` 之前单独发送，硬约束本身不受影响 |
+
+`is_pinned` 只影响**入选**，不保证完整性；`fixed` 只表示不参与收敛，**仍受自身 cap 限制**。
+所以"置顶/固定 = 一定送达"是错的，不能作为修复。
+
+### 9.2 契约（可执行，不是声明）
+
+来源只取**权威状态**（`ai/context/mandatory.mjs` 的 `buildMandatoryItems`）：
+
+1. 本章生效契约 `chapter_contracts`（version 最大的一条）的 `required_beats / forbidden_beats /
+   required_events / continuity_constraints`，每条一个条目，id 形如 `contract.required_beat.1`；
+2. 作品里 `world_entries.is_pinned = 1` 的条目：整条（≤600 字）或降级后送达——超长时先试
+   "标题+首句"，仍超长（条目式设定、没有句末标点）则"标题+硬截断（带省略号）"，并如实记
+   `oversized`（`fallback: hard_truncate | title_and_first_sentence` + `delivered_chars`）。
+   **不允许静默丢弃**：标题与正文都空的条目进 `empty_items`，不进必达区块。
+   **去重（P2-04，2026-12-09）**：已经被必达层逐条送达的置顶条目，会从 `world` 层里摘掉
+   （只摘真送出去的那些；降级与空条目仍留在世界层可见），避免同一段硬约束在请求里出现两遍、
+   并各占一份预算。
+
+送达校验（`verifyMandatoryDelivery` / `preflightMandatory`）：
+
+- 每条必须**完整出现在同一个 message** 里（system 与 user 都算；拼接多条求并集不算）；
+- 匹配的针是区块里的**条目标记 `[<id>] <text>`**，不是裸文本：世界层与 `story_state` 层会把
+  同一批文字逐字渲染一遍，只用裸文本会让"必达区块被整块丢掉"仍然判通过（2026-12-08 修）；
+- 单条上限 `600` 字，区块上限 `12000` 字，条目上限 `40` 条；
+- OCB 引擎在调用前逐条校验，装不下就停：`MANDATORY_ITEM_TOO_LONG`（契约条目超长）/
+  `MANDATORY_TOO_MANY_ITEMS`（条目超量）/ `MANDATORY_ITEM_EMPTY`（空文本条目）/
+  `MANDATORY_CONTEXT_OVERFLOW`（区块超限）/ `MANDATORY_NOT_PROVIDED`（宿主没给清单）；
+  都会先把 ID 写进决策账本，**不发起付费调用**；
+- 手工写作路径（`buildNovelContext` 的 `mandatory` 层）用同一套判据
+  （`mandatoryDeliveryProblems`）：区块超限 / 条目超量 / blocking 单条超长 / blocking 空条目任一命中，
+  返回 **409 `MANDATORY_CONTEXT_INCOMPLETE`**，不构造"只截前 12,000 字"的部分送达层；
+  active 契约的原始 JSON 损坏（`readContract` 会 safeParse 成 `{}`）同样 409
+  （`CONTRACT_JSON_CORRUPT`），不把"读不出来"折成"0 条必达"。
+
+### 9.3 提示词里的位置
+
+- **OCB**：宿主装配时传 `omitMandatoryLayer: true`，不再构造 `mandatory` 层；引擎把**唯一一份**
+  必达区块放在 `buildBlueprintPrompt` / `buildProsePrompt` / `buildRepairPrompt` 三个入口的顶部，
+  并在每次付费调用前按条目复核。旧实现宿主层 + 引擎块各一份，同一份硬约束最多 12,000 字被发两遍。
+- **手工写作**：`mandatory` 层随 `assembled` 进入提示词（层内头部）；`story_state` 里的完整契约
+  （chapter_goal / 实体 / 验收项等）同样在层头，二者分别承担"四类硬字段兜底"与"完整契约"。
+  因此即使 `assembled` 的尾部被层 cap（或 OCB 的外层 `slice`）切掉，硬约束本身仍然逐字出现在请求里。
+
+> 仍然是**字符**预算（UTF-16 码元），不是 tokenizer token：本文件不引入"字符数÷常数=token"的伪精确。
+
+### 9.4 怎么复现
+
+```powershell
+node scripts/test-one-click-book-ai.mjs     # D4/D5：必达条目出现在真实请求里；超长时 0 次调用即停
+node scripts/test-one-click-book-ai-http.mjs # E20：手工路径短契约 200；40×600 / 单条 601 → 409
+```
+
+### 9.5 story_state 的头部优先级（2026-12-07）
+
+- 时态状态层：`【本章契约】` 紧跟状态头部与"未确认章节"警告之后，先于角色状态 / 剧情线 /
+  知识边界 / 读者披露 / 世界事实；契约不再挂在层尾。
+- 非时态状态层：正常长度保持原带序；一旦总长超过 `maxChars`，把本章契约摘到层头、
+  其余块按原带序填剩余额度（2026-12-07 独立复审补充，防止长篇里契约整块被 cap 切掉）。
+- 手工路径：人物弧里程碑块 `prepend` 到 story_state 文本最前（无弧时逐字节不变）。
+- 证据：`tests/temporal/12-context-temporal.test.mjs` 的 C1c——12 条长剧情线把 story_state 推过
+  cap 2400（manifest `truncated:true`）后，契约标记与人物弧标记仍在 `assembled`，且契约索引小于
+  后续状态段索引。

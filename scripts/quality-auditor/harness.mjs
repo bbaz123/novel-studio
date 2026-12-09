@@ -8,10 +8,11 @@
  */
 import { spawn } from 'node:child_process';
 import net from 'node:net';
-import { mkdtempSync, rmSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, unlinkSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { ensureAuditPluginInstalled, PLUGIN_NAME } from '../../ai/quality-auditor/provision.mjs';
 
 export const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -21,6 +22,46 @@ export function tempDir(prefix = 'novel-qa-') {
 
 export function cleanup(dir) {
   try { rmSync(dir, { recursive: true, force: true }); } catch (_) { /* Windows 偶发占用：忽略 */ }
+}
+
+/**
+ * 干净环境（CI / 干净 checkout）没有作者的 `~/.dsh` novel profile，而"创建审计"的产品前置
+ * 就是审计插件已装。这里在**临时 HOME** 里物化一个最小 novel profile，并调用产品自己的
+ * 安装器把插件装进去；`startServer` 继承 process.env，因此被测实例也看到这份 profile。
+ *
+ * 为什么不 SKIP：这些套件测的是契约/端到端裁决，不是"作者的机器装没装"。用临时 profile
+ * 让同一份断言在干净 CI 上照跑，才不会把真实回归藏进 SKIP。
+ */
+export function provisionIsolatedDshHome() {
+  const home = tempDir('novel-qa-home-');
+  const dispose = () => {
+    // 先摘链接再删目录：junction 指向仓库源码，删目录不能顺着链接走。
+    // ⚠ 2026-12-09（审查 P2-22）：Windows 上 junction 是**目录重解析点**——`unlinkSync` 对它
+    // 恒定抛 EPERM（`lstatSync().isSymbolicLink()` 也是 false），所以旧写法其实是死代码，
+    // 注释里"用 unlinkSync 摘链接"的说法也是错的。`rmSync` 才是对的：它只删链接本身，
+    // 不跟随目标（实测仓库源码目录完好）。
+    const link = join(home, '.dsh', 'profiles', 'node_modules', PLUGIN_NAME);
+    try {
+      rmSync(link, { force: true });
+    } catch (e) {
+      if (e && e.code !== 'ENOENT') process.stderr.write(`[harness] 摘除临时 profile 链接失败（可忽略，稍后由 cleanup 处理）：${e.code || e.message}\n`);
+    }
+    cleanup(home);
+  };
+  process.on('exit', dispose); // 先注册再安装：安装失败也不会把临时 HOME 留在磁盘上
+  const profileDir = join(home, '.dsh', 'profiles', 'novel');
+  mkdirSync(profileDir, { recursive: true });
+  writeFileSync(join(profileDir, 'package.json'), JSON.stringify({
+    name: 'novel', private: true, dependencies: {}, dsh: { profile: { bundles: [] } },
+  }, null, 4) + '\n', 'utf8');
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
+  const out = ensureAuditPluginInstalled();
+  if (!out.ok || out.status?.ready !== true) {
+    dispose();
+    throw new Error(`临时 dsh profile 安装失败：${out.error || JSON.stringify(out.status)}`);
+  }
+  return { home, dispose };
 }
 
 export function freePort() {
@@ -52,7 +93,7 @@ export function startServer({ port, dataDir, env = {} } = {}) {
   return { child, log, port, dataDir, base: `http://127.0.0.1:${port}` };
 }
 
-export async function waitReady(base, tries = 80) {
+export async function waitReady(base, tries = 240) { // 80→240：高负载下 12s 不够（超时是环境问题，不是断言失败）
   for (let i = 0; i < tries; i += 1) {
     try {
       const res = await fetch(`${base}/api/health`, { signal: AbortSignal.timeout(1500) });

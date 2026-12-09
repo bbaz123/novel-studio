@@ -46,7 +46,7 @@ import * as BranchSandbox from './ai/branch/sandbox.mjs';
 import * as BranchStore from './ai/branch/store.mjs';
 import { STYLE_PROFILE_VERSION, METRIC_NOTES, SAMPLE_LIMITS, INTENT_TIERS, INTENT_PRIORITY, mergeIntents, buildIntentBlock, buildStyleEvidence, buildAuthorIntentLayer, isProfileStale, sampleSetHash } from './ai/style/author-profile.mjs';
 import { ovClient, pendingQueueLength, reloadOpenVikingClient, setOpenVikingWorkshopConfig, getOpenVikingWorkshopConfig, openVikingConfigInfo, writeGlobalOpenVikingConfig, resolveOpenVikingConfig, DATA_DIR } from './openviking.js';
-import { assemble as assembleContext } from './ai/context/assembler.mjs';
+import { assemble as assembleContext, totalBudgetOf, GATED_LAYER_IDS, renderOutlinePlotline, buildCharacterArcBlock } from './ai/context/assembler.mjs';
 import { LAYERS as CONTEXT_LAYER_SPEC, capOf as contextCapOf, capOfId, entityCapOfId, recallGapReason } from './ai/context/layers.mjs';
 // 确定性故事状态内核（novel-writing 插件阶段 · PHASE 1–14）。
 // ⚠ 全部为**门控**接入：作品开关（story_state_config.enabled）关闭时，下面用到的
@@ -96,6 +96,13 @@ import { buildEpub as ocbBuildEpub } from './ai/one-click-book/export/epub.mjs';
 import { buildPrintHtml as ocbBuildPrintHtml, renderPdf as ocbRenderPdf } from './ai/one-click-book/export/pdf.mjs';
 import { AutopilotStore as OcbAutopilotStore } from './ai/one-click-book/autopilot/store.mjs';
 import { createAutopilotService as createOcbAutopilotService } from './ai/one-click-book/autopilot/service.mjs';
+// anti-drift：把"必须送达的约束"与"正文/状态同事务提交"接进真实调用链。
+// 这些模块都是纯函数，不碰数据库；SQL 与事务仍由本文件里的既有原语提供。
+import { buildMandatoryItems, buildMandatoryBlock, mandatoryDeliveryProblems, MANDATORY_BLOCK_MAX_CHARS } from './ai/context/mandatory.mjs';
+// 提交端的门禁复核（结构判据）；质检报告的"严格 judge"在浏览器侧用同一份规则的
+// public/quality-strict.js（无构建步骤，不能 ESM import），两边由离线用例对拍防漂移。
+import { assertCommitGate, styleExceptionCovers } from './ai/quality/strict-report.mjs';
+import { commitChapterAtomically } from './ai/one-click-book/autopilot/commit.mjs';
 // R01：真实 SDK 子进程通道（默认关闭；未设 NOVELSTUDIO_SDK_ROUTE 时行为与改造前逐字一致）。
 import { runSdkAnalysis, routeShapeFor } from './ai/runtime/sdk-route.mjs';
 import { recordIntent as recordAnalysisIntent } from './ai/jobs/queue-store.mjs';
@@ -106,8 +113,10 @@ import { buildCompressionPrompt } from './ai/memory-compress-prompt.mjs';
 import { editDistance } from './ai/edit-distance.mjs';
 // 2026-09-22 报告 · 第 1 步：审稿前的**零 token 确定性连续性预检**。
 // 检查项与阈值立场写在 ai/continuity-guard.mjs 的文件头；这里只做接线与存储。
-import { findingKey } from './ai/continuity-guard.mjs';
+import { findingKey, computePlotlineHealth, resolvePlotlineStallThreshold } from './ai/continuity-guard.mjs';
 import { computeContinuityGuard, CONTINUITY_EXEMPTIONS_PREFIX, CONTINUITY_THRESHOLDS_PREFIX } from './ai/continuity-guard-source.mjs';
+// M13 试点：本轮新增的剧情线/人物弧端点抽出的独立路由模块（见 server/routes/plotline-routes.mjs）。
+import { createPlotlineRoutes } from './server/routes/plotline-routes.mjs';
 import { MODELS, EFFORTS, resolveModel, normalizeModel, normalizeEffort, effortForTier, LONG_AI_TIMEOUT_MS, policySnapshot } from './ai/policy.mjs';
 import { writingPolicyPayload } from './ai/writing/compile.mjs';
 // 审稿契约 v3（review.v3）：issue/finding 的**唯一稳定身份**。服务端与浏览器加载同一份实现
@@ -482,6 +491,18 @@ function authorOnlyWriteOf(resource, segments, method) {
   return null;
 }
 
+// ── M9：修稿复验回执（作者侧复验结论的**服务端**落点）──────────────────────────
+// 目的：把"这版候选复验过没有"从**客户端自报**变成服务端可核对的记录。
+// 零迁移：落 app_settings 的 revision_verified:<work>:<chapter>，覆盖式只留最近一次。
+const REVISION_VERIFIED_PREFIX = 'revision_verified:';
+const revisionVerifiedKey = (workId, chapterId) => `${REVISION_VERIFIED_PREFIX}${Number(workId)}:${Number(chapterId)}`;
+function readRevisionVerifiedReceipt(workId, chapterId) {
+  try {
+    const raw = getAppSettingDb(revisionVerifiedKey(workId, chapterId), '');
+    return raw ? JSON.parse(raw) : null;
+  } catch { return null; }
+}
+
 function getPath(req) {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   return {
@@ -599,6 +620,12 @@ function temporalCacheSuffixOf(workId, params) {
   try { enabled = Number(workId) > 0 && StoryState.Temporal.isTemporalEnabled(Number(workId)); } catch (_) { enabled = false; }
   if (!enabled || isDefaultTemporalParams(params)) return '';
   return `:tmp:${params.boundary || '-'}:${params.commitId || '-'}:${params.worldlineId === null ? '-' : params.worldlineId}:${params.perspective}:${params.povCharacterId || '-'}`;
+}
+// M10：视角模式会改变 assembled（author 档多一条硬规则行）→ 必须进缓存键，否则
+// "先看 author 再看 character"会命中同一份缓存，把 author 文本当成 character 的装配结果。
+// 默认 author 不追加后缀：既有作品的缓存键与改动前逐字节相同。
+function perspectiveCacheSuffixOf(perspective) {
+  return perspective === 'character' ? '|pov=character' : '';
 }
 // T5（AC-32）：工具查询的可选时态过滤——仅当作品启用引擎且显式给出 chapter_id 才生效；
 // 未启用/未给 chapter_id 时返回 null，接口保持旧行为（响应不多字段、逐字节兼容）。
@@ -803,10 +830,10 @@ async function openVikingStatusPayload() {
 // ---------- 通用 CRUD ----------
 // 集中管理各资源的表名、字段、排序和默认值，避免多个地方重复定义。
 const RESOURCE_CONFIG = {
-  works: { table: 'works', order: 'id DESC', fields: ['title', 'description', 'author_note', 'default_chapter_words', 'total_chapters', 'story_structure', 'narrative_pov', 'style_positive'], defaults: { description: '', author_note: '', default_chapter_words: 2000, total_chapters: 0, story_structure: '', narrative_pov: '', style_positive: '' } },
+  works: { table: 'works', order: 'id DESC', fields: ['title', 'description', 'author_note', 'default_chapter_words', 'total_chapters', 'story_structure', 'narrative_pov', 'style_positive', 'outline_json'], defaults: { description: '', author_note: '', default_chapter_words: 2000, total_chapters: 0, story_structure: '', narrative_pov: '', style_positive: '', outline_json: '' } },
   volumes: { table: 'volumes', order: 'position ASC, id ASC', fields: ['work_id', 'title', 'summary', 'position'], defaults: { summary: '', position: 0 } },
   plotlines: { table: 'plotlines', order: 'position ASC, id ASC', fields: ['work_id', 'title', 'kind', 'summary', 'position'], defaults: { summary: '', position: 0 } },
-  chapters: { table: 'chapters', order: 'position ASC, id ASC', fields: ['work_id', 'volume_id', 'plotline_id', 'parent_id', 'title', 'summary', 'content', 'author_note', 'blueprint_json', 'target_words', 'context_character_ids', 'position'], defaults: { summary: '', content: '', author_note: '', blueprint_json: '', target_words: 0, context_character_ids: '', position: 0 } },
+  chapters: { table: 'chapters', order: 'position ASC, id ASC', fields: ['work_id', 'volume_id', 'plotline_id', 'parent_id', 'title', 'summary', 'content', 'author_note', 'blueprint_json', 'detail_json', 'target_words', 'context_character_ids', 'position'], defaults: { summary: '', content: '', author_note: '', blueprint_json: '', detail_json: '', target_words: 0, context_character_ids: '', position: 0 } },
   categories: { table: 'categories', order: 'position ASC, id ASC', fields: ['work_id', 'name', 'color', 'position'], defaults: { color: '#6366f1', position: 0 } },
   terms: { table: 'terms', order: 'updated_at DESC, id DESC', fields: ['work_id', 'category_id', 'title', 'content', 'tags'], defaults: { content: '', tags: '' } },
   characters: { table: 'characters', order: 'name ASC', fields: ['work_id', 'name', 'identity', 'appearance', 'personality', 'background', 'status', 'avatar_color', 'mes_example', 'tags', 'system_prompt', 'aliases'], defaults: { identity: '', appearance: '', personality: '', background: '', status: '', avatar_color: '#8b5cf6', mes_example: '', tags: '', system_prompt: '', aliases: '' } },
@@ -1116,8 +1143,15 @@ function applyReasoningEffort(body, effort) {
   return body;
 }
 
-// DeepSeek V4 API 当前允许的最大输出 token 数；用于把“无上限”映射到接口实际上限。
-const MAX_OUTPUT_TOKENS = 393216;
+// 单次输出上限的**默认值**：以前非法/缺失的 max_tokens 会回落到 39 万（模型上下文窗口大小），
+// 等于把"上下文长度"当"单次输出上限"去请求——既贵，又让思考 token 把正文挤成截断稿。
+// 默认给 8192；调用方显式传值仍按下面的 MAX_SANE_OUTPUT_TOKENS 截顶，安全语义不变。
+const DEFAULT_OUTPUT_TOKENS = 8192;
+// 单次输出上限的**硬顶**：模型的上下文窗口有 39 万 token，不等于应该请求 39 万输出。
+// 历史事故：api_configs.max_tokens 被填成 393216，于是所有未显式传值的调用都在请求 39 万输出
+// （思考 token 与正文共用预算 → 正文被挤成截断稿，且单次计费上限被抬到无意义的高度）。
+// 这里把"能请求"与"该请求"分开：任何来源的 max_tokens 都先按 32768 截顶。
+const MAX_SANE_OUTPUT_TOKENS = 32768;
 // 直连单次请求的超时（思考模式 + 大 max_tokens 可能耗时较长，放宽避免中途 abort）。
 // ⚠️ 它必须与 ai/policy.mjs 的 LONG_AI_TIMEOUT_MS **同源**：前端的直连长生成就是按
 // longAiTimeout() 在等的（public/app.js 的 directAIWrite / runPipelineStage）。
@@ -1156,7 +1190,7 @@ const AI_REQUEST_TIMEOUT_MS = LONG_AI_TIMEOUT_MS;
 // confirm / bootstrap 是作者动作，模型侧 403；确认前不写任何正式状态）。PUT /api/novel/state/temporal 启用
 // 改为迁移门禁（缺表/缺索引 → 503，不吞错误继续跑），启用即登记迁移版本，响应新增 migration 与首次启用的
 // enable_scope（预算 + 待重建范围）；未开启作品不触发额外模型调用、旧上下文不变；插件工具/端点面不变，无新表。
-const HOST_CONTRACT_VERSION = '1.22.0';
+const HOST_CONTRACT_VERSION = '1.23.0';
 
 // 非流式 AI 响应的字节上限（P09，2026-10-18）。
 // 旧实现直接 `await resp.text()`：provider 返回异常大响应（或错误页）时，进程会把整段
@@ -1227,8 +1261,8 @@ async function callAI(config, messages, options = {}) {
   const base = String(config.base_url || 'https://api.deepseek.com').trim().replace(/\/+$/, '');
   const rawMaxTokens = options.max_tokens ?? config.max_tokens ?? 4096;
   const maxTokens = Number.isFinite(Number(rawMaxTokens))
-    ? Math.min(Math.max(1, Math.floor(Number(rawMaxTokens))), MAX_OUTPUT_TOKENS)
-    : MAX_OUTPUT_TOKENS;
+    ? Math.min(Math.max(1, Math.floor(Number(rawMaxTokens))), MAX_SANE_OUTPUT_TOKENS)
+    : DEFAULT_OUTPUT_TOKENS;
   const body = {
     model: normalizeModel(config.model || MODELS.fast),
     messages,
@@ -1323,8 +1357,8 @@ async function callAIStream(config, messages, options = {}, onDelta) {
   const base = String(config.base_url || 'https://api.deepseek.com').trim().replace(/\/+$/, '');
   const rawMaxTokens = options.max_tokens ?? config.max_tokens ?? 4096;
   const maxTokens = Number.isFinite(Number(rawMaxTokens))
-    ? Math.min(Math.max(1, Math.floor(Number(rawMaxTokens))), MAX_OUTPUT_TOKENS)
-    : MAX_OUTPUT_TOKENS;
+    ? Math.min(Math.max(1, Math.floor(Number(rawMaxTokens))), MAX_SANE_OUTPUT_TOKENS)
+    : DEFAULT_OUTPUT_TOKENS;
   const body = {
     model: normalizeModel(config.model || MODELS.fast),
     messages,
@@ -3575,7 +3609,12 @@ async function buildNovelContext(workId, chapterId, mode = 'full', contextOpts =
 
   // 世界观词条：固定(pinned)优先 + 关键词命中，按 priority 降序限量截断（与 UI 预览共用 pickWorldEntries）。
   const worldEntries = pickWorldEntries(workId, corpus);
-  const worldEntriesText = worldEntries.map((w) => `【${w.title}】${String(w.content || '').slice(0, 600)}`).join('\n');
+  // P2-04（2026-12-09）：世界层与必达层会同时包含**置顶**条目，逐字重复发两份
+  //（world cap 3000 + 必达 cap 12000 各算一次预算），也让"这段字在请求里出现过"不再可信。
+  // 真正的去重在必达层构建之后决定：只有**真的送出去的**条目才从世界层摘掉，
+  // 超长降级 / 空条目仍留在世界层可见。
+  const worldEntriesTextOf = (list) => list.map((w) => `【${w.title}】${String(w.content || '').slice(0, 600)}`).join('\n');
+  let worldLayerEntries = worldEntries;
 
   // 设定词条：与世界观同源的分层约束。terms 没有 pinned/priority，按「命中权重 + 最近更新」排序；
   // 每条截 300 字，层 cap 由 layers.mjs 的 terms 层统一核算。
@@ -3588,15 +3627,30 @@ async function buildNovelContext(workId, chapterId, mode = 'full', contextOpts =
   // 大纲层：卷 + 剧情线 + 章节标题/摘要（长作品只给前 30 + 最近 40，中间省略计数）
   const outlineLines = [];
   for (const v of volumes) outlineLines.push(`【卷】${v.title}${v.summary ? `：${v.summary.slice(0, 200)}` : ''}`);
+  // M2b：剧情线 → 事件关联（作者侧编排，见 POST /api/novel/plotline_event）。
+  // 没有任何关联的作品：map 为空 → renderOutlinePlotline 不追加任何字 → 本层文本与接入前逐字节一致。
+  // 关联行由 SQL 的 position 排序，摘要取 event 本身的那一句（不引入第二条事实来源）。
+  const plotlineEventRows = prepare(`
+    SELECT pe.plotline_id, pe.event_id, pe.role, pe.position, e.summary
+    FROM plotline_events pe JOIN story_events e ON e.id = pe.event_id
+    WHERE pe.work_id = ?
+    ORDER BY pe.plotline_id ASC, pe.position ASC, pe.event_id ASC, pe.role ASC
+  `).all(workId);
+  const plotlineEventsByPlotline = new Map();
+  for (const row of plotlineEventRows) {
+    const key = Number(row.plotline_id);
+    const list = plotlineEventsByPlotline.get(key) || [];
+    list.push(row);
+    plotlineEventsByPlotline.set(key, list);
+  }
   const temporalPlotlines = cursorUsable ? StoryState.Temporal.plotlineStatesOf(cursor) : null;
   for (const p of plotlines) {
-    if (temporalPlotlines) {
-      // T5（剧情线）：启用游标时只采用截至本章的时态状态；旧 summary 是“最新值”，不得当历史。
-      const st = temporalPlotlines.get(String(p.title)) || temporalPlotlines.get(String(p.id)) || null;
-      outlineLines.push(`【${p.kind === 'side' ? '支线' : '主线'}】${p.title}${st ? `：${String(st.state || '状态未登记').slice(0, 60)}${st.summary ? `｜${st.summary.slice(0, 160)}` : ''}` : '：（截至本章时态状态未登记；旧摘要不采用）'}`);
-    } else {
-      outlineLines.push(`【${p.kind === 'side' ? '支线' : '主线'}】${p.title}${p.summary ? `：${p.summary.slice(0, 200)}` : ''}`);
-    }
+    // 模板与「无关联时逐字节一致」的判据都在 assembler.mjs（可离线单测）；这里只负责取数。
+    outlineLines.push(renderOutlinePlotline(p, {
+      temporal: !!temporalPlotlines,
+      state: temporalPlotlines ? (temporalPlotlines.get(String(p.title)) || temporalPlotlines.get(String(p.id)) || null) : null,
+      digest: plotlineEventsByPlotline.get(Number(p.id)) || null,
+    }));
   }
   const total = allChapters.length;
   const skip = total > 70 ? total - 40 : -1;
@@ -3668,6 +3722,127 @@ async function buildNovelContext(workId, chapterId, mode = 'full', contextOpts =
 
   const redlines = listRedlines(workId);
   const styleContract = renderStyleContract(redlines, work.style_positive || '');
+
+  // ── M10：POV 视角模式（默认 author，不改默认值）──────────────────────────────
+  // author = 不按角色知识过滤（现状）。这不是"已经隔离好了"，而是"根本没过滤"；模型看不见
+  // 这层事实，就会把作者知道的设定顺手写成角色知道的。所以 author 档必须在上下文里加一条
+  // 硬规则。真正的强制过滤要作者显式指定 POV 人物（perspective=character），缺人物/缺披露
+  // 数据时不能自动降级猜测——那会误伤既有作品的生成质量。
+  // character POV 的过滤能力来自时态引擎（knowledge/disclosure 视图）。引擎未启用时没有任何
+  // 过滤，若仍标成 character 就是"声称按角色知识过滤了、实际没有"——比 author 档更危险。
+  // 因此这里如实降级为 author，并把"为什么降级"写进日志与 envelope。
+  const perspectiveRequested = contextOpts.perspective === 'character';
+  const perspectiveMode = perspectiveRequested && cursorUsable ? 'character' : 'author';
+  if (perspectiveRequested && !cursorUsable) {
+    log({ level: 'warn', layer: 'ai', kind: 'perspective_requires_temporal', message: `请求了 character 视角但时态引擎未启用（work ${workId}）：已按 author 装配，不做角色知识过滤`, context: { work_id: workId, chapter_id: chapter ? chapter.id : null } });
+  }
+  const perspectiveRule = perspectiveMode === 'author'
+    ? '【视角硬约束】本次以作者视角装配，未按角色知识过滤；生成正文时不得让角色知道其不知道的事实。'
+    : '';
+
+  // ── M11：必达条目（本章 active 契约 + 置顶世界观）→ 独立必达层（红线之前）──────
+  // 与 OCB 路径共用 ai/context/mandatory.mjs（同一判据源），手工写作不再"只有 OCB 有必达保证"。
+  // 没有契约/pinned 条目时这一层**不存在**：层数/顺序/预算与接入前逐字节一致。
+  let mandatoryLayer = null;
+  // OCB 路径会在提示词里单独放一份必达区块（buildBlueprint/Prose/RepairPrompt），宿主这一层
+  // 再放一份就是同一份硬约束被发两遍。该调用方显式传 omitMandatoryLayer，由引擎负责逐条校验。
+  if (chapter && contextOpts.omitMandatoryLayer !== true) {
+    try {
+      const contractRow = StoryState.readContract(Number(chapter.id));
+      const contractActive = !!contractRow && String(contractRow.status || 'active') === 'active';
+      // 读不出 ≠ 里面没有：active 契约的原始 JSON 损坏时，`readContract` 的 safeParse 会把它
+      // 折成 `{}`，normalize 后得到 0 条必达——这与"作者没写契约"无法区分。OCB 路径会阻断，
+      // 手工路径也必须阻断，否则一张坏契约就能让本章在不带硬约束的情况下生成。
+      if (contractActive) {
+        const corrupt = contractJsonCorruptOf(contractRow);
+        if (corrupt) {
+          const err = new Error(`本章契约 JSON 损坏（${corrupt}）：无法确认必达约束；请修复契约后重试`);
+          err.code = 'MANDATORY_CONTEXT_INCOMPLETE';
+          err.detail = { reasons: ['CONTRACT_JSON_CORRUPT'], ids: [] };
+          throw err;
+        }
+      }
+      // 其它构建失败（表缺失 / 读库异常）仍按"没有必达层"记 warn 继续；阻断只针对
+      // "读到一张损坏的 active 契约"这种能明确判断的情况。
+      const normalized = contractActive ? StoryState.normalizeContract(contractRow).contract : null;
+      const pinned = prepare(`
+        SELECT id, title, content FROM world_entries
+        WHERE work_id = ? AND is_pinned = 1
+        ORDER BY position ASC, id ASC
+      `).all(workId);
+      if (normalized || pinned.length) {
+        const built = buildMandatoryItems({
+          contract: normalized,
+          contractHash: contractActive ? String(contractRow.contract_hash || '') : '',
+          worldEntries: pinned,
+          chapterId: Number(chapter.id),
+        });
+        const block = buildMandatoryBlock(built.items);
+        // 必达层**不能**只截前 12,000 字：层 cap 是从头部截断的，后面的条目会静默消失。
+        // 超量/超长/空条目与区块超限都在这里 fail-closed；OCB 引擎有同一判据的等价阻断。
+        const problems = mandatoryDeliveryProblems(built, block);
+        if (problems.blocked) {
+          const err = new Error(
+            `必达约束无法完整送达（${problems.reasons.join('/')}）：${built.items.length} 条、区块 ${block.chars} 字`
+            + `（上限 ${MANDATORY_BLOCK_MAX_CHARS} 字）`
+            + `${problems.ids.length ? `；问题条目：${problems.ids.slice(0, 10).join('、')}` : ''}。`
+            + '请拆分或缩短硬约束后重试。'
+          );
+          err.code = 'MANDATORY_CONTEXT_INCOMPLETE';
+          err.detail = {
+            reasons: problems.reasons, ids: problems.ids,
+            items: built.items.length, block_chars: block.chars, block_max: MANDATORY_BLOCK_MAX_CHARS,
+          };
+          throw err;
+        }
+        if (block.text) {
+          mandatoryLayer = {
+            id: 'mandatory',
+            label: '必达条目（本章契约 / 钉死的设定）',
+            kind: 'fixed',
+            // 与 MANDATORY_BLOCK_MAX_CHARS 对齐：硬约束不允许被层 cap 截成半条。
+            cap: MANDATORY_BLOCK_MAX_CHARS,
+            // P2-02（2026-12-09）：这一层**计入本次总预算**。它不在 LAYERS 里，因此不参与
+            // computeFloor 的静态核算；若也不计入预算，就是"层 cap 12,000 从预算外塞进来"，
+            // 富作品 + 长契约必然突破 TOTAL_BUDGET，I1 只能靠 C4 记一条 warn 收场。
+            countsInBudget: true,
+            text: block.text,
+            // 溯源：静态那一半（来源表 / 时间视角 / 为什么需要它）在 layers.mjs 的
+            // PROVENANCE.mandatory；这里给数据那一半——本次到底送出了哪几条。
+            sourceIds: built.items.map((i) => i.id),
+            scores: null,
+            note: `条目 ${built.items.length} 条｜超长 ${built.oversized.length} 条｜超量丢弃 ${(built.dropped_by_count || []).length} 条`,
+            // 进 manifest：审计要能回答"这一章到底有几条必达、哪几条被丢/超长"。
+            mandatory: {
+              items: built.items.map((i) => i.id),
+              dropped: built.dropped_by_count || [],
+              oversized: built.oversized.map((o) => o.id),
+            },
+          };
+        }
+      }
+    } catch (e) {
+      // 装不下是**阻断**，不能被"读契约失败不阻断"的兜底吞掉。
+      if (e && e.code === 'MANDATORY_CONTEXT_INCOMPLETE') throw e;
+      log({ level: 'warn', layer: 'ai', kind: 'mandatory_build_failed', message: `必达条目构建失败（work ${workId} chapter ${chapter.id}）：${e.message}`, context: { work_id: workId, chapter_id: chapter.id } });
+    }
+  }
+
+  // P2-04：必达层已经逐条送达的置顶条目，从世界层摘掉（只摘真送出去的那些）。
+  // 判定依据是必达层自己写的审计摘要（`mandatory.items` = 真正进了区块的条目 id），
+  // 因此降级成"标题+硬截断"的条目、以及空条目，仍原样留在世界层里。
+  if (mandatoryLayer && Array.isArray(mandatoryLayer.mandatory?.items)) {
+    const PREFIX = 'world.pinned.';
+    const deliveredPinned = new Set(mandatoryLayer.mandatory.items
+      .filter((id) => String(id).startsWith(PREFIX))
+      .map((id) => Number(String(id).slice(PREFIX.length)))
+      .filter((n) => Number.isFinite(n)));
+    if (deliveredPinned.size) {
+      const before = worldLayerEntries.length;
+      worldLayerEntries = worldEntries.filter((w) => !deliveredPinned.has(Number(w.id)));
+      mandatoryLayer.dedupe_note = `世界层去掉 ${before - worldLayerEntries.length} 条与必达层重复的置顶条目`;
+    }
+  }
 
   // 分层预算：渲染 / 每层 cap / 总预算收敛 / 裁剪清单统一由 ai/context/assembler.mjs 负责。
   // 本函数只负责「取数」——把每一层的正文准备好，层的 cap 与 kind 一律从 layers.mjs 读。
@@ -3921,6 +4096,29 @@ async function buildNovelContext(workId, chapterId, mode = 'full', contextOpts =
     }
   }
 
+  // ── M4：已达成的人物弧里程碑 → 只追加到门控的 story_state 层 ─────────────────
+  // 判据（仅 achieved、仅截至本章、每人 ≤2 条、每条 ≤60 字、总长 ≤400）都在 assembler.mjs
+  // 的 buildCharacterArcBlock 纯函数里（可离线断言：planned / 未来章不注入是阴性验收）；
+  // 这里只取数与调用。挂在 story_state 层是因为它本身就是门控的——未开启的作品连这条查询
+  // 都不做，层文本逐字节不变（纯函数无数据时返回空串，不追加一个字符）。
+  if (storyStateLayer) {
+    const arcCurrentIndex = chapter ? Number(chapter.position) : (cursorUsable ? Number(cursor.index) : null);
+    const characterArcRows = prepare(`
+      SELECT a.id, a.character_id, a.milestone, a.phase, a.chapter_index, c.name AS character_name
+      FROM character_arcs a
+      LEFT JOIN characters c ON c.id = a.character_id
+      WHERE a.work_id = ?
+      ORDER BY a.chapter_index ASC, a.id ASC
+    `).all(workId);
+    const arcBlock = buildCharacterArcBlock(characterArcRows, {
+      currentChapterIndex: arcCurrentIndex,
+      // 「每个出场角色」：只在本次场景阵容里注入，不把全书角色的里程碑都塞进来。
+      characterIds: sceneIdList,
+    });
+    // 人物弧必须是"层头"而不是"层尾"：装配器按 cap 从头部截断，挂在末尾时长篇里几乎必丢。
+    if (arcBlock) storyStateLayer = { ...storyStateLayer, text: `${arcBlock}\n${storyStateLayer.text}` };
+  }
+
   // R09 门控层：作者意图 + 文风证据。默认关闭——作品里没有作者意图、也没有启用样文时这一层是 null，
   // 被下面的 filter(Boolean) 直接滤掉：层数/顺序/预算与接入前逐字节一致。
   let authorIntentLayer = null;
@@ -3997,7 +4195,7 @@ async function buildNovelContext(workId, chapterId, mode = 'full', contextOpts =
         : '',
     }),
     relationsText ? L('relations', relationsText, { sourceIds: temporalRelations ? null : relations.map((r) => r.id), note: cursorUsable ? withCursorNote(`截至本章的人物关系（${(temporalRelations || relations).length} 条）`) : '' }) : null,
-    L('world', worldEntriesText, { sourceIds: worldEntries.map((w) => w.id), note: worldNote }),
+    L('world', worldEntriesTextOf(worldLayerEntries), { sourceIds: worldLayerEntries.map((w) => w.id), note: worldNote }),
     termEntriesText ? L('terms', termEntriesText, { sourceIds: termEntries.map((t) => t.id), note: termsNote }) : null,
     // 门控层：未开启的作品这里是 null，被 filter(Boolean) 直接滤掉——层数、顺序、预算都不变。
     storyStateLayer,
@@ -4005,8 +4203,20 @@ async function buildNovelContext(workId, chapterId, mode = 'full', contextOpts =
     editRulesLayer,
     // R09 门控层：作者意图与文风证据（默认关闭，见上方 authorIntentLayer 的构建）
     authorIntentLayer,
-    L('redlines', styleContract, { sourceIds: redlines.map((r) => r.id) }),
+    // M11 必达层：只在有 active 契约或 pinned 条目时存在（红线之前）。
+    mandatoryLayer,
+    // M10：author 档在红线层开头插一条视角硬规则（head 优先，不会被层 cap 从尾部截掉）。
+    L('redlines', perspectiveRule ? `${perspectiveRule}\n${styleContract}` : styleContract, { sourceIds: redlines.map((r) => r.id) }),
   ].filter(Boolean);
+
+  // ── M1b：总预算按本次**实际推进**的门控层裁决 ────────────────────────────────
+  // 判据在 assembler.mjs 的 totalBudgetOf（单一来源，与 computeFloor 自洽）：
+  // 零门控层 → settings 19,000（不给不存在的层预留 3,000 字正文额度）；任一在场 → settings 22,000；
+  // 非 settings 恒 26,000。这里从**最终层数组**数门控层，而不是另读一遍开关——
+  // 开关与层是否真的建出来是两回事（如 story_state 需要章节/游标、author_intent 需要数据），
+  // 只有层数组能回答"这次到底有没有它"。
+  const enabledGatedIds = layers.map((l) => l.id).filter((id) => GATED_LAYER_IDS.includes(id));
+  const contextTotalBudget = totalBudgetOf(mode, enabledGatedIds);
 
   // R05：来源感知去重（默认**关闭**——旧作品既有生成行为不变）。
   // 打开 ov_recall_dedup 后，与宿主层逐字重复的召回条目从上下文里去掉；关闭时只在贡献记录里标注。
@@ -4094,6 +4304,10 @@ async function buildNovelContext(workId, chapterId, mode = 'full', contextOpts =
     envelope: contextEnvelope,
   } = assembleContext(layers, {
     mode,
+    // M1b（2026-12-06）：此前**不传** totalBudget，装配器就永远吃 settings=22,000 这一档，
+    // 零门控层的作品也替四个门控层空出 3,000 字。现在按本次实际推进的门控层决定；
+    // 装配器对同一份层数组另有同源兜底（assemble 的默认值），两边都从 GATED_LAYER_IDS 派生。
+    totalBudget: contextTotalBudget,
     workId,
     chapterId: chapter ? chapter.id : null,
     requestId: contextOpts.requestId || newContextRequestId(),
@@ -4102,6 +4316,9 @@ async function buildNovelContext(workId, chapterId, mode = 'full', contextOpts =
     // 通道共用的同一段文本。调用方按通道传 toolsAvailable:false 时，装配器改为如实写
     // "被截掉的部分当前没有查回路径（已知缺口）"，不再指示模型去调一个不存在的工具。
     toolsAvailable: contextOpts.toolsAvailable !== false,
+    // M10：只在调用方显式给出时进信封（默认 author 也传，便于界面/审计看见"这次没按角色过滤"）。
+    // 只在提供时写入 → Host Contract 1.23.0 的 envelope 字段清单不变（契约测试直接调 assemble 不传它）。
+    perspectiveMode,
   });
 
   // 完整性不合格**必须响亮**：否则"有清单"会变成一种装饰。
@@ -5015,7 +5232,7 @@ async function generateNovelFromPrompt(prompt, config) {
 
   let data;
   try {
-    const ai = await callAI(config, messages, { temperature: 0.7, max_tokens: MAX_OUTPUT_TOKENS });
+    const ai = await callAI(config, messages, { temperature: 0.7, max_tokens: DEFAULT_OUTPUT_TOKENS });
     data = extractJSON(ai?.choices?.[0]?.message?.content || '');
   } catch (e) {
     // 仅对网络/超时/解析类错误重试一次；认证（401）等确定性错误直接抛出，避免浪费一次付费调用。
@@ -5025,7 +5242,7 @@ async function generateNovelFromPrompt(prompt, config) {
       { role: 'system', content: NOVEL_GENERATION_SYSTEM_PROMPT + '\n\n请严格只输出 JSON，不要包含 ```json 标记，不要输出任何其他文字。' },
       { role: 'user', content: `请根据以下描述生成小说设定 JSON：\n\n${prompt.trim()}` }
     ];
-    const ai = await callAI(config, retryMessages, { temperature: 0.3, max_tokens: MAX_OUTPUT_TOKENS });
+    const ai = await callAI(config, retryMessages, { temperature: 0.3, max_tokens: DEFAULT_OUTPUT_TOKENS });
     data = extractJSON(ai?.choices?.[0]?.message?.content || '');
   }
 
@@ -5943,7 +6160,49 @@ function maybeAutoCompressMemory(workId) {
   }
 }
 
+// ── M13 试点：剧情线/人物弧端点已抽到 server/routes/plotline-routes.mjs ──────────
+// 依赖只注入一次；模块内不 import server.js，也不持有可写全局状态（SQL 全走注入的 prepare）。
+// 清单外还注入了三个必要原语：readBody（保持「403 先于 body 解析」的顺序）、touchWork
+//（写后作废上下文缓存）、plainText（「该章已有正文」判定）——缺任一个都无法行为等价。
+const plotlineRoutes = createPlotlineRoutes({
+  prepare,
+  sendJSON,
+  sendError,
+  parsePositiveInt,
+  isAgentRequest,
+  readBody,
+  withTransaction,
+  getContinuityThresholds,
+  resolvePlotlineStallThreshold,
+  computePlotlineHealth,
+  touchWork,
+  plainText,
+  // M12：摘要 vs 已确认状态对比（沿用 server.js 既有的 StoryState.Temporal.* 引用方式）
+  resolveContextCursor: StoryState.Temporal.resolveContextCursor,
+  plotlineStatesOf: StoryState.Temporal.plotlineStatesOf,
+});
+
 // ---------- 路由入口 ----------// 统一处理 /api 下的请求：搜索、统计、AI、历史版本、关闭服务、通用 CRUD。
+/**
+ * 本章契约的原始 JSON 是否损坏（`readContract` 的 safeParse 会把坏 JSON 折成 `{}`，
+ * 那与"空契约"在数据层长得一模一样——**读不出来 ≠ 里面没有**）。
+ * 返回错误消息或 null；OCB 与手工路径共用，避免两条路径对同一数据的 fail-closed 语义漂移。
+ *
+ * ⚠ 必须是**顶层函数**：`handleAPI` 内部的 `saveChapterContractWithImpact` 也在用它，
+ * 而 `ocbAutopilotBuildContext` 在 `handleAPI` 之外——放到函数内部会让后者 ReferenceError。
+ */
+function contractJsonCorruptOf(contractRow) {
+  if (!contractRow) return null;
+  try {
+    const rawRow = prepare('SELECT contract_json FROM chapter_contracts WHERE id = ?').get(Number(contractRow.id));
+    if (!rawRow) return null;
+    JSON.parse(String(rawRow.contract_json || '{}'));
+    return null;
+  } catch (e) {
+    return String(e.message || e);
+  }
+}
+
 async function handleAPI(req, res, pathname, query) {
   const method = req.method;
   const segments = pathname.split('/').filter(Boolean);
@@ -6390,6 +6649,7 @@ async function handleAPI(req, res, pathname, query) {
     const stage = normalizeStage(query.stage);
     const cacheKey = contextCacheKeyOf({ workId, chapterId, mode: 'full', phase: libraryRecallPhase, directionHash: directionHashOf(direction) })
       + temporalCacheSuffixOf(workId, temporalParams)
+      + perspectiveCacheSuffixOf(temporalParams.perspective)
       + (noTools ? '|notools' : '')
       + omitLayersCacheSuffix(omitLayers)
       + stageCacheSuffix(stage);
@@ -6871,6 +7131,60 @@ function sendTemporalConflictOrThrow(res, err) {
 function temporalDeps() {
   return makeTemporalDeps({ prepare, temporal: StoryState.Temporal });
 }
+/**
+ * M6：保存本章契约，并在**同一事务**里作废受影响的下游绑定。
+ *
+ * 旧缺陷：`StoryState.saveContract` 只把旧契约置 `superseded`，`story_chapter_bindings`
+ * （validity=valid/stale）与 `story_validations` 不会跟着失效 —— 改了契约，之前基于旧契约
+ * 「通过」的绑定仍然被当成有效证据，等于换了题却沿用旧答案。
+ *
+ * 判据：只有**契约内容真的变了**（contract_hash 变化）才作废。同内容重复保存会生成新版本号
+ * （saveContract 不按内容去重），但绑定针对的是同一份契约内容，不作废。
+ * 只处理 `contract_ref_json` 能解析出 hash 的 valid 绑定：空 ref / 解析失败 / 指向别的契约的
+ * 一律不动（避免误伤手工与历史数据）。`story_validations` 只读计数、不改（是否重跑由作者决定）。
+ */
+function contractRefHashOf(row) {
+  try {
+    const ref = JSON.parse(String((row && row.contract_ref_json) || '{}'));
+    if (!ref || typeof ref !== 'object') return '';
+    return String(ref.contract_hash || ref.hash || '');
+  } catch { return ''; }
+}
+
+function saveChapterContractWithImpact(workId, chapterId, contractInput, { note = '' } = {}) {
+  const before = StoryState.readContract(Number(chapterId));
+  const beforeHash = before ? String(before.contract_hash || '') : '';
+  const out = withTx(() => {
+    const saved = StoryState.saveContract(workId, chapterId, contractInput, { note });
+    let staled = 0;
+    const afterHash = String(saved.contract_hash || '');
+    if (beforeHash && afterHash && beforeHash !== afterHash) {
+      const rows = prepare(`
+        SELECT id, contract_ref_json FROM story_chapter_bindings
+        WHERE work_id = ? AND chapter_id = ? AND validity = 'valid'
+      `).all(Number(workId), Number(chapterId));
+      for (const row of rows) {
+        // 空 ref / 损坏 ref / 指向别的契约：不猜、不误伤（要求里点名的边界）。
+        if (contractRefHashOf(row) !== beforeHash) continue;
+        prepare(`UPDATE story_chapter_bindings SET validity = 'stale' WHERE id = ?`).run(row.id);
+        staled += 1;
+      }
+    }
+    const v = prepare('SELECT COUNT(*) AS n FROM story_validations WHERE work_id = ? AND chapter_id = ?')
+      .get(Number(workId), Number(chapterId));
+    return { saved, staled, validations: Number(v && v.n) || 0 };
+  });
+  return {
+    saved: out.saved,
+    impact: {
+      before_hash: beforeHash,
+      after_hash: String(out.saved.contract_hash || ''),
+      staled_bindings: out.staled,
+      validations: out.validations,
+    },
+  };
+}
+
 async function handleStoryStateRoute({ segments, method, query, req, res }) {
   const sub = segments[2];
   const leaf = segments[3] || '';
@@ -6944,9 +7258,9 @@ async function handleStoryStateRoute({ segments, method, query, req, res }) {
     const ch = prepare('SELECT id, work_id FROM chapters WHERE id = ?').get(chapterId);
     if (!ch) return sendError(res, 404, '章节不存在');
     const workId = workIdOf(body.work_id) || Number(ch.work_id);
-    const saved = StoryState.saveContract(workId, chapterId, body.contract || body, { note: asString(body.note, '') });
+    const outcome = saveChapterContractWithImpact(workId, chapterId, body.contract || body, { note: asString(body.note, '') });
     touchWork(workId);
-    return sendJSON(res, 200, { ok: true, ...saved });
+    return sendJSON(res, 200, { ok: true, ...outcome.saved, impact: outcome.impact });
   }
 
   if (sub !== 'state') return false;
@@ -7467,9 +7781,9 @@ async function handleStoryStateRoute({ segments, method, query, req, res }) {
     const ch = prepare('SELECT id, work_id FROM chapters WHERE id = ?').get(chapterId);
     if (!ch) return sendError(res, 404, '章节不存在');
     const workId = workIdOf(body.work_id) || Number(ch.work_id);
-    const saved = StoryState.saveContract(workId, chapterId, body.contract || body, { note: asString(body.note, '') });
+    const outcome = saveChapterContractWithImpact(workId, chapterId, body.contract || body, { note: asString(body.note, '') });
     touchWork(workId);
-    return sendJSON(res, 200, { ok: true, ...saved });
+    return sendJSON(res, 200, { ok: true, ...outcome.saved, impact: outcome.impact });
   }
 
   // ── 写前预检（只读；persist=true 才落记录）────────────────────────────────
@@ -7714,6 +8028,47 @@ async function handleStoryStateRoute({ segments, method, query, req, res }) {
     return sendJSON(res, 200, { ok: true, service: 'novel-studio', engine: 'novel-core', port: PORT, host_contract: HOST_CONTRACT_VERSION });
   }
   // 确定性故事状态（门控）：开关与总览在 /api/novel/story_state，状态读写在 /api/novel/state/*。
+  // ── M6：契约变更影响预览（作者侧只读）────────────────────────────────────────
+  // 回答"现在改这章契约，会让多少仍被当作有效证据的下游失效"，不写库。
+  // 判定：valid 且 contract_ref 里的 hash 等于当前 active 契约 hash 的绑定才算受影响；
+  // 其余绑定（stale/pending/空 ref/指向旧契约）只计数、不计入失效。
+  if (resource === 'novel' && segments[2] === 'chapter_contract' && segments[3] === 'impact' && method === 'GET') {
+    if (isAgentRequest(req)) return sendError(res, 403, '契约影响预览是作者侧只读视图：不接受 X-Novel-Agent（模型不能自行读取契约与下游绑定）');
+    const workId = parsePositiveInt(query.work_id);
+    if (workId === null) return sendError(res, 400, '缺少 work_id（正整数）');
+    if (!prepare('SELECT id FROM works WHERE id = ?').get(workId)) return sendError(res, 404, `作品不存在（work_id=${workId}）`);
+    const chapterId = parsePositiveInt(query.chapter_id);
+    if (chapterId === null) return sendError(res, 400, '缺少 chapter_id（正整数）');
+    const chapter = prepare('SELECT id, work_id FROM chapters WHERE id = ?').get(chapterId);
+    if (!chapter) return sendError(res, 404, `章节不存在（chapter_id=${chapterId}）`);
+    if (Number(chapter.work_id) !== workId) return sendError(res, 400, `章节 ${chapterId} 不属于作品 ${workId}（它属于作品 ${chapter.work_id}）`);
+    const latest = StoryState.readContract(chapterId);
+    // 只认 active：留一个 superseded 的最新行（手工改库可能出现）时，不冒充"当前契约"。
+    const contract = latest && String(latest.status || 'active') === 'active'
+      ? { id: Number(latest.id), version: Number(latest.version), contract_hash: String(latest.contract_hash || ''), status: 'active' }
+      : null;
+    const activeHash = contract ? contract.contract_hash : '';
+    const validBindings = [];
+    let otherBindings = 0;
+    for (const b of prepare(`
+      SELECT id, validity, contract_ref_json, created_at FROM story_chapter_bindings
+      WHERE work_id = ? AND chapter_id = ?
+      ORDER BY created_at ASC, id ASC
+    `).all(workId, chapterId)) {
+      const refHash = String(b.validity) === 'valid' ? contractRefHashOf(b) : '';
+      if (refHash && activeHash && refHash === activeHash) {
+        validBindings.push({ id: String(b.id), validity: 'valid', contract_hash: refHash, created_at: b.created_at });
+        continue;
+      }
+      otherBindings += 1;
+    }
+    const v = prepare('SELECT COUNT(*) AS n FROM story_validations WHERE work_id = ? AND chapter_id = ?').get(workId, chapterId);
+    return sendJSON(res, 200, {
+      ok: true, work_id: workId, chapter_id: chapterId,
+      contract,
+      affected: { valid_bindings: validBindings, other_bindings: otherBindings, validations: Number(v && v.n) || 0 },
+    });
+  }
   if (resource === 'novel' && (segments[2] === 'story_state' || segments[2] === 'state')) {
     const handled = await handleStoryStateRoute({ segments, method, query, req, res });
     if (handled !== false) return handled;
@@ -7914,6 +8269,42 @@ async function handleStoryStateRoute({ segments, method, query, req, res }) {
       return sendError(res, 409, '要合并的候选与通过验收的候选不是同一份（hash 不一致）：请重新复验这份候选后再合并', {
         code: 'REVISION_VERIFICATION_STALE',
       });
+    }
+    // ── M9：复验闸移到服务端 ──────────────────────────────────────────────────
+    // 旧缺陷：是否复验全由前端决定——两个 hash 都是客户端传的，跳过复验照样能合并。
+    // 现在：只要这次合并**声明了候选指纹**（expected.candidate_hash），就必须有服务端回执。
+    // 为什么以"声明了候选指纹"为触发条件：AI 采纳 / OCB 等路径本来就没有"复验候选"这一步，
+    // 把闸套到它们身上会误伤真实工作流；只有修稿合并会带候选指纹。
+    // 判定优先级：回执里存了 content_hash（复验时给了正文）→ 必须等于 sha16(body.content)，
+    // 这是服务端能自证的一版；否则退回"回执候选指纹 == 本次声明的候选指纹"的最小证据。
+    // 明确覆盖通道（explicit_force + force_ack）不受影响：作者自己承担覆盖风险，且审计会记录。
+    const forceChannel = adoptMode === 'explicit_force' && forceAck === FORCE_ACK;
+    // 2026-12-09（作者授权，P2-01 收口）：「已复验才可合并」改为**服务端强制**，且触发条件不再
+    // 依赖客户端带不带 `expected.candidate_hash`——少带一个字段就整条闸门消失的洞已经堵上。
+    // 判定：只要这次采纳声明 `adopt_kind === 'review_merge'`（修稿/旧审稿/补丁合并通道），
+    // 就必须有服务端复验回执；`explicit_force`（作者在冲突框二次确认的明确覆盖）不受影响，
+    // 因为它本就是"作者自担风险的出口"，且审计与会话内留痕仍在。
+    // 旧审稿/补丁路径以前没有复验结论 → 现在会被 409 `REVISION_NOT_VERIFIED` 挡回，
+    // 这是**有意变更**（作者 2026-12-09 决定）：先复验再合并，或走明确覆盖。
+    // AI 采纳（adopt_kind 为 ai_result 等）与编辑器直接采纳没有"复验候选"这一步，不受影响。
+    const reviewMergeChannel = asString(body.adopt_kind, '') === 'review_merge';
+    if (contentProvided && !forceChannel && (candidateHashWant || reviewMergeChannel)) {
+      const serverContentHash = sha16(String(body.content));
+      const receipt = readRevisionVerifiedReceipt(workId, chapterId);
+      const receiptContentHash = receipt ? asString(receipt.content_hash, '') : '';
+      const receiptCandidateHash = receipt ? asString(receipt.candidate_hash, '') : '';
+      // R2-06：回执的 verdict 也参与判定。旧回执都是 app.js 写的 VERIFIED_CANDIDATE；
+      // 若历史数据里出现了别的结论，它不该让这份候选通过合并闸。
+      const receiptVerdictOk = Boolean(receipt) && receipt.verdict === 'VERIFIED_CANDIDATE';
+      const verified = receiptVerdictOk && (
+        (receiptContentHash && receiptContentHash === serverContentHash)
+        || (!receiptContentHash && receiptCandidateHash && receiptCandidateHash === candidateHashWant)
+      );
+      if (!verified) {
+        return sendError(res, 409, '这份候选还没有服务端复验回执（或回执对应的是另一版）：请先复验这份候选，或走「明确覆盖」入口（会在历史版本与审计里留痕）', {
+          code: 'REVISION_NOT_VERIFIED',
+        });
+      }
     }
     const norm = {
       work_id: workId,
@@ -9022,6 +9413,7 @@ async function handleStoryStateRoute({ segments, method, query, req, res }) {
     const stage = normalizeStage(query.stage);
     const cacheKey = contextCacheKeyOf({ workId, chapterId, mode, phase: libraryRecallPhase, directionHash: directionHashOf(direction) })
       + temporalCacheSuffixOf(workId, temporalParams)
+      + perspectiveCacheSuffixOf(temporalParams.perspective)
       + (noTools ? '|notools' : '')
       + omitLayersCacheSuffix(omitLayers)
       + stageCacheSuffix(stage);
@@ -9432,6 +9824,11 @@ async function handleStoryStateRoute({ segments, method, query, req, res }) {
     notifyChange('events', { workId, id: workId });
     return sendJSON(res, 201, { ok: true, id: result.id, duplicate: result.duplicate, work_id: workId });
   }
+  // ── M13 试点：剧情线/人物弧端点委派（实现在 server/routes/plotline-routes.mjs）──
+  // 原来这些内联分支就排在这里：委派点不动，旧链路的先后顺序因此逐字节不变。
+  // 模块按 (method, segments) 精确判定归属；返回 false 表示不归它管，继续走下面的旧分支。
+  if (await plotlineRoutes.handle({ req, res, method, segments, query })) return;
+
   if (resource === 'novel' && segments[2] === 'foreshadows' && method === 'GET') {
     const workId = Number(query.work_id);
     if (!workId) return sendError(res, 400, '缺少 work_id');
@@ -9940,6 +10337,42 @@ async function handleStoryStateRoute({ segments, method, query, req, res }) {
     });
     if (!result.ok) return sendError(res, 400, `${result.reason}（${result.code}）`);
     return sendJSON(res, 201, { ok: true, ...result, work_id: chapter.work_id, chapter_id: chapterId });
+  }
+  // ── M9：登记本次复验回执（作者侧；模型通道 403）────────────────────────────
+  // 这是"服务端知道的最强证据"：给了候选正文（content）就存 sha16(正文)——与合并时服务端
+  // 自己算的 hash 同口径；否则只存客户端候选指纹（合并闸退回"两份指纹相同"的最小证据）。
+  if (resource === 'novel' && segments[2] === 'revision' && segments[3] === 'verified' && method === 'POST') {
+    if (isAgentRequest(req)) return sendError(res, 403, '复验回执是作者侧结论：不接受 X-Novel-Agent（模型不能替作者说"这版验过了"）');
+    const body = await readBody(req);
+    const workId = Number(body.work_id);
+    if (!workId) return sendError(res, 400, '缺少 work_id');
+    if (!prepare('SELECT id FROM works WHERE id = ?').get(workId)) return sendError(res, 404, '作品不存在');
+    const chapterId = Number(body.chapter_id);
+    const chapter = chapterId ? prepare('SELECT id, work_id FROM chapters WHERE id = ?').get(chapterId) : null;
+    if (!chapter) return sendError(res, 404, '章节不存在');
+    if (Number(chapter.work_id) !== workId) return sendError(res, 400, '章节不属于该作品');
+    const candidateHash = asString(body.candidate_hash, '');
+    if (!candidateHash) return sendError(res, 400, '缺少 candidate_hash');
+    const verdict = asString(body.verdict, '');
+    if (!verdict) return sendError(res, 400, '缺少 verdict');
+    // R2-06：这张回执的语义只有一个——"这版候选已经复验通过"。接受任意 verdict 会让
+    // 闸门字段与回执字段各说各话（写 NONE 也能让 adopt 通过）。本地作者通道不构成越权，
+    // 但判据不允许自相矛盾：写入与消费都必须看到 VERIFIED_CANDIDATE。
+    if (verdict !== 'VERIFIED_CANDIDATE') {
+      return sendError(res, 400, `复验回执只接受 verdict=VERIFIED_CANDIDATE（收到 ${verdict}）：其它结论不构成"可以合并"的证据`, {
+        code: 'REVISION_RECEIPT_VERDICT_INVALID',
+      });
+    }
+    const content = typeof body.content === 'string' ? body.content : '';
+    const receipt = {
+      candidate_hash: candidateHash,
+      content_hash: content ? sha16(content) : '',
+      verdict,
+      review_id: Number(body.review_id) || null,
+      at: now(),
+    };
+    setAppSettingDb(revisionVerifiedKey(workId, chapterId), JSON.stringify(receipt));
+    return sendJSON(res, 200, { ok: true, work_id: workId, chapter_id: chapterId, receipt });
   }
   // ── v1.2.1 质量闭环：回执（只附加到最近一次选择记录，不能改正文/勾选）──────
   if (resource === 'novel' && segments[2] === 'revision' && segments[3] === 'closure-receipt' && method === 'POST') {
@@ -10562,9 +10995,12 @@ async function handleStoryStateRoute({ segments, method, query, req, res }) {
     const author = requireAuthorChannel(req, '关闭服务');
     if (!author.ok) return sendError(res, author.status, author.message);
     sendJSON(res, 200, { ok: true, message: '服务正在关闭' });
-    setTimeout(() => {
+    setTimeout(async () => {
+      // R2-03：界面「关闭服务」是正常退出路径，必须与 SIGTERM 走同一段退出冲刷；
+      // 旧实现直接 server.close → exit，最后 15 秒的防抖同步/章节 tombstone 会丢。
+      try { await flushBeforeExit(); } catch (_) { /* 冲刷失败不阻塞退出（内部已记日志） */ }
       server.close(() => process.exit(0));
-      setTimeout(() => process.exit(0), 500).unref();
+      setTimeout(() => process.exit(0), 1000).unref();
     }, 80);
     return;
   }
@@ -10856,7 +11292,9 @@ async function handleStoryStateRoute({ segments, method, query, req, res }) {
       // **通用 CRUD 路径**上得到的是"400 请求体不是合法 JSON"式的误导（实测 B4 失败项），
       // 客户端据此会去查 JSON 语法而不是去查体积。修：按 code 映射状态码，未知错误仍是 400。
       const status = e && e.code === 'PAYLOAD_TOO_LARGE' ? 413 : 400;
-      if (status === 413) res.setHeader('Connection', 'close'); // 请求体未读完：明确关闭，不复用
+      // 请求体没读完才必须关闭连接（残留字节会让 413 发不回去）；已经 drain 到 end 的越限
+      // 请求是干净的，保持连接可用，否则客户端可能在上传收尾瞬间只看到连接重置（B14b/B14c）。
+      if (status === 413 && e?.body_fully_drained !== true) res.setHeader('Connection', 'close');
       return sendError(res, status, e && e.code === 'INVALID_JSON' ? '请求体不是合法 JSON' : (e && e.message) || '请求体读取失败');
     }
   }
@@ -10910,7 +11348,13 @@ function serveStatic(req, res, pathname) {
   fs.stat(filePath, (err, stat) => {
     if (!err && stat.isFile()) {
       const ext = path.extname(filePath).toLowerCase();
-      res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
+      // 前端没有构建步骤：不改缓存策略，改完 public/*.js 在 Electron 里可能一直吃旧副本
+      //（2026-11-24 实测：面板一直显示早已结束的运行，因为浏览器仍跑旧 JS）。
+      // 静态资源一律 no-cache（仍允许 304 复用），保证下一次刷新就能拿到新代码。
+      res.writeHead(200, {
+        'Content-Type': MIME[ext] || 'application/octet-stream',
+        'Cache-Control': 'no-cache, must-revalidate',
+      });
       const stream = fs.createReadStream(filePath);
       stream.on('error', () => { try { res.destroy(); } catch (_) { /* 忽略 */ } });
       res.on('error', () => { stream.destroy(); });
@@ -10922,7 +11366,7 @@ function serveStatic(req, res, pathname) {
           res.writeHead(404);
           res.end('Not found');
         } else {
-          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache, must-revalidate' });
           res.end(html);
         }
       });
@@ -10957,8 +11401,37 @@ try {
   });
 }
 
+/**
+ * 退出前冲刷（SIGINT/SIGTERM 与「关闭服务」路由共用）。
+ *
+ * 15s 上限：OpenViking 慢/不可用时不能把进程关死；失败项已进持久化队列，下次启动会重放。
+ * 为什么必须抽成函数：`/api/shutdown` 走的是 `server.close → process.exit`，**不经过**
+ * SIGTERM 处理器；不复用同一段冲刷，作者点「关闭服务」就会丢掉最后 15 秒的防抖同步与
+ * 章节 tombstone（R2-03：界面关闭是正常退出路径，不是异常退出）。
+ */
+async function flushBeforeExit() {
+  const cap = new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(false), 15000);
+    if (typeof timer.unref === 'function') timer.unref();
+  });
+  try {
+    const finished = await Promise.race([flushDebouncedSync().then(() => true), cap]);
+    if (!finished) {
+      // 不谎报"已同步"：正文以 SQLite 为准，OpenViking 投影可能落后到下次全量同步。
+      log({
+        level: 'warn', layer: 'sync', kind: 'shutdown_flush_timeout',
+        message: '退出冲刷超过 15s：部分章节同步未完成；正文已落库，OpenViking 投影可能落后，下次章节变更会重新全量同步',
+      });
+    }
+  } finally {
+    // 无论同步是否超时/抛错，追踪文件与缓冲日志都要冲刷（它们记录的是本进程的实际请求/告警）。
+    flushTraceFile();
+    flushLogs();
+  }
+}
+
 // 日志系统初始化：注入 SQLite、迁移旧 AI 错误、安装进程兜底与卡顿监测、启动保留策略。
-initLogger(db, { onExit: () => { flushDebouncedSync(); flushTraceFile(); } });
+initLogger(db, { onExit: flushBeforeExit });
 
 // 追踪时钟自检：确认「单调时钟」与「Unix 纪元时钟」确实是两个域。
 // 若某天两者差值落到 0 附近，说明 nowMs() 的实现被换成了 Date.now()，
@@ -11158,6 +11631,9 @@ async function ocbAutopilotBuildContext({ run, chapterId }) {
   const built = await buildNovelContext(workId, Number(chapterId), 'full', {
     requestId: `ocb:${run.run_id}:${chapterId}`.slice(0, 120),
     toolsAvailable: run.channel === 'harness',
+    // 引擎在 blueprint/prose/repair 三个 prompt 顶部各放一份必达区块并逐条校验送达；
+    // 宿主再造一个 mandatory 层就是同一份硬约束被发两遍（挤占 12,000 字预算）。
+    omitMandatoryLayer: true,
   });
   if (!built || !String(built.assembled || '').trim()) {
     const err = new Error('上下文装配失败：装配器没有返回 assembled');
@@ -11175,6 +11651,77 @@ async function ocbAutopilotBuildContext({ run, chapterId }) {
       if (id !== null && id !== undefined && sources.length < 200) sources.push(String(id));
     }
   }
+  // ── 必达约束（anti-drift P1）──
+  // 来源只取**权威状态**：本章生效契约 + 置顶世界观条目。它们是"作者定了就必须遵守"的东西，
+  // 而不是召回/摘要出来的候选内容。装配到此为止；是否真的送达由引擎在最终 prompt 上逐条校验。
+  //
+  // ⚠ 契约状态：`readContract` 取的是 version 最大的一行，**不看 status**。
+  // `saveContract` 会把旧版置为 `superseded`，但调用方也可能显式存成别的状态；
+  // 只有 `active` 才允许被当作硬约束——把已失效的契约当必达，会让作者改了契约之后
+  // 反而被旧条目卡住，且理由（"按旧契约"）在界面上看不出来。
+  let mandatoryInfo = { items: [], oversized: [], empty_items: [], overflow: false, contract_hash: '', contract_version: 0, contract_status: 'none' };
+  try {
+    const contractRow = StoryState.readContract(Number(chapterId));
+    const contractStatus = contractRow ? String(contractRow.status || 'active') : 'none';
+    const contractActive = contractStatus === 'active';
+    // ⚠ 契约 JSON 损坏时 `readContract` 会 safeParse 成 `{}`（status 仍是 active）——
+    // "解析失败"和"契约本来就是空"在数据层长得一模一样，但前者是 **fail-open**：
+    // 会得到 0 条必达约束且完全没有错误。所以这里按原始文本自己再判一次，
+    // 损坏就把它变成 `error`，由引擎在 CONTEXT 停下（历史教训：读不出来 ≠ 里面没有）。
+    // 与手工路径共用同一个"原始 JSON 是否损坏"判据（contractJsonCorruptOf），
+    // 避免 OCB fail-closed、手工路径却把坏契约折成 0 条的两套语义。
+    const contractCorrupt = contractJsonCorruptOf(contractRow);
+    if (contractCorrupt) {
+      // 用 error 字段交给引擎阻断；这里**不**继续按"零契约"走，也不提前 return，
+      // 让函数只有"返回值那一个出口"（否则 error/正常两条路径容易分叉）。
+      mandatoryInfo = {
+        items: [], oversized: [], empty_items: [], overflow: false,
+        error: `CONTRACT_JSON_CORRUPT:${contractCorrupt}`,
+        contract_hash: '', contract_version: 0, contract_status: 'corrupt',
+      };
+      log({
+        level: 'error', layer: 'ai', kind: 'contract_json_corrupt',
+        message: `本章契约 JSON 无法解析（work ${workId} chapter ${chapterId}）：按"读不出来"处理，不当作"没有契约"`,
+        context: { contract_id: Number(contractRow.id), error: contractCorrupt.slice(0, 200) },
+      });
+    } else {
+      let normalized = null;
+      if (contractActive) {
+        const n = StoryState.normalizeContract(contractRow);
+        normalized = n.contract;
+      }
+      // 置顶条目**不在这里截断**：数量上限由 buildMandatoryItems 判定并回报 dropped ids，
+      // 让引擎能在调用前停下。早先的 `LIMIT 40` 会让第 41 条起静默消失，与"超限必须点名叫停"相反。
+      const pinned = prepare(`
+        SELECT id, title, content FROM world_entries
+        WHERE work_id = ? AND is_pinned = 1
+        ORDER BY position ASC, id ASC
+      `).all(workId);
+      const builtMandatory = buildMandatoryItems({
+        contract: normalized,
+        contractHash: contractActive ? String(contractRow.contract_hash || '') : '',
+        worldEntries: pinned,
+        chapterId: Number(chapterId),
+      });
+      mandatoryInfo = {
+        items: builtMandatory.items,
+        oversized: builtMandatory.oversized,
+        // 没有文字的契约条目（只给了 entity_id/event_id）：引擎据此阻断，而不是当它不存在。
+        empty_items: builtMandatory.empty_items || [],
+        overflow: builtMandatory.overflow || false,
+        dropped_by_count: builtMandatory.dropped_by_count || [],
+        contract_hash: contractActive ? String(contractRow.contract_hash || '') : '',
+        contract_version: contractActive ? Number(contractRow.version) || 0 : 0,
+        // 审计要能回答"这一章为什么没有契约条目"：none=没有契约，superseded/其它=有但未生效。
+        contract_status: contractStatus,
+      };
+    }
+  } catch (e) {
+    // 读契约本身抛错（表缺失/连接异常）：同样是"不知道有哪些约束"，交给引擎阻断；
+    // 只记一条 error 日志便于归因，不在这里决定"是否继续"。
+    log({ level: 'error', layer: 'ai', kind: 'mandatory_build_failed', message: `必达条目构建失败（work ${workId} chapter ${chapterId}）：${e.message}` });
+    mandatoryInfo = { items: [], oversized: [], empty_items: [], overflow: false, error: String(e.message || e), contract_status: 'error' };
+  }
   return {
     text: String(built.assembled || ''),
     context_id: String(built.context_id || ''),
@@ -11187,6 +11734,7 @@ async function ocbAutopilotBuildContext({ run, chapterId }) {
     integrity: built.context_integrity || null,
     envelope: built.context_envelope || null,
     sources,
+    mandatory: mandatoryInfo,
     target_words: targetWords,
     volume_id: chapter.volume_id === null ? null : Number(chapter.volume_id),
   };
@@ -11210,7 +11758,13 @@ function ocbAutopilotContinuityCheck({ run, chapterId, text }) {
       exemptions: Object.keys(getContinuityExemptions(workId)),
     });
     if (!computed || computed.ok === false) {
-      return { ok: true, findings: [], checked: [], skipped_reason: computed?.reason || 'INPUT_UNAVAILABLE' };
+      // 守卫不可用时**不能**返回 ok:true：旧实现把"算不出来"报成"通过"，
+      // 引擎据此照样提交，于是关键检查缺失时章节仍然进了正典。
+      // 现在给三态里的 unknown + 完整原因，由引擎停在安全检查点（保留草稿、不提交）。
+      return {
+        status: 'unknown', ok: false, findings: [], checked: [],
+        skipped_reason: String(computed?.reason || 'INPUT_UNAVAILABLE'),
+      };
     }
     const findings = (computed.result.findings || []).map((f) => ({
       code: String(f.category || f.code || 'continuity'),
@@ -11219,15 +11773,26 @@ function ocbAutopilotContinuityCheck({ run, chapterId, text }) {
       chapter: f.chapter ?? null,
     }));
     const critical = findings.filter((f) => f.severity === 'critical').length;
-    return { ok: critical === 0, findings, checked: computed.result.checked || [], summary: computed.result.summary || null };
+    const checked = computed.result.checked || [];
+    return {
+      status: critical === 0 ? 'pass' : 'fail',
+      ok: critical === 0,
+      findings, checked,
+      summary: computed.result.summary || null,
+      // 真实跑过的检查项必须如实列出：旧 ok:true 无法证明"检查真的做了"。
+      required_checks: ['continuity'],
+    };
   } catch (e) {
-    // 预检本身不可用时不伪造"通过"：如实标记 skipped_reason，由报告显示。
-    return { ok: true, findings: [], checked: [], skipped_reason: `CONTINUITY_GUARD_ERROR:${e.message}` };
+    // 预检本身抛异常同样不是"通过"。
+    return {
+      status: 'unknown', ok: false, findings: [], checked: [],
+      skipped_reason: `CONTINUITY_GUARD_ERROR:${e.message}`,
+    };
   }
 }
 
 function ocbAutopilotChapterMeta({ run, chapterId }) {
-  const chapter = prepare('SELECT id, work_id, title, content, blueprint_json, target_words FROM chapters WHERE id = ?').get(Number(chapterId));
+  const chapter = prepare('SELECT id, work_id, title, content, blueprint_json, target_words, position FROM chapters WHERE id = ?').get(Number(chapterId));
   if (!chapter || Number(chapter.work_id) !== Number(run.work_id)) {
     const err = new Error('章节不存在或不属于本次运行的作品');
     err.code = 'CROSS_WORK_CHAPTER';
@@ -11239,6 +11804,9 @@ function ocbAutopilotChapterMeta({ run, chapterId }) {
     has_content: String(chapter.content || '').trim() !== '',
     blueprint_json: chapter.blueprint_json || '',
     target_words: Number(chapter.target_words) || 0,
+    // 提交时的 CAS 依据：运行开始时看到的正文指纹（空正文 = sha256('')）。
+    content_sha256: OcbCore.sha256(String(chapter.content || '')),
+    position: Number(chapter.position) || 0,
   };
 }
 
@@ -11272,45 +11840,197 @@ function ocbAutopilotSaveBlueprint({ run, chapterId, blueprint, targetWords }) {
 }
 
 /**
- * 章提交：与手动/采纳路径同一批原语（历史版本 → 覆盖正文 → 时态修订 → 草稿标记 → touch/notify）。
- * 空正文护栏仍然生效；已有正文覆盖由 run-scoped 授权控制，且**永远先留版本**。
+ * 章提交（anti-drift P0-3）：正文、获授权状态、章节游标、提交回执**同一事务**落地。
+ *
+ * 为什么必须一起：旧顺序是「settle 提案（事务 A）→ 提交正文（事务 B）」。两个事务之间崩溃，
+ * 正典里已经有"某件事发生了"，正文却停在旧稿；下一章按正典继续写，于是从这一章开始漂移。
+ * 现在由 `commit.mjs` 编排、本函数提供**同步**适配器（同一个 db 连接、同一个 withTx）：
+ *   · 回执先查后写：同 key 同内容 → 回放；同 key 不同内容 → 明确冲突；
+ *   · 事务内重读正文做 CAS：作者并发编辑会让本次提交失败，而不是被覆盖；
+ *   · 提案守卫拒绝 / 应用数与授权数不一致 / 游标推进 0 行 → 整个事务回滚，正文也不会写。
  */
-function ocbAutopilotCommitChapter({ run, chapterId, text, gates }) {
+function ocbAutopilotCommitChapter({
+  run, chapterId, chapterNumber, text, gates,
+  expected_content_sha256, consent_hash, context_id, context_sha256, contract_revision,
+  proposals, draft_id, expected_cursor,
+}) {
   const chapter = prepare('SELECT * FROM chapters WHERE id = ?').get(Number(chapterId));
   if (!chapter || Number(chapter.work_id) !== Number(run.work_id)) {
     const err = new Error('跨作品章节提交被拒绝');
     err.code = 'CROSS_WORK_CHAPTER';
     throw err;
   }
-  const html = contentToEditorHtml(String(text || ''));
-  const storedSha = OcbCore.sha256(html);
+  const plain = String(text || '');
+  const html = contentToEditorHtml(plain);
   if (!html.trim()) {
     const err = new Error('拒绝提交空正文');
     err.code = 'EMPTY_COMMIT';
     throw err;
   }
-  const result = withTx(() => {
-    const block = checkEmptyOverwrite(chapter.content, html, { confirmEmpty: false });
-    if (block) {
-      const err = new Error(block.message);
-      err.status = block.status;
-      err.code = block.code;
-      throw err;
-    }
-    const version = saveChapterVersion(Number(chapterId), chapter.title, chapter.summary, chapter.content);
-    prepare('UPDATE chapters SET content = ?, updated_at = ? WHERE id = ?').run(html, now(), Number(chapterId));
-    afterTemporalContentSave(Number(run.work_id), Number(chapterId), html, 'one_click_book');
-    // 把本章**本次运行产生过的草稿**（含修复中间稿）都标记为已应用：
-    // 只标最新一份会让更早的修复稿永远挂在"有未应用的生成稿"提示里。
-    const committedDraftId = Number(gates && gates.draft_id) || 0;
-    markDraftsApplied(Number(chapterId), committedDraftId ? [committedDraftId] : null, { mode: 'up-to' });
-    touchWork(Number(run.work_id));
-    return { version_id: Number(version && version.id) || null };
-  });
-  touchWork(Number(run.work_id));
-  notifyChange('chapters', { workId: Number(run.work_id), id: Number(chapterId) });
+  const storedSha = OcbCore.sha256(html);
+  const textSha = OcbCore.sha256(plain);
+  const key = `${run.run_id}:chapter:${Number(chapterId)}`;
+  const proposalRefs = (Array.isArray(proposals) ? proposals : [])
+    .map((p) => ({ type: p.type === 'memory' ? 'memory' : 'event', id: Number(p.id) }))
+    .filter((p) => p.id > 0);
+  const command = {
+    key,
+    run_id: String(run.run_id),
+    work_id: Number(run.work_id),
+    chapter_id: Number(chapterId),
+    chapter_number: Number(chapterNumber) || 0,
+    text: plain,
+    text_sha256: textSha,
+    stored_html_sha256: storedSha,
+    html,
+    context_id: String(context_id || ''),
+    context_sha256: String(context_sha256 || ''),
+    contract_revision: String(contract_revision || ''),
+    consent_hash: String(consent_hash || run.consent_hash || ''),
+    request_sha256: OcbCore.sha256(stableStringify({
+      stage: 'COMMIT', chapter_id: Number(chapterId), text_sha256: textSha, context_id: String(context_id || ''),
+    })),
+    expected: { content_sha256: String(expected_content_sha256 || '') },
+    // 游标 CAS 的期望旧值：由引擎在**章节开始时**读取 run.chapters_done 传入。
+    // 没有它就不推进（见 advanceCursor），避免写出无人校验的进度。
+    expected_cursor: Number(expected_cursor),
+    gates: gates || null,
+    proposals: proposalRefs,
+    draft_id: Number(draft_id) || 0,
+  };
+  // 授权以**已持久化的本次运行 consent** 为准，不采信调用方传进来的布尔值。
+  const persistedRun = ocbAutopilotStore.getRun(run.run_id) || run;
+  const allowEvents = persistedRun?.consent?.flags?.auto_commit_events === true;
+  const allowMemory = persistedRun?.consent?.flags?.auto_commit_memory === true;
+  const deps = {
+    withTx: (fn) => withTx(fn),
+    loadReceipt: (k) => ocbAutopilotStore.loadCommitReceipt(k),
+    saveReceipt: (receipt) => { ocbAutopilotStore.saveCommitReceipt(receipt); return 1; },
+    readChapterHead: (c) => {
+      const row = prepare('SELECT content FROM chapters WHERE id = ?').get(Number(c.chapter_id));
+      return { exists: !!row, content_sha256: OcbCore.sha256(String(row?.content || '')) };
+    },
+    // 服务端复核门禁：不信任 payload 的 PASS，核对"检查的是不是这份正文 + 必需项是否真跑过"。
+    //
+    // 为什么必须在这里再算一遍：`gates` 是引擎/客户端传进来的**普通对象**，任何人都能构造
+    // `{status:'pass'}`。如果直接采信，就等于把"是否允许写正典"的权限交给了调用方。
+    // 这里用三类硬证据复核：
+    //   · 正文哈希：门禁绑定的是不是**将要提交的这份**正文（防止"检查 A、提交 B"）；
+    //   · 必需检查齐备：四项都要在 `required_checks` 里（防止只跑一项就声称全绿）；
+    //   · 归一后状态为 pass：`ok:true` 这种旧形状不算（normalizeLegacyGate 在严格判据里）。
+    // 连续性与"风格例外"另有更细的判据，放在下面两段——它们属于业务语义，不是结构判据。
+    validateGates: (c) => {
+      const g = c.gates || {};
+      const base = assertCommitGate({
+        text: c.text,
+        textSha256: c.text_sha256,
+        gate: g,
+        requiredChecks: ['redlines', 'continuity', 'quality', 'context'],
+      });
+      if (!base.ok) return false;
+      // 红线扫描必须真的跑过：`total` 不是数字说明引擎没接线/没给结果（旧写法会伪造 0 并记 DONE）。
+      // 红线命中本身是警告级，不在这里判"通过与否"，但没有扫描结果就不允许提交。
+      if (!Number.isFinite(Number(g.redlines && g.redlines.total))) return false;
+      // 上下文必须对得上：提交用的 context_id 要和命令里的同一个，防止"装配了 A、提交时声称 B"。
+      if (String(g.context && g.context.context_id || '') !== String(c.context_id || '')) return false;
+      const continuity = g.continuity || {};
+      // 连续性门禁必须是**显式 pass**：unknown（守卫没跑起来）与 fail（有证据的冲突）
+      // 都不允许提交。这条与引擎侧校验同源，服务端不依赖引擎"已经拦过"。
+      if (continuity.status !== 'pass') return false;
+      const quality = g.quality || {};
+      if (quality.ok !== true) {
+        // 仅"只剩风格类问题"的带标记提交可以过；correctness 类必须继续阻塞。
+        // 判据（全部逐项）在 ai/quality/strict-report.mjs 的 styleExceptionCovers 里：
+        // ① 例外标记存在；② 阻断项全部带 tier:'style'；③ 例外码集合与当前问题**双向相等**。
+        if (g.quality_exception !== 'style_only') return false;
+        if (!styleExceptionCovers({ issues: quality.issues, declaredCodes: g.style_exception_codes })) return false;
+      }
+      return true;
+    },
+    authorizeProposals: (c) => {
+      const allowed = c.proposals.filter((p) => (p.type === 'event' ? allowEvents : allowMemory));
+      // 请求里有未获授权的提案 → 不得先提交正文（状态必须与正文一起入账或一起留 pending）。
+      return { allowed, pending_required: c.proposals.length - allowed.length };
+    },
+    writeChapter: (c) => {
+      const block = checkEmptyOverwrite(chapter.content, c.html, { confirmEmpty: false });
+      if (block) {
+        const err = new Error(block.message);
+        err.status = block.status;
+        err.code = block.code;
+        throw err;
+      }
+      const version = saveChapterVersion(Number(c.chapter_id), chapter.title, chapter.summary, chapter.content);
+      prepare('UPDATE chapters SET content = ?, updated_at = ? WHERE id = ?').run(c.html, now(), Number(c.chapter_id));
+      afterTemporalContentSave(Number(c.work_id), Number(c.chapter_id), c.html, 'one_click_book');
+      // 草稿标记只标**本次被提交的那一份**（若引擎没给 draft_id，才退回"最新未应用"）。
+      // 只标最新会让更早的修复稿永远挂在"有未应用的生成稿"；标错别人的稿则更糟。
+      const committedDraftId = Number(c.draft_id) || 0;
+      markDraftsApplied(Number(c.chapter_id), committedDraftId ? [committedDraftId] : null, { mode: 'up-to' });
+      touchWork(Number(c.work_id));
+      // 投影 outbox 与正文同事务入队：索引/同步失败不回滚已提交正文，但也不会丢投影。
+      enqueueProjectionInTx(Number(c.work_id), {
+        chapterId: Number(c.chapter_id), kind: 'ov_work_sync',
+        payload: { run_id: c.run_id, chapter_id: Number(c.chapter_id), text_sha256: c.text_sha256 },
+        dedupKey: `ocb-commit:${c.key}`,
+      });
+      // ⚠ 哈希必须回读**数据库里实际存下来的**内容再算。
+      // 直接对 c.html 求哈希等于自己跟自己比：commit.mjs 的 `STORED_HASH_MISMATCH` 永远不会触发，
+      // "实际保存的 HTML 与审核时一致"也就没有证据（触发器/规范化/并发写入都会让两者不同）。
+      const stored = prepare('SELECT content FROM chapters WHERE id = ?').get(Number(c.chapter_id));
+      return {
+        version_id: Number(version && version.id) || 0,
+        stored_html_sha256: OcbCore.sha256(String(stored && stored.content || '')),
+      };
+    },
+    applyProposals: (c, allowed) => {
+      if (!allowed.length) return { applied: 0, rejected: 0, selected: 0, guard_failed: [] };
+      const result = settleProposalsInTx(Number(c.work_id), { refs: allowed, action: 'apply' });
+      // settle 的 applied 是分事件/记忆的对象；比较时求和，不把对象当数字。
+      const appliedCount = (Number(result?.applied?.events) || 0) + (Number(result?.applied?.memories) || 0);
+      const rejectedCount = (Number(result?.rejected?.events) || 0) + (Number(result?.rejected?.memories) || 0);
+      return {
+        applied: appliedCount, rejected: rejectedCount, selected: Number(result?.selected) || 0,
+        guard_failed: Array.isArray(result?.guard_failed) ? result.guard_failed : [],
+        pending: Number(result?.pending) || 0,
+      };
+    },
+    advanceCursor: (c) => {
+      // 章节游标 = `ocb_runs.chapters_done`（**已提交章数**，不是计划章序：跳过的章不增加它）。
+      // 必须按旧值做 CAS 再 +1：
+      //   · 用 `chapters_done = 期望旧值` 作为条件 → 0 行说明游标已被别处推进，本次提交作废；
+      //   · 只 +1，而不是 `MAX(chapters_done, chapter_number)`——后者在"前面几章按授权跳过"时
+      //     会把游标一次性顶到章序（例如跳过 2 章后提交第 3 章 → 3），进度百分比与剩余量全错。
+      const expected = Number(c.expected_cursor);
+      if (!Number.isSafeInteger(expected) || expected < 0) {
+        // 没有期望值就不做"假装 CAS"的推进：宁可让提交失败，也不写一个无人校验的游标。
+        const err = new Error('提交命令缺少 expected_cursor：拒绝无 CAS 的游标推进');
+        err.code = 'CURSOR_EXPECTED_MISSING';
+        throw err;
+      }
+      const info = prepare(`
+        UPDATE ocb_runs
+        SET chapters_done = chapters_done + 1, current_chapter_id = ?, updated_at = ?
+        WHERE run_id = ? AND chapters_done = ? AND status NOT IN ('CANCELLED','FAILED','COMPLETED')
+      `).run(Number(c.chapter_id), now(), String(c.run_id), expected);
+      return Number(info.changes) || 0;
+    },
+    afterCommit: () => {
+      notifyChange('chapters', { workId: Number(run.work_id), id: Number(chapterId) });
+    },
+  };
+  const result = commitChapterAtomically(command, deps);
+  // 提交后的旁路（压缩 / 通知重试）不属于事务：失败只记录，不回滚已提交正文。
   try { maybeAutoCompressMemory(Number(run.work_id)); } catch (_) { /* 压缩是旁路，不阻断提交 */ }
-  return { sha256: OcbCore.sha256(String(text || '')), stored_sha256: storedSha, version_id: result.version_id, gates: gates ? { quality_ok: gates.quality?.ok === true } : null };
+  return {
+    sha256: textSha,
+    stored_sha256: storedSha,
+    version_id: Number(result.receipt?.detail?.version_id) || null,
+    replayed: !!result.replayed,
+    notification: result.notification,
+    receipt: result.receipt,
+    gates: { quality_ok: gates?.quality?.ok === true, continuity_status: gates?.continuity?.status || '' },
+  };
 }
 
 /** 事件/记忆一律先落 pending 提案；自动提交只在 run-scoped 授权下、走既有 settleProposals。 */
@@ -11337,8 +12057,17 @@ function ocbAutopilotProposeEvents({ run, chapterId, events }) {
   return refs;
 }
 
-function ocbAutopilotProposeMemory({ run, chapterId, summary }) {
-  const text = String(summary || '').trim().slice(0, 4000);
+/**
+ * 单章记忆提案：**只产生增量（delta）**，不产生"替换全书摘要"的 summary。
+ *
+ * 旧实现把这一章的摘要传成 `summary`；settle 时 `saveStoryMemory(workId, summary)` 直接覆盖长期记忆，
+ * 于是第 30 章一入账，前 29 章的事实就从长期摘要里消失（正文没变，上下文却少了东西）。
+ * 现在传 `delta`，由 `settleProposalsInTx` 走 `mergeMemoryDraft(现有摘要, delta)` 合并：
+ * 新事实置顶、旧进展保留。全书压缩仍走既有 novel_memory_update / 自动压缩通道，不在这里做。
+ */
+function ocbAutopilotProposeMemory({ run, chapterId, delta, summary }) {
+  // 兼容旧调用（summary=章节摘要）：语义仍然是增量，所以两者都只进 delta 列。
+  const text = String(delta || summary || '').trim().slice(0, 4000);
   if (!text) return null;
   const note = `one-click-book run ${run.run_id} · chapter ${chapterId}`;
   // 同一次运行/同一章的恢复重跑不重复开记忆提案（note 是运行内稳定标识）。
@@ -11346,7 +12075,7 @@ function ocbAutopilotProposeMemory({ run, chapterId, summary }) {
     .get(Number(run.work_id), note, 'pending');
   if (existing) return { type: 'memory', id: Number(existing.id) };
   const created = addMemoryProposal(Number(run.work_id), {
-    summary: text, delta: '',
+    summary: '', delta: text,
     note,
   });
   return created && created.proposal_id ? { type: 'memory', id: created.proposal_id } : null;
@@ -11489,6 +12218,33 @@ const autopilot = createOcbAutopilotService({
     proposeMemory: ocbAutopilotProposeMemory,
     settleProposals: ocbAutopilotSettleProposals,
     looksLikeBlueprint: (text) => looksLikeBlueprintText(text),
+    /**
+     * 一键成书的每章复审落库：走工坊既有 `saveReview`，作者在「审稿工作区」能看到 same 份结论。
+     * 只写 chapter_reviews（审稿是证据，不改正文、不动正典）。
+     */
+    saveReview: ({ run, chapterId, chapterIndex, verdict, severity, summary, findings }) => {
+      const workId = Number(run.work_id)
+      const idx = Number(chapterIndex) || 0
+      const report = {
+        schema_version: 'finding.v2',
+        kind: 'one_click_book_review',
+        verdict, severity, summary,
+        chapter_index: idx,
+        run_id: run.run_id,
+        findings: (Array.isArray(findings) ? findings : []).map((f, i) => ({
+          id: `OCB-${idx}-${i + 1}`,
+          severity: f.severity === 'major' ? 'high' : 'medium',
+          category: 'ai_tell',
+          quote: String(f.quote || ''),
+          issue: String(f.issue || ''),
+          impact: String(f.impact || ''),
+          suggestion: '',
+          evidence: { source: 'one_click_book', run_id: run.run_id, chapter_index: idx },
+        })),
+      }
+      const reviewId = saveReview(workId, Number(chapterId), report, { status: 'parsed' })
+      return { review_id: reviewId }
+    },
     plainText: (html) => htmlToPlain(html),
     rawContent: (chapterId) => prepare('SELECT content FROM chapters WHERE id = ?').get(Number(chapterId))?.content || '',
     scanSecrets: (text) => OcbCore.scanSecrets(text),
@@ -11531,9 +12287,14 @@ const server = http.createServer(async (req, res) => {
     if (!res.destroyed && !res.headersSent) {
       const status = e?.code === 'PAYLOAD_TOO_LARGE' ? 413
         : e?.code === 'INVALID_JSON' ? 400
+        // 必达约束装不下是**请求内容冲突**（作者数据问题），不是服务端内部错误；
+        // 409 让界面能显示"拆规则/超量"的补救动作，而不是一个笼统的 500。
+        : e?.code === 'MANDATORY_CONTEXT_INCOMPLETE' ? 409
         : 500;
-      if (status === 413) res.setHeader('Connection', 'close'); // 请求体未读完：明确关闭连接，不复用
-      sendError(res, status, e?.message);
+      if (status === 413 && e?.body_fully_drained !== true) res.setHeader('Connection', 'close'); // 请求体没读完：明确关闭，不复用
+      sendError(res, status, e?.message, e?.code === 'MANDATORY_CONTEXT_INCOMPLETE'
+        ? { code: e.code, detail: e.detail || null }
+        : null);
     }
   } finally {
     // 慢请求监测：API 耗时超标记 slow 日志（“不流畅”的可归因记录）。

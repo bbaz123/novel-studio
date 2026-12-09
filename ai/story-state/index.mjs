@@ -131,7 +131,24 @@ export function storyStateLayerOf(comp, { maxChars = 4000 } = {}) {
   };
   let text = buildStoryStateText(blocks);
   let truncated = false;
-  if (text.length > maxChars) { text = text.slice(0, maxChars); truncated = true; }
+  if (text.length > maxChars) {
+    // P1-05（2026-12-07 独立复审补充）：非时态分支的契约排在硬约束/正典/知识之后，
+    // 装配器按 cap 从**头部**截断——长篇里本章契约会被整块切掉（acceptance_checks 等尾部字段消失）。
+    // 超 cap 时把契约摘到层头，其余块按原带序填充剩余额度；**正常长度保持原有顺序**，
+    // 不改变普通作品的逐字节输出。
+    const contract = String(blocks.contract || '').trim();
+    if (contract) {
+      const head = `〔本章契约〕\n${contract}`;
+      const rest = buildStoryStateText({ ...blocks, contract: '' });
+      const room = Math.max(0, maxChars - head.length - 2);
+      text = `${head}${rest ? `\n\n${rest.slice(0, room)}` : ''}`;
+      // 契约本身超过 maxChars 时仍受层 cap 约束（那是"契约条目过大"，不是"契约整块消失"）。
+      if (text.length > maxChars) text = text.slice(0, maxChars);
+    } else {
+      text = text.slice(0, maxChars);
+    }
+    truncated = true;
+  }
   const scan = scanInjection(text, { label: 'story_state' });
   return {
     text,

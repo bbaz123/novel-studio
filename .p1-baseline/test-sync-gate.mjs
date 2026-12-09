@@ -109,6 +109,25 @@ console.log('\n【3. 边界：重复登记 / 抛错的任务 / 旗子回收】')
   })());
 }
 
+console.log('\n【3b. drain：只等待、不举旗（合并同步串行化的前提）】');
+{
+  const gate = createSyncGate();
+  let release;
+  const blocked = new Promise((r) => { release = r; });
+  const job = blocked.then(() => 'done');
+  gate.register(12, job);
+  let done = false;
+  const waiting = gate.drain(12).then(() => { done = true; });
+  await sleep(10);
+  ok('drain 在任务结束前不返回', done === false);
+  ok('drain 不举旗（任务仍可继续写，不是 cancel）', gate.shouldStop(12) === false);
+  release();
+  await waiting;
+  await sleep(5);
+  ok('drain 等到任务结束后返回', done === true);
+  ok('drain 之后在途登记不泄漏', gate.inFlightCount() === 0, `inFlight=${gate.inFlightCount()}`);
+}
+
 console.log('\n【4. 接线：openviking-sync.js 真的用了这个闸门】');
 {
   const fs = await import('node:fs');
@@ -117,6 +136,7 @@ console.log('\n【4. 接线：openviking-sync.js 真的用了这个闸门】');
   ok('syncWorkFull 里登记在途任务', /gate\.register\(/.test(src));
   ok('同步循环每次写之前询问是否该停手', /gate\.shouldStop\(/.test(src));
   ok('removeWorkFromMemory 删除前先 cancelAndDrain', /await gate\.cancelAndDrain\(/.test(src));
+  ok('合并同步开始前会 drain 在途写（P1-02 的删除顺序前提）', /await gate\.drain\(/.test(src));
   const drainIdx = src.indexOf('await gate.cancelAndDrain(');
   const removeIdx = src.indexOf('await safeRemove(', drainIdx);
   ok('顺序正确：先排空、后删除', drainIdx > 0 && removeIdx > drainIdx,

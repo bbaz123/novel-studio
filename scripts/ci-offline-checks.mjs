@@ -19,11 +19,163 @@
  *   node scripts/ci-offline-checks.mjs --only 上下文   # 只跑名字含该子串的检查
  */
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+/**
+ * ── 真实库只读哨兵（CI 隔离总闸，M8）────────────────────────────────────
+ *
+ * 为什么要有这一层（2026-12-06 实测）：`runCheck` 用 `spawnSync(..., { cwd: REPO })`
+ * **继承环境**，并没有强制 `NOVELSTUDIO_DATA_DIR`；而 `db.js` 在 `NOVELSTUDIO_DATA_DIR`
+ * 缺省时把库指向 `data/novel.db`，并且在**模块加载时**就跑迁移。于是全量跑一遍离线清单，
+ * 作者的真实库（近 500MB）的 mtime 会被改掉——"离线、零计费"是真的，"不碰私有数据"是假的。
+ *
+ * 处置：启动时用系统临时目录做哨兵，把 `NOVELSTUDIO_DATA_DIR` 强制指过去（子进程按环境继承），
+ * 并在**开跑前**记下真实库的 mtime/size，跑完再 stat 一次做前后比对。
+ * 判据只看真实库文件本身：哨兵目录里被写什么都不影响结论，因为那正是它该被写的地方。
+ *
+ * 逃生口：作者显式 `NOVELSTUDIO_ALLOW_REAL_DB=1` 时跳过强制（调试真实库的场合），
+ * 此时前后比对**只告警不判失败**——否则这个逃生口等于不存在。
+ *
+ * 第三种模式（2026-12-06 补裁定）：本机 3737 有活实例在听时，活实例自己的 WAL checkpoint
+ * 也会把真实库 mtime 写脏，这与"本套件污染了库"**无法归因**。硬判红会让"开着服务跑 CI"
+ * 变成误报，误报多了就没人看闸门了；所以检测到活实例时同样只告警不判红，
+ * 没有活实例才保持硬判定。
+ */
+const REAL_DB = path.join(REPO, 'data', 'novel.db');
+// SQLite 在 WAL 模式下，写入先落 `-wal` / `-shm`，主库 mtime/size 可能保持不动；只盯主库
+// 会把"被写"判成"未触碰"（P2-05）。三件套一起记签名：任一出现/消失/mtime/size 变化都算触碰。
+const REAL_DB_FILES = [REAL_DB, `${REAL_DB}-wal`, `${REAL_DB}-shm`];
+const ALLOW_REAL_DB = process.env.NOVELSTUDIO_ALLOW_REAL_DB === '1';
+const APP_PORT = 3737;
+const SENTINEL_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'ns-ci-sentinel-'));
+
+function statRealDb() {
+  return REAL_DB_FILES.map((file) => {
+    try {
+      const st = fs.statSync(file);
+      // P2-16（2026-12-09）：光比 mtime/size 会漏掉"size 不变的原地改写"（同一段字节被覆盖）。
+      // 加一枚内容指纹：sha256 前 16 位。实测 500MB 主库约 0.4s，一次套件跑两遍 <1s，可接受。
+      return { file, exists: true, mtimeMs: st.mtimeMs, size: st.size, hash: contentHashOf(file), error: null };
+    } catch (e) {
+      // P2-16：stat 失败**不能一律折算成"不存在"**——EACCES / EBUSY 两次都失败会被判成
+      // "前后一致 → 未被触碰"，那是假绿。只有 ENOENT 才是"本来就不存在"；其它错误记为 unknown，
+      // 由下面的判定按"无法核实"处理（不判绿）。
+      const notFound = e && e.code === 'ENOENT';
+      return { file, exists: false, mtimeMs: null, size: null, hash: null, error: notFound ? null : String((e && e.code) || e) };
+    }
+  });
+}
+
+/** 内容指纹（前 16 位 sha256）。读不到时返回 null——判据退化为 mtime/size，由调用方标出"未核实"。 */
+function contentHashOf(file) {
+  try {
+    const fd = fs.openSync(file, 'r');
+    try {
+      const hash = crypto.createHash('sha256');
+      const buf = Buffer.allocUnsafe(1 << 20);
+      let n;
+      while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0) hash.update(buf.subarray(0, n));
+      return hash.digest('hex').slice(0, 16);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (_) {
+    return null;
+  }
+}
+
+function dbSignatureChanged(before, after) {
+  return before.some((b, i) => {
+    const a = after[i] || {};
+    // 任一侧"读不到且不是 ENOENT" → 无法核实 → 按改动处理（宁可红，不假绿）。
+    if (b.error || a.error) return true;
+    if (!!b.exists !== !!a.exists || b.mtimeMs !== a.mtimeMs || b.size !== a.size) return true;
+    // 内容指纹只有两侧都拿到时才比；拿不到就退化为 mtime/size（formatDbSignature 会标出 hash=未核实）。
+    return Boolean(b.hash) && Boolean(a.hash) && b.hash !== a.hash;
+  });
+}
+
+function formatDbSignature(sig) {
+  return sig.map((s) => (s.exists
+    ? `${path.basename(s.file)}=${s.mtimeMs}/${s.size}/${s.hash || 'hash-未核实'}`
+    : `${path.basename(s.file)}=${s.error ? `读不到(${s.error})` : 'missing'}`)).join('，');
+}
+
+/**
+ * 检测本机 3737 是否在监听。纯读：只列 socket / 只发起一次本机 TCP 探测，不改任何状态。
+ *
+ * 两级探测的原因：netstat 在 Windows 自带、但精简的 Linux CI 镜像未必装了；
+ * 退化探测（node 直连）跨平台、零依赖，且用 `stdio:'ignore'` 绕开"受限沙箱禁止管道"的已知边界
+ * （本文件 runCheck 里有同一个 EPERM 记录），只靠退出码判断。
+ */
+function detectLiveInstance() {
+  try {
+    const r = spawnSync('netstat', ['-ano'], { encoding: 'utf8', timeout: 5000, maxBuffer: 8 * 1024 * 1024, windowsHide: true });
+    if (r.status === 0 && typeof r.stdout === 'string' && r.stdout) {
+      const line = r.stdout.split(/\r?\n/).find((l) => /LISTEN(ING)?\b/i.test(l) && /:3737\s/.test(l));
+      if (!line) return { live: false, pid: '', via: 'netstat' };
+      const pid = (line.trim().split(/\s+/).pop() || '').trim();
+      return { live: true, pid: /^\d+$/.test(pid) ? pid : '', via: 'netstat' };
+    }
+  } catch (_) { /* netstat 不可用 → 退化探测 */ }
+
+  const probe = [
+    "import net from 'node:net';",
+    'const s = net.connect({ port: 3737, host: "127.0.0.1" });',
+    "s.once('connect', () => { s.destroy(); process.exit(0); });",
+    "s.once('error', () => process.exit(1));",
+    'setTimeout(() => process.exit(1), 800);',
+  ].join('\n');
+  try {
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { stdio: 'ignore', timeout: 6000 });
+    if (r.status === 0) return { live: true, pid: '', via: 'probe' };
+  } catch (_) { /* 探测不可用按"未检测到"处理：干净 CI 上硬判定本来就该生效 */ }
+  return { live: false, pid: '', via: 'probe' };
+}
+
+const liveInstance = detectLiveInstance();
+// 三档判定：显式逃生口优先，其次活实例，最后才是硬判定。ALLOW 是人的明确决定，故排第一。
+const JUDGE_MODE = ALLOW_REAL_DB ? 'allow' : liveInstance.live ? 'live' : 'hard';
+const JUDGE_MODE_LABEL = JUDGE_MODE === 'hard'
+  ? '硬判定（真实库变化 → exit≠0）'
+  : JUDGE_MODE === 'live' ? '活实例告警（不判红）' : 'ALLOW_REAL_DB 告警（不判红）';
+
+const realDbBefore = statRealDb();
+
+if (ALLOW_REAL_DB) {
+  console.log(`⚠️ 已设置 NOVELSTUDIO_ALLOW_REAL_DB=1：跳过数据目录隔离，子检查会看到真实 data/ 目录（真实库可能被改动）`);
+} else {
+  // 必须在这里、且在派发任何子进程之前设置：`spawnSync` 不显式传 env 时按父进程环境继承。
+  process.env.NOVELSTUDIO_DATA_DIR = SENTINEL_DIR;
+  console.log(`数据目录已隔离：NOVELSTUDIO_DATA_DIR=${SENTINEL_DIR}`);
+  console.log(`真实库哨兵：${REAL_DB}（开跑前：${formatDbSignature(realDbBefore)}）`);
+}
+if (liveInstance.live) {
+  console.log(`⚠️ 检测到本机 3737 在运行，真实库可能被活实例写入；本次只告警不判红（无法归因）`);
+  if (liveInstance.pid) console.log(`    监听进程 PID=${liveInstance.pid}；它的 WAL checkpoint 会改 mtime，与本套件无关`);
+}
+console.log(`判定模式：${JUDGE_MODE_LABEL}（探测方式=${liveInstance.via}）`);
+
+/** 收尾复核：真实库三件套在本次运行前后是否变化（只 stat；不打开库文件）。 */
+function checkRealDbAfterRun() {
+  const after = statRealDb();
+  return { after, changed: dbSignatureChanged(realDbBefore, after) };
+}
+
+/** finally 里清理哨兵目录；清不掉只告警，不能掩盖上面已经算出的检查结果。 */
+function cleanupSentinel() {
+  try {
+    fs.rmSync(SENTINEL_DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  } catch (e) {
+    console.log(`⚠️ 哨兵目录未能清理（可手动删除）：${SENTINEL_DIR}（${e.code || e.message}）`);
+  }
+}
 
 /**
  * 清掉上一轮**被中断**时留下的回退目录（2026-10-12 自查发现的真实残骸）。
@@ -104,6 +256,7 @@ export const CHECKS = [
   { name: '编辑距离离线测试', cmd: ['.p1-baseline/test-edit-distance.mjs'], why: '记忆采纳效果度量' },
   { name: '召回缺口不得静默', cmd: ['.p1-baseline/test-recall-gap.mjs'], why: '缺口要显式占位' },
   { name: '同步闸门（在途同步 vs 移除的竞态）', cmd: ['.p1-baseline/test-sync-gate.mjs'], why: '孤儿记忆目录' },
+  { name: 'OpenViking 同步（删除/差量/退出冲刷，零计费）', cmd: ['.p1-baseline/test-openviking-sync.mjs'], why: '章节删除必须删远端文件、未变更不重写、退出前冲刷合并队列（P1-02/P1-03/P2-08/P3-08）' },
   { name: '上下文缓存按外部状态失效', cmd: ['.p1-baseline/test-context-cache.mjs'], why: '缓存不得给出陈旧上下文' },
   { name: '模型档位·强度补偿·长任务超时', cmd: ['.p1-baseline/test-policy-tiers.mjs'], why: '策略单点' },
   { name: '模型切换互斥语义', cmd: ['.p1-baseline/test-model-switch-gate.mjs'], why: '决定实际吞吐 1 还是 2' },
@@ -207,31 +360,89 @@ export const CHECKS = [
   // 现象是子进程输出里的 `spawn EPERM`（errno -4048）—— 处置是记 **BLOCKED**（环境阻断），
   // 不是回归、也不是 PASS。运行器 `scripts/run-nsdsh-tests.mjs` 自带同进程回退，
   // 所以只有在"回退也不可用"时才会红。见 docs/nsdsh/baseline.md §7/§8。
+  { name: '剧情线/人物弧路由离线断言（隔离实例：403/归属/幂等/回填/人物弧，零计费）', cmd: ['.p1-baseline/test-plotline-routes.mjs'], why: 'P2-11：451 行新分层此前只有"表存在性"被覆盖，6 个端点行为零断言' },
   { name: 'NSDSH 阶段门禁（隔离夹具/阶段运行器/备份演练，零计费）', cmd: ['scripts/run-nsdsh-tests.mjs'], why: 'NSDSH 各阶段的隔离与验收底座：清单为空或任一套件失败必须非零退出' },
 ];
 
 const only = (() => { const i = process.argv.indexOf('--only'); return i >= 0 ? process.argv[i + 1] : ''; })();
 const list = only ? CHECKS.filter((c) => c.name.includes(only)) : CHECKS;
-
-const results = [];
-for (const c of list) {
-  const t0 = Date.now();
-  // 走到 runCheck：管道可用时与旧写法逐字节等价；管道被沙箱拒时改用文件重定向重跑，
-  // 从而把"检查没跑起来"（status=null）与"检查真的失败"区分开。
-  const r = runCheck(c.cmd);
-  const ms = Date.now() - t0;
-  const ok = r.status === 0;
-  results.push({ ...c, ok, ms });
-  const tail = (r.stdout || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean).pop() || '';
-  console.log(`${ok ? '✓' : '✗'} ${c.name}（${ms}ms）`);
-  if (!ok) {
-    console.log(`    └ ${tail.slice(0, 200)}`);
-    const err = (r.stderr || '').split(/\r?\n/).filter((l) => l.trim()).slice(0, 3).join(' | ');
-    if (err) console.log(`    └ stderr: ${err.slice(0, 300)}`);
-  }
+// `--only` 拼错/写成空串时过滤结果是空数组，循环一条都不跑 → 合计「通过 0 / 未通过 0」+ exit 0。
+// 那是**空清单判绿**：与项目其它套件（run-nsdsh-tests.mjs「清单为空必须非零退出」）的纪律冲突，
+// 也让"我只跑了一条而且它通过了吗"这种提问得到一个假的肯定。空清单按未通过处理。
+if (only && list.length === 0) {
+  console.log(`✗ --only "${only}" 没有匹配到任何检查（本清单共 ${CHECKS.length} 条）：空清单不能判绿`);
 }
 
-const bad = results.filter((r) => !r.ok);
-console.log(`\n合计：通过 ${results.length - bad.length} / 未通过 ${bad.length}（共 ${results.length} 条，零计费）`);
-if (bad.length) console.log('未通过：' + bad.map((b) => b.name).join('; '));
-process.exitCode = bad.length ? 1 : 0;
+const results = [];
+// 整个执行段包在 try/finally 里：无论中途抛错还是正常跑完，哨兵目录都会在 finally 被清掉。
+try {
+  // 重跑（默认**关**：NOVELSTUDIO_CI_RETRY=1 显式开启）：
+  // 存在它的理由——隔离实例检查在高负载下会偶发「实例未就绪 / VirtualAlloc」；
+  // 但 AGENTS.md §6 的纪律是「skipped 不等于 passed」「不得用重试掩盖抖动」，而 CI YAML
+  // 早已显式设 0。默认开着会让本地"全绿"与提交后的真实状态不是同一件事：
+  // 2026-12-08 审查（P2-12）指出本文件的默认值与这条纪律相反，故默认改为 0。
+  // 纪律不变：**只重跑，不改断言**；重跑通过必须在结论里如实标出（不掩盖抖动）。
+  const retryLimit = Math.max(0, Number(process.env.NOVELSTUDIO_CI_RETRY ?? 0) || 0);
+  for (const c of list) {
+    const t0 = Date.now();
+    // 走到 runCheck：管道可用时与旧写法逐字节等价；管道被沙箱拒时改用文件重定向重跑，
+    // 从而把"检查没跑起来"（status=null）与"检查真的失败"区分开。
+    let r = runCheck(c.cmd);
+    const firstResult = r;
+    let retried = false;
+    let firstStatus = r.status;
+    // n 默认 1（重跑留痕只要最后一句）；失败归因用 3：见下面 if (!ok) 的说明。
+    const tailOf = (result, n = 1) => (result.stdout || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(-n).join(' ｜ ');
+    const errOf = (result) => (result.stderr || '').split(/\r?\n/).filter((l) => l.trim()).slice(0, 3).join(' | ');
+    if (r.status !== 0 && retryLimit > 0) {
+      retried = true;
+      // 首轮失败必须留痕：只写"重跑后通过"会让间歇性回归无法归因（P2-04）。
+      console.log(`    ↻ 首次未通过，重跑一次（只重跑，不改断言）；首轮尾部：${tailOf(firstResult).slice(0, 200) || '（无输出）'}`);
+      r = runCheck(c.cmd);
+    }
+    const ms = Date.now() - t0;
+    const ok = r.status === 0;
+    results.push({ ...c, ok, ms, retried, firstStatus, firstTail: retried ? tailOf(firstResult) : '' });
+    console.log(`${ok ? '✓' : '✗'} ${c.name}（${ms}ms）${retried && ok ? ' ⚠ 重跑后通过（首次失败）' : ''}`);
+    if (!ok) {
+      // 只取最后一行会把真因顶掉：run-nsdsh-tests.mjs 先打「未通过套件」、后打「跳过套件」，
+      // 于是失败+有 skip 时结尾恒显示「跳过套件」——历史上已因此把一次真实竞态误归因为
+      // 「套件顺序/端口抖动」。这里取最后 3 行，让"到底哪条红、为什么红"不被挤掉。
+      console.log(`    └ ${tailOf(r, 3).slice(0, 600)}`);
+      const err = errOf(r);
+      if (err) console.log(`    └ stderr: ${err.slice(0, 300)}`);
+    }
+  }
+
+  const bad = results.filter((r) => !r.ok);
+  const retriedOk = results.filter((r) => r.ok && r.retried);
+  console.log(`\n合计：通过 ${results.length - bad.length} / 未通过 ${bad.length}${retriedOk.length ? ` / 重跑后通过 ${retriedOk.length}` : ''}（共 ${results.length} 条，零计费）`);
+  if (retriedOk.length) console.log(`其中 ${retriedOk.length} 条是重跑后通过（首次失败，属时序抖动）：` + retriedOk.map((b) => `${b.name}（首轮尾部：${String(b.firstTail || '').slice(0, 120) || '无输出'}）`).join('; '));
+  if (bad.length) console.log('未通过：' + bad.map((b) => b.name).join('; '));
+  // 清单为空（只有 --only 全不匹配这一种可能）同样判红：见上面的空清单说明。
+  process.exitCode = (bad.length || results.length === 0) ? 1 : 0;
+
+  // 真实库哨兵复核放在汇总之后：检查本身失败时也要先看到失败清单，再看隔离判定。
+  const dbCheck = checkRealDbAfterRun();
+  if (!dbCheck.changed) {
+    console.log(`真实库三件套未被触碰：${formatDbSignature(dbCheck.after)}（哨兵目录=${SENTINEL_DIR}）[判定模式：${JUDGE_MODE_LABEL}]`);
+  } else {
+    console.log(`✗ 真实库被改动：${REAL_DB}`);
+    for (let i = 0; i < REAL_DB_FILES.length; i += 1) {
+      const b = realDbBefore[i] || {};
+      const a = dbCheck.after[i] || {};
+      if (!!b.exists === !!a.exists && b.mtimeMs === a.mtimeMs && b.size === a.size
+        && (b.hash || a.hash) === (a.hash || b.hash) && b.error === a.error) continue;
+      const fmt = (s) => (s.exists ? `${s.mtimeMs}/${s.size}/${s.hash || 'hash-未核实'}` : (s.error ? `读不到(${s.error})` : 'missing'));
+      console.log(`    ${path.basename(REAL_DB_FILES[i])}：${fmt(b)} → ${fmt(a)}`);
+    }
+    if (JUDGE_MODE === 'hard') {
+      console.log(`    [判定模式：${JUDGE_MODE_LABEL}] → 变化按 CI 污染判红`);
+      process.exitCode = 1;
+    } else {
+      console.log(`    [判定模式：${JUDGE_MODE_LABEL}] → 无法归因到本套件，本次不判红`);
+    }
+  }
+} finally {
+  cleanupSentinel();
+}

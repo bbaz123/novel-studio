@@ -326,6 +326,15 @@ export function buildTemporalStoryStateLayer({ cursor, maxPerSection = 12 } = {}
   if (!cursor.trusted) {
     sections.push('⚠ 未确认的章节（pending/stale 等）不进入状态；以下只列可信前缀内已登记的事实，查不到 ≠ 不存在。');
   }
+  // ── P1-05（2026-12-07 审查报告）：本章契约必须放在**层头** ─────────────────────
+  // 装配器按层 cap 从**头部**截断；契约块挂在末尾时，story_state 正文一接近 2400 字就整块消失
+  // （M11 的 mandatory 层只覆盖四类硬字段，chapter_goal / 实体 / 验收项不在其中）。
+  // 契约是本章的权威约束，必须优先于"状态摘要"占据头部；未启用/无契约时逐字节不变。
+  const contractRow = cursor.chapter_id ? readContract(cursor.chapter_id) : null;
+  const contractText = contractRow ? renderContractSection(contractRow, { includeStyle: false }) : '';
+  if (contractText) {
+    sections.push(`【本章契约（本章必须/不得包含）】\n${contractText}`);
+  }
   const push = (title, lines) => {
     const body = lines.filter(Boolean).slice(0, maxPerSection);
     if (body.length) sections.push(`【${title}】\n${body.join('\n')}`);
@@ -338,18 +347,6 @@ export function buildTemporalStoryStateLayer({ cursor, maxPerSection = 12 } = {}
   push('读者披露', v.disclosure.map((d) => `- ${d.entity_id}：${line(typeof d.value === 'object' ? JSON.stringify(d.value) : d.value, 120)}`));
   push('其它事实（地点/势力/物品/任务/承诺/目标/世界事实）', v.world_facts.map((f) => `- [${f.domain}] ${f.entity_id}${f.predicate && f.predicate !== 'state' ? `（${f.predicate}）` : ''}：${line(typeof f.value === 'object' ? JSON.stringify(f.value) : f.value, 120)}`));
   push('作者计划（未发生，禁止写入正文）', v.author_plan.map((p) => `- [${p.domain}] ${p.entity_id}${p.predicate && p.predicate !== 'state' ? `（${p.predicate}）` : ''}：${line(typeof p.value === 'object' ? JSON.stringify(p.value) : p.value, 120)}`));
-  // ── P1-06：本章契约必须回到这一层 ────────────────────────────────────────────
-  // 旧实现的坑：时态引擎**整层替换**了 story_state 的渲染（server.js 的 temporal 分支
-  // 一旦产出 text，非时态分支的 storyStateLayerOf 就再也不会执行），而「本章契约」
-  // 只在 storyStateLayerOf 里渲染（renderContractSection 的**唯一**调用点）。
-  // 后果是"越用越少"：作者打开时态引擎后，本章契约与硬约束从提示词里静默消失，
-  // 而层标签、PROVENANCE.reason 与两份契约文档仍声称这一层包含契约。
-  // 现在把契约块作为与引擎无关的追加项渲染在这里（读契约是只读操作，不违反本模块纪律①）。
-  const contractRow = cursor.chapter_id ? readContract(cursor.chapter_id) : null;
-  const contractText = contractRow ? renderContractSection(contractRow, { includeStyle: false }) : '';
-  if (contractText) {
-    sections.push(`【本章契约（本章必须/不得包含）】\n${contractText}`);
-  }
   const text = sections.join('\n');
   const counts = {
     characters: v.characters.length, relations: v.relations.length, plotlines: v.plotlines.length,

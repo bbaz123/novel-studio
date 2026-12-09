@@ -558,7 +558,7 @@
   /** 一行费用说明（界面与导出共用，避免两处措辞漂移）。 */
   function costLine(input = {}) {
     const c = costOf(input);
-    return `预计上界：${c.estimateText} · 已授权：${c.authorizedText} · 已扣费：${c.chargedText}${c.overBudget ? ' · ⚠️ 预计已超过已授权额度' : ''}`;
+    return `预计上界：${c.estimateText} · 已授权：${c.authorizedText} · 已扣费：${c.chargedText}${c.overBudget ? ' · ️ 预计已超过已授权额度' : ''}`;
   }
 
   /**

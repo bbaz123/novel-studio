@@ -15,9 +15,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createChecks } from '../../tests/narrative-repair/harness.mjs';
-import { jfetch, startServer, stopServer, waitReady, freePort, tempDir, cleanup } from './harness.mjs';
+import { jfetch, startServer, stopServer, waitReady, freePort, tempDir, cleanup, provisionIsolatedDshHome } from './harness.mjs';
 
 const { check, finish } = createChecks();
+
+// 创建审计的产品前置是"审计插件已装"；干净 CI 没有作者的 ~/.dsh profile。
+// 用临时 profile 自证（同一份断言照跑，不依赖本机环境，也不藏进 SKIP）。
+provisionIsolatedDshHome();
+
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FIX = path.join(HERE, '..', '..', 'tests', 'narrative-repair', 'fixtures', 'chapter1-six-issues');
 const fixture = JSON.parse(fs.readFileSync(path.join(FIX, 'review-report.json'), 'utf8'));

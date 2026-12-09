@@ -2,23 +2,32 @@
 
 **Write chapter 100 without forgetting what happened in chapter 1.**
 
-Novel Studio is an open-source, **local-first AI novel writing studio** for long-form fiction, serialized stories, and Chinese web novels (网文). It combines a chapter editor with a **story bible, character-state tracking, foreshadowing management, and continuity checks**—so you can find contradictions before they become plot holes.
+Novel Studio is an open-source, **local-first AI novel writing studio** for long-form fiction, serialized stories, and Chinese web novels (网文). It combines a chapter editor with a **story bible, character-state tracking, foreshadowing management, plotline health checks, and continuity checks** — so contradictions surface before they become plot holes.
 
-**Local writing, optional AI, zero npm dependencies.** Built with Node.js and SQLite. No account, subscription, database server, or frontend build is required.
+**Local writing, optional AI, zero npm dependencies.** Built with Node.js and SQLite: no account, subscription, database server, or frontend build is required. Your manuscript stays in a local SQLite file.
 
 [![CI](https://github.com/bbaz123/novel-studio/actions/workflows/ci.yml/badge.svg?branch=Experimental-Version-v1.0)](https://github.com/bbaz123/novel-studio/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node.js 22.13+](https://img.shields.io/badge/Node.js-%E2%89%A522.13-339933?logo=node.js&logoColor=white)](package.json)
 [![Zero npm dependencies](https://img.shields.io/badge/npm%20dependencies-0-2ea44f)](package.json)
-[![Version 1.2.7](https://img.shields.io/badge/version-1.2.7-blue)](https://github.com/bbaz123/novel-studio/releases/tag/v1.2.7)
+[![Version 1.3.0](https://img.shields.io/badge/version-1.3.0-blue)](https://github.com/bbaz123/novel-studio/releases/tag/v1.3.0)
 
 **English** · [简体中文](README.zh-CN.md) · [Getting started (中文)](docs/新手入门.md) · [Changelog](docs/CHANGELOG.md)
 
-> **Release status:** the current release is **v1.2.7 (stable)** — see [Releases](https://github.com/bbaz123/novel-studio/releases/tag/v1.2.7) and [`package.json`](package.json). This README describes the repository's default branch, `Experimental-Version-v1.0`, which is the ongoing development line for it (not the older `main` branch).
+> **Release status:** the current release is **v1.3.0 (stable)** — see [Releases](https://github.com/bbaz123/novel-studio/releases/tag/v1.3.0) and [`package.json`](package.json). This README describes the repository's default branch, `Experimental-Version-v1.0`, the ongoing development line for that release (not the older `main` branch).
+>
+> **One-click book caveat:** the AI autopilot was changed after v1.2.7 (continuity tri-state, mandatory-context checks, atomic proposal + prose commit) and is **not re-tested end to end in this release** — no paid book run was performed against the changed pipeline. If you plan to use it, start with a short chapter range and check the cost and output yourself.
+
+## What it is — and what it isn't
+
+- **A manuscript-first writing app.** Chapters, volumes, scenes, characters, events, plotlines, foreshadowing, and story memory live in one workspace you can inspect and edit.
+- **Local by default.** The server binds to `127.0.0.1` and the library is a local SQLite database. AI is optional and only talks to the provider you configure.
+- **Not a cloud collaboration or sync service.** There is no account system, hosted storage, or automatic cross-device sync.
+- **Not a chat UI and not a promise of publish-ready output.** AI suggestions are proposals; you review them before they become story facts, and automated checks can still miss a contradiction.
 
 ## 🚀 Quick Start
 
-**Try the writing studio without an API key.** You only need Node.js **22.13.0 or newer** (Node.js 24 recommended).
+**Try the studio without an API key.** You only need Node.js **22.13.0 or newer** (Node.js 24 recommended).
 
 ```bash
 git clone https://github.com/bbaz123/novel-studio.git
@@ -34,41 +43,43 @@ On Windows, you can also download the repository and double-click `start-novel-s
 
 1. On **我的作品** (My Works), import the bundled demo novel **《雾都缝匠》** and open it.
 2. Explore **总览 → 正文写作 → 小说设定** (Overview → Writing → Story Settings).
-3. Create your own work with **新建作品** (New Work). Add a volume and chapter, then start writing.
-4. Connect an AI model later, if you want one. Manual editing, outlining, worldbuilding, and export do **not** require AI.
+3. Create your own work with **新建作品** (New Work), add a volume and chapter, then start writing.
+4. Connect an AI model later, only if you want one. Manual editing, outlining, worldbuilding, and export do **not** require AI.
 
 ![Novel Studio writing desk with chapter navigation and rich-text editing](assets/screenshot-writing.png)
 
-> Need step-by-step help? See the [Chinese first-run guide](docs/新手入门.md). For requirements and troubleshooting, see [Installation](#-installation).
+> Need step-by-step help? See the [Chinese first-run guide](docs/新手入门.md). Requirements and troubleshooting are in [Installation](#-installation).
 
 ## ⭐ Features
 
 | Capability | What it does |
 | --- | --- |
-| **Long-form writing workspace** | Manage multiple works, volumes, chapters, and scenes; edit rich text with autosave, word counts, layouts, and version history. |
-| **Character consistency** | Maintain character profiles, current state, relationships, and plotline-specific state; flag potential contradictions during review. |
-| **Foreshadowing tracker** | Track planted threads in an event ledger, distinguish open from resolved leads, and retrieve loose ends before writing later chapters. |
-| **Story bible & worldbuilding** | Keep outlines, plotlines, glossary entries, world settings, character sheets, and long-term story memory in one workspace. |
-| **Context-aware AI assistance** | Assemble a budget-aware context from 14 base layers, with retrieval hints for content trimmed from the prompt. Semantic recall is optional. |
-| **Review & revision safeguards** | Apply deterministic checks, surface review evidence, constrain targeted repairs, and keep author approval between suggestions and committed prose. |
+| **Long-form writing workspace** | Multiple works, volumes, chapters, and scenes; rich-text editing with autosave, word counts, layouts, and version history. |
+| **Story bible & worldbuilding** | Outlines — including a per-chapter detail outline (细纲) that can be filled by AI on request — plus plotlines, glossary entries, world settings, character sheets, and long-term story memory in one place. |
+| **Character consistency & arc milestones** | Character profiles, current state, relationships, and plotline-specific state; growth arcs become chapter/event-bound milestones, and only achieved milestones at or before the current chapter enter the AI context. |
+| **Foreshadowing tracker** | Keep planted threads in an event ledger, distinguish open from resolved leads, and retrieve loose ends before writing later chapters. |
+| **Plotline health check** | Attach events to one or more plotlines and audit stalled lines, cross-line intersections, and lines without a recorded resolution. |
+| **Deterministic continuity pre-check** | Before review, flag character-timing conflicts, system/entity appearances, chapter-length anomalies, and plotline gaps without calling a model. |
+| **Context-aware AI assistance** | Assemble a budget-aware context from **18 layers (14 base + 4 gated per work)**, with retrieval hints for trimmed content and optional semantic recall. |
+| **Review workspace & revision safeguards** | Review findings with evidence, per-item acceptance, partial/closed states, constrained repair scopes, and author approval between suggestions and committed prose. An optional DSH quality-auditor plugin can review blind and return structured verdicts. |
+| **⚡ One-click book (AI autopilot)** | After one full setup pass and explicit authorization, it runs chapter by chapter: context → blueprint → prose → redline/continuity/quality gates → bounded repair → state proposals → commit. Budget/call limits, pause/resume/cancel/retry, restart recovery, a completion page, and hash-verified export are built in. |
 | **Offline-first and scriptable** | Write without AI; optionally use OpenAI-compatible endpoints or DeepSeek Harness. A local HTTP API supports automation. |
-| **⚡ One-click book (AI autopilot)** | After one full setup pass and an explicit authorization, it runs chapter by chapter: context → blueprint → prose → redline/continuity/quality gates → bounded repair → state proposals → commit. Budget and call limits, pause/resume/cancel/retry, restart recovery, a completion page with preview, and hash-verified export are preserved. It is a dedicated full-screen view, not a corner widget. |
 
-AI suggestions are **not guaranteed to be correct**. A check can miss a contradiction or surface a false positive; the writer remains responsible for the manuscript.
+AI and rule-based checks are **not guaranteed to be correct**. A check can miss a contradiction or surface a false positive; the writer remains responsible for the manuscript.
 
 ## 🎯 Why Novel Studio?
 
-A chat assistant may write a useful scene but cannot, by itself, be relied on to maintain the facts of a 100-chapter novel. Novel Studio makes story state **explicit and inspectable**.
+A chat assistant may write a useful scene, but chat history alone cannot be relied on to maintain the facts of a 100-chapter novel. Novel Studio makes story state **explicit and inspectable**.
 
 | Common long-novel problem | Novel Studio's approach |
 | --- | --- |
 | A dead or missing character reappears without explanation | Record character state and events; include relevant state in chapter context and flag possible conflicts after drafting. |
 | A foreshadowing thread is forgotten | Keep open and resolved leads in a queryable ledger. |
-| Each new AI session needs the full story bible pasted again | Assemble chapter-relevant context with a bounded token budget and traceable sources. |
+| Every new AI session needs the whole story bible pasted again | Assemble chapter-relevant context with a bounded token budget and traceable sources. |
 | An AI revision changes canon while fixing prose | Review findings, permitted edit scope, proposed changes, and author approval are separate steps. |
-| The manuscript must stay on your computer | Store the library in local SQLite and run the app on `127.0.0.1` by default. |
+| The manuscript must stay on your computer | Store the library in local SQLite and bind the app to `127.0.0.1` by default. |
 
-**The distinction:** this is a **manuscript-first writing app**, not simply an LLM chat interface or a one-click novel generator.
+**The distinction:** this is a **manuscript-first writing app**, not simply an LLM chat interface or a one-click novel generator. One-click book still requires a setup wizard, a completeness scan, and explicit authorization; deterministic gates and budget limits are not skipped because the run is "automatic".
 
 ### Who is it for?
 
@@ -90,7 +101,7 @@ These tools serve overlapping but different workflows; no single tool is best fo
 
 ## 🖼 Screenshots & Demo
 
-The screenshots below use the included demo novel **《雾都缝匠》**, not a mock interface.
+The screenshots below use the included demo novel **《雾都缝匠》**, not a mock interface. The interface ships with a **paper-white "study" skin** and an equivalent dark theme (switchable in-app).
 
 | Library and demo import | Writing desk |
 | --- | --- |
@@ -106,7 +117,7 @@ After launching, use the home-screen demo import to explore populated chapters, 
 
 | Requirement | Details |
 | --- | --- |
-| **Node.js** | **22.13.0+** for the application; **22.15.0+** for the complete verification toolchain; Node.js 24 recommended. |
+| **Node.js** | **22.13.0+** to run the application; **22.15.0+** for the complete verification toolchain; Node.js 24 recommended. |
 | **Operating system** | Windows, macOS, or Linux. The Windows launcher is optional; macOS/Linux use `npm start`. CI exercises Windows and Linux, but platform-specific behavior may still differ. |
 | **Browser** | A modern browser such as Chrome, Edge, or Firefox. |
 | **Dependencies** | Zero third-party npm runtime packages. Node's built-in `node:sqlite` is used; no separate SQLite installation or frontend build. |
@@ -136,7 +147,7 @@ The application manages database migrations at startup, but a backup is still re
 
 ### Write and manage a novel
 
-Create a work, volume, and chapter. Write in the editor; content autosaves. Use the reference panel to look up people and world settings without leaving your draft. Maintain the **character state and event ledger** as the story develops.
+Create a work, volume, and chapter. Write in the editor; content autosaves. Use the reference panel to look up people and world settings without leaving your draft. Maintain the **character state, event ledger, plotlines, and foreshadowing** as the story develops.
 
 ### Draft with an AI model (optional)
 
@@ -150,12 +161,10 @@ The **⚡ One-click book** entry in the sidebar opens a dedicated full-screen vi
 
 1. **Pick a work channel** — create a new work step by step, or select an existing work from the real SQLite library and run a deterministic completeness scan (metadata / structure / world / story state / AI tooling).
 2. **Pick an AI channel** — auto (existing model routes), direct streaming, or DeepSeek Harness. Model, reasoning effort, and prices come from server-side configuration; the browser never submits a Base URL or API key.
-3. **Wizard** — title → baseline → world → cast → plot → style/editing → automation policy → estimate and final confirmation. AI-generated setting/character suggestions are candidates until you confirm them.
-4. **Final confirmation** — chapters, calls, tokens, P50/P90/max cost, price-table version, and uncertainty sources. A run is created only after you confirm.
-5. **While running** — real chapter-level progress, stage timeline, API calls, tokens, estimated vs actual cost, event log, and pause/resume/cancel/retry. Refreshing the page or restarting the server resumes from the last safe checkpoint; completed steps are not billed twice.
-6. **Completion page** — only committed chapters count as formal content; choose Markdown / TXT / DOCX / EPUB / PDF export. Export runs per-chapter hash, secret scan, and continuity gates first, and reports unsupported formats honestly instead of creating empty files.
+3. **Wizard and confirmation** — title → baseline → world → cast → plot → style/editing → automation policy → estimate and final confirmation. Chapters, calls, tokens, P50/P90/max cost, and uncertainty sources are shown; a run is created only after you confirm.
+4. **While running and afterwards** — chapter-level progress, stage timeline, calls, tokens, estimated vs actual cost, pause/resume/cancel/retry, and restart recovery. The completion page previews committed chapters and exports Markdown / TXT / DOCX / EPUB, plus PDF when the local Edge headless renderer is available; unsupported formats are reported honestly instead of producing empty files.
 
-The older **offline deterministic one-click pipeline** (`book-project/`, zero model calls) remains available and is kept separate in state, cost, and export evidence. Implementation and API contract: [One-click book · AI mode (Chinese)](docs/one-click-book/ai-mode.md).
+The older **offline deterministic one-click pipeline** ([`book-project/`](book-project/), zero model calls) remains available and is kept separate in state, cost, and export evidence. Implementation and API contract: [One-click book · AI mode (Chinese)](docs/one-click-book/ai-mode.md).
 
 ### Use the local HTTP API
 
@@ -184,9 +193,9 @@ Browser UI (public/)
         v
 Local HTTP API (server.js) <----> SQLite (db.js, data/novel.db)
         |
-        +--> Story state (characters / timeline / events / foreshadowing)
+        +--> Story state (characters / timeline / events / foreshadowing / plotlines / arcs)
         |
-        +--> Context assembler (14 base layers + gated story-state layer)
+        +--> Context assembler (18 layers: 14 base + 4 gated per work)
                      |
                      v
              Optional AI backend
@@ -203,12 +212,12 @@ Local HTTP API (server.js) <----> SQLite (db.js, data/novel.db)
 | `public/` | Browser UI; no frontend build step. |
 | `server.js`, `db.js` | Local server, HTTP routes, schema, and database migrations. |
 | `ai/context/` | Context layer definitions, assembly, budgets, and integrity metadata. |
-| `ai/story-state/` | Structured story facts and state transitions. |
-| `ai/continuity-guard.mjs` | Post-draft continuity checks. |
+| `ai/story-state/` | Structured story facts, temporal state, and state transitions. |
+| `ai/continuity-guard.mjs` | Post-draft deterministic continuity checks. |
 | `harness-plugins/novel-writing/` | Optional novel-creation integration. |
 | `scripts/`, `tests/` | Offline and isolated verification. |
 
-Technical references: [AI core](docs/ai-core.md) · [Context contract](docs/context-contract.md) · [Developer documentation index](docs/README.md).
+Technical references: [AI core](docs/ai-core.md) · [Context contract](docs/context-contract.md) · [Host contract](docs/host-contract.md) · [Developer documentation index](docs/README.md).
 
 ## ⚙️ Configuration
 
@@ -251,7 +260,7 @@ The core checks are designed to run **without contacting a paid model**. For the
 ```bash
 npm test
 
-# Further project gates
+# Further repository gates
 node .p1-baseline/verify-phase-map.mjs
 node .p1-baseline/check-utf8.mjs
 
@@ -261,16 +270,28 @@ node scripts/ci-isolated-run.mjs --port 3738 -- node api-test-suite.mjs
 
 See [CI runs](https://github.com/bbaz123/novel-studio/actions/workflows/ci.yml), [verification status](docs/nsdsh/STATUS.md), and the [platform support matrix](docs/nsdsh/support-matrix.md). Check current runs rather than treating historic pass counts as evergreen guarantees.
 
-This remains an **experimental project**. Not every optional runtime, platform combination, or model-quality scenario has been verified. Detection and model outputs still need editorial judgment.
+This remains an **experimental project**. Not every optional runtime, platform combination, or model-quality scenario has been verified. Automated checks do not replace editorial judgment.
+
+## 📚 Documentation
+
+- [Documentation index](docs/README.md) — all current documents, grouped by topic.
+- [Getting started (Chinese)](docs/新手入门.md) — install, launch, write your first chapter, troubleshooting.
+- [AI core](docs/ai-core.md) — the kernel and the data flow of one drafting request.
+- [Context contract](docs/context-contract.md) — invariants I1–I7, layer specs, budgets.
+- [Host contract](docs/host-contract.md) — the host / plugin / server boundary.
+- [One-click book · AI mode (Chinese)](docs/one-click-book/ai-mode.md) — wizard, per-chapter pipeline, cost ledger, export gates.
+- [Changelog](docs/CHANGELOG.md) — version and development-round history.
+
+Historical round reports and author task books are **no longer shipped** with the repository; use `git log` to trace them.
 
 ## 🗺 Roadmap
 
 Current development directions—not promises or scheduled releases—include:
 
 - Easier one-click startup on macOS and Linux.
-- More export formats (EPUB and DOCX are **not** currently supported as book exports).
-- A carefully designed, optional local-network access mode.
+- An optional, carefully designed local-network access mode (never exposed to the public internet by default).
 - Continued evaluation of story-state, review/revision quality, and optional runtime performance.
+- Broader import/export interoperability (Markdown/TXT/DOCX/EPUB are available through one-click book; PDF depends on a local Edge renderer).
 
 Track actual decisions in [the project backlog](docs/pending-decisions.md) and [the changelog](docs/CHANGELOG.md).
 
@@ -283,13 +304,13 @@ Track actual decisions in [the project backlog](docs/pending-decisions.md) and [
 - **Want to contribute code?** Read [CONTRIBUTING.md](CONTRIBUTING.md) before a substantial change. The project intentionally maintains a zero-npm-dependency core and uses ESM.
 - **Found a security issue?** Follow [the private reporting procedure](SECURITY.md), not a public issue.
 
-If Novel Studio helps your writing or research, **star the repository** to make it easier for other writers and developers to discover. Feedback and useful forks are welcome, too.
+If Novel Studio helps your writing or research, **star the repository** to make it easier for other writers and developers to discover.
 
 ## 📄 License & Acknowledgements
 
 Novel Studio is available under the **[MIT License](LICENSE)**. Bundled third-party materials may have separate licenses; see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
-The optional AI creation integration uses [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). See the in-app acknowledgements and [technical documentation](docs/README.md) for implementation context.
+The optional AI creation integration uses [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). See the in-app acknowledgements and the [technical documentation](docs/README.md) for implementation context.
 
 ---
 

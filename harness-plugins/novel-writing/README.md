@@ -204,7 +204,7 @@ pnpm dsh --profile novel "Reply with the single word: ok"
   从安慰自然转到日常关心的对白）保持原样，不改写成更完整、更煽情的版本。
 - **人设两处同步**：`agent.cordis.yml` 与 `cordis.patch.yml` 都补上"每一句为什么值得出现在这里"与"修稿最小改动"。
 - **规则真源**：`ai/writing/policy.mjs`（`2026-10-06.2`，19 条规则 = 7 偏好 + 12 诊断）；诊断项作用阶段限定在审稿侧，
-  不会进入正文生成提示词。设计说明见 [docs/deai-round2-diagnostics-20261006.md](../../docs/deai-round2-diagnostics-20261006.md)。
+  不会进入正文生成提示词。设计说明见 docs/deai-round2-diagnostics-20261006.md。
 
 ## 插件 0.16.0 更新：方向驱动检索 + 索引层化（2026-09-29）
 

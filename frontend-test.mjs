@@ -1007,6 +1007,12 @@ try {
   }
   const longTextSrc = fs.readFileSync(path.join(repoRoot, 'public', 'long-text.js'), 'utf8');
   new vm.Script(longTextSrc, { filename: 'long-text.js' }).runInContext(ctx, { timeout: 10000 });
+  // anti-drift P0-4：严格质检判据（与 index.html 同序，先于 app.js —— 缺了它 judge 会显式 unknown，
+  // 而不是退回旧的"pass 就放行"内联判据）。
+  {
+    const strictSrc = fs.readFileSync(path.join(repoRoot, 'public', 'quality-strict.js'), 'utf8');
+    new vm.Script(strictSrc, { filename: 'quality-strict.js' }).runInContext(ctx, { timeout: 10000 });
+  }
   // 审稿契约 v3（review.v3）：与 index.html 同序，先于 app.js。
   // 缺了它 app.js 会返回 REVIEW_CONTRACT_UNAVAILABLE 并禁用修稿（fail-closed，不是静默降级），
   // 所以这里必须真的加载它 —— 否则下面所有"勾选→修稿计划"的断言都在测一条不可达路径。
@@ -1017,6 +1023,113 @@ try {
   new vm.Script(src + probeSrc, { filename: 'app.js' }).runInContext(ctx, { timeout: 20000 });
 } catch (e) {
   runtimeError = e;
+}
+// ---- 严格质检判据（anti-drift P0-4）：页面加载顺序 + 判据行为 + app.js 确实接线 ----
+{
+  const QS = sandbox.NovelQualityStrict;
+  check('AD-P1 严格质检模块随页面加载（先于 app.js）',
+    !!QS && typeof QS.judgeLegacyQualityReport === 'function' && typeof QS.gatePresentation === 'function');
+  const required = ['story_state', 'space', 'timeline', 'world_rules', 'chapter_boundary', 'style_structure'];
+  const cov = Object.fromEntries(required.map((k) => [k, true]));
+  const judge = (report) => (QS ? QS.judgeLegacyQualityReport(report, { requiredChecks: required, text: '正文' }) : null);
+  check('AD-P2 pass 与非空 issues 同时出现 → unknown（不再放行）',
+    judge({ verdict: 'pass', issues: ['角色状态矛盾'], coverage: cov })?.status === 'unknown');
+  check('AD-P3 coverage 缺项/为 false → unknown',
+    judge({ verdict: 'pass', issues: [] })?.status === 'unknown'
+    && judge({ verdict: 'pass', issues: [], coverage: { ...cov, space: false } })?.status === 'unknown');
+  check('AD-P4 issues 结论但 issues 为空 → unknown；正常 pass 仍为 pass',
+    judge({ verdict: 'issues', issues: [], coverage: cov })?.status === 'unknown'
+    && judge({ verdict: 'pass', issues: [], coverage: cov })?.status === 'pass');
+  check('AD-P5 引文不在正文里 → unknown；界面只为 pass 开放自动提交',
+    judge({ verdict: 'pass', issues: [], coverage: cov, beats: [{ id: 'B01', status: 'met', evidence: '不存在的句子' }] })?.reason === 'QUOTE_NOT_FOUND'
+    && QS && QS.gatePresentation('pass').canAutoCommit === true
+    && QS.gatePresentation('unknown').canAutoCommit === false
+    && QS.gatePresentation('stale').canAutoCommit === false);
+  // 接线证明：app.js 的 judge 必须委托给公共件（不能又长出第二份内联判据）。
+  const appSrc = fs.readFileSync(path.join(repoRoot, 'public', 'app.js'), 'utf8');
+  check('AD-P6 app.js 的质检判定委托给 NovelQualityStrict（判据只有一份）',
+    /QS\.judgeLegacyQualityReport\s*\(/.test(appSrc)
+    && /typeof NovelQualityStrict/.test(appSrc)
+    && /STRICT_JUDGE_MODULE_MISSING/.test(appSrc));
+  const htmlSrc = fs.readFileSync(path.join(repoRoot, 'public', 'index.html'), 'utf8');
+  const strictAt = htmlSrc.indexOf('/quality-strict.js');
+  const appAt = htmlSrc.indexOf('"/app.js"');
+  check('AD-P7 index.html 里 quality-strict.js 位于 app.js 之前', strictAt > 0 && appAt > strictAt);
+  // 一键成书视图的冒烟：在最小桩里加载，证明没有顶层运行时错误，且"门禁与提交证据"确实接上
+  // （纯函数 gateRowsOf 在闭包里，DOM 级断言成本过高；这里钉住"能加载 + 有入口 + 状态映射存在"）。
+  {
+    const viewCtx = vm.createContext({
+      window: null, document: {
+        querySelector: () => null, querySelectorAll: () => [],
+        addEventListener() {}, createElement: () => ({ style: {}, appendChild() {}, setAttribute() {} }),
+      },
+      localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      fetch: async () => ({ ok: true, status: 200, text: async () => '{}' }),
+      AbortSignal: { timeout: () => undefined },
+      console, setTimeout, clearTimeout, setInterval, clearInterval,
+    });
+    viewCtx.window = viewCtx;
+    const viewSrc = fs.readFileSync(path.join(repoRoot, 'public', 'one-click-book-view.js'), 'utf8');
+    let viewErr = null;
+    try {
+      new vm.Script(viewSrc, { filename: 'one-click-book-view.js' }).runInContext(viewCtx, { timeout: 10000 });
+    } catch (e) { viewErr = e; }
+    check('AD-P8 一键成书视图可加载且暴露入口（无顶层运行时错误）',
+      !viewErr && viewCtx.OneClickBookView && typeof viewCtx.OneClickBookView.render === 'function',
+      viewErr ? String(viewErr.message) : '');
+    check('AD-P9 视图里有「门禁与提交证据」并区分 UNKNOWN/失败/待确认（不把未知显示成通过）',
+      /门禁与提交证据/.test(viewSrc)
+      && /UNKNOWN: 'unknown'/.test(viewSrc)
+      && /尚未完成核验/.test(viewSrc)
+      && /renderGateSummary\(d0\)/.test(viewSrc));
+    // 旧记录必须显式降级，不能因为步骤是 DONE 就显示"已核验/已入账"：
+    // 三态改造之前的 CONTINUITY/REDLINE 步骤没有 detail.status；回执改造之前的 COMMIT 没有 receipt_key。
+    check('AD-P10 旧记录与旧提交显式降级（DONE 不足以证明核验/回执）',
+      /旧记录（未带三态，不算通过）/.test(viewSrc)
+      && /旧提交（无回执）/.test(viewSrc)
+      && /receipt_key/.test(viewSrc));
+    // 真实调用视图事件：嵌入窄面板里 basis 底部操作区可被裁掉，顶部入口必须能把粘贴的值保存。
+    // 同一容器反复 render/destroy 不能积累 click 监听，否则单击会并发提交多次。
+    const fieldValues = { 'ocbv-basis-era': '近未来', 'ocbv-basis-total': '1', 'ocbv-basis-volumes': '1', 'ocbv-basis-wmin': '900', 'ocbv-basis-wmax': '1200' };
+    const requests = [];
+    const listeners = new Set();
+    const wizard = { wizard_id: 'wiz-ui-test', mode: 'new', current_step: 'basis', data: {} };
+    const root = {
+      dataset: {}, classList: { contains: () => true, add() {} }, innerHTML: '',
+      addEventListener: (type, fn) => { if (type === 'click') listeners.add(fn); },
+      removeEventListener: (type, fn) => { if (type === 'click') listeners.delete(fn); },
+      querySelector: (sel) => {
+        const id = sel.startsWith('#') ? sel.slice(1) : '';
+        return id in fieldValues ? { value: fieldValues[id], checked: false } : null;
+      },
+      querySelectorAll: () => [],
+    };
+    viewCtx.fetch = async (url, opts = {}) => {
+      const body = opts.body ? JSON.parse(opts.body) : null;
+      requests.push({ url, body });
+      if (url.endsWith('/work-options')) return { ok: true, status: 200, text: async () => JSON.stringify({ works: [], configs: [] }) };
+      if (url.endsWith('/step')) {
+        wizard.data[body.step] = body.data;
+        wizard.current_step = 'world';
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify({ wizard }) };
+    };
+    viewCtx.localStorage.getItem = (key) => key === 'ns_ocb_wizard_id' ? wizard.wizard_id : null;
+    const view = viewCtx.OneClickBookView;
+    view.render(root, {});
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    check('AD-P11 基础设定顶部有可见保存入口', /ocbv-actions-top[\s\S]*保存基础设定并进入下一步/.test(root.innerHTML));
+    view.destroy();
+    view.render(root, {});
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const click = { target: { closest: () => ({ getAttribute: () => 'next-step' }) } };
+    await Promise.all([...listeners].map((fn) => fn(click)));
+    check('AD-P12 纯粘贴输入单击下一步只提交一次且 basis 落库后进入 world',
+      requests.filter((r) => r.url.endsWith('/step')).length === 1
+      && wizard.data.basis?.era === '近未来' && view._state.stepIndex === 2);
+    view.destroy();
+    check('AD-P13 离开视图移除事件监听', listeners.size === 0);
+  }
 }
 // ---- 质量审计面板（dsh-novel-quality-auditor 阶段 5/6）：纯函数级断言 ----
 {
@@ -2153,13 +2266,18 @@ check('58b 菜单里不再出现旧名，AI 标签仍是内部键 st', P.AI_TABS
   await P.render();
   let libHtml = String(containers['#content'].innerHTML);
   check('LIB-1 资料库页渲染：标题 / 开关卡 / 列表行（字数·块数·分类）/ 导入卡 / 帮助入口齐备',
-    libHtml.includes('📎 资料库') && libHtml.includes('跨作品共享的写作参考资料')
+    libHtml.includes('共享资料') && libHtml.includes('跨作品共享的写作参考资料')
       && libHtml.includes('data-help="library"') && libHtml.includes('资料层开关（本作品）')
       && libHtml.includes('data-action="library-import-preview"') && libHtml.includes('data-action="library-refresh"')
       && libHtml.includes('潮汐会的记账规矩') && libHtml.includes('短句范例')
-      && libHtml.includes('设定（1）') && libHtml.includes('风格（1）') && libHtml.includes('预计 3 块')
+      // 分类名与**计数**必须一起断言：旧版 DOM 是「设定（1）」一个串，改成两个 span 后
+      // 只断言 `>设定<` 的话，把 <span class="lib-cat-n"> 的渲染改成空串仍然全绿——
+      // 计数显示回退就再也发现不了（2026-12-08 审查 P2-08）。这里钉住「名字 + 同一行的数字」。
+      && libHtml.includes('<span class="lib-cat-name">设定</span><span class="lib-cat-n">1</span>')
+      && libHtml.includes('<span class="lib-cat-name">风格</span><span class="lib-cat-n">1</span>')
+      && libHtml.includes('预计 3 块')
       && libHtml.includes('先「扫描预览」，再「确认导入」') && libHtml.includes('不跟随符号链接'),
-    libHtml.includes('📎 资料库') ? 'has-page' : 'no-page');
+    libHtml.includes('共享资料') ? 'has-page' : 'no-page');
 
   // 未进入作品：开关按作品生效，不给开 / 关按钮（不假装可以全局开关）
   // 未进入作品：开关按作品生效，不给开 / 关按钮；缓存按作品为键——这里故意不清 libraryLoaded，
@@ -3535,6 +3653,74 @@ check('64 服务端恢复正常后横幅自动消失', containers['#stale-banner
         (msgs2.join(' | ') || '(无提示)').slice(0, 140));
     }
 
+    // P2-06 安全边界（2026-12-07 独立复审抓到的自证漏洞）：
+    // 服务端 409 REVISION_NOT_VERIFIED 后，前端只能在**这一版候选确实有复验结论**时补发回执；
+    // 旧审稿/补丁路径 `verifiedContentHash` 为空，补发等于前端自己发合格证，必须继续 409。
+    {
+      const saved4 = {
+        api: sandbox.api, toast: sandbox.toast, closeModal: sandbox.closeModal,
+        loadWorkData: sandbox.loadWorkData, render: sandbox.render,
+        applySelectedProposals: sandbox.applySelectedProposals, openModal: sandbox.openModal,
+        reportClientLog: sandbox.reportClientLog,
+        workId: P.state.workId, work: P.state.work,
+      };
+      P.state.currentChapterId = 108;
+      P.state.workId = 1;
+      P.state.work = { id: 1 };
+      const mkApi = ({ receiptSink, adoptSink }) => async (url, opts = {}) => {
+        const u = String(url);
+        if (u.includes('/chapters/107')) return { id: 107, content: '甲。', content_hash: 'HASH-107', updated_at: 'T-107' };
+        if (u.includes('/novel/revision/verified')) { receiptSink.push({ url: u, body: opts.body }); return { ok: true }; }
+        if (u.includes('/novel/adopt')) {
+          adoptSink.push({ url: u, body: opts.body });
+          if (adoptSink.length === 1) {
+            const err = new Error('这份候选还没有服务端复验回执');
+            err.status = 409; err.code = 'REVISION_NOT_VERIFIED';
+            throw err;
+          }
+          return { ok: true, adopt: { chapter_updated_at: 'T2' } };
+        }
+        return { ok: true };
+      };
+      const toastMsgs = [];
+      sandbox.toast = (m) => { toastMsgs.push(String(m)); };
+      sandbox.closeModal = () => {};
+      sandbox.loadWorkData = async () => {};
+      sandbox.render = async () => {};
+      sandbox.applySelectedProposals = () => {};
+      sandbox.openModal = () => {};
+      sandbox.reportClientLog = () => {};
+
+      // ① 未复验候选（verifiedHash 为空）：不得补发回执；合并失败提示保留，只发 1 次 adopt。
+      const receipts1 = [];
+      const adopts1 = [];
+      toastMsgs.length = 0;
+      sandbox.api = mkApi({ receiptSink: receipts1, adoptSink: adopts1 });
+      P.showReviewDiff('甲。', '乙。', { applied: 1, chapterId: 107 });
+      await P.mergeReviewDiff();
+      check('P2-06a 未复验候选 409 后不得补发回执自证（无回执请求、只发 1 次 adopt）',
+        receipts1.length === 0 && adopts1.length === 1
+          && toastMsgs.some((m) => m.includes('合并失败')),
+        JSON.stringify({ receipts: receipts1.length, adopts: adopts1.length, toast: toastMsgs.slice(-1) }));
+
+      // ② 已复验候选（verifiedHash 与候选 hash 相等）：允许补发本次正文回执并重试一次。
+      const receipts2 = [];
+      const adopts2 = [];
+      sandbox.api = mkApi({ receiptSink: receipts2, adoptSink: adopts2 });
+      P.showReviewDiff('甲。', '乙。', { applied: 1, chapterId: 107, verifiedHash: P.contentHashOf('乙。') });
+      await P.mergeReviewDiff();
+      check('P2-06b 已复验候选 409 后可按本次正文补发回执并重试（同 operation_key / 同正文）',
+        receipts2.length === 1 && adopts2.length === 2
+          && receipts2[0].body.content === adopts2[0].body.content
+          && adopts2[0].body.operation_key === adopts2[1].body.operation_key,
+        JSON.stringify({ receipts: receipts2.length, adopts: adopts2.length }));
+      P.state.workId = saved4.workId;
+      P.state.work = saved4.work;
+      delete saved4.workId;
+      delete saved4.work;
+      Object.assign(sandbox, saved4);
+    }
+
     // 2026-10-06 21:47 作者报障 + 当天作者裁决：**「合并到正文」不再有任何拦阻**。
     // 报障现场（活库可复算）：ch119 正文是 `<p><br></p>`（空），作者走「AI 写作 → 先审稿再应用 →
     // 按清单修稿」，点「合并到正文」被回「正文在差异预览之后被修改过（或已读不到）」，
@@ -4429,10 +4615,15 @@ check('64 服务端恢复正常后横幅自动消失', containers['#stale-banner
     const vCov = await runVerify('{"verdict":"pass","coverage":{"story_state":false}}');
     check('P0-2c coverage 明确为 false → unknown（覆盖不全不算通过）',
       vCov.verdict === 'unknown' && vCov.pass === false, JSON.stringify({ v: vCov.verdict }));
-    const vPass = await runVerify('{"verdict":"pass"}');
-    check('P0-2d 显式 pass 仍是唯一"通过"态',
+    const covAll = JSON.stringify({ story_state: true, space: true, timeline: true, world_rules: true, chapter_boundary: true, style_structure: true });
+    // anti-drift P0-4：缺 coverage 的 pass 不再算通过（"没逐项核验"就是没核验完）。
+    const vNoCov = await runVerify('{"verdict":"pass"}');
+    check('P0-2d0 缺 coverage 的 pass → unknown（覆盖未声明不算核验完）',
+      vNoCov.verdict === 'unknown' && vNoCov.pass === false, JSON.stringify({ v: vNoCov.verdict }));
+    const vPass = await runVerify(`{"verdict":"pass","coverage":${covAll}}`);
+    check('P0-2d 显式 pass + 完整覆盖 仍是唯一"通过"态',
       vPass.verdict === 'pass' && vPass.pass === true, JSON.stringify({ v: vPass.verdict }));
-    const vIssues = await runVerify('{"verdict":"issues","issues":["中段时间线矛盾"]}');
+    const vIssues = await runVerify(`{"verdict":"issues","issues":["中段时间线矛盾"],"coverage":${covAll}}`);
     check('P0-2e 有证据的 issues 正常成立',
       vIssues.verdict === 'issues' && vIssues.pass === false && vIssues.issues.length === 1, JSON.stringify({ v: vIssues.verdict }));
     sandbox.api = apiBackup;
@@ -5569,8 +5760,8 @@ P.traceStopStream();
   const proseJob = { id: 'job-prose-1', chapter_id: 119, kind: 'prose', stage: 'AI 写作', status: 'done', has_output: true, output_chars: 4908 };
   P.state.chapterJobs = [bpJob, legacyBpJob, proseJob];
   const bar2 = P.recoveryBarHtml(chapter);
-  check('P-BP-2 蓝图轮显示成「📐 蓝图」且不给「取回结果并应用」（成文任务照常可应用）',
-    bar2.includes('📐 蓝图')
+  check('P-BP-2 蓝图轮显示成「蓝图」且不给「取回结果并应用」（成文任务照常可应用）',
+    bar2.includes('<span class="recovery-item">蓝图')
     && !bar2.includes('data-action="fetch-job" data-id="job-bp-1"')
     && !bar2.includes('data-action="fetch-job" data-id="job-bp-legacy"')
     && bar2.includes('data-action="fetch-job" data-id="job-prose-1"'),
@@ -5873,7 +6064,7 @@ P.traceStopStream();
     const urls = requests.slice(before).map((r) => r.url);
     const html = String(containers['#board-content'].innerHTML);
     check('T6-4 旧键 st 兼容：创作上下文仍可用，且不再自动加载编辑规则/样文/故事状态/沙盘/重建',
-      P.state.aiTab === 'st' && html.includes('🧩 创作上下文')
+      P.state.aiTab === 'st' && html.includes('创作上下文')
         && !urls.some((u) => ['/api/novel/editing', '/api/novel/style/', '/api/novel/story_state', '/api/novel/branch/', '/api/import/rebuild/status'].some((m) => u.includes(m))),
       urls.slice(0, 4).join(' | '));
   }
@@ -6191,8 +6382,8 @@ P.traceStopStream();
 
   // (10) 章末面板空态指向本页开关（跨页闭环）
   P.state.chapterPanel = { enabled: false };
-  check('T7-11 章末面板未启用空态指向「🧭 故事状态与披露」页开启（与 T7 开关卡闭环）',
-    P.chapterPanelHtml().includes('可在「🧭 故事状态与披露」页开启'));
+  check('T7-11 章末面板未启用空态指向「故事状态与披露」页开启（与 T7 开关卡闭环）',
+    P.chapterPanelHtml().includes('可在「故事状态与披露」页开启'));
 
   delete containers['#board-content'];
   Object.assign(P.state, savedT7);
@@ -7187,9 +7378,9 @@ P.traceStopStream();
       && /\.editor-content\s*\{[^}]*min-height:\s*46vh/.test(css),
     'writing-layout / editor-content');
 
-  // 版本安全：只允许增量（v1.2.6 → v1.2.7），不得把既有能力改回去。
+  // 版本安全：只允许增量（v1.2.7 → v1.3.0），不得把既有能力改回去。
   const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
-  check('QC-36 版本声明是 1.2.7（从 1.2.6 增量升级，不回退）', pkg.version === '1.2.7', String(pkg.version));
+  check('QC-36 版本声明是 1.3.0（从 1.2.7 增量升级，不回退）', pkg.version === '1.3.0', String(pkg.version));
   const appSrc = fs.readFileSync(path.join(repoRoot, 'public', 'app.js'), 'utf8');
   const keep = [
     ['自动二次复修上限 2 轮', /REVISION_AUTO_REPAIR_MAX_ROUNDS\s*=\s*2/],

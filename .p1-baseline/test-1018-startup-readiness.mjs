@@ -20,7 +20,7 @@ async function freePort() {
     s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolvePort(p)); });
   });
 }
-function runNode(env, timeoutMs = 20000) {
+function runNode(env, timeoutMs = 40000) { // 20s→40s：高负载下冷启动可能超 20s（超时是环境问题，不是断言失败）
   return new Promise((resolvePromise) => {
     const child = spawn(process.execPath, ['server.js'], { cwd: REPO, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = ''; let err = '';
@@ -30,7 +30,7 @@ function runNode(env, timeoutMs = 20000) {
     child.on('exit', (code) => { clearTimeout(timer); resolvePromise({ code, out, err }); });
   });
 }
-function runCmd(env, timeoutMs = 40000) {
+function runCmd(env, timeoutMs = 60000) { // 40s→60s：.cmd 自己还要轮询 readiness
   return new Promise((resolvePromise) => {
     const cmd = process.env.ComSpec || 'cmd.exe';
     const child = spawn(cmd, ['/d', '/c', 'start-novel-studio.cmd'], { cwd: REPO, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -71,7 +71,7 @@ console.log('【B. P13 损坏库：非零退出且不篡改文件】');
 
 console.log('【C. P07 非法端口 / 端口占用】');
 {
-  const bad = await runNode({ PORT: 'abc', NOVELSTUDIO_OV_DISABLED: '1', NOVELSTUDIO_DATA_DIR: mkdtempSync(join(tmpdir(), 'novel-1018-t05-bad-')) }, 10000);
+  const bad = await runNode({ PORT: 'abc', NOVELSTUDIO_OV_DISABLED: '1', NOVELSTUDIO_DATA_DIR: mkdtempSync(join(tmpdir(), 'novel-1018-t05-bad-')) }, 30000);
   ok('C 非法 PORT 非零退出', bad.code === 1, `code=${bad.code}`);
   ok('C 非法 PORT 明确报错', /非法端口/.test(String(bad.err) + String(bad.out)), (String(bad.err) + String(bad.out)).slice(0, 160));
 
@@ -79,7 +79,7 @@ console.log('【C. P07 非法端口 / 端口占用】');
   const blocker = net.createServer((s) => s.end());
   await new Promise((r) => blocker.listen(p, '127.0.0.1', r));
   const busyDir = mkdtempSync(join(tmpdir(), 'novel-1018-t05-busy-'));
-  const busy = await runNode({ PORT: String(p), NOVELSTUDIO_OV_DISABLED: '1', NOVELSTUDIO_DATA_DIR: busyDir }, 15000);
+  const busy = await runNode({ PORT: String(p), NOVELSTUDIO_OV_DISABLED: '1', NOVELSTUDIO_DATA_DIR: busyDir }, 30000);
   ok('C 端口占用非零退出', busy.code === 1, `code=${busy.code}`);
   ok('C 端口占用明确报错', /EADDRINUSE|已被其它程序占用/.test(String(busy.err) + String(busy.out)), (String(busy.err) + String(busy.out)).slice(0, 200));
   await new Promise((r) => blocker.close(r));

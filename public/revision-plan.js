@@ -67,13 +67,13 @@
   /**
    * 在正文学里找片段：优先"整句恰好等于"，其次"句子包含"，最后"段落包含"。
    *
-   * ⚠️ 2026-10-10（《修复.md》E01-C / K3）：**唯一性是硬前提**。
+   * ️ 2026-10-10（《修复.md》E01-C / K3）：**唯一性是硬前提**。
    *   旧实现对 exact 句用 `spans.find(...)`、对子串候选排序取第一个 —— 同一句在两处出现时，
    *   它会静默改"第一个碰巧匹配的那一处"。那不是定位，是猜测；作者点的是第 2 处，被改的是第 1 处。
    *   现在：出现多次 → 返回 `{ambiguous:true, count, starts}`，由调用方如实报 `ambiguous_anchor`；
    *   只有 Host 显式给出唯一 span/上下文标识（`opts.span_id`）时才认那一处。
    *
-   * ⚠️ 2026-10-10（作者授权，现场事故续）：命中"包含"分支时**授权哪一段**取决于引用来源与跨度：
+   * ️ 2026-10-10（作者授权，现场事故续）：命中"包含"分支时**授权哪一段**取决于引用来源与跨度：
    *   · 散文里的「」**提及**（`opts.widen === true`）且**恰好被一句话包含** → 授权那一整句。
    *     引号外的标点不在提及里（issue 1 只授权 20 字不含句号、issue 8 只授权 11 字不含前引号），
    *     模型"在句后补一拍"时要么被逐字相等判死，要么写出"。。"这类重叠标点。
@@ -212,7 +212,7 @@
       const wanted = String(f.suggested_action || '').trim();
       const op = PLAN_OPS.includes(wanted) ? wanted : 'replace';
       // 目标原文优先级：结构化引用 > 显式 quote > 问题描述里的引号片段。
-      // ⚠️ 2026-10-10（作者授权）：**来源决定授权口径**（见 locateFragment 的说明）——
+      // ️ 2026-10-10（作者授权）：**来源决定授权口径**（见 locateFragment 的说明）——
       //   结构化引用 / 显式 quote 是"作者已指定逐字目标"，保持片段精度；
       //   问题描述里的「」只是**提及**（引号外的标点不在引用里），命中时放宽到所在整句。
       const candidates = targetCandidates(f);
@@ -790,7 +790,7 @@
       for (const x of inv.do_not_add || []) lines.push(`- 禁止新增：${x}`);
     }
     if (p.needs_explicit_widening) {
-      lines.push('', '⚠️ 本次计划超出上下文预算：**只处理上面列出的热点**，不要自行扩大范围；'
+      lines.push('', '️ 本次计划超出上下文预算：**只处理上面列出的热点**，不要自行扩大范围；'
         + `如需更大范围，请回报 blocked（原因：${p.needs_explicit_widening.reason}）`);
     }
     if (opts.contextOnlyBlock) lines.push('', String(opts.contextOnlyBlock));

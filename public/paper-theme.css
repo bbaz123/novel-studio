@@ -1,0 +1,887 @@
+/* 纸白书房皮肤（落地第一层：只换令牌与字体，不动 styles.css 本体）
+ *
+ * 为什么是覆盖层而不是直接改 styles.css：
+ *   1. styles.css 有 72KB、被一键成书等多处共用，直接改没法一眼回滚；
+ *   2. 这一层只改「变量 → 值」的映射，出问题删掉 index.html 里那一行 <link> 就恢复原样；
+ *   3. 逐屏落地时，结构性改动再回到 styles.css 里按选择器做，两层互不打架。
+ *
+ * 设计规范见 design/DESIGN.md。方向：暖纸底 + 墨绿主色 + 朱红强调，标题与正文用宋体。
+ */
+
+/* ---------- 暗色（等价主题，靠三档表面色分层） ---------- */
+:root {
+  --bg: #16181a;
+  --bg-soft: #1d2023;
+  --bg-card: #1d2023;
+  --bg-hover: #262b2f;
+  --bg-input: #1a1d20;
+  --border: #2f3438;
+  --border-strong: #414750;
+  --text: #ece7de;
+  --text-dim: #9a948a;
+  --primary: #7fb3a0;
+  --primary-2: #93c3b1;
+  --accent: #a9c6b8;
+  --success: #7fb99a;
+  --danger: #d98b76;
+  --warning: #d9b273;
+  --focus: #7fb3a0;
+
+  --ui-canvas: #16181a;
+  --ui-surface: #1d2023;
+  --ui-surface-muted: #23272b;
+  --ui-text: #ece7de;
+  --ui-text-muted: #9a948a;
+  --ui-border: #2f3438;
+  --ui-accent: #7fb3a0;
+
+  --radius: 10px;
+  --radius-sm: 6px;
+  --shadow: 0 2px 6px rgb(0 0 0 / .34), 0 18px 44px rgb(0 0 0 / .38);
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / .3), 0 8px 22px rgb(0 0 0 / .28);
+}
+
+/* ---------- 亮色：纸白书房默认 ---------- */
+:root[data-theme="light"] {
+  --bg: #f6f2e9;
+  --bg-soft: #efeade;
+  --bg-card: #fffdf8;
+  --bg-hover: #f2ece0;
+  --bg-input: #fffdf8;
+  --border: #e2dbcc;
+  --border-strong: #cdc4b2;
+  --text: #201d19;
+  --text-dim: #5f5a4d;
+  --primary: #274b41;
+  --primary-2: #1d3a32;
+  --accent: #2f6b4f;
+  --success: #2f6b4f;
+  --danger: #a8402f;
+  --warning: #8a5a12;
+  --focus: #274b41;
+
+  --ui-canvas: #f6f2e9;
+  --ui-surface: #efeade;
+  --ui-surface-muted: #efeade;
+  --ui-text: #201d19;
+  --ui-text-muted: #5f5a4d;
+  --ui-border: #e2dbcc;
+  --ui-accent: #274b41;
+
+  --radius: 10px;
+  --radius-sm: 6px;
+  --shadow: 0 1px 2px rgb(60 50 35 / .06), 0 8px 22px rgb(60 50 35 / .05);
+  --shadow-sm: 0 1px 2px rgb(60 50 35 / .06), 0 6px 16px rgb(60 50 35 / .05);
+}
+
+/* ---------- 字体：界面无衬线，标题与正文宋体 ---------- */
+:root {
+  --font: "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Microsoft YaHei", system-ui, sans-serif;
+  --font-serif: "Source Han Serif SC", "Noto Serif CJK SC", "Songti SC", "SimSun", serif;
+}
+
+body { font-family: var(--font); }
+
+/* 标题走宋体才像纸面；正文保持无衬线，长段中文更耐看 */
+.page-title,
+h1.page-title,
+.card-title,
+.work-card-title,
+.ocbv-step-title {
+  font-family: var(--font-serif);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+/* 编辑器正文：纸页上读的是正文，这里换宋体并放宽行高 */
+#editor-content,
+.editor-content {
+  font-family: var(--font-serif);
+  font-size: 17px;
+  line-height: 1.95;
+}
+
+/* 滚动条跟着纸色调，别留原来的深蓝灰 */
+::-webkit-scrollbar-thumb { background: #d8d0c0; }
+::-webkit-scrollbar-thumb:hover { background: #c6bca8; }
+:root[data-theme="dark"] ::-webkit-scrollbar-thumb { background: #3a4046; }
+:root[data-theme="dark"] ::-webkit-scrollbar-thumb:hover { background: #4a525a; }
+
+/* 焦点环用主色，别用浏览器默认蓝 */
+input:focus, textarea:focus, select:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 18%, transparent);
+}
+
+/* 键盘可达性：所有可聚焦元素都要有看得见的环（styles.css 只给输入框做了描边，
+   按钮/链接触发的是浏览器默认环，配色不统一；编辑器正文还被 outline:none 关掉了） */
+:where(a, button, [role="button"], summary, [tabindex]:not([tabindex="-1"])):focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+/* 正文是可编辑区：环画在内侧，避免被编辑器容器的 overflow 裁掉 */
+.editor-content:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -4px;
+}
+/* 帮助图标单独补一发：styles.css 有 `.help-dot:hover, .help-dot:focus { …; outline: none }`，
+ * 特异性 (0,2,0) 高于上面 :where(...) 展开后的 (0,1,0)，且它后于本文件之前——于是这个图标
+ * 永远没有焦点环（"14/14 都有环"的结论对它不成立）。这里用同特异性、加载更晚的规则补回，
+ * 同时把那里硬编码的 #c7d2fe / #6366f1 换成主题色（皮肤层唯一没换的焦点色）。 */
+.help-dot:hover, .help-dot:focus-visible {
+  color: var(--primary);
+  border-color: var(--primary);
+}
+.help-dot:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+
+/* 选中态统一成主色浅染 + 同色深字（原来各处自拼浅底） */
+.tree-item.active,
+.nav button.active {
+  background: color-mix(in srgb, var(--primary) 12%, transparent);
+  color: var(--primary);
+}
+
+/* ===================================================================
+ * 外壳：收起来的侧栏是 64px 图标栏（只图标），展开是 236px（图标 + 文字）
+ * 原来的 .collapsed 是把整栏 margin-left:-236px 推出画面；这里改成收窄，
+ * 好处是窄屏下导航还在，不用先点一次按钮才能换页。
+ * =================================================================== */
+.sidebar { transition: width .22s ease, margin-left .22s ease; }
+.sidebar.collapsed { width: 64px; margin-left: 0; }
+
+/* 窄屏（≤720px）必须保留 styles.css 的**抽屉制**，不能沿用上面的 64px 常驻图标栏。
+ * 原因：styles.css 在那里把 .sidebar 改成 position:fixed（已脱离文档流），并用
+ * `.sidebar.collapsed { margin-left: -236px }` 表达「收起 = 移出画面」。64px 常驻栏是**桌面几何**，
+ * 盖到窄屏上会变成：固定栏压住正文最左约 52px，而收起态又不显示 #sidebar-backdrop
+ * （app.js 的 visible 判定要求 !sidebarCollapsed）→ 用户没有任何「把栏移开」的路径。
+ * 窄屏首屏默认就是收起态（app.js 的 sidebarCollapsed 兜底 innerWidth<=720），所以这是必现的。
+ * 同特异性、后加载 → 这一段覆盖上面那条。桌面端（>720px）行为不变。 */
+@media (max-width: 720px) {
+  .sidebar.collapsed { width: 236px; margin-left: -236px; }
+}
+
+.nav-ic { width: 20px; height: 20px; flex: 0 0 20px; display: block; }
+
+.sidebar-nav button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  white-space: nowrap;
+}
+
+.sidebar.collapsed .sidebar-title,
+.sidebar.collapsed .nav-section-label,
+.sidebar.collapsed .sidebar-foot-text { display: none; }
+/* 导航按钮里的文字**不能** display:none：收起态下图标是 aria-hidden="true"，按钮本身又没有
+ * aria-label，可访问名于是退化成 title 里那句长提示（读屏会把「跨作品共享的写作参考资料
+ * （方法 / 素材 / 范例）…」整句念成按钮名）。改成「视觉上收掉、可访问树里保留」的标准写法。
+ * ⚠ 2026-12-09 真实浏览器实测（375px / Edge CDP）发现：只写下面这几条**不够**——
+ * styles.css 的 `.sidebar.collapsed .sidebar-nav button > span { display: none }` 与我们同特异性
+ * 且只差屏幕顺序，`display:none` 仍然生效，可访问名照旧是长 title。所以这里必须显式把 display 也要回来。
+ * 现在实测结果是：收起态 navLabel={display:inline, 1×1, position:absolute}，可访问名=「我的作品」。 */
+.sidebar.collapsed .sidebar-nav button span {
+  display: inline;
+  position: absolute;
+  width: 1px; height: 1px;
+  margin: -1px; padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+.sidebar.collapsed .sidebar-head { justify-content: center; padding-left: 0; padding-right: 0; gap: 0; }
+.sidebar.collapsed .sidebar-head [data-action="back-works"] { display: none; }
+.sidebar.collapsed .sidebar-nav button { justify-content: center; padding-left: 0; padding-right: 0; }
+.sidebar.collapsed .sidebar-foot { justify-content: center; padding-left: 0; padding-right: 0; }
+.sidebar.collapsed .sidebar-logo { width: 28px; height: 28px; border-radius: 6px; }
+
+/* ===================================================================
+ * 顶栏：一行不折。原来是各按钮自由收缩，1440 下「⌘K / 深色 / 运行追踪 /
+ * 关闭服务」全被挤成 2–4 行；这里让按钮不收缩、把伸缩额度全给搜索框。
+ * =================================================================== */
+.topbar { gap: 12px; padding: 0 14px; height: 56px; }
+.topbar-right { flex-wrap: nowrap; flex: 0 0 auto; gap: 6px; }
+.topbar-right .btn { white-space: nowrap; flex: 0 0 auto; }
+.search-box { flex: 1 1 auto; min-width: 150px; width: auto; max-width: 380px; }
+.topbar-context { flex: 0 1 auto; min-width: 0; }
+
+/* ===================================================================
+ * 我的作品：卡片收紧，示例与致谢降权成两行
+ * 原来那两块和真作品一样大、一样大的标题，抢了主内容的注意力。
+ * =================================================================== */
+.work-spine { display: none; }
+.work-card-rich { padding: 16px; }
+.work-card-title { font-size: 22px; line-height: 1.35; }
+.work-card-topline { display: flex; align-items: center; gap: 8px; }
+.work-status { font-size: 12px; }
+
+/* 只在作品卡的简介上限两行：.desc 是通用类，别把别处也截了 */
+.work-card-rich .desc {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--text-dim);
+}
+
+.work-meta-row {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.work-meta-row b { font-size: 14px; color: var(--text); font-variant-numeric: tabular-nums; }
+
+/* 分组小标题 + 行式列表（示例小说 / 借鉴与致谢 用） */
+.section-label {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 32px 0 12px;
+  font-size: 12px;
+  color: var(--text-dim);
+  letter-spacing: .04em;
+}
+.section-label::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+  transform: translateY(-3px);
+}
+
+.rowlist { padding: 0; overflow: hidden; }
+.row { display: flex; align-items: center; gap: 12px; padding: 12px 16px; }
+.row + .row { border-top: 1px solid var(--border); }
+.row-main { min-width: 0; flex: 1; }
+.row-title { font-size: 14px; font-weight: 600; }
+.row-desc {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.row-actions { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
+
+/* ===================================================================
+ * 写作台：工具条一行、提示条收成一行胶囊、正文成为居中的纸页文字栏
+ * 全是样式层，不动 app.js 里生成这些块的逻辑。
+ * =================================================================== */
+/* 工具条与提示条都是列布局的子项：不加 flex:0 0 auto 会被下面的内容压扁（实测压到 21px） */
+.editor-toolbar { flex: 0 0 auto; flex-wrap: nowrap; overflow-x: auto; }
+/* 按钮不许被挤窄：一旦窄了「引用/AI 写作」会折成竖排，比换行还难看。让整条横向滚动。 */
+.editor-toolbar .btn { flex: 0 0 auto; white-space: nowrap; }
+.editor-toolbar::-webkit-scrollbar { height: 0; }
+
+/* 三行提示（蓝图 / 存档 / 审稿）→ 一行可横向滚动的胶囊条 */
+.recovery-bar {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--border);
+}
+.recovery-bar::-webkit-scrollbar { height: 0; }
+.recovery-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  padding: 3px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-soft);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+
+/* 正文列宽：一行 30–35 个中文字，超宽屏也不摊成一行 60 字 */
+.panel-editor #editor-content,
+.panel-editor .editor-meta,
+.panel-editor .editor-status {
+  width: 100%;
+  max-width: 720px;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+/* ===================================================================
+ * 作品总览：一条摘要带 + 左「最近更新」列表 + 右「剧情线」
+ * 原来是四个居中的大数字卡（各占四分之一屏），数字大、信息少、还很占高度。
+ * =================================================================== */
+.ov-summary {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+  padding: 12px 16px;
+  margin-bottom: 20px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+}
+.ov-metric { display: inline-flex; align-items: baseline; gap: 6px; }
+.ov-metric b {
+  font-family: var(--font-serif);
+  font-size: 22px;
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.ov-metric span { font-size: 12px; color: var(--text-dim); }
+.ov-sep { width: 1px; align-self: stretch; background: var(--border); }
+
+.ov-cols {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+@media (max-width: 1000px) { .ov-cols { grid-template-columns: minmax(0, 1fr); } }
+
+.ov-list { padding: 0 0 4px; }
+.ov-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 14px;
+  font-size: 13px;
+  color: var(--text);
+  cursor: pointer;
+}
+.ov-row + .ov-row { border-top: 1px solid var(--border); }
+.ov-row:hover { background: var(--bg-hover); }
+.ov-row-main { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ov-row-meta { flex: 0 0 auto; font-size: 12px; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+
+.ov-kv { padding: 4px 14px 12px; }
+.ov-kv-row { display: flex; gap: 10px; padding: 8px 0; font-size: 13px; line-height: 1.75; }
+.ov-kv-row + .ov-kv-row { border-top: 1px solid var(--border); }
+.ov-kv-k { flex: 0 0 36px; color: var(--text-dim); font-size: 12px; padding-top: 2px; }
+.ov-kv-v { color: var(--text); min-width: 0; }
+
+/* ===================================================================
+ * 日志：一条一张卡 → 一张卡里密排表
+ * 836 条的时候，卡片式要翻很久；DOM 本身已经是「时间/级别/层级/来源/消息」，
+ * 所以这里只改排版，不动 app.js 的 renderLogRow。
+ * =================================================================== */
+.log-list {
+  gap: 0;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.log-row {
+  background: transparent;
+  border: 0;
+  border-left: 2px solid var(--text-dim);
+  border-radius: 0;
+  padding: 0;
+}
+.log-row + .log-row { border-top: 1px solid var(--border); }
+.log-row:hover { background: var(--bg-hover); }
+
+.log-head {
+  display: grid;
+  grid-template-columns: 132px 66px 76px 150px minmax(0, 1fr);
+  gap: 12px;
+  align-items: center;
+  flex-wrap: nowrap;
+  padding: 7px 12px;
+}
+.log-head > * { min-width: 0; }
+
+.log-time {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* 级别：小圆点 + 词，不再用描边胶囊（一排胶囊比表格还吵） */
+.log-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 12px;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+.log-badge::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: 0 0 6px;
+}
+.log-badge-error { color: var(--danger); }
+.log-badge-warn { color: var(--warning); }
+.log-badge-slow { color: var(--primary); }
+.log-badge-info { color: var(--text-dim); }
+.log-badge-layer { color: var(--text-dim); }
+.log-badge-layer::before { display: none; }
+
+.log-kind {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.log-msg {
+  font-size: 13px;
+  color: var(--text);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 文件位置与堆栈：常驻会把每条撑到 69px，扫描时用不上。
+   改成悬停显示；点开过的 <details> 保持展开（[open] 优先），不会一移开鼠标就消失。 */
+.log-loc { display: none; }
+.log-row:hover .log-loc { display: block; }
+.log-details { display: none; }
+.log-row:hover .log-details,
+.log-details[open] { display: block; }
+
+.log-loc {
+  margin: 0;
+  padding: 0 12px 6px 156px;
+  font-size: 11px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.log-details { padding: 0 12px 8px 156px; font-size: 12px; }
+.log-details summary { cursor: pointer; color: var(--text-dim); }
+.log-details pre {
+  margin: 6px 0 0;
+  padding: 8px;
+  background: var(--bg-soft);
+  border-radius: var(--radius-sm);
+  overflow: auto;
+  font-size: 11px;
+  max-height: 240px;
+}
+
+/* ===================================================================
+ * 故事设计 · 设定库：分类行不再每行挂一个红色「删」
+ * 5 个分类 5 个删除按钮，把浏览的注意力全拉走了；改成悬停才出现。
+ * =================================================================== */
+.category-item .btn.danger {
+  opacity: 0;
+  transition: opacity .15s;
+}
+.category-item:hover .btn.danger,
+.category-item:focus-within .btn.danger { opacity: 1; }
+
+/* 计数右对齐、等宽数字，扫一遍就能横向比大小 */
+.category-item .muted {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+}
+
+/* 词条详情：正文按纸页读，保留换行 */
+.terms-detail .card {
+  font-size: 13px;
+  line-height: 1.8;
+  color: var(--text-dim);
+  white-space: pre-wrap;
+  padding: 14px;
+}
+
+/* ===================================================================
+ * 故事状态与工具：7 个入口横排会挤成两行，改成左侧二级导航 + 右侧内容
+ * =================================================================== */
+.ai-board-wrap {
+  display: grid;
+  grid-template-columns: 208px minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+@media (max-width: 1000px) {
+  .ai-board-wrap { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .ai-subnav { flex-direction: row; flex-wrap: wrap; position: static; }
+}
+
+.ai-subnav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0;
+  border: 0;
+  position: sticky;
+  top: 16px;
+}
+.ai-subnav .board-tab {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  height: 34px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 13px;
+  text-align: left;
+}
+.ai-subnav .board-tab:hover { background: var(--bg-hover); color: var(--text); }
+.ai-subnav .board-tab.active {
+  background: color-mix(in srgb, var(--primary) 12%, transparent);
+  color: var(--primary);
+  font-weight: 600;
+}
+
+/* ===================================================================
+ * 共享资料：17 个分类标签（铺满四行）→ 左侧分类栏 + 右侧资料行
+ * 每行原本三个按钮，改成常态只留「读原文」，其余悬停才出现。
+ * =================================================================== */
+.lib-tool { display: flex; align-items: center; gap: 6px; padding: 12px 14px 0; }
+
+.lib-grid {
+  display: grid;
+  grid-template-columns: 216px minmax(0, 1fr);
+  margin-top: 10px;
+  border-top: 1px solid var(--border);
+}
+@media (max-width: 1000px) {
+  .lib-grid { grid-template-columns: minmax(0, 1fr); }
+  .lib-cats { border-right: 0; border-bottom: 1px solid var(--border); max-height: 220px; }
+}
+
+.lib-cats {
+  padding: 8px;
+  border-right: 1px solid var(--border);
+  max-height: calc(100vh - 420px);
+  overflow: auto;
+}
+.lib-cat {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 12px;
+  text-align: left;
+}
+.lib-cat:hover { background: var(--bg-hover); color: var(--text); }
+.lib-cat.active {
+  background: color-mix(in srgb, var(--primary) 12%, transparent);
+  color: var(--primary);
+  font-weight: 600;
+}
+.lib-cat-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lib-cat-n { flex: 0 0 auto; font-variant-numeric: tabular-nums; opacity: .75; }
+
+.lib-docs { min-width: 0; max-height: calc(100vh - 420px); overflow: auto; }
+.lib-docs .st-character-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 14px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+  margin: 0;
+}
+.lib-docs .st-character-item:last-child { border-bottom: 0; }
+.lib-docs .st-character-item:hover { background: var(--bg-hover); }
+.lib-docs .st-character-item > .row { margin-top: 0 !important; flex-wrap: wrap; gap: 6px; }
+.lib-docs .st-character-item > .row:first-child { flex: 1; min-width: 0; }
+.lib-docs .st-character-item > .row:last-child { flex: 0 0 auto; }
+
+/* 常态只留「读原文」，标记缺失 / 确认删除 悬停才出 */
+.lib-docs .st-character-item > .row:last-child .btn:not([data-action="library-view"]) {
+  opacity: 0;
+  transition: opacity .15s;
+}
+.lib-docs .st-character-item:hover > .row:last-child .btn:not([data-action="library-view"]),
+.lib-docs .st-character-item:focus-within > .row:last-child .btn:not([data-action="library-view"]) { opacity: 1; }
+
+/* ===================================================================
+ * 借鉴与致谢：三列小卡 → 两栏卡（每张卡写清「在本工坊里做什么」+ 许可行）
+ * =================================================================== */
+.thanks-intro {
+  margin: 6px 0 20px;
+  font-size: 13px;
+  line-height: 1.8;
+  color: var(--text-dim);
+  max-width: 78ch;
+}
+.thanks-note {
+  margin: 0 0 12px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--text-dim);
+  max-width: 78ch;
+}
+.thanks-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+@media (max-width: 1000px) { .thanks-cards { grid-template-columns: minmax(0, 1fr); } }
+
+.thanks-card { padding: 16px; display: flex; flex-direction: column; }
+.thanks-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.thanks-head h3 {
+  font-family: var(--font-ui);
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0;
+  margin: 0;
+}
+.thanks-role {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--text-dim);
+}
+/* 状态是一整句（含核验版本），不是短标签：放成独立行，不要塞进胶囊里撑长 */
+.thanks-status {
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--text-dim);
+}
+.thanks-here {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+  line-height: 1.8;
+  color: var(--text);
+}
+.thanks-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+  flex-wrap: wrap;
+}
+.thanks-license {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-dim);
+}
+
+/* ===================================================================
+ * 一键成书 · 启动页：把「开始」从第 3 节挪成常驻底栏
+ * 这是整页唯一的出口，滚到哪都该在手边。
+ * =================================================================== */
+.ocbv-launch-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 16px;
+  padding: 12px 16px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+}
+.ocbv-launch-sum {
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-dim);
+  min-width: 0;
+}
+.ocbv-launch-bar .grow { flex: 1; }
+@media (max-width: 900px) {
+  .ocbv-launch-bar { flex-wrap: wrap; }
+  .ocbv-launch-sum { flex: 1 1 100%; }
+}
+/* 底栏是浮在内容上的，主区要留出它占的高度，否则最后一段文字永远被压住 */
+.ocbv-main { padding-bottom: 88px; }
+/* 左栏「新建作品」内容少，不必被右栏拉成等高（会留一大块空白） */
+.ocbv-grid2 { align-items: start; }
+
+/* ===================================================================
+ * AI 创作：描述输入框撑满卡片（原来固定窄宽，卡片大片空着）
+ * =================================================================== */
+#ai-create-prompt {
+  width: 100%;
+  min-height: 148px;
+  line-height: 1.8;
+  resize: vertical;
+}
+
+/* 故事设计各页签里的长文本框同样别挤成一条窄条（长期记忆 / 作者注都受影响） */
+.board-content textarea {
+  width: 100%;
+  min-width: 0;
+  min-height: 120px;
+  line-height: 1.8;
+  resize: vertical;
+}
+
+/* ===================================================================
+ * 运行追踪：工具条一行、空态成卡、历史录制行式列表
+ * =================================================================== */
+.trace-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.trace-toolbar select,
+.trace-toolbar input[type="search"] { height: 32px; }
+
+.trace-hint {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-soft);
+  font-size: 12px;
+  line-height: 1.75;
+  color: var(--text-dim);
+}
+
+/* 没录制时给一个像样的空态，而不是空白区 */
+.trace-list:empty {
+  display: grid;
+  place-items: center;
+  min-height: 168px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--bg-card);
+}
+.trace-list:empty::before {
+  content: "还没有录制：点「开始录制」，然后在界面上正常操作即可。停止后这份记录会出现在下面的历史里。";
+  max-width: 46ch;
+  text-align: center;
+  font-size: 13px;
+  line-height: 1.8;
+  color: var(--text-dim);
+  padding: 24px;
+}
+
+.trace-sessions { margin-top: 24px; }
+.trace-sessions-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 8px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+}
+.trace-sessions-list { display: flex; flex-direction: column; gap: 0; }
+.trace-sessions-list > * {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+}
+.trace-sessions-list > *:first-child { border-top: 1px solid var(--border); }
+.trace-sessions-list > *:hover { background: var(--bg-hover); }
+
+/* ===================================================================
+ * 一键成书 · 新建作品向导：步骤从顶部横排药丸 → 左侧竖排步骤栏
+ * DOM 本来就是「nav.ocbv-steps + section.ocbv-card」，纯 CSS 重排即可。
+ * 用 :has() 只作用于带步骤条的页面，跑批/完成页不受影响。
+ * =================================================================== */
+.ocbv-main:has(.ocbv-steps) {
+  display: grid;
+  grid-template-columns: 260px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+.ocbv-main:has(.ocbv-steps) .ocbv-steps {
+  flex-direction: column;
+  flex-wrap: nowrap;
+  gap: 2px;
+  margin-bottom: 0;
+  padding: 8px;
+  position: sticky;
+  top: 16px;
+}
+.ocbv-main:has(.ocbv-steps) .ocbv-step {
+  width: 100%;
+  justify-content: flex-start;
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  font-size: 13px;
+}
+.ocbv-main:has(.ocbv-steps) .ocbv-step.active {
+  background: color-mix(in srgb, var(--primary) 12%, transparent);
+  color: var(--primary);
+  font-weight: 600;
+}
+.ocbv-main:has(.ocbv-steps) .ocbv-step.done i {
+  background: color-mix(in srgb, var(--success) 18%, transparent);
+  color: var(--success);
+  border-color: transparent;
+}
+/* 底部「上一步 / 下一步 / 保存并退出」跟在视口底部，长表单不用滚到底才能继续 */
+.ocbv-main:has(.ocbv-steps) .ocbv-actions:last-child {
+  position: sticky;
+  bottom: -1px;
+  background: var(--bg-card);
+  padding-bottom: 8px;
+}
+@media (max-width: 1000px) {
+  .ocbv-main:has(.ocbv-steps) { display: flex; flex-direction: column; }
+  .ocbv-main:has(.ocbv-steps) .ocbv-steps { flex-direction: row; flex-wrap: wrap; position: static; }
+  .ocbv-main:has(.ocbv-steps) .ocbv-step { width: auto; }
+}
+
+/* ===================================================================
+ * 一键成书 · 运行中：单列卡片堆 → 三栏（概览+时间线 / 事件日志 / 门禁+用量）
+ * =================================================================== */
+.ocbv-run-grid {
+  display: grid;
+  grid-template-columns: 300px minmax(0, 1fr) 340px;
+  gap: 16px;
+  align-items: start;
+}
+.ocbv-run-col { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+@media (max-width: 1280px) {
+  .ocbv-run-grid { grid-template-columns: minmax(0, 1fr); }
+}
+/* 左栏窄，阶段时间线改成竖排更省横向空间 */
+.ocbv-run-col .ocbv-timeline { flex-direction: column; align-items: flex-start; gap: 4px; }
+/* 右栏 340px 里塞六个指标：三列会挤到折行，改两列并把数字压小、禁止断行 */
+.ocbv-run-col .ocbv-grid3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.ocbv-run-col .ocbv-metric { min-width: 0; }
+.ocbv-run-col .ocbv-metric strong { font-size: 17px; white-space: nowrap; }
+.ocbv-run-col .ocbv-metric > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

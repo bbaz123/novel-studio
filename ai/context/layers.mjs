@@ -55,7 +55,12 @@ export const LAYERS = [
   // 才存在（与 story_state 同口径：未开启的作品 assembled/manifest 逐字节不变）。
   // 资料永不 canon：层标题与条目标注一律写明「参考资料（非本书事实）」（见 ai/library/ 与
   // recall-meta.mjs 的资料分支）。P0 实测：find 文件级命中、取回窗口 = 前 30 行。
-  { id: 'library', label: '参考资料（非本书事实）', kind: 'cond', cap: 1200, gated: true,
+  // 2026-12-06（M1 预算账）：4 个门控层从 kind:'cond' 改为 kind:'flex' + 声明 floor。
+  // 它们仍然只在显式打开时才进入层列表（未打开时逐字节等价不变），区别在于**打开后可以被
+  // 总预算收缩**：floor 是其正文收缩下限（装配器按此夹紧档位），而 computeFloor(mode) 默认
+  // 仍不计入它们。不改的话，开满 4 层时可用性下限会被算成 29,875（fixedBody 把 cap 全算满），
+  // 远超 TOTAL_BUDGET 的 26,000——预算常量与核算脱节。
+  { id: 'library', label: '参考资料（非本书事实）', kind: 'flex', cap: 1200, floor: 600, gated: true,
     source: 'OpenViking find（共享资料根 top-4 / 阈值 0.40 / 每条 300 字 / 前 30 行）' },
   { id: 'events', label: '最近事件（事件账本）', kind: 'fixed', cap: 1800,
     source: 'story_events 近 30 条 × 每条 200 字' },
@@ -78,22 +83,41 @@ export const LAYERS = [
   // ⚠ gated: true —— 这是一层**门控层**：只有当作品显式打开「确定性故事状态」开关时，
   // 调用方才会把它推进层列表。未打开的作品里它**根本不存在**（不是 emitted:false），
   // 因此 assembled、manifest、excluded 三者都与它出现之前逐字节一致。
-  { id: 'story_state', label: '故事状态（正典/时间线/契约/知识边界）', kind: 'cond', cap: 2400, gated: true,
+  { id: 'story_state', label: '故事状态（正典/时间线/契约/知识边界）', kind: 'flex', cap: 2400, floor: 800, gated: true,
     source: 'story_facts + story_timeline_entries + chapter_contracts + character_knowledge + story_entities' },
   // ⚠ gated: true —— R07 编辑规则层：作者在「创作上下文 → 编辑规则」里显式打开后才推进层列表。
   // 未打开的作品里它**根本不存在**（不是 emitted:false），assembled/manifest/excluded 与它出现之前逐字节一致。
-  { id: 'edit_rules', label: '编辑规则（保护规则 / 档位 / 能力 / 题材档）', kind: 'cond', cap: 2400, gated: true,
+  { id: 'edit_rules', label: '编辑规则（保护规则 / 档位 / 能力 / 题材档）', kind: 'flex', cap: 2400, floor: 800, gated: true,
     source: 'ai/editing/rules.mjs（本项目自写规则资产；版本与 hash 见 /api/novel/editing）' },
   // ⚠ gated: true —— R09 作者意图 / 文风证据层：作品里有作者意图或启用的样文时才推进层列表。
   // 没有这些数据的作品里它**根本不存在**（不是 emitted:false）：assembled/manifest/excluded 与接入前逐字节一致。
-  { id: 'author_intent', label: '作者意图与文风证据（长期方向/阶段重点/本章意图 + 样文风格统计）', kind: 'cond', cap: 2400, gated: true,
+  { id: 'author_intent', label: '作者意图与文风证据（长期方向/阶段重点/本章意图 + 样文风格统计）', kind: 'flex', cap: 2400, floor: 800, gated: true,
     source: 'author_intents + author_samples/style_profiles（作者侧数据；样文只作风格证据，不是本书事实）' },
   { id: 'redlines', label: '写作风格红线', kind: 'fixed', cap: 4000,
     source: 'writing_redlines + style_positive' },
 ];
 
-/** 收缩顺序（按 id）。顺序即优先级：先压前文衔接，再压大纲，最后压世界观。 */
-export const FLEX_ORDER = ['story_tail', 'outline', 'world'];
+/**
+ * **条件层**：会真的产生 manifest 行、但**不属于** `LAYERS` 固定规格的层 id。
+ *
+ * 目前只有一个：`mandatory`（M11 必达条目层，由「本章 active 契约 + 置顶世界观条目」动态产生）。
+ * 它必须在 `PROVENANCE` 里声明溯源（完整性检查 C7 只认这张表，缺了就每章一条 warn），
+ * 但**不能**进 `LAYERS`——那会改变层数、层序与 `computeFloor` / `totalBudgetOf` 的核算口径。
+ *
+ * 留这个清单的唯一理由：让 `.p1-baseline/test-context-manifest.mjs` 的
+ * 「PROVENANCE 里没有多余的层」继续能抓**拼错的 id**（白名单之外的多余键照样判红）。
+ */
+export const CONDITIONAL_LAYERS = ['mandatory'];
+
+/**
+ * 收缩顺序（按 id）。顺序即优先级：先压门控层（作品可关掉的「可选层」），再压前文衔接，
+ * 最后压大纲与世界观——**核心层排在后面，越晚被压**。
+ *
+ * 门控层未启用时根本不在本次装配里，收敛循环按 id 找不到就跳过；manifest 的
+ * `trimPriority` 由 `trimPriorityOf(id, presentIds)` 按「本次实际出现的层」重排，
+ * 因此未开门控的作品里 `story_tail` 的优先级仍是 1——manifest 与该层接入前逐字节一致。
+ */
+export const FLEX_ORDER = ['library', 'story_state', 'edit_rules', 'author_intent', 'story_tail', 'outline', 'world'];
 
 /** 收缩档位（正文 cap 的逐档下调）。 */
 export const FLEX_CAPS = [2400, 1600, 800, 400];
@@ -175,8 +199,15 @@ export function recallGapReason(recall) {
  * 是拿形式上的达标换真实的质量损失。
  * 口径见 `docs/context-contract.md` §三；回归判据在 `.p1-baseline/test-assembler.mjs`
  * 与 `harness-plugins/novel-writing/test/smoke.mjs` 的「大作品 settings 必须收敛」断言。
+ *
+ * 2026-12-06 校正（M1 上下文预算账）：4 个门控层由 `cond`（cap 全量计入下限）改为 `flex`
+ * （floor 600/800/800/800）。开满门控时 settings 下限 = 默认下限 18,173 + 4 层标题/分隔/截断
+ * 提示 335 + floor 合计 3,000 = **21,508**，旧常量 19,000 **不可达**。按同一条规则处置：
+ * 抬到 **22,000**（= 下限 + 492 余量），**不动 floor**——门控层打开时它们本就是作者要看的
+ * 质量内容，压到 400 字以下等于用形式达标换内容缺失。full 档开满门控 = 24,699 ≤ 26,000，
+ * 不需要动；未开门控时下限仍是 21,364 / 18,173（逐字节不变）。
  */
-export const TOTAL_BUDGET = { settings: 19000, default: 26000 };
+export const TOTAL_BUDGET = { settings: 22000, default: 26000 };
 
 /**
  * 某层在给定模式下的**正文 cap**。
@@ -253,10 +284,26 @@ export function budgetCapOf(layer, mode = 'full') {
  * 可执行下限：所有不收缩层的正文上限 + 收缩层下限 + 标题开销 + 层间分隔 + 截断提示语开销。
  * 规则来自历史失误 1：凡设预算常量，先算「可执行下限」，再定值。
  */
-export function computeFloor(mode = 'full', { includeGated = false } = {}) {
+export function computeFloor(mode = 'full', { includeGated = false, enabledGated = null } = {}) {
   // 门控层（gated）默认**不计入**可执行下限：未打开开关的作品里它根本不存在，
   // 把它算进 fixedBody 会让所有既有作品的下限凭空变化（预算行为就不是等价的了）。
-  const present = LAYERS.filter((l) => presentIn(l, mode) && (includeGated || l.gated !== true));
+  //
+  // `enabledGated`：本次装配**实际启用**的门控层 id（数组或 Set），与 `includeGated` 取并集。
+  // 为什么需要它：`includeGated` 只能回答「全开」这一种情形，而作者可能只开了其中一两层；
+  // 按实际启用层核算，才能让「这作品的下限 ≤ 预算」这条断言对每种开关组合都成立。
+  //   不传              → 未开门控（与旧值逐字节一致）
+  //   {enabledGated:[…]} → 只计这些门控层
+  //   {includeGated:true}→ 全部打开
+  const enabled = enabledGated == null
+    ? null
+    : (enabledGated instanceof Set ? enabledGated : new Set(enabledGated));
+  if (enabled != null) {
+    // 拼错的 id 若被静默忽略，核算就会少算一层而断言仍然"通过"——这是最坏的一类假绿。
+    const unknown = [...enabled].filter((id) => !LAYERS.some((l) => l.id === id && l.gated === true));
+    if (unknown.length) throw new Error(`computeFloor：enabledGated 里有未知或非门控层 id：${unknown.join(', ')}`);
+  }
+  const present = LAYERS.filter((l) => presentIn(l, mode)
+    && (l.gated !== true || includeGated || (enabled != null && enabled.has(l.id))));
   const headerTotal = present.reduce((n, l) => n + headerOf(l.label).length, 0);
   const separatorTotal = Math.max(0, present.length - 1) * 2;
   let fixedBody = 0;
@@ -400,6 +447,19 @@ export const PROVENANCE = {
     knowledge_scope: 'author', selection: 'direct',
     reason: '写作风格红线与正向风格契约：写作与审稿两条通道同源',
   },
+  // M11（2026-12-08 修）：必达层的溯源声明。
+  // 必达层**故意不在 LAYERS 里**：它不是固定规格，而是由「本章 active 契约 + 置顶世界观条目」
+  // 动态产生的；加进 LAYERS 会改变层数、层序与 computeFloor / totalBudgetOf 的预算核算，影响面完全不同。
+  // 但 manifest 的 `source` 只从这张表取（assembler.mjs: `source: prov ? prov.source : ''`），
+  // 缺这一条时 C7 会判「无溯源声明：mandatory」→ 每次真实章节装配都落一条 warn，
+  // integrity 从 PASS 掉到 WARNING（既有验收 golden-novel 8c 因此转红、告警疲劳）。
+  // 所以这里**只补溯源**，不动层规格。
+  mandatory: {
+    source: 'chapter_contracts（本章 active 契约）+ world_entries(is_pinned)', temporal_scope: 'present',
+    knowledge_scope: 'author', selection: 'direct',
+    reason: '作者确认的不可变规则与本章强制契约：必须整条送达、装不下就停——防「设定静默缺席」导致的写偏',
+    known_gap: '必达层不在 LAYERS 里，因此**不参与** computeFloor 的静态下限核算；它改由层上的 countsInBudget 单独加进本次装配的总预算（P2-02），所以"下限 ≤ 预算"那条静态断言覆盖不到它',
+  },
 };
 
 /** 取某层的溯源声明（未知层返回 null，由调用方决定怎么处理——不编造）。 */
@@ -416,11 +476,19 @@ export function provenanceOf(layerId) {
  *
  * 为什么派生而不是手写一张优先级表：手写的那张一旦与 `FLEX_ORDER` 不一致，
  * 清单会开始描述一个不存在的世界（"这层优先级是 2"而实际最后才压它）。
+ *
+ * `presentIds`（可选）：本次装配**实际出现**的层 id 集合。给了它就只在在场的弹性层之间
+ * 排名——未启用的门控层不在本次装配里，不该把 `story_tail` 从 1 顶到 5，否则
+ * 「未开门控时 manifest 逐字节不变」就不成立了。不传则退回静态序号（旧行为）。
  */
-export function trimPriorityOf(layerId) {
+export function trimPriorityOf(layerId, presentIds = null) {
   const layer = layerById(layerId);
   if (!layer) return null;
   if (layer.kind === 'fixed') return 'never';
   const idx = FLEX_ORDER.indexOf(layerId);
-  return idx >= 0 ? idx + 1 : null;
+  if (idx < 0) return null;
+  if (!presentIds) return idx + 1;
+  let rank = 0;
+  for (let i = 0; i <= idx; i++) if (presentIds.has(FLEX_ORDER[i])) rank++;
+  return rank || idx + 1;
 }

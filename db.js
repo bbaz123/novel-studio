@@ -77,6 +77,10 @@ CREATE TABLE IF NOT EXISTS works (
   narrative_pov TEXT NOT NULL DEFAULT '',
   style_positive TEXT NOT NULL DEFAULT '',
   ov_uri TEXT NOT NULL DEFAULT '',
+  -- 故事设计 · 大纲基石（2026-12-08）：核心概念 / 主题 / 三幕 / 冲突。
+  -- 为什么用单列 JSON 而不是四个字段：这几块是**一起编辑、一起展示**的结构化文案，
+  -- 拆列会让「三幕节拍」这种嵌套结构再开一张表；存 JSON 只动一列，读时缺字段按空处理。
+  outline_json TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
   updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
@@ -115,6 +119,10 @@ CREATE TABLE IF NOT EXISTS chapters (
   blueprint_json TEXT NOT NULL DEFAULT '',
   target_words INTEGER NOT NULL DEFAULT 0,
   context_character_ids TEXT NOT NULL DEFAULT '',
+  -- 故事设计 · 细纲（2026-12-08）：这一章的施工图（视角/目标/冲突/转折/场景清单/时间线…）。
+  -- 与 blueprint_json 分开：blueprint 是 AI 规划基线，detail_json 是作者手写的细纲，
+  -- 两者用途不同，混存会让「重新规划」覆盖作者手写的字段。
+  detail_json TEXT NOT NULL DEFAULT '',
   position INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
   updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
@@ -343,6 +351,43 @@ CREATE TABLE IF NOT EXISTS story_events (
   dedup_key TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
+
+-- 剧情线事件挂载（M2a，追加式）：把 story_events 挂到 plotlines 上，并标明它在这条线上是什么角色
+-- （start 起线 / beat 推进 / turn 转折 / resolve 收束）。为什么不用 plotline_characters 兼职：
+-- 那张表是「人物在某条线上」的成员关系，不是事件的时序编排；混在一起会让「这条线走到第几步」
+-- 无法回答。UNIQUE(work_id, plotline_id, event_id, role) 让同一事件的同一角色位重复挂载变成
+-- 可检测的重复行，而不是靠调用方自觉去重。ON DELETE CASCADE：作品/剧情线/事件任一被删，
+-- 挂载行随之消失（挂载不是独立事实，它只描述三者之间的关系）。
+CREATE TABLE IF NOT EXISTS plotline_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  work_id INTEGER NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+  plotline_id INTEGER NOT NULL REFERENCES plotlines(id) ON DELETE CASCADE,
+  event_id INTEGER NOT NULL REFERENCES story_events(id) ON DELETE CASCADE,
+  role TEXT NOT NULL DEFAULT 'beat' CHECK(role IN ('start','beat','turn','resolve')),
+  position INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  UNIQUE(work_id, plotline_id, event_id, role)
+);
+CREATE INDEX IF NOT EXISTS idx_plotline_events_event ON plotline_events(event_id);
+
+-- 角色成长弧（M2a，追加式）：里程碑 + planned/achieved 两态 + 章节锚点 + 证据事件。
+-- 为什么 chapter_id 与 chapter_index 分开存：章节被删时 chapter_id 置 NULL（ON DELETE SET NULL），
+-- 但「这条弧发生在第几章」不能跟着丢，否则弧的时间位置消失；所以 chapter_index 是独立不可空列，
+-- 默认 -1 表示「还没定位到章」。evidence_event_id 可空：作者可以先登记计划，之后再挂证据。
+CREATE TABLE IF NOT EXISTS character_arcs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  work_id INTEGER NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+  character_id INTEGER NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
+  milestone TEXT NOT NULL DEFAULT '',
+  phase TEXT NOT NULL DEFAULT 'planned' CHECK(phase IN ('planned','achieved')),
+  chapter_id INTEGER REFERENCES chapters(id) ON DELETE SET NULL,
+  chapter_index INTEGER NOT NULL DEFAULT -1,
+  evidence_event_id INTEGER REFERENCES story_events(id) ON DELETE SET NULL,
+  note TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE INDEX IF NOT EXISTS idx_character_arcs_char ON character_arcs(work_id, character_id, chapter_index);
 
 -- 长期记忆版本历史：每次自动/手动更新都留快照，可回滚（git 式记忆）。
 CREATE TABLE IF NOT EXISTS memory_versions (
@@ -1442,6 +1487,17 @@ const MIGRATIONS = [
   // 没有它时，报告被改写后旧选择仍能通过"ID 存在"检查 —— 身份对得上、内容对不上。
   `ALTER TABLE revision_selections ADD COLUMN review_hash TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE revision_selections ADD COLUMN evidence_status TEXT NOT NULL DEFAULT ''`,
+  // ── M2a（2026-12-06）：事件前置依赖 —— 事件级因果链的机器可读入口 ──────────────
+  // 存 JSON 数组（前置事件 id 列表），默认 '[]' → 存量事件语义完全不变（等价于「无前置」）。
+  // 为什么不建关联表：前置是一组**有序** id，读时整组取用、不参与 JOIN 过滤；单列足够，
+  // 也避免为一条链再引入一张需要同步维护的表（表越多，半迁移风险越大）。
+  // 追加在数组末尾：迁移 id 是下标派生（m001…），从中间插入会让既有库的账本编号整体错位。
+  `ALTER TABLE story_events ADD COLUMN prerequisite_event_ids TEXT NOT NULL DEFAULT '[]'`,
+  // 故事设计（2026-12-08）：大纲基石与章节细纲。默认空串 → 存量作品/章节按「尚未填写」处理，
+  // 读路径用缺字段兜底，旧数据不需要任何回填。
+  // ⚠ 必须追加在数组末尾：迁移 id 是下标派生（m001…），插到中间会让既有库的账本编号整体错位。
+  `ALTER TABLE works ADD COLUMN outline_json TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE chapters ADD COLUMN detail_json TEXT NOT NULL DEFAULT ''`,
 ];
 // ── D4（S06 已修）：迁移必须**有账本**且**事务化** ──────────────────────────────
 // 病灶：旧循环逐条 `try { db.exec(sql) } catch {}` ——

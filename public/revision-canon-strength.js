@@ -92,7 +92,7 @@
       const title = textOf(e && e.title).trim();
       // 单字标题会到处误命中，不参与匹配
       if (title.length >= 2 && hay.includes(title)) consider(e, title, 'title-verbatim');
-      // ⚠️ 关键词分隔符**不能含空格**：`D 级` 这种带空格的词条关键词会被空格切成
+      // ️ 关键词分隔符**不能含空格**：`D 级` 这种带空格的词条关键词会被空格切成
       // `D` / `级` 两个单字，而单字被长度过滤丢弃 → 整条词条匹配不上（实测踩过）。
       const kws = textOf(e && e.keywords).split(/[,，;；|/]+/).map((x) => x.trim()).filter((x) => x.length >= 2);
       for (const kw of kws) if (hay.includes(kw)) consider(e, kw, 'keyword-verbatim');

@@ -820,6 +820,27 @@
     };
   }
 
+  /**
+   * M9：复验回执的请求体（纯函数，便于断言"复验成功后到底上报了什么"）。
+   *
+   * 服务端把它落成 app_settings 的 revision_verified:<work>:<chapter> 回执；合并时服务端
+   * 用这份回执判断"这版候选到底验没验过"。`content` 是可选的强证据：给了服务端就存
+   * sha16(正文)，与合并时它自己算的 hash 同口径；不给就只存客户端候选指纹（弱一点）。
+   */
+  function verifiedReceiptPayloadOf(input = {}) {
+    const payload = {
+      work_id: Number(input.workId) || 0,
+      chapter_id: Number(input.chapterId) || 0,
+      candidate_hash: textOf(input.candidateHash),
+      verdict: textOf(input.verdict),
+    };
+    if (input.reviewId !== undefined && input.reviewId !== null && input.reviewId !== '') {
+      payload.review_id = Number(input.reviewId) || null;
+    }
+    if (typeof input.content === 'string' && input.content) payload.content = input.content;
+    return payload;
+  }
+
   return {
     VERSION,
     STATES,
@@ -852,6 +873,7 @@
     wideningOpFor,
     mergeGateOf,
     mergeAdoptPayloadOf,
+    verifiedReceiptPayloadOf,
     FORCE_ACK,
     roundsUsedOf,
     mergeRepairRounds,

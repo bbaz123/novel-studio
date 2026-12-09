@@ -38,6 +38,19 @@ export function activeProfileName() {
 function readJson(p) { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return null; } }
 
 /**
+ * 解析真实路径；Windows 上必须优先用 `realpathSync.native`。
+ *
+ * 为什么（2026-12-07 干净环境实测）：安装器在没有符号链接权限时创建的是 **junction**
+ * （普通 Windows 账户的默认结果），而 `fs.realpathSync`（libuv 实现）不解析 junction，
+ * `realpathSync.native`（GetFinalPathNameByHandle）会解析。用错实现会把"已经装好"判成
+ * `link_ok:false` → 界面永远提示未安装、创建审计永远 409，且同一目录能正常 require——
+ * 症状与真实原因完全脱节。解析失败返回空串，由调用方按"不可用"处理。
+ */
+function realPathOf(p) {
+  try { return (typeof fs.realpathSync.native === 'function' ? fs.realpathSync.native : fs.realpathSync)(p); } catch { return ''; }
+}
+
+/**
  * 只读状态：源码 / 每个 home 的依赖、bundle、链接是否都指向本仓库。
  * @returns {{name, version, source_dir, source_exists, profile, installs:Array, ready:boolean, installed_anywhere:boolean}}
  */
@@ -50,8 +63,8 @@ export function auditPluginStatus({ profile = activeProfileName() } = {}) {
     const dep = pkg && pkg.dependencies ? String(pkg.dependencies[PLUGIN_NAME] || '') : '';
     const bundles = pkg && pkg.dsh && pkg.dsh.profile && Array.isArray(pkg.dsh.profile.bundles) ? pkg.dsh.profile.bundles : [];
     const link = path.join(h, 'profiles', 'node_modules', PLUGIN_NAME);
-    let linkOk = false;
-    try { linkOk = fs.realpathSync(link).toLowerCase() === fs.realpathSync(PLUGIN_SOURCE_DIR).toLowerCase(); } catch { linkOk = false; }
+    const linkTarget = realPathOf(link);
+    const linkOk = Boolean(linkTarget) && linkTarget.toLowerCase() === realPathOf(PLUGIN_SOURCE_DIR).toLowerCase();
     const pointsHere = String(dep).toLowerCase().endsWith(path.join('harness-plugins', PLUGIN_NAME).toLowerCase());
     return {
       home: h,

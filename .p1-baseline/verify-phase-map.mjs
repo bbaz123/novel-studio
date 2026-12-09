@@ -91,7 +91,7 @@ export const PHASES = [
       'docs/ai-core.md',
     ],
     evidence: [
-      'docs/p2-assembler-verification.md', 'docs/ai-core.md',
+       'docs/ai-core.md',
       '.p1-baseline/verify-invariants.mjs', '.p1-baseline/test-assembler.mjs',
     ],
     rollback: 'shared',
@@ -109,7 +109,7 @@ export const PHASES = [
       'server.js',
     ],
     evidence: [
-      'docs/p3-retrieval-verification.md',
+
       '.p1-baseline/verify-retrieval.mjs', '.p1-baseline/verify-plugin-tools.mjs',
     ],
     rollback: 'shared',
@@ -129,7 +129,7 @@ export const PHASES = [
       'server.js',
     ],
     evidence: [
-      'docs/p4-policy-verification.md', 'ai/policy.mjs',
+       'ai/policy.mjs',
       '.p1-baseline/verify-ai-branches.mjs', '.p1-baseline/test-model-switch-gate.mjs',
     ],
     note: '策略单点化本身可撤（恢复各处字面量），但 ai/policy.mjs 被 harness.js 与 server.js import，'
@@ -149,7 +149,7 @@ export const PHASES = [
       'server.js',
     ],
     evidence: [
-      'docs/p5-memory-eval-verification.md', 'ai/edit-distance.mjs',
+       'ai/edit-distance.mjs',
       '.p1-baseline/test-edit-distance.mjs', '.p1-baseline/verify-eval-metric.mjs',
     ],
     note: '建表是增量迁移（向后兼容），但埋点挂钩落在 server.js 与 public/app.js（与 P3/P4 共享），'
@@ -166,7 +166,7 @@ export const PHASES = [
     ],
     evidence: [
       '.p6-cutover/cutover.mjs', '.p6-cutover/snapshot.mjs', '.p6-cutover/smoke.mjs',
-      '.p6-cutover/README.md', 'docs/p6-cutover-runbook.md',
+      '.p6-cutover/README.md',
     ],
     note: '切换器与快照工具本身是自足的、可单独移除；但 P6 还含 ai/harness-env.mjs，'
       + '而它被 harness.js 与 .p1-baseline/test-harness-env.mjs import → 整段仍无法单独撤回。'
@@ -183,6 +183,9 @@ export const PHASES = [
       '.p1-baseline/exp-per-task-settings.mjs',
       '.p1-baseline/test-recall-gap.mjs',
       '.p1-baseline/test-sync-gate.mjs',
+      // P1-02/P1-03/P2-08/P3-08：合并同步的删除 / 差量写 / 退出冲刷 / 哈希失效
+      // （fake ovClient，零计费、零网络；是 openviking-sync.js 唯一的端到端离线证据）
+      '.p1-baseline/test-openviking-sync.mjs',
       '.p1-baseline/test-context-cache.mjs',
       // D8-#1：回滚矩阵（实测哪些提交能单独 revert；自带阴性对照）
       '.p1-baseline/revert-matrix.mjs',
@@ -231,6 +234,7 @@ export const PHASES = [
     ],
     evidence: [
       '.p1-baseline/test-recall-gap.mjs', '.p1-baseline/test-sync-gate.mjs',
+      '.p1-baseline/test-openviking-sync.mjs',
       '.p1-baseline/test-context-cache.mjs', '.p1-baseline/exp-per-task-settings.mjs',
       '.p1-baseline/revert-matrix.mjs',
     ],
@@ -347,7 +351,6 @@ export const PHASES = [
       'env-tools-test.mjs',
       '.p1-baseline/test-harness-pool.mjs',
       '.p1-baseline/mutation-check-harness-pool.mjs',
-      'docs/self-review-2026-09-18.md',
     ],
     rollback: 'shared',
     note: '本会话改动落在已被 P0–P6/D8 认领的共享文件里（server.js / public/app.js / harness.js / '
@@ -371,7 +374,10 @@ export const PHASES = [
       'docs/code-review-2026-09-19.md',
       'docs/code-review-2026-09-19-summary.md',
     ],
-    evidence: ['docs/code-review-2026-09-19-summary.md'],
+    evidence: [],
+    // P2-15（2026-12-09）：本阶段没有"跑一条命令就能复核"的证据文件——它的产出就是那两份验收记录
+    // 本身（已被 files 认领并归档进 docs/）。显式声明原因，而不是留空让门禁恒定通过。
+    noEvidenceReason: '本阶段的交付物就是验收记录本身（docs/code-review-2026-09-19.md 与 -summary.md，已在 files 内认领）；没有可机器复核的独立证据文件',
     rollback: 'shared',
     note: '本轮改动的主体落在**已被 P2–P5 认领的共享文件**里（server.js 的 compressStoryMemory / '
       + 'agentMemoryGuardOf / getPath，public/app.js 的 directAIWrite / streamAIDirectWrite / '
@@ -396,7 +402,8 @@ export const PHASES = [
       //    本轮改成"读完整正文"，且 T 没有 guard 列、没有自适应下限。
       'docs/code-review-2026-09-19-round2-summary.md',
     ],
-    evidence: ['docs/code-review-2026-09-19-round2-summary.md'],
+    evidence: [],
+    noEvidenceReason: '本阶段交付物同样是验收记录（docs/code-review-2026-09-19-round2-summary.md，已在 files 内认领）；没有可机器复核的独立证据文件',
     // ⚠️ 这个 'independent' 描述的是**本阶段自己认领的文件**（一份验收记录，没有任何东西 import 它），
     //    **不是**说本轮的行为变更可以独立回滚——那部分永远撤不干净（见 note 第一句）。
     //    别把它读成"这轮能单独撤"：判据是"这个文件撤掉影不影响别人"，不是"这轮改动撤不撤得干净"。
@@ -628,7 +635,7 @@ export const PHASES = [
     evidence: [
       'docs/context-contract.md', '.p1-baseline/test-context-manifest.mjs',
       '.p1-baseline/test-memory-compress-prompt.mjs', '.github/workflows/ci.yml',
-      'scripts/ci-offline-checks.mjs', 'docs/main-v2-upgrade-2026-09-24.md',
+      'scripts/ci-offline-checks.mjs',
     ],
     rollback: 'shared',
     note: '**不能单独回滚**：integrity.mjs / tokens.mjs 被装配器与 server.js import，装配器与 server.js'
@@ -673,12 +680,10 @@ export const PHASES = [
       'docs/phase-map.md',
     ],
     evidence: [
-      'docs/story-state-kernel-2026-09-26.md',
-      'docs/host-contract-1.1-2026-09-26.md',
+
       '.p1-baseline/test-story-state-api.mjs',
       '.p1-baseline/golden-novel.mjs',
       '.p1-baseline/golden-out.json',
-      'docs/golden-novel-regression-2026-09-26.md',
       'docs/host-contract.v1.json',
     ],
     rollback: 'shared',
@@ -706,7 +711,7 @@ export const PHASES = [
       '.p1-baseline/.realtest/probe-schema.mjs',
     ],
     evidence: [
-      'docs/DSH_0.1.7_RC1_RC2_NOVEL_COMPATIBILITY_REPORT.md',
+
       '.p1-baseline/.realtest/probe-config.mjs',
     ],
     rollback: 'independent',
@@ -728,7 +733,6 @@ export const PHASES = [
     ],
     evidence: [
       'docs/ai-write-latency-plan.md',
-      'docs/HARNESS_ARGV_LIMIT_FIX.md',
       'frontend-test.mjs',
     ],
     rollback: 'shared',
@@ -786,18 +790,15 @@ export const PHASES = [
       'docs/enhancement-progress.json',
       'docs/plugin-runtime-map.md',
       'docs/openviking-call-map.md',
-      // 手动实机验收（有限预算；不进 CI）：探针本体 + 两份机读证据（日志由 snapshot 排除规则过滤）
+      // 手动实机验收（有限预算；不进 CI）：只登记探针本体。
+      // 两份机读证据（live-capabilities / smoke-chain.usage）留在本机 `.verify-enh/`，该目录
+      // 被 .gitignore 忽略、干净检出也不存在——**不能**写进 evidence：存在性检查会在干净环境
+      // 恒红（P1-01）。它们属于本地手工证据，不参与仓库门禁。
       '.p1-baseline/probe-live-capabilities.mjs',
-      '.verify-enh/live-capabilities-2026-09-27.json',
-      '.verify-enh/smoke-chain-2026-09-27.usage.json',
     ],
     evidence: [
-      'docs/enhancement-acceptance.md',
-      'docs/enhancement-progress.json',
       'docs/plugin-runtime-map.md',
       'docs/openviking-call-map.md',
-      '.verify-enh/live-capabilities-2026-09-27.json',
-      '.verify-enh/smoke-chain-2026-09-27.usage.json',
       '.p1-baseline/test-import-guard.mjs',
       '.p1-baseline/test-import-rebuild.mjs',
       '.p1-baseline/test-branch-sandbox.mjs',
@@ -808,7 +809,8 @@ export const PHASES = [
       + ' 交付内容是**附加式**的：新能力全部门控或按需触发（导入安全校验只作用于导入；重建流程只有作者显式规划才建表；'
       + ' 分支沙盘 / 样文 / 编辑规则 / 披露视图都默认不参与既有作品的装配），既有作品在功能关闭时装配与默认生成路径逐字节不变。'
       + ' 证据链：scripts/ci-offline-checks.mjs（45 条，含导入安全、导入重建与迁移幂等三条离线检查）、frontend-test.mjs、docs/enhancement-acceptance.md；'
-      + ' 另有用户授权预算内的实机验收（能力探针 7/0 + 整链写作冒烟 7/0，8 次调用 ≈¥0.035，见验收报告 §6.2）。',
+      + ' 另有用户授权预算内的实机验收（能力探针 7/0 + 整链写作冒烟 7/0，8 次调用 ≈¥0.035，见验收报告 §6.2）；'
+      + ' 其机读证据只存本机 `.verify-enh/`（已 gitignore），**不随仓库分发、不参与 evidence 存在性门禁**。',
   },
   {
     id: 'PI',
@@ -826,11 +828,11 @@ export const PHASES = [
       'docs/post-implementation-results.json',
     ],
     evidence: [
-      'docs/post-implementation-audit.md',
-      'docs/post-implementation-acceptance.md',
-      'docs/post-implementation-issues.md',
-      'docs/post-implementation-results.json',
+
     ],
+    // P2-15（2026-12-09）：本阶段的机读证据只存在于本机 `.verify-post/`（已 gitignore、不随仓库分发），
+    // 登记成 evidence 条目会让每个干净检出都判红；显式声明原因，而不是留空让门禁恒过。
+    noEvidenceReason: '机读证据只在本机 .verify-post/（已 gitignore、不随仓库分发）；仓库内可复核的是 docs/post-implementation-audit|acceptance|issues|results 四份交付文档（已在 files 内认领）',
     rollback: 'shared',
     note: '独立重审（不继承上一轮 PASS）发现并修复的缺陷：'
       + '① ISSUE-02：server.js 漏 import sampleSetHash，作品尚无文风档案时 GET /api/novel/style/profile 必 500 → 前端作者样文/档案/意图整卡降级；'
@@ -1010,7 +1012,7 @@ export const PHASES = [
       '.p1-baseline/verify-all.mjs', '.p1-baseline/verify-phase-map.mjs', '.p1-baseline/test-host-contract.mjs',
     ],
     evidence: [
-      'docs/temporal-refactor-audit.md', 'docs/temporal-refactor-progress.md',
+
       'scripts/test-temporal-refactor.mjs', 'tests/temporal/01-pure.test.mjs',
     ],
     rollback: 'shared',
@@ -1032,7 +1034,7 @@ export const PHASES = [
       // 这里留说明而不是留路径：留着路径会让「映射指向的文件是否真的在」一直判红。
     ],
     evidence: [
-      '.audit-2026/A1-ai-pipeline.md',
+
       '.p1-baseline/test-api-key-mask.mjs', '.p1-baseline/test-host-guard.mjs',
     ],
     rollback: 'independent',
@@ -1097,7 +1099,6 @@ export const PHASES = [
     ],
     evidence: [
       'public/patch-safety.js',
-      'docs/safe-editing-gate-20261007.md',
     ],
     rollback: 'shared',
     note: '**只加一层确定性门禁，不改任何模型契约**：补丁 JSON 仍是 `{"patches":[{issue,anchor,revised}]}`，'
@@ -1136,7 +1137,7 @@ export const PHASES = [
       '.p1-baseline/verify-phase-map.mjs',
     ],
     evidence: [
-      'docs/deai-source-fix-round4-20261008.md',
+
       '.p1-baseline/probe-fact-lock-20261008.mjs',
       '.p1-baseline/probe-scan-round4-20261008.mjs',
     ],
@@ -1193,7 +1194,7 @@ export const PHASES = [
       '.p1-baseline/verify-phase-map.mjs',
     ],
     evidence: [
-      'docs/deai-source-fix-round5-20261008.md',
+
       '.p1-baseline/probe-story-shape-20261008.mjs',
       '.p1-baseline/calibrate-story-shape-20261008.mjs',
     ],
@@ -1307,11 +1308,7 @@ export const PHASES = [
       // `tests/narrative-repair/` 已由 SE6 以目录前缀认领（本批在其下新增 08/09/10 三个套件与新样本夹具目录）。
     ],
     evidence: [
-      'docs/narrative-repair-116/source-map.md',
-      'docs/narrative-repair-116/baseline.json',
-      'docs/narrative-repair-116/implementation-report.md',
-      'docs/narrative-repair-116/test-report.md',
-      'docs/narrative-repair-116/rollback.md',
+
       'scripts/run-narrative-repair-116.mjs',
     ],
     rollback: 'independent',
@@ -1341,7 +1338,7 @@ export const PHASES = [
       // ai/editing/narrative-scan.mjs、scripts/test-narrative-repair.mjs）由 SE/SE4/SE5/SE6 共同认领。
     ],
     evidence: [
-      'docs/v118专项-执行与交付报告.md',
+
       'docs/review-closure-118/source-map.md',
       'docs/review-closure-118/implementation-report.md',
       'docs/review-closure-118/diff-audit.md',
@@ -1517,6 +1514,23 @@ export const PHASES = [
       'docs/wiring-fix-20261008.md',
       // —— scripts（1 项）——
       'scripts/cleanup-stale-blueprints-20261006.mjs',
+
+      // 2026-12 文档收口：以下 14 份 pre-refactor 报告在合并基线之前提交、原本无阶段认领；
+      // 它们已被删除，其「删除」会进入改动集，因此在此补归属（路径保留，文件本身不再存在）。
+      'docs/change-review-2026-09-14-round2.md',
+      'docs/change-review-2026-09-14-round3.md',
+      'docs/code-review-report.md',
+      'docs/context-optimization-implementation-report.md',
+      'docs/context-optimization-plan.md',
+      'docs/fix-summary-2026-09-06-novice.md',
+      'docs/fix-summary-2026-09-06.md',
+      'docs/novice-experience-report.md',
+      'docs/ov-append-section-round2.md',
+      'docs/ov-append-section.md',
+      'docs/professional-experience-report.md',
+      'docs/run-trace-review-2026-09-14.md',
+      'docs/run-trace-review-round2-2026-09-14.md',
+      'docs/run-trace-review-round3-2026-09-14.md',
     ],
     evidence: [
       'docs/review-closure-118/test-report.md',
@@ -1766,8 +1780,7 @@ export const PHASES = [
       'docs/phase-map.md',
     ],
     evidence: [
-      'docs/v1.2.0-1018-fix-report.md',
-      'docs/v1.2.0-p16-p14-decisions.md',
+
       '.p1-baseline/test-1018-hardening.mjs',
     ],
     // shared 是**推导结果**：server.js / db.js / debug-trace.js / 时态内核 / ci 清单 /
@@ -1813,7 +1826,7 @@ export const PHASES = [
       'docs/phase-map.md',
     ],
     evidence: [
-      'docs/v1.2.1-revision-closure.md',
+
       '.p1-baseline/test-1019-revision-closure.mjs',
       '.p1-baseline/test-1019-receipt-http.mjs',
     ],
@@ -1856,7 +1869,7 @@ export const PHASES = [
       'README.md',
     ],
     evidence: [
-      'docs/v1.2.2-quality-closure.md',
+
       '.p1-baseline/test-1020-dsh-real-integration.mjs',
       '.p1-baseline/test-1021-entry-versioning.mjs',
       '.p1-baseline/test-1022-prop-chain.mjs',
@@ -1908,7 +1921,6 @@ export const PHASES = [
     ],
     evidence: [
       'artifacts/v124/env-report.md',
-      'docs/v1.2.4-review-workspace.md',
       '.p1-baseline/test-1024-chapter-fixtures.mjs',
       '.p1-baseline/test-1025-finalize.mjs',
     ],
@@ -1958,7 +1970,6 @@ export const PHASES = [
       '.p1-baseline/test-1026-timeline-canon-store.mjs',
       '.p1-baseline/test-1027-quality-insights.mjs',
       '.p1-baseline/test-1028-integration-drills.mjs',
-      'docs/v1.2.4-review-workspace.md',
     ],
     rollback: 'shared',
     note: '**目的**：把 v1.2.4 方案里剩余的 P1（时间线、词条强弱、运行记录可恢复、跨边界证据、DSH 外层接入）'
@@ -2002,7 +2013,6 @@ export const PHASES = [
       '.p1-baseline/probe-v125-gaps.mjs',
       'artifacts/v125/baseline-report.md',
       'artifacts/v125/ci-offline-full.txt',
-      'docs/v1.2.5-review-quality-loop.md',
     ],
     rollback: 'shared',
     note: '**目的**：在 v1.2.4 既有闭环上补齐会让"部分修复消失"的缺口——语义层 `partial` 曾落成'
@@ -2037,7 +2047,6 @@ export const PHASES = [
       '.p1-baseline/browser-acceptance-v130.mjs',
       'artifacts/v130/baseline-report.md',
       'artifacts/v130/screenshots/',
-      'docs/v1.3.0-ui-plan.md',
     ],
     rollback: 'shared',
     note: '**目的**：按 `ui方案.md` 补齐 UI 层缺口——本章状态四态单行入口、四阶段导航、'
@@ -2069,7 +2078,6 @@ export const PHASES = [
     ],
     evidence: [
       '.p1-baseline/test-1031-writing-quality.mjs',
-      'docs/v1.3.1-writing-truncation.md',
       'artifacts/v130/ci-run-1.txt',
       'artifacts/v130/real-model/write-stream-finish.json',
     ],
@@ -2091,7 +2099,7 @@ export const PHASES = [
       'docs/v1.2.6-six-issue-closure.md',
     ],
     evidence: [
-      'docs/v1.2.6-six-issue-closure.md',
+
       'docs/CHANGELOG.md',
       'tests/narrative-repair/18-six-issue-closure.test.mjs',
     ],
@@ -2114,7 +2122,7 @@ export const PHASES = [
     id: 'V21',
     title: '逐项验收卡死诊断与出口（PARTIAL_CANDIDATE 不再无路可走）',
     files: ['docs/review-partial-deadlock-plan-20261022.md'],
-    evidence: ['docs/review-partial-deadlock-plan-20261022.md', 'tests/narrative-repair/19-partial-repair-entry.test.mjs'],
+    evidence: [ 'tests/narrative-repair/19-partial-repair-entry.test.mjs'],
     rollback: 'independent',
     note: '**目的**：把"局部未通过却没有再修入口"拆成五条可核对的根因（next_action 承诺无按钮、'
       + '自动复修只在两条路径且额度一次性、一个 finding 一个跨度、condense 的 merged_span_approved 从无写入方、'
@@ -2133,7 +2141,7 @@ export const PHASES = [
     id: 'P0M',
     title: 'P0 合并保护：现场冻结 + 基线闸门（普通合并不再静默覆盖）',
     files: ['.p1-baseline/p0-freeze-scene.mjs', '.p1-baseline/p0-rollback-drill.mjs', 'docs/quality-audit-p0-merge-protection-plan-20261022.md'],
-    evidence: ['.p1-baseline/p0-freeze-scene.mjs', '.p1-baseline/p0-rollback-drill.mjs', 'docs/quality-audit-p0-merge-protection-plan-20261022.md'],
+    evidence: ['.p1-baseline/p0-freeze-scene.mjs', '.p1-baseline/p0-rollback-drill.mjs'],
     rollback: 'independent',
     note: '**目的**：把"修稿候选整篇覆盖预览之后的新编辑"从"只写一条警告"改成"事务内拒绝"，'
       + '并把作者意图拆成 normal / explicit_force 两个请求（后者要二次确认声明 + 事务内审计）。'
@@ -2308,6 +2316,92 @@ export const PHASES = [
       + '旧离线状态机、端点与审批 hash 不变。'
       + '**回滚**：删 `ai/one-click-book/`、`book-project/`、`fixtures/ocb/`、`docs/one-click-book/` 与本组报告，再撤 `server.js` 的路由块与 `index.html` 的一行 script。'
       + '**边界**：docx/epub 必出；pdf 视 Edge 能力（缺则 UNSUPPORTED，不伪造成功）；不自动发布。',
+  },
+  {
+    // 2026-11-26 anti-drift 轮：把「必达约束是否真的送达」「检查没做成算不算通过」
+    // 「正文与获授权状态是否同事务」这三件事落成可执行契约。新增文件都是**纯函数模块**，
+    // 由 server.js / engine.mjs / public/app.js 接线；因此它们与 OCB/QA 阶段共享调用点。
+    id: 'AD',
+    title: '2026-11-26 anti-drift：必达约束送达 + unknown 不通行 + 原子提交 + 严格质检',
+    files: [
+      'ai/context/mandatory.mjs',
+      'ai/quality/strict-report.mjs',
+      'public/quality-strict.js',
+      'ai/one-click-book/autopilot/commit.mjs',
+      '.anti-drift-reference/',
+      'extract_examples.mjs',
+      'DSH_AGENT_Novel_Studio_Anti_Drift.md',
+      'docs/anti-drift-implementation.md',
+      'docs/anti-drift-test-report.md',
+      'docs/context-contract.md',
+      'docs/one-click-book/anti-drift.md',
+      // 上一轮（2026-11-23 启动脚本编码修复）遗留的备份文件，不属于本轮改动；
+      // 它一直没被任何阶段认领，会让回滚清单出现"无归属"。随 AD 一起登记，删除它不影响产品运行。
+      'start-novel-studio.cmd.bak-20261123-164859',
+    ],
+    evidence: [
+      'ai/context/mandatory.mjs',
+      'ai/quality/strict-report.mjs',
+      'ai/one-click-book/autopilot/commit.mjs',
+      'public/quality-strict.js',
+      '.anti-drift-reference/examples/integrity.test.mjs',
+      'docs/anti-drift-implementation.md',
+      'docs/anti-drift-test-report.md',
+    ],
+    // 推导=shared：server.js 与 engine.mjs 生产代码 import 了这三个模块，撤掉会直接打断一键成书。
+    rollback: 'shared',
+    note: '**目的**：约束遗漏、核验缺失、记忆错误覆盖、版本错配与状态半提交不能静默发生。'
+      + '**新增模块**：`ai/context/mandatory.mjs`（必达条目 + 逐条送达校验）、'
+      + '`ai/quality/strict-report.mjs` 与 `public/quality-strict.js`（三态严格判据，两份同源）、'
+      + '`ai/one-click-book/autopilot/commit.mjs`（正文/状态/游标/回执同事务编排）。'
+      + '**参考实现**：`.anti-drift-reference/examples/` 是从提示词 Markdown 提取的可执行规格（10 个模块），'
+      + '由 `extract_examples.mjs` 提取、`node --test` 跑，不参与生产运行。'
+      + '**回滚**：删除本组新增文件，撤 `server.js` 的四个 ocb 适配改动、`engine.mjs` 的必达/三态/提交命令、'
+      + '`public/app.js` 的 judge 接线与 `index.html` 的一行 script；数据库只多一张 `ocb_commits` 表（纯追加，可保留）。',
+  },
+  {
+    id: 'R12',
+    title: '2026-12-06 剧情线/人物弧端点拆分试点（M13）+ 2026-12-09 离线行为套件',
+    files: [
+      'server/routes/',
+      // 2026-12-09（审查 P2-11）：该拆分此前只有"表存在性"被覆盖，路由行为零断言。
+      // 新套件与它验证的模块同属一个回滚单元：删 `server/routes/` 时这套断言也应一并撤掉。
+      '.p1-baseline/test-plotline-routes.mjs',
+    ],
+    evidence: [
+      'server/routes/plotline-routes.mjs',
+      'docs/CHANGELOG.md',
+    ],
+    // 推导=shared：server.js import 了该模块，删模块会打断线上路径；但"搬回去"的动作本身是可逆的。
+    rollback: 'shared',
+    note: '**目的**：把本轮新增的 7 个剧情线/人物弧端点从 `server.js` 抽成独立模块，验证"依赖注入 + handle(ctx)"的拆分模式；'
+      + '**旧端点一行未动**，因此本试点可单独回滚。'
+      + '**新增**：`server/routes/plotline-routes.mjs`（只导出 `createPlotlineRoutes(deps)`，不 import 其它文件、无全局状态，SQL 全经注入的 `prepare`）。'
+      + '**回滚**：删 `server/routes/`，并把 `server.js` 的 `:119` import、`:6101` deps 组装、`:9729` 委派点恢复为内联实现；'
+      + '`server.js` 快照在 `C:\\Users\\a1941\\Desktop\\DeepSeek\\_backup-novel-fix-20261206-142511\\novel-studio\\server.js`。',
+  },
+  {
+    id: 'UI2',
+    title: '2026-12-08 UI 重做第一层：纸白书房皮肤与外壳（图标栏 / 顶栏不折行）',
+    files: [
+      'public/paper-theme.css',
+      'public/index.html',
+      'public/app.js',
+      'public/styles.css',
+      '.gitignore',
+    ],
+    evidence: [
+      'public/paper-theme.css',
+      'docs/CHANGELOG.md',
+    ],
+    // 推导=shared：index.html / app.js / styles.css 都被其它阶段共用，撤这一轮要连它们一起看。
+    rollback: 'shared',
+    note: '**目的**：把 design/ 里定稿的「纸白书房」方向接入真实界面，先只做两层——'
+      + '① 令牌与字体（颜色 / 圆角 / 阴影 / 宋体标题与正文）；② 外壳（收起即 64px 图标栏、顶栏按钮一行不折）。'
+      + '**新增**：`public/paper-theme.css` 是**纯覆盖层**，只重定义 CSS 变量与少量结构选择器，不改 `styles.css` 本体。'
+      + '**回滚**：删掉 `public/index.html` 里那一行 `paper-theme.css` 的 `<link>` 即恢复原配色与外壳（无需删文件）；'
+      + '要连图标一起回退，则用 `design/backup-2026-12-08/` 的 `index.html` / `app.js` / `styles.css` 覆盖回去。'
+      + '**未做**：各视图的卡片/信息结构仍是旧的，按屏分批另起阶段。',
   },
 ];
 
@@ -2509,7 +2603,8 @@ export function renderDoc(phases, changed, verdicts) {
       for (const r of v.reasons) lines.push(`  - ${r}`);
     }
     lines.push(`- **说明**：${p.note}`);
-    lines.push(`- **验收证据**：${p.evidence.map((e) => `\`${e}\``).join('、')}`);
+    if (p.evidence.length) lines.push(`- **验收证据**：${p.evidence.map((e) => `\`${e}\``).join('、')}`);
+    else lines.push('- **验收证据**：（原验收文档已随 2026-12 文档收口删除；明细见 git 历史）');
     const owned = changed.filter((f) => p.files.some((pat) => matchesPattern(f, pat)));
     lines.push(`- **本阶段认领的文件**（${owned.length} 个）：`);
     for (const f of owned) lines.push(`  - \`${f}\``);
@@ -2561,6 +2656,15 @@ if (isMain) {
   // 2) 存在性：映射里提到的证据路径必须真的存在
   console.log('\n【2. 存在性：映射指向的文件是否真的在】');
   for (const p of PHASES) {
+    // P2-15（2026-12-09）：0 项证据原先恒定打印「0 项证据都在」并判过——"本阶段本就不需要证据"
+    // 与"证据被删光 / 根本没登记"完全无法区分，几个阶段的门禁于是退化成恒真。
+    // 现在：0 项证据必须显式写明 `noEvidenceReason`（为什么不需要），否则判红。
+    if (!p.evidence.length) {
+      say(Boolean(p.noEvidenceReason), `${p.id} 的 0 项 evidence：${p.noEvidenceReason
+        ? `已声明原因 —— ${p.noEvidenceReason}`
+        : '✗ 未声明 noEvidenceReason（无法区分"本就不需要"与"证据被删光"）'}`);
+      continue;
+    }
     const missing = p.evidence.filter((e) => !fs.existsSync(path.join(REPO, e)));
     say(missing.length === 0, `${p.id} 的 ${p.evidence.length} 项证据都在`
       + (missing.length ? `（缺：${missing.join('、')}）` : ''));

@@ -57,6 +57,25 @@ export function createSyncGate() {
     },
 
     /**
+     * 非取消式等待：只等当前在途任务结束，**不举旗**。
+     *
+     * 为什么需要它：合并同步（每 15 秒一轮全量写）如果与上一轮重叠，两轮会互相覆盖，
+     * 删除 tombstone 也可能落在旧一轮写入之前、被旧一轮重新写回来。排空后再开始下一轮，
+     * 才能保证"删除是最后一次副作用"。与 cancelAndDrain 的区别是这里不阻止任务继续写。
+     */
+    async drain(workId) {
+      const k = key(workId)
+      let pending = inFlight.get(k)
+      while (pending) {
+        try { await pending } catch { /* 在途任务失败不影响下一轮 */ }
+        const next = inFlight.get(k)
+        // 当前任务结束时会注销自己；若期间又登记了新一轮，则继续等它。
+        if (!next || next === pending) break
+        pending = next
+      }
+    },
+
+    /**
      * 举旗 + 等在途任务收手。**返回之后才允许删目录**。
      * 即使任务抛错也要把在途登记清干净（用 finally），否则后来的删除会被一个死任务挡住。
      */

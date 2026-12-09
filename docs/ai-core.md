@@ -58,9 +58,9 @@ HTTP 服务 (server.js)
 | 类别 | 含义 | 层 |
 |---|---|---|
 | `fixed` | 零损失层，**永不参与收敛收缩** | 作品、长期记忆、最近事件、未闭合伏笔、写作红线、（角色卡为 `entity`） |
-| `flex` | 可被总预算压缩（按 `FLEX_ORDER` 顺序逐档） | 前文衔接、大纲、世界观 |
+| `flex` | 可被总预算压缩（按 `FLEX_ORDER` 顺序逐档；声明了 `floor` 的层不会被压穿 floor） | 前文衔接、大纲、世界观 |
 | `cond` | 条件层：数据缺失时整层不存在 | 语义召回、当前场景、本章蓝图、人物关系、相关设定词条 |
-| `cond` + `gated: true` | **门控条件层**：作品开关或作者显式打开后才存在；关闭时该层**根本不存在**、不进 `excluded`、不计入下限 | 参考资料 `library`、故事状态 `story_state`、编辑规则 `edit_rules`、作者意图 `author_intent` |
+| `flex` + `gated: true` | **门控弹性层**：作品开关或作者显式打开后才存在；关闭时该层**根本不存在**、不进 `excluded`、不计入下限。打开后可被收缩，floor 保底 | 参考资料 `library`（600）、故事状态 `story_state`（800）、编辑规则 `edit_rules`（800）、作者意图 `author_intent`（800） |
 | `entity` | 正文边界由构建函数决定 | 出场角色卡（`buildCharacterCards` 的 5 级降级） |
 
 **每个层都声明了「查回路径」**（`RETRIEVAL`）：被裁剪的内容用什么工具能取回原文。
@@ -88,11 +88,13 @@ HTTP 服务 (server.js)
 
 ### 预算
 
-- 总预算 `TOTAL_BUDGET`：full/continuation/fragment = 26,000；settings = 19,000
+- 总预算 `TOTAL_BUDGET`：full/continuation/fragment = 26,000；settings = 22,000
 - **可执行下限由 `computeFloor()` 自动核算**，不靠手写常量（历史失误：曾把 settings 预算设成
-  12,000，而各层 cap 之和已超过它，收敛永远压不到）
-- 当前下限：full **21,364** / settings **18,173**（2026-09-22：新增 `terms` 层后下限上涨，
-  settings 预算随之上调到 19,000，详见 `docs/context-contract.md` §三）
+  12,000，而各层 cap 之和已超过它，收敛永远压不到）。`computeFloor(mode, {enabledGated})`
+  可按**实际启用**的门控层核算；不传 opts 时与旧值逐值一致。
+- 当前下限：未开门控时 full **21,364** / settings **18,173**；开满 4 个门控层时
+  full **24,699** / settings **21,508**（2026-12-06 M1：门控层改 flex+floor 后 settings
+  下限越过旧常量 19,000，预算随之上调到 **22,000**；详见 `docs/context-contract.md` §三）
 
 ---
 

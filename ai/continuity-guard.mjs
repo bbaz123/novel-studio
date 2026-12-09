@@ -42,6 +42,16 @@ export const GUARD_CHECKS = ['character_time_point', 'system_frequency', 'chapte
  *  但那是按「章」计的通用值，本作是 4000 字/章的长章，取 4。 */
 export const DEFAULT_PLOTLINE_STALL_CHAPTERS = 4;
 
+/**
+ * 停线阈值归一：>0 的数才算覆盖，否则回默认（与 runContinuityChecks 里读
+ * `thresholds.plotlineStallChapters` 的口径逐字一致）。单独导出是为了让 server.js
+ * 的阈值读取与 `computePlotlineHealth` 用**同一条规则**，不在两处各写一遍 "Number(x) > 0"。
+ */
+export function resolvePlotlineStallThreshold(value) {
+  const n = Number(value);
+  return n > 0 ? n : DEFAULT_PLOTLINE_STALL_CHAPTERS;
+}
+
 /** 「系统」字面命中次数的上限兜底值。真实上限优先从 `style_positive` 解析（本作写的是 5～15 次）。 */
 export const DEFAULT_SYSTEM_MENTION_MAX = 15;
 
@@ -402,6 +412,105 @@ export function checkPlotlineProgress({
     }
   }
   return out;
+}
+
+/**
+ * 剧情线体检（M3）的三组判据——纯函数，可离线单测。
+ *
+ * 为什么抽到这里而不是留在 server.js 的路由里：这两类判据回答的是同一个问题——"这本书的线索
+ * 结构还健康吗"，与上面的 `checkPlotlineProgress` 同属确定性判据；写在路由里就只能靠手工 curl
+ * 验证，而判据改动**必须**有离线断言（项目硬规则）。server.js 只负责取数（SQL）与读阈值设置。
+ *
+ * 输入口径：
+ *   · plotlines    [{id, title, kind}]
+ *   · associations [{plotline_id, event_id, role, summary, chapter_index}]，一行 = 一个角色位；
+ *     `chapter_index` = 事件所属章节的 `chapters.position`（0 基）；无章节归属时可为 null
+ *   · latestIndex  全书最新章节索引 = `MAX(chapters.position)`；null = 全书还没有章节
+ *   · stallThreshold 停线阈值（缺省 DEFAULT_PLOTLINE_STALL_CHAPTERS；非法值回默认）
+ *
+ * 输出：
+ *   stalled    [{plotline_id,title,kind,last_event_chapter,idle_chapters,reason}]（idle 降序）
+ *   interwoven [{event_id,summary,plotline_ids,plotlines}]（线数降序，≤50）
+ *   unclosed   [{plotline_id,title,kind,event_count,resolve_count}]（事件数降序）
+ *
+ * ⚠️ 零点空线（一条关联事件都没有的线）**必须**进 stalled：它恰恰是最该提醒的一类，
+ * 但 `lastChapter === null` 很容易被"算不出来就跳过"的写法一起漏掉。它的
+ * `last_event_chapter = null`、`idle_chapters = latestIndex + 1`（从第 0 章起就一直空着）、
+ * `reason = '没有任何关联事件'`。全书没有章节（latestIndex === null）时不判——
+ * 没有章就没有"停了多少章"这回事。
+ * 注意区分：**有事件但都没章节归属**（章已删 / 旧事件）不算零关联，无法定位就不猜。
+ */
+export function computePlotlineHealth({
+  plotlines = [], associations = [], latestIndex = null, stallThreshold = DEFAULT_PLOTLINE_STALL_CHAPTERS,
+} = {}) {
+  const threshold = resolvePlotlineStallThreshold(stallThreshold);
+  const latest = latestIndex === null || latestIndex === undefined ? null : Number(latestIndex);
+  const hasChapters = Number.isFinite(latest);
+  const byPlotline = new Map();
+  for (const p of Array.isArray(plotlines) ? plotlines : []) {
+    if (!p) continue;
+    byPlotline.set(Number(p.id), { plotline: p, eventIds: new Set(), resolveIds: new Set(), lastChapter: null });
+  }
+  const byEvent = new Map();
+  for (const row of Array.isArray(associations) ? associations : []) {
+    if (!row) continue;
+    const plotlineId = Number(row.plotline_id);
+    const stat = byPlotline.get(plotlineId);
+    // 防御：外键应保证归属一致；万一有直写库留下的跨作品关联，不让它污染统计。
+    if (!stat) continue;
+    const eventId = Number(row.event_id);
+    stat.eventIds.add(eventId);
+    if (String(row.role) === 'resolve') stat.resolveIds.add(eventId);
+    const chapterIndex = row.chapter_index === null || row.chapter_index === undefined ? null : Number(row.chapter_index);
+    if (Number.isFinite(chapterIndex) && (stat.lastChapter === null || chapterIndex > stat.lastChapter)) {
+      stat.lastChapter = chapterIndex;
+    }
+    const ev = byEvent.get(eventId) || { event_id: eventId, summary: String(row.summary || ''), plotline_ids: [], plotlines: [] };
+    if (!ev.plotline_ids.includes(plotlineId)) {
+      ev.plotline_ids.push(plotlineId);
+      ev.plotlines.push(String(stat.plotline.title || ''));
+    }
+    byEvent.set(eventId, ev);
+  }
+
+  const stalled = [];
+  for (const stat of byPlotline.values()) {
+    if (!hasChapters) continue; // 全书没有章节 → 无法回答"停了多少章"，不猜
+    const base = {
+      plotline_id: Number(stat.plotline.id),
+      title: String(stat.plotline.title || ''),
+      kind: String(stat.plotline.kind || 'main'),
+    };
+    if (stat.lastChapter === null) {
+      if (stat.eventIds.size === 0) {
+        stalled.push({ ...base, last_event_chapter: null, idle_chapters: latest + 1, reason: '没有任何关联事件' });
+      }
+      continue;
+    }
+    const idle = latest - stat.lastChapter;
+    if (idle >= threshold) {
+      stalled.push({ ...base, last_event_chapter: stat.lastChapter, idle_chapters: idle, reason: `连续 ${idle} 章没有关联事件` });
+    }
+  }
+  stalled.sort((a, b) => b.idle_chapters - a.idle_chapters || a.plotline_id - b.plotline_id);
+
+  const interwoven = [...byEvent.values()]
+    .filter((ev) => ev.plotline_ids.length >= 2)
+    .sort((a, b) => b.plotline_ids.length - a.plotline_ids.length || a.event_id - b.event_id)
+    .slice(0, 50);
+
+  const unclosed = [...byPlotline.values()]
+    .filter((stat) => stat.eventIds.size > 0 && stat.resolveIds.size === 0)
+    .map((stat) => ({
+      plotline_id: Number(stat.plotline.id),
+      title: String(stat.plotline.title || ''),
+      kind: String(stat.plotline.kind || 'main'),
+      event_count: stat.eventIds.size,
+      resolve_count: 0,
+    }))
+    .sort((a, b) => b.event_count - a.event_count || a.plotline_id - b.plotline_id);
+
+  return { stalled, interwoven, unclosed };
 }
 
 /**

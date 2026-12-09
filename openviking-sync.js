@@ -205,9 +205,123 @@ function renderChapter(c) {
 const debounceMap = new Map();
 const DEBOUNCE_MS = 2000;
 
+/**
+ * 章节级变更按**作品**合并，而不是逐章各写一次。
+ * 实据（2026-11-23）：一轮成书连写 50 章 → 50 次 `chapters/<id>.md` 写入 → OpenViking 每写一次
+ * 就在整本作品目录上跑一遍语义抽取；4 轮都写同一本书，同一批章节被反复"嚼"，
+ * 这是「写一章同时付两笔钱」里第二笔的直接来源。
+ * 合并后：窗口内只排一次 `syncWorkFull`；写入前有内容哈希去重（未变更的文件不重写，P1-03）。
+ *
+ * ⚠ 删除不能只靠"全量写"：`syncWorkFull` 只遍历**当前仍存在**的行，已删除章节的远端文件
+ * 会永远留着（召回仍能读到）。所以删除走 tombstone：
+ *   ① 立即 `safeRemove` 一次——15 秒窗口内也不再召回已删正文；
+ *   ② 本轮同步结束**之后**再删一次——防在途旧同步把文件写回来（删除是最后一次副作用）。
+ * tombstone 必须等 `gate.drain` 把在途写排空之后再应用，否则"删完又被写回"。
+ * 另外，在途的**旧快照**同步在逐条写之前会跳过已进 tombstone 的 URI（R2-05）：
+ * 只靠 ② 不够——从 ① 到 ② 之间，旧快照仍有时间把已删文件重新写出来并被召回。
+ */
+const CHAPTER_COALESCE_MS = 15000;
+const dirtyWorkIds = new Set();
+/** workId → Set<uri>：已删除、需要在同步之后再次确认删除的远端文件。 */
+const pendingRemovals = new Map();
+let chapterTimer = null;
+
+function tombstoneOf(workId) {
+  const key = String(Number(workId));
+  let set = pendingRemovals.get(key);
+  if (!set) { set = new Set(); pendingRemovals.set(key, set); }
+  return set;
+}
+
+async function applyPendingRemovals(workId) {
+  const key = String(Number(workId));
+  const set = pendingRemovals.get(key);
+  if (!set || !set.size) return;
+  // P2-20（2026-12-09）：**逐条**从集合里摘，不再"先整组 delete 再删文件"。
+  // 旧写法在一轮删除进行中把 key 摘掉，于是同一时刻新进 tombstone 的 URI 落进一个**新** Set，
+  // 本轮看不到，只能等下一轮——窗口被压窄但没消掉。逐条摘除后，中途新增的条目仍在同一集合里，
+  // 下一次 applyPendingRemovals 一定会看到；全部删完才回收 key。
+  for (const uri of [...set]) {
+    try {
+      await safeRemove(uri);
+    } catch (e) {
+      // safeRemove 自己会把失败项入队；这里只留一条可归因的日志，不吞掉。
+      log({ level: 'warn', layer: 'sync', kind: 'sync_remove_failed', message: `删除同步失败（work ${workId}）：${uri}：${e.message}`, error: e });
+    }
+    set.delete(uri);
+  }
+  if (!set.size) pendingRemovals.delete(key);
+}
+
+/**
+ * 一轮合并同步：`syncWorkFull` 内部会先 `gate.drain`（串行化同作品在途写），
+ * 结束后应用 tombstone，保证"删除是最后一次副作用"。
+ */
+async function runPendingWorkSync(workId) {
+  try {
+    // 先等上一轮在途写结束，再开始本轮：两轮全量写重叠会互相覆盖，tombstone 也可能被旧一轮写回。
+    await gate.drain(workId);
+    const r = await syncWorkFull(workId);
+    // 作品已删除 / 集成已禁用不是同步故障，不制造噪声；其余未完全成功要留一条可归因的日志。
+    if (r && r.ok === false && r.aborted !== true && r.reason !== '作品不存在' && r.reason !== '集成已禁用') {
+      log({ level: 'warn', layer: 'sync', kind: 'sync_error', message: `合并同步未完全成功（work ${workId}）：${r.reason || `失败 ${r.failed || 0} 个文件`}` });
+    }
+  } catch (e) {
+    log({ level: 'warn', layer: 'sync', kind: 'sync_error', message: `合并同步失败（work ${workId}）：${e.message}`, error: e });
+  } finally {
+    await applyPendingRemovals(workId);
+  }
+}
+
+/**
+ * 已启动、尚未结束的合并同步。
+ *
+ * 为什么需要单独登记（R2-03）：`dirtyWorkIds` 只覆盖"还没开始的"；定时器一触发，工作就被
+ * 移出集合、变成一条没人等它的 promise。退出时 `flushDebouncedSync` 只看 dirty/debounce，
+ * 于是"SIGTERM 时正好有一轮在跑"会让进程带着半轮同步退出 —— tombstone 还没应用，
+ * 删除的章节可能留在远端，直到下次章节变更才被修掉。
+ */
+const runningWorkSyncs = new Set();
+
+function runPendingWorkSyncTracked(workId) {
+  const job = runPendingWorkSync(workId).finally(() => { runningWorkSyncs.delete(job); });
+  runningWorkSyncs.add(job);
+  return job;
+}
+
+function scheduleWorkSync(workId) {
+  const wid = Number(workId);
+  if (!wid) return;
+  dirtyWorkIds.add(wid);
+  if (chapterTimer) return;
+  chapterTimer = setTimeout(() => {
+    chapterTimer = null;
+    const ids = [...dirtyWorkIds];
+    dirtyWorkIds.clear();
+    for (const id of ids) runPendingWorkSyncTracked(id);
+  }, CHAPTER_COALESCE_MS);
+  if (typeof chapterTimer.unref === 'function') chapterTimer.unref();
+}
+
 // 类型 → 同步动作。kind 见 notifyChange。
 export function notifyChange(kind, payload) {
   if (OV_DISABLED || !semanticEnabled()) return;
+  // 章节走作品级合并：一次成书几十章只触发一次全量同步，而不是几十次单文件写。
+  if (kind === 'chapters' && payload && payload.workId) {
+    const workId = Number(payload.workId);
+    const chapterId = Number(payload.id);
+    if (chapterId && payload.deleted) {
+      const uri = fileUri(workId, `chapters/${chapterId}.md`);
+      tombstoneOf(workId).add(uri);
+      // 立即删一次：不让召回在 15 秒合并窗口里继续读到已删章节。
+      safeRemove(uri).catch((e) => log({ level: 'warn', layer: 'sync', kind: 'sync_remove_failed', message: `章节删除同步失败（work ${workId} chapter ${chapterId}）：${e.message}`, error: e }));
+    } else if (chapterId) {
+      // 删除后重建同一章：撤销 tombstone，否则同步写回后又被这一轮删除。
+      pendingRemovals.get(String(workId))?.delete(fileUri(workId, `chapters/${chapterId}.md`));
+    }
+    scheduleWorkSync(workId);
+    return;
+  }
   const key = `${kind}:${payload.workId}:${payload.id ?? ''}`;
   const prev = debounceMap.get(key);
   if (prev) clearTimeout(prev.timer);
@@ -219,13 +333,25 @@ export function notifyChange(kind, payload) {
 }
 
 // 进程退出前冲刷防抖窗口内的变更（避免服务关闭前最后 2 秒的编辑丢失）。
+// 章节合并队列（dirtyWorkIds/chapterTimer）必须一起冲刷：它们早就不在 debounceMap 里了（P2-08）。
+// 已经**开始执行**的合并同步也要等（R2-03）：否则退出会砍掉正在跑的那一轮，
+// 其 finally 里的 tombstone 不会执行，已删章节的远端文件会留到下次变更。
 export async function flushDebouncedSync() {
+  if (chapterTimer) { clearTimeout(chapterTimer); chapterTimer = null; }
+  const ids = [...dirtyWorkIds];
+  dirtyWorkIds.clear();
   const pending = [...debounceMap.values()];
   debounceMap.clear();
   for (const p of pending) clearTimeout(p.timer);
-  await Promise.allSettled(pending.map((p) =>
-    syncChange(p.kind, p.payload).catch((e) => log({ level: 'warn', layer: 'sync', kind: 'sync_error', message: `退出冲刷同步失败（${p.kind} #${p.payload.id}）：${e.message}`, error: e }))
-  ));
+  const inFlight = [...runningWorkSyncs];
+  const started = ids.map((id) => runPendingWorkSyncTracked(id));
+  await Promise.allSettled([
+    ...pending.map((p) =>
+      syncChange(p.kind, p.payload).catch((e) => log({ level: 'warn', layer: 'sync', kind: 'sync_error', message: `退出冲刷同步失败（${p.kind} #${p.payload.id}）：${e.message}`, error: e }))
+    ),
+    ...started,
+    ...inFlight,
+  ]);
 }
 
 const LOOKUP_TABLES = new Set(['works', 'chapters', 'terms', 'characters', 'character_relations', 'world_entries']);
@@ -238,6 +364,22 @@ function lookupRow(table, id) {
 async function syncChange(kind, payload) {
   const { workId, id } = payload;
   if (!workId) return;
+  // P1-02（独立复审补充）：非章节的删除/更新走单文件防抖，若此时有一轮**按旧快照**的全量
+  // 同步在途，旧快照会把已删的设定/角色/世界观写回来（关系变更也会把旧关系写回角色卡）。
+  // 先等这一作品的在途全量同步收手，再按当前 DB 写/删；此后启动的全量同步读到的是新状态，
+  // 不会再复活。章节有独立的 tombstone 路径，同样先 drain。
+  // P2-21（2026-12-09）：drain 失败**不能静默**。原写法 `catch (_) {}` 会在"上一轮全量同步
+  // 还在写、却排不空"的时候照旧执行删除 → 旧快照随后把文件写回（静默复活），事后完全无法归因。
+  // 这里改成：留一条可归因的 warn，再继续（阻塞一次单文件变更的代价比复活已删内容更大）。
+  try {
+    await gate.drain(Number(workId));
+  } catch (e) {
+    log({
+      level: 'warn', layer: 'sync', kind: 'sync_drain_failed',
+      message: `单文件变更前等待在途同步失败（work ${workId}）：${e.message}；本次变更继续，若随后出现已删内容复活，原因在这里`,
+      error: e,
+    });
+  }
   switch (kind) {
     case 'works': {
       const work = lookupRow('works', id);
@@ -315,14 +457,51 @@ async function syncOutline(workId) {
 }
 
 // ---------- 写/删（带 pending 队列兜底） ----------
-async function safeWrite(uri, content) {
+
+/**
+ * 内容指纹：纯内存、无依赖。写前比对，同一 URI 内容没变就**不重写**——
+ * 重写会让 OpenViking 再跑一次语义抽取，等于为同一段文字反复付费。
+ */
+const writtenHash = new Map();
+function contentHash(s) {
+  const str = String(s ?? '');
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i += 1) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return `${(h >>> 0).toString(16)}:${str.length}`;
+}
+
+/** 清掉某个 URI（或整棵子树）的内容指纹。删除/重建后必须清，否则同内容会被误判为"已经写过"。 */
+function forgetWrittenHashes(uri, recursive = false) {
+  if (!recursive) { writtenHash.delete(uri); return; }
+  const prefix = uri.endsWith('/') ? uri : `${uri}/`;
+  for (const key of [...writtenHash.keys()]) {
+    if (key === uri || key.startsWith(prefix)) writtenHash.delete(key);
+  }
+}
+
+async function writeIfChanged(uri, content) {
+  const h = contentHash(content);
+  if (writtenHash.get(uri) === h) return { ok: true, wrote: false }; // 内容未变：不写、不触发再抽取
   const r = await ovClient.write(uri, content, { wait: false });
   if (!r.ok) enqueueOpenVikingOp({ kind: 'write', uri, content });
-  else clearQueuedOpForUri(uri); // 直写成功即作废队列中该 URI 的旧条目，防过期回滚
-  return r.ok;
+  else {
+    writtenHash.set(uri, h);
+    clearQueuedOpForUri(uri); // 直写成功即作废队列中该 URI 的旧条目，防过期回滚
+  }
+  return { ok: !!r.ok, wrote: !!r.ok };
+}
+
+async function safeWrite(uri, content) {
+  return (await writeIfChanged(uri, content)).ok;
 }
 
 async function safeRemove(uri, recursive = false) {
+  // 先清哈希：远端状态已经不确定（要删了）。删除失败会入队重试；之后若同内容重建，
+  // 必须真的再写一次，不能因为"哈希还在"被跳过（P3-08）。
+  forgetWrittenHashes(uri, recursive);
   const r = await ovClient.remove(uri, { recursive });
   if (!r.ok) enqueueOpenVikingOp({ kind: 'remove', uri });
   else clearQueuedOpForUri(uri);
@@ -375,29 +554,35 @@ export async function syncWorkFull(workId) {
     // D8-#6：本作品已被请求移除时立刻停手——不要往一个正在被删的目录里写。
     // 这是「建完立刻删」留下孤儿目录的直接原因：同步要跑几十个串行请求（生产约 30 秒），
     // 删除早就完成了，剩下的文件却还在写。
-    if (gate.shouldStop(workId)) return { ok: false, files: ops.length, wrote: 0, aborted: true };
-    const metaOp = ops.find((o) => o.uri.endsWith('/meta.md'));
-    // N-04：先写 meta.md 创建目录；其余文件逐条走 write（replace，幂等）。
-    // 不再使用 batch-write：当前 OpenViking 服务端的 batch 对「尚不存在的目标文件」返回 404
-    // （实测：batch 对 long-memory.md 报 File not found，而单文件 write 的 create 分支正常）。
-    const first = await ovClient.write(fileUri(workId, 'meta.md'), metaOp?.content || '', { wait: false });
-    const rest = ops.filter((o) => o !== metaOp);
-    let wrote = first.ok ? 1 : 0;
-    for (const op of rest) {
+    if (gate.shouldStop(workId)) return { ok: false, files: ops.length, wrote: 0, skipped: 0, failed: 0, aborted: true };
+    // 逐条差量写（含 meta）：内容没变就不写，避免每 15 秒把整本书重写一遍并触发语义抽取。
+    // 首次写 meta 仍会 create 目录（单文件 write 的 create 分支正常；batch 才 404）。
+    // 不再使用 batch-write：当前 OpenViking 服务端的 batch 对「尚不存在的目标文件」返回 404。
+    let wrote = 0;
+    let skipped = 0;
+    let failed = 0;
+    let tombstoned = 0;
+    for (const op of ops) {
       // 每条写之前都问一次：作品可能就在这几十秒里被删掉了。
-      if (gate.shouldStop(workId)) return { ok: false, files: ops.length, wrote, aborted: true };
-      const r = await ovClient.write(op.uri, op.content || '', { wait: false });
-      if (r.ok) wrote += 1;
-      else enqueueOpenVikingOp({ kind: 'write', uri: op.uri, content: op.content || '' });
+      if (gate.shouldStop(workId)) return { ok: false, files: ops.length, wrote, skipped, failed, tombstoned, aborted: true };
+      // R2-05：本章已请求删除（tombstone 还没轮到自己应用）时，**旧快照**不得再把它写回。
+      // 只靠"同步结束后再删一次"不够：立即删除之后、tombstone 生效之前的窗口里，
+      // 在途同步会把文件重新写出来，召回在这段时间仍能读到已删正文。
+      if (pendingRemovals.get(String(Number(workId)))?.has(op.uri)) { tombstoned += 1; continue; }
+      const r = await writeIfChanged(op.uri, op.content || '');
+      if (!r.ok) { failed += 1; continue; }
+      if (r.wrote) wrote += 1;
+      else skipped += 1;
     }
-    if (!first.ok) enqueueOpenVikingOp({ kind: 'write', uri: fileUri(workId, 'meta.md'), content: metaOp?.content || '' });
     // 全部成功才写索引标记并清队列，否则返回 ok:false，避免「假成功」掩盖同步失败（OS-07）。
-    const allOk = wrote === ops.length;
+    // skipped 不算失败：它表示"远端已是这份内容"，比"重写一遍"更省抽取费用。
+    // tombstoned 也不是失败：这些 URI 正在被删除，本轮**不应该**写它们。
+    const allOk = failed === 0;
     if (allOk) {
       setAppSetting(`ov_indexed_at:${workId}`, new Date().toISOString());
       clearQueuedOpsForWork(workDir(workId));
     }
-    return { ok: allOk, files: ops.length, wrote };
+    return { ok: allOk, files: ops.length, wrote, skipped, failed, tombstoned };
   }, 3000);
   // 登记在途任务：移除流程会先等它收手，再删目录。
   return gate.register(workId, job);
@@ -420,7 +605,10 @@ export async function removeWorkFromMemory(workId) {
       });
     }
     setAppSetting(`ov_indexed_at:${workId}`, '');
+    // 整目录要删了：该作品的章节 tombstone 不再需要（避免 work id 复用时误删新作品的文件）。
+    pendingRemovals.delete(String(Number(workId)));
     const dir = workDir(workId);
+    // recursive 删除会按前缀清掉这个作品的全部内容指纹（safeRemove 的 forgetWrittenHashes）。
     const removed = await safeRemove(dir, true);
     // D3 发现生产记忆库里有 183 个孤儿目录，而**没有任何一条日志提示过**。
     // 移除失败会进重试队列，但那对使用者不可见——这里必须出声。

@@ -21,6 +21,79 @@ const AGENT = { 'x-novel-agent': '1' };
 let pass = 0; const fails = [];
 const ok = (name, cond, detail = '') => { if (cond) { pass++; console.log(`  ✓ ${name}`); } else { fails.push(name); console.log(`  ✗ ${name}${detail ? '  — ' + detail : ''}`); } };
 
+// ── E. 伏笔推进：引用即触碰（数据层 + 状态机）────────────────────────────────
+// 背景：advanced / reinforced 两条分支此前依赖 ctx.advanceRefs/…ById，但全仓没有生产者，
+// 两个状态永远不可达。这里钉住新的 fallback（readForeshadows 一次遍历补出的引用计数）。
+console.log('【E. 伏笔推进：引用即触碰】');
+const FS = await import(new URL('../ai/story-state/foreshadow.mjs', import.meta.url).href);
+{
+  // E1–E5 纯函数：先钉状态机语义（不依赖 DB / HTTP）。
+  const base = {
+    id: 9001, work_id: 1, chapter_id: 11, chapter_index: 0, summary: '伏笔',
+    foreshadow_status: 'open', resolves_event_id: null, payload: {},
+    created_index: 0, target_chapter_index: null, last_touch_index: 0,
+  };
+  const laterRef = FS.deriveForeshadowState(
+    { ...base, touch_count: 1, reinforce_count: 1, last_touch_index: 2 }, { cursor: { chapter_index: 2 } });
+  ok('E1 第 3 章事件引用（reinforce=1）→ advanced，不再永远不可达', laterRef.state === 'advanced', JSON.stringify(laterRef));
+  const weakRef = FS.deriveForeshadowState(
+    { ...base, touch_count: 2, reinforce_count: 0 }, { cursor: { chapter_index: 1 } });
+  ok('E2 只有同章后续引用（touch=2 / reinforce=0）→ reinforced', weakRef.state === 'reinforced', JSON.stringify(weakRef));
+  const explicit = FS.deriveForeshadowState(
+    { ...base, touch_count: 2, reinforce_count: 0 }, { cursor: { chapter_index: 1 }, advanceRefsById: { 9001: 1 } });
+  ok('E3 显式 ctx 优先于行内计数', explicit.state === 'advanced' && explicit.evidence.advance_refs === 1, JSON.stringify(explicit));
+  const overdue = FS.deriveForeshadowState({ ...base }, { cursor: { chapter_index: 15 } });
+  ok('E4 无后续引用 → 仍按 idle 判 overdue（不误报 advanced）', overdue.state === 'overdue', JSON.stringify(overdue));
+  const abandoned = FS.deriveForeshadowState({ ...base }, { cursor: { chapter_index: 45 } });
+  ok('E4b 无后续引用且长期不动 → abandoned', abandoned.state === 'abandoned', JSON.stringify(abandoned));
+  const batch = FS.deriveForeshadows([{ ...base, touch_count: 1, reinforce_count: 1, last_touch_index: 2 }], { cursor: { chapter_index: 2 } });
+  ok('E5 批量派生走同一条 fallback（byState 计数自洽）',
+    batch.items[0].state === 'advanced' && batch.byState.advanced === 1, JSON.stringify(batch.byState));
+}
+
+// E6–E10 数据层：在**隔离临时库**上构造「第 1 章埋下、第 3 章引用」的夹具，
+// 直接读 readForeshadows 的计数与派生状态（不经过 HTTP，也不碰 data/novel.db）。
+const STORE_DIR = mkdtempSync(join(tmpdir(), 'novel-1018-fs-store-'));
+const savedDataDir = process.env.NOVELSTUDIO_DATA_DIR;
+const savedOv = process.env.NOVELSTUDIO_OV_DISABLED;
+process.env.NOVELSTUDIO_DATA_DIR = STORE_DIR;
+process.env.NOVELSTUDIO_OV_DISABLED = '1';
+let storeDb = null;
+try {
+  storeDb = (await import(new URL('../db.js', import.meta.url).href)).db;
+  const Store = await import(new URL('../ai/story-state/store.mjs', import.meta.url).href);
+  const workId = Number(storeDb.prepare("INSERT INTO works (title) VALUES ('伏笔引用计数夹具')").run().lastInsertRowid);
+  const chapter = (title) => Number(storeDb.prepare('INSERT INTO chapters (work_id, title) VALUES (?, ?)').run(workId, title).lastInsertRowid);
+  const c1 = chapter('第1章');
+  const c2 = chapter('第2章');
+  const c3 = chapter('第3章');
+  const event = (chapterId, kind, summary) => Number(storeDb.prepare(
+    'INSERT INTO story_events (work_id, chapter_id, kind, summary) VALUES (?, ?, ?, ?)').run(workId, chapterId, kind, summary).lastInsertRowid);
+  const plant = event(c1, 'foreshadow', '被后文引用的伏笔');
+  event(c1, 'event', `同章提及 #${plant}`);
+  event(c3, 'event', `第3章推进 #${plant}`);
+  const read = Store.readForeshadows(workId);
+  const row = read.items.find((it) => it.id === plant);
+  ok('E6 数据层：同章后续引用计入 touch_count', row.touch_count === 2, JSON.stringify(row));
+  ok('E7 数据层：只有章序晚于埋下章的事件计入 reinforce_count', row.reinforce_count === 1, JSON.stringify(row));
+  ok('E8 last_touch_index 仍取第 3 章（原有口径不变）', row.last_touch_index === 2, JSON.stringify(row));
+  const derived = FS.deriveForeshadows(read.items, { cursor: { chapter_index: 2 }, eventsById: read.eventsById })
+    .items.find((it) => it.id === plant);
+  ok('E9 数据层夹具 → advanced（不是 overdue）', derived.state === 'advanced', JSON.stringify(derived));
+
+  // 自引用不计入「埋下之后」的触碰。
+  const selfRef = event(c2, 'foreshadow', '稍后改成自引用');
+  storeDb.prepare('UPDATE story_events SET summary = ? WHERE id = ?').run(`自引用 #${selfRef}`, selfRef);
+  const selfRow = Store.readForeshadows(workId).items.find((it) => it.id === selfRef);
+  ok('E10 埋下自身（摘要含 #自己）不计入 touch/reinforce',
+    selfRow.touch_count === 0 && selfRow.reinforce_count === 0, JSON.stringify(selfRow));
+} finally {
+  try { storeDb?.close(); } catch { /* 已关闭 */ }
+  if (savedDataDir === undefined) delete process.env.NOVELSTUDIO_DATA_DIR; else process.env.NOVELSTUDIO_DATA_DIR = savedDataDir;
+  if (savedOv === undefined) delete process.env.NOVELSTUDIO_OV_DISABLED; else process.env.NOVELSTUDIO_OV_DISABLED = savedOv;
+  rmSync(STORE_DIR, { recursive: true, force: true });
+}
+
 async function j(path, { method = 'GET', body, headers = {} } = {}) {
   const res = await fetch(BASE + path, {
     method, headers: { 'content-type': 'application/json', ...headers },

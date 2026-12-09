@@ -1,7 +1,275 @@
 # 更新记录（历史存档）
 
-> README.md 只保留最近 3 条更新记录，更早的记录原样搬到这里存档（因此本文件条数会随时间增加）。
-> 最新记录请见 [README.md](../README.md)。
+> 版本与改造轮记录集中在本文件；README 只保留发布状态与入口。
+> 最新记录见本文件顶部。
+
+---
+
+### 🚀 v1.3.0 正式版（2026-12-09）
+
+> 承接 `v1.2.7`。本版把 2026-11-26 起的一整批工作合并为正式版：界面重做、故事设计改版、门禁与提交契约硬化、文档收口。
+> ⚠️ **一键成书（AI 托管）相对 1.2.7 已修改，但本版未实测**：改动落在连续性三态、必达条目校验、提案与正文的原子提交，
+> 没有针对改动后的链路跑过真实付费成书。要连续成书请先小范围试跑，并自行确认费用与结果。
+
+- **界面重做**：新增 `public/paper-theme.css` 纸白书房皮肤（纯覆盖层，删掉 `index.html` 里那行 `<link>` 即回到旧配色），外壳同步重排（侧栏收起为 64px 图标栏、顶栏不再折行、内联线性图标替换 emoji）；浅色 / 深色等价，主题可在界面内切换。
+- **故事设计改版**：新增「大纲基石」（`works.outline_json`）与「章节细纲」（`chapters.detail_json`）；细纲可一键 AI 填充（`runHarnessFromMessages`，**真实付费调用**）。
+- **门禁硬化（anti-drift）**：连续性检查区分 pass / fail / unknown；质量判据改为三态严格版（`ai/quality/strict-report.mjs` + `public/quality-strict.js`）；必达条目在每次付费调用前逐条校验，装不下即停（`MANDATORY_CONTEXT_INCOMPLETE`）；正文 / 状态 / 游标 / 回执同事务提交（`ocb_commits` 提交回执）。
+- **修稿合并**：`review_merge` 一律要求服务端复验回执，旧审稿 / 补丁路径也一样，缺少即 409 `REVISION_NOT_VERIFIED`。
+- **剧情线**：路由独立为 `server/routes/plotline-routes.mjs`，新增 `test-plotline-routes`（35 条断言 / 1 项如实跳过）。
+- **同步与预算**：OpenViking 全量同步改差量写 + 逐条 tombstone；条件层可声明 `countsInBudget` 计入本次装配总预算。
+- **CI 与启动**：`NOVELSTUDIO_CI_RETRY=0`（首轮失败即红，不再"重跑通过"）；`npm start` 前置 `node:sqlite` 版本检查（低于 22.13 直接给明确报错）。
+- **文档收口**：各轮验收 / 修复报告与作者任务书移出仓库（`git log` / `git show` 可追溯），`docs/README.md` 重写为当前文档索引；README 中英双版按当前功能重写。
+- **验证（全部零计费）**：`ci-offline-checks` **82/82 通过**；`frontend-test` ALL PASS；`verify-phase-map` 通过；`check-utf8` 清洁检出 0 个非法 UTF-8（工作区内的 `.agents/worktrees/` 隔离副本不计）。
+- **未验证**：改动后的一键成书真实付费成书、真实 OpenViking 服务行为、Windows 以外平台、EPUB / DOCX 成品在主流阅读器中的逐项验收。
+
+---
+
+### 🛡️ 2026-12-09 审查报告（44 条）逐项收口 · 第二轮（作者授权批次）
+
+> 基线：`Experimental-Version-v1.0` / HEAD `cac8f06` 工作树。本轮只处理上一轮明确标记为「暂缓 / 需作者拍板」的条目。
+> **行为变更有三处，均为作者显式决定**：① 修稿合并的复验回执闸改为**服务端强制**（旧审稿/补丁路径也必须先复验）；
+> ② 必达层 cap 计入本次装配总预算；③ 代码审查工具链的若干判据按真实实现修正（见下）。
+
+- **P2-01 复验闸强制**（`server.js`）：触发条件不再依赖客户端带不带 `expected.candidate_hash`——只要 `adopt_kind === 'review_merge'` 就必须有服务端复验回执，否则 409 `REVISION_NOT_VERIFIED`。`explicit_force`（作者在冲突框二次确认的明确覆盖）仍不受影响。旧审稿/补丁路径的语义因此**变更**：先复验再合并，或走明确覆盖。测试侧同步给 `test-adopt-atomic`（M1/M2/M8/M9/M10 前置回执 + 新增 M10b 负向断言）与 `test-1028`（Q14-0 前置回执）补上复验步骤——**没有删除或放宽任何断言**。
+- **P2-02 必达层预算核算**（`ai/context/assembler.mjs` + `server.js`）：条件层可声明 `countsInBudget: true`，装配器据此把该层 cap 计入本次总预算（默认不声明 → 既有作品逐字节不变）。必达层由此不再"从预算外塞 12,000 字"，C4 不再对正常装配报 warn。新增两条断言（未声明=26,000 / 声明=38,000）。
+- **P2-04 置顶条目不再发两遍**（`server.js`）：已被必达层逐条送达的置顶世界观条目会从 `world` 层摘掉（只摘真送出去的；降级与空条目仍留在世界层），省一份预算、也让送达校验重新有鉴别力。
+- **P2-11 剧情线路由补离线断言**：新增 `.p1-baseline/test-plotline-routes.mjs`（35 断言 / 1 项如实跳过），覆盖模型通道 403、归属 400/404、幂等 upsert、回填 dry-run 与重复回填、人物弧的 phase/chapter/evidence 判据；已登记进 `ci-offline-checks`（81 → 82 条）。顺带修掉 P3-10：JSON `null` 请求体不再打成 500（`readJson` 单点归一化）。
+- **P2-06 删死代码**：`public/app.js` 的 `renderPlot`（56 行，零调用；评审称"约 200 行"为高估，其余相关辅助仍在用）已删除，`frontend-test` ALL PASS。
+- **P2-15/P2-16 判据修正**：`verify-phase-map` 的"0 项证据恒过"改为必须声明 `noEvidenceReason`（T/U/PI 已补声明）；真实库哨兵加内容指纹（sha256 前 16 位），并把 EACCES/EBUSY 这类"读不到"从"折算成不存在"改为"无法核实 → 不判绿"。
+- **P2-18/P2-19/P2-20/P2-21/P2-22**：`test-openviking-sync` 新增 §11 钉住"两个信号接到同一个 shutdown、冲刷先于 flushLogs/exit、两条退出路径同源"，并如实把实时信号用例记为 **SKIP（Windows 上 `process.kill` 是 TerminateProcess 语义）**；`http-respond` 新增"96MB / 60s = 1.6MB/s 最低吞吐"的不变式，给 5s→60s 的放宽补上可复核论证；OV 删除改为**逐条摘除** tombstone（不再"先整组 delete 再删文件"）；`syncChange` 的 `gate.drain` 失败改为留可归因 warn；quality-auditor 的 junction 清理改用 `rmSync` 并修正误导性注释（Windows 上 `unlinkSync` 对 junction 恒 EPERM）。
+- **门禁脚本健壮性**：`--only` 空清单判红、失败归因取最后 3 行、重跑默认值改为 0（与 CI YAML 一致）、汇总显示"重跑后通过"数。
+- **P1-02 真机闭环（375px）**：本机 Playwright Chromium 装不上（npm 缓存 EPERM）、Edge 默认 profile 下渲染进程崩溃；最终用 **Edge headless + CDP（profile 放工作区内）** 实测四态：375 收起 = `position:fixed / width:236 / margin-left:-236`（抽屉移出画面，正文 `left=0`、`scrollWidth=375` 无横向溢出）；375 展开 = 抽屉覆盖；1280 收起 = `static / 64px / 0`（桌面图标栏不变）；1280 展开 = 236/0。同时用 CDP Accessibility 域读到收起态导航按钮的可访问名是「我的作品 / 一键成书」——**实测发现原修复没生效**（`styles.css` 的 `> span{display:none}` 仍赢），补 `display:inline` 后才成立。
+- **golden-novel 三条过期断言修正（非实现改动）**：`0e` 的端点判据原取最后一段，遇到 `:id` 恒判缺失（改为剔除参数段 + 校验紧邻上一段）；`8w` 的提示词副本与 `app.js` 现状对齐（篇幅要求新增"只作区间参考，不设配额"，自检②改写为"不设次数配额"）；`8G` 原要求"预算吃满直接降档"，与 `directAIWrite` 2026-09-25 起的策略（第一次重试保持原强度、仍空才降档）相反，改为钉住现行策略。`8q/8s` 因 P2-04 失去触发条件，改由**非置顶**长词条制造世界层截断。
+- **验证**：`ci-offline-checks` 通过 82 条中的 82 条（含新增套件）；`golden-novel` **119/0/1**（未验证 1 条为"定向修复可执行实现"的既有诚实跳过）；`test-adopt-atomic` 75/0；`test-context-manifest` 49/0；`test-openviking-sync` 47/0/1；`frontend-test` ALL PASS；`verify-phase-map` / `check-utf8` 通过；真实库三件套哨兵（含内容指纹）未被触碰。
+
+---
+
+### 🎨 2026-12-08 UI 重做第一层：纸白书房皮肤 + 外壳
+
+> 基线：`Experimental-Version-v1.0` / HEAD `cac8f06` / v1.2.7 工作树。
+> **范围修正（2026-12-08 代码审查 P1-03）**：本条目原先写的是「只改视觉层：没有改动任何业务逻辑、接口、数据结构与计费路径」——**与事实不符，已重写**。同一天真正落地的有两类改动：
+> **① 视觉层** —— `paper-theme.css` 覆盖层、`styles.css` 的逐屏结构样式、`index.html` 外壳与内联图标、`app.js` 里的渲染串与焦点环。
+> **② 故事设计改版（非视觉层）** —— 新增两列 `works.outline_json` / `chapters.detail_json` 与对应迁移、新页面「细纲」、细纲的 **AI 填充走真实模型调用**（`runHarnessFromMessages`，见 `public/app.js` 的 `aiFillChapterDetail`）；结构性 CSS 写在 `styles.css` 而非皮肤层。
+> 因此**计费面并非零改动**：细纲 AI 填充会发起付费调用（仍受既有策略表与预算约束）。
+> 设计定稿与逐屏原型在本地 `design/`（已 gitignore，不入库）；规范见 `design/DESIGN.md`。
+
+- **新增** `public/paper-theme.css`：**纯覆盖层**，只重定义 CSS 变量（配色 / 圆角 / 阴影）与少量结构选择器。不改 `styles.css` 本体，删掉 `index.html` 里那一行 `<link>` 即回到原配色。
+- **配色**：暖纸底 `#f6f2e9` + 纸页 `#fffdf8` + 墨绿主色 `#274b41` + 朱红 `#a8402f`；暗色是等价主题（三档表面色分层，不用阴影）。
+- **字体**：界面无衬线，页面标题与编辑器正文改宋体（正文 17px / 行高 1.95）。
+- **外壳**：侧栏收起即 **64px 图标栏**（原来是把整栏推出画面）；顶栏按钮 `nowrap`，1440 下不再被挤成 2–4 行。
+- **图标**：侧栏 11 个 emoji 换成内联线性图标（24 网格 / 1.75 线宽，同一套）。`#trace-toggle` 文案去掉 🐞，仍保留 `运行追踪` / `录制中` 两个测试断言依赖的文案。
+- **验证**：`node frontend-test.mjs` → ALL PASS（exit 0）；`verify-phase-map.mjs` → 通过（新增阶段 `UI2`）；`check-utf8.mjs` → 0 个非法 UTF-8。
+- **回滚**：分两件事，**不是删一行 `<link>` 就回到原状**。
+  ① 配色 / 字体 / 图标 / 外壳：删 `index.html` 里 `paper-theme.css` 的 `<link>`；要连图标回退，用 `design/backup-2026-12-08/` 下的备份文件覆盖。
+  ② 故事设计改版（细纲页 + `styles.css` 的 `.story-bible` / `.bible-nav*` / `.detail-*` + `app.js` 的 `renderDetail` / `aiFillChapterDetail` + `db.js` 两列）：只删 `<link>` 会留下「旧配色 + 新结构」的混合态，必须一并回退 `styles.css`、`app.js`、`db.js`。schema 是只增不改（两列为 `NOT NULL DEFAULT ''`），回退代码不会损坏既有数据。
+- **逐屏落地**（同一天续做；除末尾「故事设计改版」一条外均为视觉层，业务逻辑与接口零改动）：
+  我的作品（去书脊、卡片收紧、示例与致谢降权成行）· 写作台（工具条一行、三行提示条收成一行胶囊、正文 720px 居中纸页）·
+  作品总览（四张居中大数字卡 → 一条摘要带 + 最近更新行列表）· 日志（一条一卡 → 单卡密排表，单条 69px → 35px）·
+  故事设计（分类删除按钮改为悬停出现、计数右对齐、页签去 emoji）· 故事状态与工具（7 个页签 → 左侧二级导航）·
+  共享资料（17 个分类标签 → 左侧分类栏；资料行常态只留「读原文」）· 借鉴与致谢（三列小卡 → 两栏卡 + 状态行）·
+  一键成书（第 3 节「开始」并入常驻底栏；向导步骤改左侧竖排步骤栏）· AI 创作（描述框全宽）、运行追踪（空态成卡、历史行式）。
+- **故事设计改版（同日，非视觉层）**：设置 → 故事设计改为「左侧二级导航 + 分类列表」；新增**大纲基石**（`works.outline_json`）与**章节细纲**页（`chapters.detail_json`，`renderDetail` / `select-detail-chapter` 派发），细纲可一键 **AI 填充**（`aiFillChapterDetail` → `runHarnessFromMessages`，fast 档模型，**真实付费调用**）。结构性 CSS 落在 `styles.css`（净增约 180 行：`.story-bible` / `.bible-nav*` / `.detail-*`），`paper-theme.css` 里只有令牌与少量外壳选择器。两列均为 `NOT NULL DEFAULT ''`，存量作品 / 章节按「尚未填写」处理，读路径用缺字段兜底，无需回填。
+- **测试预期同步**：`LIB-1` 里两条写死旧文案的断言（`📎 资料库`、`设定（1）`）随设计更新为 `共享资料`、`>设定<` / `>风格<`，覆盖范围不变、无跳过的断言。
+- **未做**：一键成书「运行中」屏（只在实际运行记录存在时渲染，未发起真实付费运行，因此无真机证据）；`app.js` 里仍有零散 emoji 位于低频位置本次清理。
+- **表情符号清理（同日收尾）**：`public/*.js` 共 11 个文件、354 个 emoji/符号字符被移除；保留功能性符号（✕ 关闭、✓ ● ■ 录制态、← 返回、↗ 外链）。同一处 `⌘` 修饰键被误删后改成 `Ctrl K`（Windows 上的正确提示）。`frontend-test.mjs` 中 3 条把 emoji 写进预期串的断言（P-BP-2 / T6-4 / T7-11）同步为纯文本，**没有跳过或删除任何断言**。
+- **键盘可达性**：全局补 `:focus-visible` 焦点环（主色 2px），编辑器正文用内侧环避免被容器裁掉；实测连按 Tab 走 14 个可聚焦元素，**14/14 都有可见焦点环**。
+- **真机跑通一键成书（授权 2 元，实际 ¥0.0428）**：为验证「运行中」界面，在示例作品《雾都缝匠》(work 9) 上跑了一章（第五章 未寄出的信，原为空章）——范围 5–5、关闭覆盖 / 自动修复 / 审稿、调用上限 8、预算 2 元。结果：`run-b206b03ae15a` 状态 `EXPORT_READY`，提交 1 章 3,157 字，**3 次调用全部成功**，19,288 tokens（prompt 15,022 / completion 4,266 / reasoning 803），**实际费用 ¥0.0428**，`unknown_cost_calls=0`。质检结论「1 章有残留问题」、未解决问题 2 条如实显示。
+  - 证据：`design/evidence/2026-12-08-run/run-3.png`（进度 33%、阶段时间线、门禁四行、用量与费用）、`run-final.png`（成书完成摘要）。
+  - **副作用**：示例作品《雾都缝匠》第五章现在有正文了（原本为空）。演示数据可随时「重新导入」覆盖回初始状态。
+- **「运行中」三栏改造并真机验证**：`renderRun` 由单列卡片堆改为三栏（左 300px 概览 + 竖排阶段时间线 / 中 事件日志 / 右 340px 门禁与用量），右栏六个指标改两列并给数字禁断行，事件日志默认展开。真机实测 `grid-template-columns = 300px 480px 340px`，六个指标全部单行（h=28），事件列表展开 260px。
+  - 验证用了两个一次性作品（#53「UI 验证临时作品」、#54「UI 验证临时作品2」），各写 1 章；三次运行合计 **¥0.089177**（0.042842 + 0.041478 + 0.004857，授权 2 元内）。
+  - 证据：`design/evidence/2026-12-08-run/run4-grid.png`（三栏 + 展开的事件日志）、`run2-grid-2.png`（改造前对比）。
+
+---
+
+### 🧭 2026-12-07 独立复审修复轮 · 26 项审查发现
+
+> 基线：`Experimental-Version-v1.0` / HEAD `cac8f06` / v1.2.7 的当前工作树。
+> 只修复审查确认的问题；**未提交、未推送、未改 schema、未加依赖**。
+> 逐项结论与证据见 [anti-drift-test-report.md](anti-drift-test-report.md) 与最终交付报告。
+> **索引状态**：全部意图文件已 stage（223 项：144 删除 + 59 修改 + 20 新增），未提交；
+> 用 `git checkout-index` 物化的干净索引树启动验证 READY 200（42 迁移）。
+
+#### 一、处理结果
+
+- **已彻底修复 22 项**：P1-01…P1-05；P2-01…P2-05、P2-07…P2-10；P3-01、P3-02、P3-04、P3-05、P3-06、P3-08、P3-09、P3-10。
+- **部分修复 2 项**：
+  P1-06（代码修复完成；"223 项已 stage、未提交"这一流程项仍开放——本轮未获提交授权，暂存不等于已交付）；
+  P2-06（竞态已修；旧客户端 409 是服务端复验闸的既定安全语义，不新增绕过开关）。
+- **暂缓 2 项**：P3-03（`prerequisite_event_ids` 只有列、缺产品语义）；
+  P3-07（崩溃后自动补跑 AI 复审会引入未预期付费）。
+- **未发现误报**。
+- **独立复审补充（N1–N6，均已修复）**：N1 前端 409 自证绕过复验闸；N2 非时态
+  `story_state` 契约仍可能被 cap 截断；N3 手工路径对损坏契约 fail-open；N4 OpenViking
+  非章节删除会被在途全量写复活；N5 OV 测试的哈希失效断言恒真；N6 文档未更新暂存状态。
+  N7（干净环境 3 个 quality-auditor 测试依赖本机 DSH profile 已安装插件）在 R2 轮修复，见 §五。
+
+#### 二、主要行为变化
+
+1. 手工写作必达条目装不下（区块 >12,000 / 条目 >40 / 契约单条 >600 / 空条目）→
+   **409 `MANDATORY_CONTEXT_INCOMPLETE`**，不再截断后继续生成；active 契约原始 JSON 损坏
+   也走同一 409（不再被 safeParse 折成"0 条必达"）。
+2. OCB 宿主不再构造 `mandatory` 层（`omitMandatoryLayer`）：必达区块只由引擎发一份。
+3. **时态** `story_state` 的本章契约移到层头；**非时态** `story_state` 超 cap 时把契约摘到层头
+   （正常长度保持原带序）；人物弧块 prepend。
+4. OpenViking 章节删除会删远端文件（立即 + 同步后 tombstone）；所有单文件防抖变更先
+   `gate.drain` 在途全量写，非章节删除/关系变更不会再被旧快照复活；全量同步按内容哈希差量写；
+   退出冲刷覆盖章节合并队列。
+5. 覆盖已有正文时先认提交回执，不再重新生成并撞 `IDEMPOTENCY_CONFLICT`。
+6. 状态提案 item 级非法（空对象/空 summary/未知 kind 等）→ `STATE_PROPOSAL_INVALID`。
+7. 风格例外码改为**双向集合相等**；复验回执 await；合并遇 409 仅在
+   `verifiedContentHash === candidateHash`（这一版候选确实复验过）时补发回执并重试，
+   未复验候选不得由前端自证通过。
+8. 共享提示词/判据删除作品专有人名「岳宸炎把」；惯性词改由 `run.plan.style.tic_words` 配置。
+9. `start-novel-studio.cmd` 不再强制关闭 OpenViking（与 `npm start` 一致）。
+10. CI 离线门禁设 `NOVELSTUDIO_CI_RETRY=0`：首轮失败即红；真实库哨兵同时检查 WAL/SHM。
+
+#### 三、最终验证（本轮实测）
+
+| 命令 | 结果 |
+|---|---|
+| `node scripts/test-one-click-book-ai.mjs` | 45/45，exit 0 |
+| `node scripts/test-one-click-book-ai-http.mjs` | 20/20，exit 0 |
+| `NOVELSTUDIO_CI_RETRY=0 node scripts/ci-offline-checks.mjs` | **79/81**（本轮最后一次全量，exit 1）：OV 召回来源边界、导入安全隔离各失败 1 次；二者单跑均通过，干净树全量中这两条也通过（见 §四抖动） |
+| `node scripts/test-temporal-refactor.mjs` | 15/15 子套件，exit 0 |
+| `node frontend-test.mjs` | `=== ALL PASS ===`，exit 0（含 P2-06a/b 两条新断言） |
+| `node .p1-baseline/test-assembler.mjs` | 102/102，exit 0（含非时态契约优先级 3 条） |
+| `node .p1-baseline/test-openviking-sync.mjs` | 26/26，exit 0（含非章节资源与同 id 重建） |
+| `node .p1-baseline/verify-phase-map.mjs` | exit 0 |
+| `node .p1-baseline/check-utf8.mjs` | 1,895 个文本文件，非法 0，exit 0 |
+| `git diff --check` / `git diff --cached --check` | exit 0 |
+| **干净索引树**（`git checkout-index` 物化） | 启动 READY 200（42 迁移）；完整离线套件 **78/81**，3 个 quality-auditor 插件安装依赖失败（N7，环境前提；产品路径与新增测试均通过） |
+
+未跑：`verify-all`（需活实例/外部 dsh）、真实 LLM、真实 OpenViking、真实作者库迁移——未跑 ≠ 通过。
+
+#### 四、残余风险
+
+- P04/P05 套件曾有 1 次首轮失败、重跑通过；关闭 CI 重试后若再抖动会直接红，应按端口/子进程竞态隔离，
+  不得恢复静默重试。
+- 2026-12-07 最后一次工作树全量 79/81：OV 召回来源边界、导入安全隔离各失败 1 次；二者单跑均通过，
+  干净树全量中这两条也通过。属于套件顺序/端口/临时目录抖动，不是本轮产品回归；但再次证明
+  “全量绿”不是稳定保证，CI 红时先看具体失败再判断。
+- OpenViking 删除/差量/`drain` 顺序只在 fake client 上验证，真实服务行为未实测。
+- **N7 已在 R2 轮修复**：3 个 quality-auditor 测试改为自带临时 profile（用产品自己的安装器
+  自证，不依赖本机、不 SKIP）；同时修掉"Windows 普通账户只能建 junction，而 `fs.realpathSync`
+  不解析 junction → 安装后 `ready` 恒 false"的判定缺陷。仍**未提交**。
+- **N6 已修**：文档已更新为“全部意图文件已 stage、未提交”；干净索引树启动验证已完成。
+
+#### 五、R2 复核修复（2026-12-07 第二轮）
+
+> 独立复审提出 6 项 R2 发现；本轮逐项独立验证后全部修复。仍然**未提交、未推送**，
+> 本轮改动以**未暂存**形式留在工作树（与已 stage 的 223 项分开）。
+
+| 编号 | 问题 | 本轮修复 | 证据 |
+|---|---|---|---|
+| R2-01 | 干净环境 CI 固定红：3 个 quality-auditor 测试假设本机 `~/.dsh` profile 已装插件 | 测试自带临时 HOME + 产品安装器自证；PV-04 改用合成状态；CT-13 改判"dry-run 前后 profile 逐字节不变、ready 不变"；新增 PV-06（干净 profile 安装后 ready=true） | 空 HOME：provision **6/6**、contracts **22/22**、e2e **6/6**，均 exit 0 |
+| R2-01b | 修复过程中新发现：Windows 默认账户只能建 junction，`fs.realpathSync` 不解析 junction → 安装后 `link_ok:false`、`ready` 恒 false（界面永远提示未安装） | `ai/quality-auditor/provision.mjs` 改用 `realpathSync.native` 解析链接（失败回退） | 修复前临时 profile `ready:false`；修复后 `ready:true`（PV-06 钉住） |
+| R2-02 | retry=0 全量套件 B14b 间歇连接重置 | 根因是"丢弃请求体"用**固定 5s 总时限**：客户端仍在上传时提前 413+关连接，挂起写与连接拆除相撞。改为"空闲 5s（收到数据即重置）+ 绝对 60s"；已完整 drain 到 `end` 时不再强制 `Connection: close` | 慢速上传复现：旧实现 4 次里 1 次 `ECONNRESET`；新实现 4/4 明确 413。新增 B14c（响应不得早于客户端发完最后一块）：旧代码单跑 **31/32**，新代码 **32/32** |
+| R2-03 | 退出冲刷漏两条路径：`/api/shutdown` 绕过 onExit；flush 不等已启动的合并同步 | 抽出 `flushBeforeExit` 供 SIGTERM/SIGINT 与关闭路由共用（15s 上限）；`runningWorkSyncs` 登记在跑任务并在 flush 中等待 | OV 同步新增 §9/§10：旧代码同一测试 **4 条红**，新代码 **43/43**（§10 是关闭路由端到端：15s 防抖窗口内的章节在退出前写入本地 OV stub） |
+| R2-04 | 文档口径不一致 | 统一 22/2/2（P1-06 计为部分）；phase-map 数字改 **119,288**；修正"server.js slice(0,26000)"过期注释（手工路径已移除；OCB 仍保留，必达区块在其外） | 仅文档/注释；`verify-phase-map` exit 0 |
+| R2-05 | 章节"立即删除"可被在途旧同步写回（窗口内仍可召回已删正文） | `syncWorkFull` 逐条写前跳过已进 tombstone 的 URI，并回报 `tombstoned` | OV 同步 §8：旧代码"远端存在=true / 删除后仍写 1 次"；新代码 0 次 |
+| R2-06 | 复验回执未校验 verdict | 写入只接受 `VERIFIED_CANDIDATE`（400 + `REVISION_RECEIPT_VERDICT_INVALID`）；消费侧同样要求 | HTTP E19：坏 verdict **400** → adopt 仍 **409** → 合法回执 **200**；旧代码坏 verdict 直接 200 并让 adopt 通过 |
+
+**全量结果（空 HOME、retry=0）**：**81/81，exit 0**。
+**负向对照（证明新断言不是恒真）**：把本轮新增测试拷到"修复前的索引树"上跑，
+OV 同步 43 条红 4 条（恰为 R2-03/R2-05 的窗口/等待断言）；导入安全 32 条红 1 条（B14c）；
+HTTP E19 的坏 verdict 断言红。
+
+---
+
+### 🧭 2026-12-06 文档收口轮 · 删除清单与回滚
+
+> 目的：公开仓库只保留当前文档与入口；各轮历史报告、作者任务书与审计底稿不再随仓库分发（git 历史保留）。
+
+#### 一、删除了什么（148 个文件，约 3.64 MB）
+
+- 根目录 35 个任务文件：29 份任务书/方案稿/提示词 md + 2 张流程图 PNG（其中已跟踪 31 个）+ 4 个未跟踪任务文件。
+- `docs/` 顶层 84 个：81 份历史报告（pre-refactor / P0–P6 / v1.0 / v1.2.x 各轮）+ 3 份机器账本（`temporal-refactor-progress.json` / `enhancement-progress.json` / `post-implementation-results.json`）。
+- 旧轮证据目录：`docs/narrative-repair-116/`（9）、`docs/review-closure-116/`（15）。
+- 历史审计与修复记录：`.audit-2026/`（4）、`docs/one-click-book/audit-fixes-20261025.md`。
+- 保留：23 份当前文档 + `docs/nsdsh/`、`docs/one-click-book/`、`docs/narrative-repair/`、`docs/review-closure-118/`（后两者被脚本按路径引用）。
+
+#### 二、入口文档
+
+- `README.md` / `README.zh-CN.md` 重写：结构对齐、事实校正（18 层 = 14 基础 + 4 门控；DOCX/EPUB 必出、PDF 依赖 Edge；零 npm 依赖；监听 `127.0.0.1:3737`）。
+- `docs/README.md` 重写为列表式索引；本文件头部说明改为"版本与改造轮记录集中在本文件"。
+
+#### 三、连带修复
+
+- 指向已删文件的链接全部降级为纯文本；全仓已跟踪 Markdown 的相对链接断链 **17 → 0**。
+- `.p1-baseline/verify-phase-map.mjs`：移除 44 条指向已删文件的 evidence；14 份基线内、原本无阶段认领的旧文档补进 SE9；空 evidence 阶段在生成文档里显示归档说明。
+- `.gitignore` 清理三条已无对应文件的规则；`CONTRIBUTING.md` / `AGENTS.md` 补"历史报告与任务书不入库"约定。
+
+#### 四、验证
+
+- `node .p1-baseline/verify-phase-map.mjs`：exit 0（阶段映射核对通过）。
+- `node .p1-baseline/check-utf8.mjs`：扫描 7041 个文本文件，非法 UTF-8 0 个、缺 BOM 的 .ps1 0 个，exit 0。
+- `node scripts/ci-offline-checks.mjs`（`npm test`）：通过 **80 / 未通过 0**，exit 0，零计费。
+- 链接检查：已跟踪 Markdown 89 份，断链 0。
+- 未跑 `node .p1-baseline/verify-all.mjs`（需要活实例与外部 dsh checkout，跳过不等于通过）。
+
+#### 五、怎么回滚
+
+- 已跟踪文件（144 个）：本方案未提交；`git reset` 清掉暂存的删除后，用 `git checkout HEAD -- <路径>` 逐文件取回；若已提交则 `git revert` 本次提交。
+- 未跟踪的 4 份任务文件（`DSH_AGENT_Novel_Studio_Anti_Drift.md`、`修复.md`、`修改方案.md`、`novel-studio-dsh-optimization-plan.md`）：从未入库，且按作者要求未保留备份——**不可恢复**。
+
+---
+
+### 🧭 2026-12-06 改造轮 · 变更清单与回滚手册
+
+> 基线：分支 `Experimental-Version-v1.0`，HEAD `cac8f068c91070bb4d595d04cf428ef729c889e7`（v1.2.7）。
+> 本轮改动**都在工作树**（未提交）。回滚快照：`C:\Users\a1941\Desktop\DeepSeek\_backup-novel-fix-20261206-142511\`
+> （10 个文件原样 + 427 KB 工作树 patch）、迁移前整库快照 `novel-studio-pre-migration-155814.db`（490 MB，15:58）。
+
+#### 一、改了什么
+
+| 区域 | 文件 | 改动 |
+|---|---|---|
+| 外壳内嵌 | `Mywork/shell/scenarios/novel.json`、`scripts/start-novel.vbs`、`renderer/renderers.js` | `autoStart:false` + 就绪探测/自动重挂 + 日志落盘 + 防双启 + 按钮防抖 |
+| 数据 | `db.js` | 新表 `plotline_events`、`character_arcs`；`story_events.prerequisite_event_ids`（m042） |
+| 预算 | `ai/context/layers.mjs`、`assembler.mjs` | 门控层 `cond→flex`+floor、`FLEX_ORDER` 前置、`computeFloor(enabledGated)`、`totalBudgetOf()` 回落 19000/22000 |
+| 预检 | `ai/continuity-guard.mjs` | 抽 `computePlotlineHealth`（断线/交汇/未登记收束） |
+| 伏笔 | `ai/story-state/store.mjs`、`foreshadow.mjs` | `touch_count`/`reinforce_count` 生产者，`advanced`/`reinforced` 可达 |
+| 端点 | `server.js` | `plotline_event(s)`、`plotline_events/backfill`、`plotline_health`、`character_arc(s)`、`chapter_contract/impact` + 保存作废下游、`revision/verified` 回执 + adopt 复验闸、必达条目接手工写作、`perspective_mode` 信封 |
+| 界面 | `public/app.js`、`revision-closure.js` | 剧情线体检 + 回填、人物弧弹层、复验回执上报 |
+| 隔离 | `scripts/ci-offline-checks.mjs` | 哨兵 `NOVELSTUDIO_DATA_DIR` + 真实库前后比对；活实例只告警 |
+| 稳定性 | `.p1-baseline/test-1020..1023`、`test-1018-startup-readiness.mjs`、`scripts/quality-auditor/harness.mjs` | 只上调就绪等待/子进程超时，不改断言 |
+| 启动 | `package.json` | `start` 先探测 `node:sqlite`，旧版 Node 给人话报错 |
+| 契约/文档 | `docs/host-contract.*`、`context-contract.md`、`新手入门.md`、`.p1-baseline/README.md` | 契约 1.22.0→1.23.0；预算口径；4 处文档漂移；用例数 55→87 |
+
+#### 二、已部署状态
+
+- 服务 `127.0.0.1:3737`，`ready=true`；迁移 41→**42**，新表/列已建，旧表行数未变（`works 3 / chapters 59 / story_events 743`）。
+- `plotline_events` 已回填 **743** 行（work 9=8、work 18=735，全 `beat`），重复执行幂等。
+- 真实库现状：`chapter_contracts 0`、`story_chapter_bindings 221`（空 ref 未被误伤）、`story_validations 0`、`character_arcs 0`。
+
+#### 三、验证
+
+最终全量：CI **80/80**、叙事 20 套件、前端 ALL PASS、阶段映射 ✓、UTF-8 0 非法。迁移幂等 25/25、装配器 92/92、预检 83/83、伏笔 34/34、契约 32/32。离线测试期间真实库 `mtime/size` 未变。
+
+#### 四、怎么回滚
+
+1. **单文件**：从快照目录按原相对路径拷回（如 `Copy-Item "$bk\novel-studio\server.js" . -Force`）。
+2. **整轮代码**：**不要**反向 apply `worktree.patch`（里面是改动前的历史改动，会重复）。正确做法是按第 1 条逐文件恢复；`git checkout` 会连本轮之前那 20 个未提交改动一起抹掉。
+3. **回填数据**：`DELETE FROM plotline_events;`。
+4. **整库**：停服务后用 `novel-studio-pre-migration-155814.db` 覆盖 `data/novel.db`（覆盖前先再备份当前库）。不建议 `DROP TABLE/COLUMN`——本项目纪律是只增不减。
+5. **外壳**：从快照恢复 `renderers.js` / `start-novel.vbs`，面板点 ⟳ 即生效；服务被带走就双击 `start-novel.vbs`。
+
+#### 五、已知边界
+
+① `chapter_contracts=0` → M6 影响传播目前空转；② 回填只补 `beat`，交汇仍为 0，需手动多挂；③ `perspective` 默认 `author`，只加了可见性与硬规则，未强制过滤；④ 重套件偶发「实例未就绪」（不同轮次落在不同检查，单独重跑均通过），建议给 CI 加“失败项重跑一次”；⑤ 新 UI 未在真实浏览器点击过。
+
+#### 六、第二轮补充（2026-12-06 晚）
+
+- **CI 失败重跑**：`scripts/ci-offline-checks.mjs` 首次非零自动重跑一次；重跑通过会标 `⚠ 重跑后通过（首次失败）` 并在汇总单列，`NOVELSTUDIO_CI_RETRY=0` 可关。只重跑、不改断言。
+- **M12 双源可见化**：`ai/context/assembler.mjs` 的 `renderOutlinePlotline` 在「时态状态摘要 ≠ 作者摘要」时行尾标注「作者摘要与已确认状态不一致，以状态为准」；相同或任一为空不加字（装配器断言 94/94）。
+- **M13 试点**：新增 `server/routes/plotline-routes.mjs`，把本轮新增的 7 个剧情线/人物弧端点从 `server.js` 抽成 `createPlotlineRoutes(deps) → handle(ctx)` 依赖注入模块；旧端点一行未动。期间发现并修掉两处：① 模块内联了阈值归一（已改回 `resolvePlotlineStallThreshold` 单点）；② 预检测试的接线断言只看 `server.js`（已改为同时检查委派与模块，比原来更严）。
+- **phase-map**：新增阶段 `R12` 认领 `server/routes/`，`--write` 重新生成 `docs/phase-map.md`。
+- **剧情线多线关联界面**：体检弹层里每条剧情线行加「🔗 关联事件」——列出当前关联（摘要/role/删除），可把同一事件挂到第二条线（start/beat/turn/resolve 四档），并提示「同一事件挂第二条线 → 交汇 +1；resolve 用于登记收束」。隔离实例实测：挂第一条线 interwoven=0，挂第二条线 interwoven=1。
+- **README 同步**：中英功能表补「剧情线体检」「人物弧里程碑」两行；上下文层数「14 层」更正为「18 层（14 基础 + 4 门控）」。
+- **M12 界面补充**：`plotline_health` 追加 `divergence` / `divergence_note`（只在作者摘要与已确认状态摘要都非空且不相等时入列，各截 120 字）；体检弹层加第四组「⚖ 摘要与已确认状态不一致（N）」，注明「上下文以已确认为准」；时态未启用给 note。真实库对照：work 18（已开时态）`divergence=0` 且无 note（唯一 commit 无已确认剧情线摘要，属数据事实），work 9/50 返回「该作品未开启时态故事状态引擎」。
+- 验证：全量 CI **80/80**、叙事 20 套件、前端 ALL PASS、映射 ✓、UTF-8 0 非法。
+  本轮实测**重跑机制生效 1 次**：`共享资料库导入链` 首跑失败、重跑通过，汇总里如实标注。
 
 ---
 
@@ -187,7 +455,7 @@
 
 ### 🛡️ v1.2.7 追加（未发布 · 2026-10-22 · P0 合并保护：普通合并不再静默覆盖）
 
-方案与实施记录见 [quality-audit-p0-merge-protection-plan-20261022.md](quality-audit-p0-merge-protection-plan-20261022.md)。
+方案与实施记录见 quality-audit-p0-merge-protection-plan-20261022.md。
 现场形状（活库已复算）：修稿候选是几分钟前的整章重写，作者在差异预览之后又改过正文，点「合并到正文」时
 旧实现只写一条 `review_merge_overwrite` 警告就照样整篇覆盖 —— 被覆盖的那版只在历史版本里。
 
@@ -215,7 +483,7 @@
 
 ### 🔍 v1.2.7 追加（未发布 · 2026-10-22 · 独立复核误报：不相干的原文不再是"反例"）
 
-方案 §3.1–§3.3 与 §5 的落地（见 [quality-audit-p0-merge-protection-plan-20261022.md](quality-audit-p0-merge-protection-plan-20261022.md) §12）。
+方案 §3.1–§3.3 与 §5 的落地（见 quality-audit-p0-merge-protection-plan-20261022.md §12）。
 现场形状：初审说"系统首次上线保持克制、没有急着解释自己"，复核对把它判成 DISPUTED，
 理由是"前面的平头男生一直在说话"——主语不同、谓词不同、范围也不同，却被呈现成"作者判错了"。
 
@@ -250,7 +518,7 @@
 作者报：审稿工作区停在「逐项验收」，两条判「只解决局部」之后**没有任何能继续修的路**——
 AI 不再修，也没地方人工改。根因不是模型没修，而是这一档只有合并/导出/返回三条路，
 而统一出口给出的下一步恰恰是 `TARGETED_REPAIR`（承诺了下一步却没有入口）。
-方案与取证见 [review-partial-deadlock-plan-20261022.md](review-partial-deadlock-plan-20261022.md)。
+方案与取证见 review-partial-deadlock-plan-20261022.md。
 
 - **复修入口**（`public/review-workspace.js` + `public/app.js`）：`PARTIAL_CANDIDATE` 新增
   「只复修未通过项（N 条，一次付费调用）」；轮次用尽 / 超预算 / 费用不可核价 / 全是人处理项时
@@ -401,7 +669,7 @@ DSH 插件契约）；没有对真实模型跑一次六项修稿（那要付费�
 - **回归** `.p1-baseline/test-1031-writing-quality.mjs`（21 条，零计费）；`frontend-test.mjs` /
   `test-1020` 适配新 done 契约。
 - **如实未完成**：定向续写只做到授权判定与缺口清单，**未接自动付费调用**；完整 `required_beats`
-  逐条证据门禁只落了最小版。详见 [`docs/v1.3.1-writing-truncation.md`](v1.3.1-writing-truncation.md)。
+  逐条证据门禁只落了最小版。详见 `docs/v1.3.1-writing-truncation.md`。
 
 ---
 
@@ -431,7 +699,7 @@ DSH 插件契约）；没有对真实模型跑一次六项修稿（那要付费�
   `UNACCOUNTED`；复修后先前 6 条 PASS 不被冲掉；单段/分段同义判定；工作区不把局部修复画成通过。
 
 **边界**：作者最终写入审批、保护区、蓝图/伏笔、预算门禁全部不变；语义复验仍是作者显式触发的
-付费动作；本轮全部离线断言零计费。详见 [`docs/v1.2.5-review-quality-loop.md`](v1.2.5-review-quality-loop.md)。
+付费动作；本轮全部离线断言零计费。详见 `docs/v1.2.5-review-quality-loop.md`。
 
 ### 🛠️ 最近更新（2026-10-18 · **v1.2.4 补全轮**：P1 剩余 + P2 四项 + 三项真实环境验收）
 
@@ -569,7 +837,7 @@ DSH 插件契约）；没有对真实模型跑一次六项修稿（那要付费�
 
 **验证**：`test-1020` 17/17、`test-1021` 11/11、`test-1022` 9/9、`test-1023` 9/9、
 `test-1019-closure` 39/39、`frontend-test` ALL PASS、executor `npm test` 138/138；
-`node scripts/ci-offline-checks.mjs` 见 CI 输出。详见 [docs/v1.2.2-quality-closure.md](v1.2.2-quality-closure.md)。
+`node scripts/ci-offline-checks.mjs` 见 CI 输出。详见 docs/v1.2.2-quality-closure.md。
 
 ---
 
@@ -591,7 +859,7 @@ DSH 插件契约）；没有对真实模型跑一次六项修稿（那要付费�
 
 **验证**：`node scripts/ci-offline-checks.mjs` → 56/56，退出码 0（零计费）；新增 `test-1018-*`
 回归套件 9 个分套件全过；DSH 验证门 technicalAcceptance=verified。详见
-[docs/v1.2.0-1018-fix-report.md](v1.2.0-1018-fix-report.md)。
+docs/v1.2.0-1018-fix-report.md。
 
 ### 🧩 同版本追加（2026-10-18 · **v1.2.1 审稿质量闭环**：finding.v2 / 多热点授权 / 逐条语义验收）
 
@@ -614,7 +882,7 @@ DSH 插件契约）；没有对真实模型跑一次六项修稿（那要付费�
 
 **验证**：`node .p1-baseline/test-1019-revision-closure.mjs` → 5 套件全过，R-01…R-30 中 26 条有断言归属、
 4 条显式 SKIP（DSH 双插件/分段路径，理由写进输出）；`frontend-test.mjs` 全过（新增 QC-0…QC-10 接线断言）；
-`test-narrative-repair` 17 套件零回归。详见 [docs/v1.2.1-revision-closure.md](v1.2.1-revision-closure.md)。
+`test-narrative-repair` 17 套件零回归。详见 docs/v1.2.1-revision-closure.md。
 
 ### 🛠️ 最近更新（2026-10-16 · **v1.2.0** 实验版：NSDSH 重构 S00–S03 落地——隔离底座、行为表征、四用例抽取与四个时态缺陷修复）
 
@@ -722,8 +990,8 @@ DSH 插件契约）；没有对真实模型跑一次六项修稿（那要付费�
   随 `report_json` 落库，**无需迁移**
 - **验证**（零计费）：`tests/narrative-repair/` **11 套件 240 条断言 0 失败**（含 9 条阴性对照）
   + `frontend-test.mjs` ALL PASS；`scripts/test-narrative-repair.mjs` 增加沙箱禁管道时的同进程回退
-  （断言与退出码判定不变）。证据见 [docs/review-closure-116](review-closure-116/final-summary.md)
-  与 [docs/narrative-repair-116](narrative-repair-116/final-summary.md)
+  （断言与退出码判定不变）。证据见 docs/review-closure-116
+  与 docs/narrative-repair-116
 - **能力边界（如实说）**：**文学效果提升标 `not_run`** —— 未获付费评测授权，
   离线断言只证明工程行为，不构成"写得更好"的证据
 
@@ -750,7 +1018,7 @@ DSH 插件契约）；没有对真实模型跑一次六项修稿（那要付费�
   S1/S3/S5 在本章是**倾向**而非硬性缺陷，判据据此**保持静默**（零误报纪律），是刻意取舍而非漏检
 - **验证**（零计费）：`probe-story-shape-20261008.mjs` **41/41**（作者真实两版正文，含正例／负例／静默姿态），
   校准探针记录每个阈值的实测来源。本轮在真实语料上抓出并修掉**六处判据缺陷**，留痕见
-  [docs/deai-source-fix-round5-20261008.md](deai-source-fix-round5-20261008.md)
+  docs/deai-source-fix-round5-20261008.md
 
 ### 🛠️ 之前更新（2026-10-08 · **v1.1.5** 实验版：一致性判据 + 允许人味）
 
@@ -776,7 +1044,7 @@ DSH 插件契约）；没有对真实模型跑一次六项修稿（那要付费�
 - **验证**：门禁探针 25/25、扫描器探针（作者真实两版正文）20/20、前端执行验证 ALL PASS
   （含 118a–118o）、编辑规则隔离实例 60/60、仓库声明的离线验收批次 50/50。
   本轮抓出并修掉**九个自身缺陷**，留痕见
-  [docs/deai-source-fix-round4-20261008.md](deai-source-fix-round4-20261008.md)
+  docs/deai-source-fix-round4-20261008.md
 
 ### 🛠️ 之前更新（2026-10-07 · **v1.1.4** 实验版：Safe Editing——修稿安全门禁）
 
@@ -801,8 +1069,8 @@ DSH 插件契约）；没有对真实模型跑一次六项修稿（那要付费�
 - **草稿与已结束的任务结果终于可以「✕ 关闭」**：恢复条上每一行（生成稿 / 长任务结果）都有出口，且**只标记、不删内容**——正文一个字不碰、更早的版本不动（退回时那份往往正是要用的）；正在跑和排队的行不给关，避免把「还在跑」藏起来
 - **「不是正文」的判据从界面下沉到服务端**：蓝图文案与提问轮的问句此前会被存成「生成稿」挂在恢复条上（点开却是一段蓝图 JSON）；现在两条落库通道都会拒收并回显原因，控制组实测正常正文照常入库
 - **「重写本章」跳层重写**：重写时排除旧蓝图、本章摘要、长期记忆、事件账本、未闭合伏笔与本作章节召回六类，保留作品简介、大纲、剧情线、角色卡、世界观、词条与写作纪律；跳层只作用于那一次装配与工具调用，**库里的记录一个字没删**
-- **保存事故的根治项**：自动保存的「空正文」判据扩到所有会写正文的通道，且失败时明确说清「暂停的是保存、不是丢稿」；事故那一章的恢复过程与逐字节校验见 [docs/save-incident-20261002.md](docs/save-incident-20261002.md)
-- **结构型 AI 痕迹有了量尺**：新增「结构密度审视」（短句占比 / 同构句式 / 意象复现 / 微操作链），**默认关闭、只报告不约束生成**——它给的是判断依据，不是替你下判断，见 [docs/deai-trace-baseline-20261002.md](docs/deai-trace-baseline-20261002.md)
+- **保存事故的根治项**：自动保存的「空正文」判据扩到所有会写正文的通道，且失败时明确说清「暂停的是保存、不是丢稿」；事故那一章的恢复过程与逐字节校验见 docs/save-incident-20261002.md
+- **结构型 AI 痕迹有了量尺**：新增「结构密度审视」（短句占比 / 同构句式 / 意象复现 / 微操作链），**默认关闭、只报告不约束生成**——它给的是判断依据，不是替你下判断，见 docs/deai-trace-baseline-20261002.md
 
 ### 🛠️ 最近更新（2026-10-02 · **v1.0.0** 实验版：修复轮 + 审计取证）
 
@@ -822,16 +1090,16 @@ DSH 插件契约）；没有对真实模型跑一次六项修稿（那要付费�
   但被裁掉的层还写着"你可以用工具查回"。现在按通道如实降级提示语（`tools=0` 进缓存键，两条通道各取所需）
 - **其余同轮修复**：分段长正文续写不再只跳当前片、导入重建的批次基线、披露视图与分支沙盘的边界断言等
 
-审计取证与逐条对照：[.audit-2026/](../.audit-2026/A1-ai-pipeline.md)（AI 流水线 / 状态与数据 / 前端与安全三份）、
-[缺陷修复报告-20261002.md](../缺陷修复报告-20261002.md)、[缺点及修复报告.md](../缺点及修复报告.md)。
+审计取证与逐条对照：.audit-2026/（AI 流水线 / 状态与数据 / 前端与安全三份）、
+缺陷修复报告-20261002.md、缺点及修复报告.md。
 
 ## 🛠️ 之前更新（2026-09-27 ~ 29 · 创作内核增强：七类新能力 + 共享资料库 + 方向驱动检索 / 索引层化）
 
 这一轮把「AI 能替你做什么」从"生成正文"扩到**定风格、试分支、查资料、导入重建、核对上下文**，
 全部按**门控**交付：没打开开关的作品，装配与生成路径逐字节不变（50/50 用例对照）。
 期间抓到并修掉 3 个真实缺陷。交付与验收报告：
-[docs/enhancement-acceptance.md](docs/enhancement-acceptance.md)、
-[docs/post-implementation-acceptance.md](docs/post-implementation-acceptance.md)。
+docs/enhancement-acceptance.md、
+docs/post-implementation-acceptance.md。
 （那一轮改的是内核与插件契约，当时没有发新版号；版号在随后的 **v1.0.0** 一并收口。）
 
 - **上下文可核对到底**：新增运行时**贡献记录**（来源 / 内容 hash / 长度 / 去重 / 省略原因），
@@ -867,7 +1135,7 @@ DSH 插件契约）；没有对真实模型跑一次六项修稿（那要付费�
   Host Contract **1.12.0**（60 张表）；离线检查清单 **32 → 49 条**（依次新增隔离实例、负向对照、迁移幂等与方向 / 索引专项检查，全部零计费）
 - **验证**：离线 **49/49**、前端执行验证 **307 PASS / 0 FAIL**、真实浏览器 E2E（Edge headless + CDP，2026-09-28 独立重审轮）**19/19**、
   隔离实例总回归 54 通过 / 1 未通过 / 0 跳过（唯一未通过是**先于本轮存在**的连续性预检真实数据对照，
-  已如实记在 [docs/post-implementation-issues.md](docs/post-implementation-issues.md)）；付费实测在作者授权预算内（8 次调用 ≈¥0.035）
+  已如实记在 docs/post-implementation-issues.md）；付费实测在作者授权预算内（8 次调用 ≈¥0.035）
 - **未完成 / 未预演（如实记录）**：真实 OpenViking 的**写型双闭环**仍需专用 namespace 授权（离线 stub 已覆盖边界 38/0；
   资料链已用**真实 OV** 在隔离实例上验证 18/18）；CI 的 `ubuntu-latest` 两格本机无 Linux 可预演，首次真跑若红要修脚本而非放行整格
 
@@ -875,7 +1143,7 @@ DSH 插件契约）；没有对真实模型跑一次六项修稿（那要付费�
 
 这一轮把「模型到底看到了什么」从**只能翻日志**变成**可追问、可核对**，期间**没有改动生成行为**：
 同一批 50 个装配用例（6 部作品 × 5 种模式）的提示词正文逐字节 **50/50 相同**，热/冷路径 p50 差异在噪声内。
-完整报告：[docs/main-v2-upgrade-2026-09-24.md](docs/main-v2-upgrade-2026-09-24.md)。
+完整报告：docs/main-v2-upgrade-2026-09-24.md。
 
 - **上下文身份与完整性**：每次装配产出 `context_id`（内容哈希）与 `context_request_id`（本次装配的身份），
   并由 `/api/novel/context`、`/api/ai_context` 两条端点下发；清单与**真正发给模型的文字**必须逐字节对得上
@@ -912,9 +1180,9 @@ DSH 插件契约）；没有对真实模型跑一次六项修稿（那要付费�
   探针打 `SYNTHETIC_MODEL_SESSION` 行自证，判据自检 **8/8**（含 5 条阴性对照，`node .p1-baseline/audit-llm-calls.mjs --self-test`）
 - **许可证定案 MIT**（`LICENSE`）：与 dsh 一致；第三方资产（`vendor/models/bge-small-zh-v1.5-f16.gguf`，
   上游 `BAAI/bge-small-zh-v1.5` 模型卡亦为 MIT）单列说明。该 GGUF（**47.9MB**）**随仓库提交**——
-  `.gitattributes` 标 `binary` 免得行尾转换，校验方式与"不想要就删掉"的路径见 [vendor/README.md](vendor/README.md)
+  `.gitattributes` 标 `binary` 免得行尾转换，校验方式与"不想要就删掉"的路径见 [vendor/README.md](../vendor/README.md)
 
-一轮完整的「只读审查 → 修复 → 复核」闭环（5 步，报告见 [docs/code-review-2026-09-19.md](docs/code-review-2026-09-19.md) 与 [docs/code-review-2026-09-19-summary.md](docs/code-review-2026-09-19-summary.md)）。全程**质量优先**：没有为了"跑通"而降低 AI 文本质量、上下文连贯性或生成速度。
+一轮完整的「只读审查 → 修复 → 复核」闭环（5 步，报告见 docs/code-review-2026-09-19.md 与 docs/code-review-2026-09-19-summary.md）。全程**质量优先**：没有为了"跑通"而降低 AI 文本质量、上下文连贯性或生成速度。
 
 - **Q1（高）长期记忆压缩的"出场判定"只读章节头部 → 改为头尾各 2000 字**：`compressStoryMemory` 与 `agentMemoryGuardOf` 原先把每章正文截成 `substr(content,1,1500)`、再取前 500 字判断"这个角色 / 词条出场没有"。长章节里出现在 1500 字符之后、且章节摘要没提到的实体被判成"未出场"，护栏的 `mustKeep` 名单就漏掉它——压缩摘要可以**静默丢掉**该实体，而这份摘要要喂给之后**每一章**，属最难发现的累积性质量损失。现在两条路径共用同一份语料（`content_head` + `content_tail`，各 2000 字）；该判定是本地 SQLite/CPU 操作，**不产生 AI 费用**
 - **Q2（中）压缩提示词不再"从头部截断"**：原先 `chapterText.slice(0,6000)` / `characterText.slice(0,3000)` 会把后期剧情与名字排序靠后的角色整段切掉。新增 `compactLinesWithinBudget()`（**覆盖优先**：先保证每一条都进得去，再按均分额度逐条截断），章节部分改为「**全部章节摘要** + 最近 3 章尾部」，角色 / 世界观改为紧凑列表
@@ -956,18 +1224,18 @@ DSH 插件契约）；没有对真实模型跑一次六项修稿（那要付费�
   - 出口：`NOVELSTUDIO_DSH_LAUNCH=source|built` 可强制任一条路径。断言 `test-dsh-launch.mjs`（11 条真值表）；三个对照组的零计费端到端由 `probe-cold-start.mjs` 给出（手动跑，它要起真 dsh）。
 - **验证**（数字为改动后实测）：前端执行验证 **153/153**、接口回归 **180/180（0 失败 / 0 跳过）**、离线配置链 **36/36**、策略单测 **22/22**、插件冒烟 **36/36**、编码扫描 **862 个文件 0 处非法 UTF-8**、`.p1-baseline/verify-all.mjs` 离线跑批 **38 通过 / 0 未通过 / 8 跳过（跳过=缺活实例或外部仓库，不等于通过）**；其余离线单测（装配器/同步闸门/上下文缓存/记忆护栏/编辑距离/harness 环境/每任务 settings/模型槽位/召回缺口/常驻热备池/dsh 启动路径）全绿，AI 分支核对 0 处绕过；迁移用"两次独立进程重开库"实测（v4-pro/chat → flash）；端到端跑在隔离实例上，**黑洞端点收到了真实请求**（证明 `DEEPSEEK_BASE_URL` 生效、零出海计费）
 - **批量生成的"红线自检"补上告知**：批量路径此前只取慢通道的 `output`、把服务端已经算好的 `scan` 丢掉了（而交互路径会把它显示在结果弹窗里），于是批量写出来的章节命中了多少反 AI 腔词句**作者永远不知道**（红线自检没有别的展示面）。现在每章写完前对**成文+补足合并后的全文**跑一次确定性扫描（本地正则、零 AI 成本；不复用任务自带的 `scan`——那只是单次调用产出的片段），收尾 toast 如实给出「命中 N 处（章名 …）/ 自检通过 / 自检不可用」三种口径，并把每章命中数写进客户端日志；提案去处指路保持不变。附带：结束后立即刷新「📥 待确认提案」角标
-- **第四轮重审**：对本次会话全部改动做了一次独立复核（3 个只读审查切片 + 我自己的逐文件复查），又修掉 10 项问题——其中两处是本轮自己引入的真实缺陷：S2 内联红线扫描**读错了字段名**（`h.word`，服务端给的是 `h.pattern`，提示词里实际是 `undefined×N`）、质量档的 `reasoning_effort` 在 `/harness/job` 入口被**静默丢弃**（"AI 自动创建小说"因此拿不到 high 强度）。完整清单、根因、被推翻的旧结论与防复发规则见 [docs/self-review-2026-09-18.md](docs/self-review-2026-09-18.md)
+- **第四轮重审**：对本次会话全部改动做了一次独立复核（3 个只读审查切片 + 我自己的逐文件复查），又修掉 10 项问题——其中两处是本轮自己引入的真实缺陷：S2 内联红线扫描**读错了字段名**（`h.word`，服务端给的是 `h.pattern`，提示词里实际是 `undefined×N`）、质量档的 `reasoning_effort` 在 `/harness/job` 入口被**静默丢弃**（"AI 自动创建小说"因此拿不到 high 强度）。完整清单、根因、被推翻的旧结论与防复发规则见 docs/self-review-2026-09-18.md
 - **随后修掉的 4 项遗留**（重审报告里如实记为"未修"，之后单独处理）：
   - **修稿的章号归属**：差异预览绑定"这份修稿属于哪一章"，合并写回那一章（此前用"当前打开的章"——修稿要跑几分钟，期间切章会把 A 章的稿整篇写进 B 章）；底稿也按章取（目标章 ≠ 当前章时取那一章**已保存的正文**，不再拿另一章的段落去匹配补丁）；
   - **测试不再动作者实例**：`api-test-suite` 的配置写入段改为 `try/finally` 无条件还原 `ov_endpoint` / `dsh_repo`（此前中途抛错会把实例留在测试值上）；
   - **"跳过"不再冒充"通过"**：新增 `SKIP` 计数，汇总改为「通过 / 失败 / 跳过」，并单独列出未执行的项；
   - **隔离环境补齐**：`gate-env.mjs` 把 `OPENVIKING_CLI_CONFIG_FILE` / `OPENVIKING_CONFIG_FILE` 也指进隔离目录——此前那 4 条"写全局配置"的断言**永远只能跳过**，现在真的执行（实测作者真实的 `~/.openviking/ovcli.conf` 未被触碰）
 
-> 📚 更早的更新记录（共 11 条：v0.9.4 及以前）已存档到 [docs/CHANGELOG.md](docs/CHANGELOG.md)。
+> 📚 更早的更新记录（共 11 条：v0.9.4 及以前）已存档到 [docs/CHANGELOG.md](CHANGELOG.md)。
 
 > 🔧 **AI 内核重构（2026-09-15，未发版）**：上下文装配器与模型策略从 `server.js`/`public/app.js`
 > 抽成独立模块（`ai/context/`、`ai/policy.mjs`），后台任务迁到专用 dsh profile。
-> **现状说明见 [docs/ai-core.md](docs/ai-core.md)；全部文档索引见 [docs/README.md](docs/README.md)**——
+> **现状说明见 [docs/ai-core.md](ai-core.md)；全部文档索引见 [docs/README.md](README.md)**——
 > 注意 `docs/` 里的**历史报告描述的是重构前的代码**，行号已过时。
 > 一键跑完**离线**验证：`node .p1-baseline/verify-all.mjs`（需要活实例或外部仓库的检查会明确标成「跳过」，
 > 跳过不等于通过；数字与命令见上一条「验证」）。

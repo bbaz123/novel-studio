@@ -40,6 +40,13 @@ function fakeReq({ chunks = [], declared = null } = {}) {
   return stream;
 }
 
+/** 只声明、不结束的请求体（模拟"对端说很大却不再发"）。 */
+function fakeOpenReq({ declared = null } = {}) {
+  const stream = new PassThrough();
+  stream.headers = declared === null ? {} : { 'content-length': String(declared) };
+  return stream;
+}
+
 function walk(dir, out = []) {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
     // 跳过 node_modules/数据目录/以及**所有隐藏目录**：项目里有 .p6-cutover/.verify 这类
@@ -145,24 +152,58 @@ await suiteAsync('nsdsh/http-respond', [
     );
   }],
 
-  ['R05-H8 readBodyOrError：413 与 400 分得清，并只对 413 关闭连接', async () => {
-    const res1 = fakeRes();
-    const r1 = await H.readBodyOrError(fakeReq({ chunks: ['y'.repeat(50)] }), res1, { maxBytes: 10 });
-    assert.equal(r1.ok, false);
-    assert.equal(res1.status, 413);
-    assert.equal(res1.extraHeaders.Connection, 'close');
+  ['R05-H8 readBodyOrError：413 与 400 分得清；只有"没读完请求体"的 413 才关闭连接', async () => {
+    // drain 的空闲计时器是 unref 的（生产里由监听中的 socket 保活）；这里的假流没有别的
+    // 活动句柄，所以**显式**保住事件循环，否则进程会在计时器触发前以 unsettled await 退出。
+    const keepAlive = setTimeout(() => {}, 1000);
+    try {
+      // ① 越限但请求体**已经读尽**（50 字节全到了）：连接是干净的，413 不应强制关闭。
+      //    强制关闭会在客户端仍有挂起写时表现为连接重置（R2-02：B14b 的间歇失败）。
+      const res1 = fakeRes();
+      const r1 = await H.readBodyOrError(fakeReq({ chunks: ['y'.repeat(50)] }), res1, { maxBytes: 10 });
+      assert.equal(r1.ok, false);
+      assert.equal(res1.status, 413);
+      assert.equal(res1.extraHeaders.Connection, undefined, '已读尽的 413 不应关闭连接');
 
-    const res2 = fakeRes();
-    const r2 = await H.readBodyOrError(fakeReq({ chunks: ['{坏'] }), res2);
-    assert.equal(r2.ok, false);
-    assert.equal(res2.status, 400);
-    assert.equal(JSON.parse(res2.body).error, '请求体不是合法 JSON');
-    assert.equal(res2.extraHeaders.Connection, undefined, '400 不需要关连接');
+      // ② 声明超限却不再发数据 → 空闲上限后放弃；请求体没读完，必须显式关闭（残留字节会让 413 发不回去）。
+      const res2 = fakeRes();
+      const r2 = await H.readBodyOrError(fakeOpenReq({ declared: 999 }), res2, { maxBytes: 10, drain: { idleMs: 20, maxMs: 200 } });
+      assert.equal(r2.ok, false);
+      assert.equal(res2.status, 413);
+      assert.equal(res2.extraHeaders.Connection, 'close');
+
+      // ③ 400 不需要关连接
+      const res3 = fakeRes();
+      const r3 = await H.readBodyOrError(fakeReq({ chunks: ['{坏'] }), res3);
+      assert.equal(r3.ok, false);
+      assert.equal(res3.status, 400);
+      assert.equal(JSON.parse(res3.body).error, '请求体不是合法 JSON');
+      assert.equal(res3.extraHeaders.Connection, undefined, '400 不需要关连接');
+    } finally {
+      clearTimeout(keepAlive);
+    }
   }],
 
-  ['R05-H9 常量仍是生产值（抽取不得顺手改阈值）', async () => {
+  ['R05-H9 常量是生产值（空闲 5s / 绝对 60s / 体上限 36MB / 丢弃预算 96MB）', async () => {
     assert.equal(H.MAX_BODY_BYTES, 36_000_000);
     assert.equal(H.MAX_DRAIN_BYTES, 96_000_000);
-    assert.equal(H.DRAIN_DEADLINE_MS, 5000);
+    // 这是"每收到数据就重置"的空闲阈值 + 绝对上限；不是固定总时限（旧 DRAIN_DEADLINE_MS 已移除，
+    // 固定总时限会让仍在出数据的客户端提前收到 413 并被断连，见注释）。
+    assert.equal(H.DRAIN_IDLE_MS, 5000);
+    assert.equal(H.DRAIN_MAX_MS, 60_000);
+  }],
+
+  // P2-19（2026-12-09）：60s 这个"绝对上限"是本轮唯一被放宽的阈值（5s → 60s），原评审要求
+  // 给出可复核的论证，而不是只留一个注释。论证落成不变式：丢弃预算 96MB 必须在绝对上限内
+  // 跑完，等价于"至少 1.6MB/s 的吞吐"——本机/局域网上传远高于此，因此慢速客户端不会在上传
+  // 途中被 413 打断（那正是 R2-02 要修的 ECONNRESET），同时对端也不会无限期占着连接。
+  ['R05-H10 丢弃阈值自洽：96MB 丢弃预算 / 60s 绝对上限 = 1.6MB/s 最低吞吐（放宽有论证）', async () => {
+    const throughput = H.MAX_DRAIN_BYTES / (H.DRAIN_MAX_MS / 1000);
+    assert.ok(throughput >= 1.5 * 1024 * 1024,
+      `绝对上限过紧：${(throughput / 1024 / 1024).toFixed(2)}MB/s < 1.5MB/s，大上传会在途中被打断`);
+    assert.ok(H.DRAIN_MAX_MS > H.DRAIN_IDLE_MS,
+      '绝对上限必须大于空闲阈值，否则空闲判定形同虚设');
+    assert.ok(H.DRAIN_MAX_MS <= 120_000,
+      '绝对上限不得超过 120s：本地工具没有理由占住一条连接两分钟');
   }],
 ]);

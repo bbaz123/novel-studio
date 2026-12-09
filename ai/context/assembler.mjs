@@ -23,6 +23,57 @@ import { estimateTokens, TOKEN_ESTIMATE_NOTE } from './tokens.mjs';
 import { verifyContextIntegrity, shortHash } from './integrity.mjs';
 
 /**
+ * 每层声明的正文收缩下限（来自 layers.mjs）。调用方（server.js）只传 cap/kind，
+ * 不传 floor；若不在这里回落到规格，声明在规格里的 floor 就成了装饰，收敛循环仍会压到
+ * FLEX_CAPS 的最小档（400），门控层「保底 600–800」的承诺就不成立。
+ */
+const FLOOR_BY_ID = new Map(LAYERS.filter((l) => Number.isFinite(l.floor)).map((l) => [l.id, l.floor]));
+
+/**
+ * 门控层的 id 清单（单一来源：从层规格派生，不在调用方另抄一份字面量）。
+ * 调用方（server.js）用它回答「这次装配实际推进了哪些门控层」，再交给 totalBudgetOf 定预算。
+ */
+export const GATED_LAYER_IDS = Object.freeze(LAYERS.filter((l) => l.gated === true).map((l) => l.id));
+
+/** 门控层声明 floor 的正文合计：开满门控时总预算为它们预留的正文额度（当前 600+800+800+800 = 3,000）。 */
+const GATED_FLOOR_TOTAL = LAYERS
+  .filter((l) => l.gated === true)
+  .reduce((n, l) => n + (Number.isFinite(l.floor) ? l.floor : 0), 0);
+
+/**
+ * 本次装配的总预算（M1b，2026-12-06）。
+ *
+ * 问题：buildNovelContext 此前从不传 totalBudget，装配器就永远吃「settings = 22,000 /
+ * 其它 = 26,000」这一对常量——**没有任何门控层的作品也拿 22,000**，等于替四层门控空出
+ * 3,000 字的正文额度，而它们根本不在这次装配里。作者看到的是预算账，模型看到的是多出来的余量。
+ *
+ * 判据（与 computeFloor 自洽，不写死第二份魔数）：
+ *   · 任一门控层在场 → settings 用 TOTAL_BUDGET.settings（22,000；开满时下限 21,508，
+ *     只有这一档装得下）；
+ *   · 零门控层     → 从上面那档里剔掉「门控层 floor 合计」（当前 600+800+800+800 = 3,000）
+ *     → 19,000（= 未开门控时下限 18,173 + 827 余量，与 2026-09-22 校正的历史值一致）；
+ *   · 非 settings  → TOTAL_BUDGET.default（26,000；开满门控时下限 24,699 也够）。
+ * 为什么按「开/关」两档而不是按实际启用层逐层加减：门控层一旦打开就是作者要看的内容，
+ * 开一层也按全额给——否则"少开一层反而少拿那层的 floor 额度"，预算与内容规模反着走。
+ *
+ * @param {string} mode 'settings' | 'full' | 'continuation' | 'fragment'
+ * @param {string[]|Set<string>|null} enabledGated 本次实际推进的门控层 id
+ */
+export function totalBudgetOf(mode = 'full', enabledGated = null) {
+  const enabled = enabledGated == null
+    ? []
+    : (enabledGated instanceof Set ? [...enabledGated] : [...enabledGated]);
+  // 拼错的 id 若被静默忽略，预算就会按「没有门控层」少算 → 收敛循环压穿门控层 floor。
+  // 与 computeFloor 同一条处置：响亮失败，不静默少算。
+  const unknown = enabled.filter((id) => !GATED_LAYER_IDS.includes(id));
+  if (unknown.length) {
+    throw new Error(`totalBudgetOf：enabledGated 里有未知或非门控层 id：${unknown.join(', ')}`);
+  }
+  if (mode !== 'settings') return TOTAL_BUDGET.default;
+  return enabled.length ? TOTAL_BUDGET.settings : TOTAL_BUDGET.settings - GATED_FLOOR_TOTAL;
+}
+
+/**
  * 渲染一层。
  * @param {number} cap 正文上限
  * @param {{retrievalTool?: string}} [options] 该层的查回工具名（来自 RETRIEVAL），
@@ -70,7 +121,23 @@ function renderOptionsOf(layerId, opts = {}) {
 }
 
 export function assemble(layers, options = {}) {
-  const mode = options.mode || 'full';  const budget = options.totalBudget ?? (mode === 'settings' ? TOTAL_BUDGET.settings : TOTAL_BUDGET.default);
+  const mode = options.mode || 'full';
+  // M1b：总预算按**本次实际出现的门控层**裁决（调用方显式给 totalBudget 时以它为准）。
+  // 这里直接从 layers 自己数门控层，而不是要调用方另传一份清单——否则「层数组里有门控层、
+  // 预算却按没有算」这种漂移没有任何地方能发现，只会表现为收敛循环压穿门控层 floor。
+  // 与 rows 的 id 口径一致（`l.id || l.label`）：层没写 id 时按 label 也算同一个层。
+  const presentGated = (layers || [])
+    .filter(Boolean)
+    .map((l) => l.id || l.label)
+    .filter((id) => GATED_LAYER_IDS.includes(id));
+  // P2-02（2026-12-09）：**条件层**（如必达条目层 mandatory）不在 LAYERS 里、也不进 computeFloor
+  // 的静态核算，但它们确实要占预算。调用方在层上声明 `countsInBudget: true` 时，把该层 cap
+  // 计入本次总预算——否则「必达 cap 12,000 + 其它层已排满」必然突破预算，契约 I1 只能靠 C4 记 warn。
+  // 没声明这个字段的层一律不参与，因此既有作品的预算与输出逐字节不变。
+  const extraBudget = (layers || [])
+    .filter((l) => l && l.countsInBudget === true)
+    .reduce((n, l) => n + (Number.isFinite(l.cap) ? l.cap : 0), 0);
+  const budget = (options.totalBudget ?? totalBudgetOf(mode, presentGated)) + extraBudget;
   const flexOrder = options.flexOrder || FLEX_ORDER;
   const flexCaps = options.flexCaps || FLEX_CAPS;
   const renderOpts = { toolsAvailable: options.toolsAvailable !== false };
@@ -81,6 +148,8 @@ export function assemble(layers, options = {}) {
     label: l.label,
     kind: l.kind || 'fixed',
     cap: l.cap,
+    // 收缩下限：调用方可显式给；否则按 id 从层规格取（见 FLOOR_BY_ID 的说明）。
+    floor: Number.isFinite(l.floor) ? l.floor : (FLOOR_BY_ID.get(l.id) ?? null),
     text: l.text,
     section: null,
     // 与**数据相关**的那一半溯源：这次到底取了哪几行、命中分数如何。
@@ -88,6 +157,9 @@ export function assemble(layers, options = {}) {
     sourceIds: Array.isArray(l.sourceIds) ? l.sourceIds : null,
     scores: l.scores && typeof l.scores === 'object' ? l.scores : null,
     note: typeof l.note === 'string' ? l.note : '',
+    // M11：必达层自带审计摘要（items / dropped / oversized）。只有给了才进清单——
+    // 其它层不带这个字段，Host Contract 的 manifest 字段清单因此保持不变。
+    mandatory: l.mandatory && typeof l.mandatory === 'object' ? l.mandatory : null,
   }));
   for (const r of rows) r.section = renderSection(r.label, r.text, r.cap, renderOptionsOf(r.id, renderOpts));
 
@@ -106,7 +178,10 @@ export function assemble(layers, options = {}) {
         if (joined.length <= budget) break;
         // 收缩档位只能缩小声明 cap；不得因 mode/调用方传入更大的 flex cap 而越过层规格。
         const declaredCap = Number.isFinite(rows[idx].cap) ? rows[idx].cap : Infinity;
-        const appliedCap = Math.min(Number(cap), declaredCap);
+        // 声明了 floor 的弹性层不得被压到 floor 以下（门控层的保底：先压它，但别把它压没）。
+        // 既有弹性层 floor=400 = FLEX_CAPS 最小档，因此这段夹紧对它们没有可观测影响。
+        const floor = Number.isFinite(rows[idx].floor) ? rows[idx].floor : 0;
+        const appliedCap = Math.min(declaredCap, Math.max(Number(cap), floor));
         rows[idx].section = renderSection(rows[idx].label, rows[idx].text, appliedCap, renderOptionsOf(rows[idx].id, renderOpts));
         rows[idx].shrunk = true; // 记录「被收敛循环压过」——与「被自身 cap 截断」是两件事
         sections[idx] = rows[idx].section.text;
@@ -121,6 +196,10 @@ export function assemble(layers, options = {}) {
     ? { budget, actual: joined.length, over: joined.length - budget,
         hint: '所有弹性层已压到下限仍超出预算：应下调不收缩层的 cap，或提高总预算。' }
     : null;
+
+  // 本次装配里实际出现的层 id：裁剪优先级只在在场的弹性层之间排名
+  // （未启用的门控层不在场，不该把 story_tail 的优先级从 1 顶到 5）。
+  const presentIds = new Set(rows.map((r) => r.id));
 
   const manifest = rows.map((r) => {
     const dropped = r.section.bodyLength - r.section.emitted;
@@ -146,11 +225,13 @@ export function assemble(layers, options = {}) {
       temporalScope: prov ? prov.temporal_scope : '',
       knowledgeScope: prov ? prov.knowledge_scope : '',
       selection: prov ? prov.selection : '',
-      trimPriority: trimPriorityOf(r.id),    // 从 FLEX_ORDER/kind 派生，不另设一套数字
+      trimPriority: trimPriorityOf(r.id, presentIds),    // 从 FLEX_ORDER/kind 派生，不另设一套数字
       reason: prov ? prov.reason : '',
       knownGap: prov && prov.known_gap ? prov.known_gap : '',
       scores: r.scores,                      // 检索类层的命中分布（如语义召回）
       note: r.note || '',
+      // M11：仅必达层有（审计：哪几条送达、哪几条超长/超量被挡）。
+      ...(r.mandatory ? { mandatory: r.mandatory } : {}),
       recoveryPath: recovery
         ? { tool: recovery.tool || '', intrinsic: recovery.intrinsic === true,
             endpoint: recovery.endpoint || '', note: recovery.note || '', gap: recovery.gap || '' }
@@ -187,7 +268,6 @@ export function assemble(layers, options = {}) {
 
   // ── 本次装配的信封（request/context 身份 + 预算 + selected/trimmed/excluded）──
   // 「被排除的层」由**层规格**反推：声明了却没进这次装配的层，以及它为什么不在。
-  const presentIds = new Set(manifest.map((m) => m.id));
   // 门控层（gated）不进 excluded：它在未打开开关的作品里**根本不属于这一套层**，
   // 列进"被排除的层"会让每部作品的信封凭空多一条，也会误导读者以为"这次本可以有它"。
   const excluded = LAYERS
@@ -223,7 +303,148 @@ export function assemble(layers, options = {}) {
     integrity,
   };
 
+  // M10：POV 视角模式（只在调用方显式告知时出现）。为什么走"条件字段"而不是常驻字段：
+  // Host Contract 1.23.0 冻结了 envelope 的字段清单，常驻新字段会让契约对账报红；
+  // 条件写入让契约测试（直接调 assemble、不传该选项）保持逐字段一致，同时 API 消费者看得到它。
+  if (options.perspectiveMode === 'author' || options.perspectiveMode === 'character') {
+    envelope.perspective_mode = options.perspectiveMode;
+  }
+
   return { text: joined, manifest, overflow, shrinkLog, stats, contextId: contentId, integrity, envelope };
+}
+
+/**
+ * M2b：剧情线—事件关联摘要（outline 层里每条剧情线后面追加的一行）。
+ *
+ * 为什么单独抽成纯函数：这段字直接进模型上下文，三条判据（最多 3 条、每条 ≤60 字、
+ * 必须带 role 标签）只有在离线单测里才能逐条核对；写在 server.js 的 SQL 循环里就只能靠肉眼。
+ * 为什么**没有任何关联时必须返回空串**：outline 层的文本要与此功能接入前逐字节一致
+ * （见 .p1-baseline/test-assembler.mjs 的冻结断言）——空串拼回原行，不产生任何额外字符。
+ *
+ * @param {Array<{role?:string,summary?:string}>|null} rows 按 position 排好序的关联行
+ * @param {{max?:number,perEvent?:number}} [opts]
+ * @returns {string} 一行摘要；没有关联时为空串
+ */
+export function plotlineEventDigest(rows, { max = 3, perEvent = 60 } = {}) {
+  const list = (Array.isArray(rows) ? rows : []).filter((r) => r && String(r.summary || '').trim());
+  if (!list.length) return '';
+  const shown = list.slice(0, max).map((r) => {
+    const role = String(r.role || '').trim();
+    // 摘要里的换行会破坏「一行」的承诺（也会让层内排版散架），先压成空格再截断。
+    const summary = String(r.summary || '').replace(/\s+/g, ' ').trim().slice(0, perEvent);
+    return `[${role}] ${summary}`;
+  });
+  return `　关联事件：${shown.join('｜')}`;
+}
+
+/**
+ * outline 层里**一条剧情线**的正文（含可选的关联事件摘要行）。
+ *
+ * 这段模板原样搬自 server.js 的 outline 循环：`temporal` 分支保留 T5 的三种形态
+ * （有时态状态 / 有游标但该线未登记 / 未启用游标），一字未改；未启用游标时仍按
+ * `p.summary.slice(0, 200)` 截断。搬出来的唯一理由是要让"没有关联时逐字节一致"
+ * 变成可断言的性质，而不是靠读代码相信。
+ *
+ * @param {{kind?:string,title?:string,summary?:string}} plotline
+ * @param {{temporal?:boolean,state?:{state?:string,summary?:string}|null,digest?:Array|null}} [options]
+ * @returns {string}
+ */
+export function renderOutlinePlotline(plotline, { temporal = false, state = null, digest = null } = {}) {
+  const p = plotline || {};
+  const kindLabel = p.kind === 'side' ? '支线' : '主线';
+  let text;
+  if (temporal) {
+    // M12（2026-12-06）：时态引擎启用后，作者在剧情线上改的 summary 不会被采用（以已确认状态为准）。
+    // 这本身是设计（状态才是权威），但**静默丢弃**会让作者以为自己改的东西模型看见了。
+    // 判据：两处都非空且不相等 → 在行尾标注不一致；相同或任一侧为空 → 不加字（保持旧输出）。
+    const authorSummary = String(p.summary || '').trim();
+    const stateSummary = String(state?.summary || '').trim();
+    // 2026-12-08 修（P2-05）：判据必须与上一行注释一致——「相同**或任一侧为空** → 不加字」。
+    // 原写法只挡了 authorSummary 为空，没挡 stateSummary 为空：状态侧没有摘要时（很常见，
+    // 状态只登记了 state 没登记 summary），每一行剧情线都会被追加「不一致，以状态为准」，
+    // 而作者摘要是这一层唯一可用的摘要。漏判会让"误标"变成常态，真不一致反而没人信。
+    const diverged = !!state && !!authorSummary && !!stateSummary && authorSummary !== stateSummary;
+    text = `【${kindLabel}】${p.title}${state
+      ? `：${String(state.state || '状态未登记').slice(0, 60)}${state.summary ? `｜${state.summary.slice(0, 160)}` : ''}`
+      : '：（截至本章时态状态未登记；旧摘要不采用）'}${diverged ? '（作者摘要与已确认状态不一致，以状态为准）' : ''}`;
+  } else {
+    text = `【${kindLabel}】${p.title}${p.summary ? `：${p.summary.slice(0, 200)}` : ''}`;
+  }
+  const appendix = plotlineEventDigest(digest);
+  return appendix ? `${text}\n${appendix}` : text;
+}
+
+/**
+ * M4：人物弧里程碑 → story_state 层追加块（纯函数，可离线断言）。
+ *
+ * 为什么是纯函数：这一块有四条互斥的准入判据（phase / 章索引 / 出场角色 / 长度预算），
+ * 每条都有对应的**阴性验收**（planned 不进、未来章不进、非出场角色不进、超长不散架）。
+ * 写在 buildNovelContext 的 SQL 循环里就只能靠手工 curl 看一次，判据漂移没人发现。
+ *
+ * 输入 rows 来自 `character_arcs LEFT JOIN characters`：
+ *   { id, character_id, character_name, milestone, phase, chapter_index }
+ * 输出：空串（没有任何可注入的弧）或一段带标题的文本块，块总长 ≤ maxTotalChars。
+ *
+ * 准入：
+ *   · phase 必须 `achieved`——planned 是计划，不是已发生的事实，一律不注入；
+ *   · chapter_index 必须可定位（≥0）且 ≤ currentChapterIndex——未来章不注入（本项阴性验收）；
+ *   · 给了 characterIds 时只保留这些角色（= 本次场景阵容里的「出场角色」）；
+ *   · 每个角色最多 maxPerCharacter 条，每条截 maxCharsEach 字；总长超预算时**整行跳过**，
+ *     不把某条里程碑截成半句（半句比没有更容易误导）。
+ *
+ * 为什么取"最近的"而不是"最早的"：弧是成长轨迹，模型最需要知道「这个人最近变成了什么样」；
+ * 取最早两条会让第 3 章之后的成长永远进不了上下文。
+ */
+export function buildCharacterArcBlock(arcs, {
+  currentChapterIndex = null,
+  characterIds = null,
+  maxPerCharacter = 2,
+  maxCharsEach = 60,
+  maxTotalChars = 400,
+} = {}) {
+  const list = Array.isArray(arcs) ? arcs : [];
+  if (!list.length) return '';
+  if (currentChapterIndex === null || currentChapterIndex === undefined) return '';
+  const current = Number(currentChapterIndex);
+  if (!Number.isFinite(current)) return '';
+  const allowed = characterIds == null
+    ? null
+    : new Set((Array.isArray(characterIds) ? characterIds : [...characterIds]).map((v) => Number(v)));
+  const byCharacter = new Map();
+  for (const arc of list) {
+    if (!arc) continue;
+    if (String(arc.phase) !== 'achieved') continue;
+    const chapterIndex = arc.chapter_index === null || arc.chapter_index === undefined ? null : Number(arc.chapter_index);
+    if (!Number.isFinite(chapterIndex) || chapterIndex < 0) continue; // 没定位到章 = 不是"已发生"的坐标
+    if (chapterIndex > current) continue;                             // 未来章不注入
+    const characterId = Number(arc.character_id);
+    if (!Number.isFinite(characterId)) continue;
+    if (allowed && !allowed.has(characterId)) continue;               // 非出场角色不注入
+    const milestone = String(arc.milestone || '').replace(/\s+/g, ' ').trim();
+    if (!milestone) continue;
+    const entry = byCharacter.get(characterId) || {
+      characterId,
+      name: String(arc.character_name || '').trim() || `#${characterId}`,
+      items: [],
+    };
+    entry.items.push({ chapterIndex, arcId: Number(arc.id) || 0, text: milestone.slice(0, maxCharsEach) });
+    byCharacter.set(characterId, entry);
+  }
+  if (!byCharacter.size) return '';
+  const HEADER = '【人物弧里程碑（已达成，截至本章）】';
+  const lines = [];
+  let used = HEADER.length;
+  for (const entry of [...byCharacter.values()].sort((a, b) => a.characterId - b.characterId)) {
+    entry.items.sort((a, b) => a.chapterIndex - b.chapterIndex || a.arcId - b.arcId);
+    const picked = entry.items.slice(-Math.max(1, maxPerCharacter));
+    if (!picked.length) continue;
+    const line = `${entry.name}：${picked.map((x) => x.text).join('；')}`;
+    if (used + 1 + line.length > maxTotalChars) break; // 预算耗尽：宁可少一个角色，不截成半句
+    lines.push(line);
+    used += 1 + line.length;
+  }
+  if (!lines.length) return '';
+  return `${HEADER}\n${lines.join('\n')}`;
 }
 
 export { computeFloor };

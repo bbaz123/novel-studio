@@ -238,7 +238,7 @@
           ? '当前是旧报告/缺 findings：可以复核，但结论上限是「待核验」'
           : '会启动一次独立的盲审 + 初审对照，消耗模型额度'));
     return `<div class="qa-entry ${esc(tone)}">
-      <div class="qa-entry-main"><b>🔍 ${esc(headline)}</b><div class="muted">${esc(hint)}</div></div>
+      <div class="qa-entry-main"><b> ${esc(headline)}</b><div class="muted">${esc(hint)}</div></div>
       <div class="qa-entry-actions">
         ${pluginReady ? '' : '<button class="btn small secondary" data-action="install-audit-plugin">安装插件</button>'}
         <button class="btn small${terminal ? ' secondary' : ''}" data-action="quality-audit-review" data-chapter="${esc(String((run && run.chapter_id) || ''))}"${disabled ? ' disabled' : ''}>${esc(btnLabel)}</button>

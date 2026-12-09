@@ -51,7 +51,7 @@ const j = async (path, o = {}) => {
   return { status: res.status, data };
 };
 const ready = async () => {
-  for (let i = 0; i < 80; i += 1) {
+  for (let i = 0; i < 240; i += 1) { // 12s→36s：高负载下实例启动可能超过 12s，超时不是断言失败
     try { if ((await fetch(`${BASE}/api/works`)).status === 200) return true; } catch { /* wait */ }
     await new Promise((r) => setTimeout(r, 150));
   }

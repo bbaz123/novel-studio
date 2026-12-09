@@ -179,6 +179,17 @@ try {
 
     // ── Q-14：作者合并 → 真实写库 → 回读一致 ────────────────────────────────
     const mergedHtml = '<p>开头折过两折。</p><p>新增的一句。</p>';
+    // P2-01（2026-12-09 作者授权）：修稿合并通道的服务端复验闸改为**强制**（不再靠客户端带不带候选指纹），
+    // 本演练走的是 `adopt_kind: 'review_merge'`，因此必须先如实上报"这份候选已复验"，
+    // 否则就该 409——那是产品语义，不是本演练要测的东西。
+    const mergeReceipt = await studio.j('/api/novel/revision/verified', {
+      method: 'POST',
+      body: {
+        work_id: work.data.id, chapter_id: chapterId,
+        candidate_hash: 'cand-1028-merge-1', verdict: 'VERIFIED_CANDIDATE', content: mergedHtml,
+      },
+    });
+    ok('Q14-0 前置：上报候选复验回执（复验闸强制后的必要前置）', mergeReceipt.status === 200, JSON.stringify(mergeReceipt.data).slice(0, 160));
     const adopt = await studio.j('/api/novel/adopt', {
       method: 'POST',
       body: {

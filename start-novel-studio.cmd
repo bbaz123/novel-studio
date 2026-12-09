@@ -17,6 +17,11 @@ if !PORT_NUM! LSS 1 goto bad_port
 if !PORT_NUM! GTR 65535 goto bad_port
 set "URL=http://127.0.0.1:!PORT!"
 
+REM OpenViking sync is optional and ON by default, same as `npm start`. To disable it on
+REM this machine, uncomment the next line (openviking-sync.js reads OV_DISABLED and the
+REM status is surfaced as ov.disabled in /api/novel/library/status):
+REM set "NOVELSTUDIO_OV_DISABLED=1"
+
 where node >nul 2>nul
 if errorlevel 1 (
   echo [Novel Studio] Node.js not found. Please install Node.js 22+ first.

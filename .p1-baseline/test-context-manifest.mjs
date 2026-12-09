@@ -16,7 +16,7 @@ import fs from 'node:fs';
 import { assemble } from '../ai/context/assembler.mjs';
 import { verifyContextIntegrity, shortHash } from '../ai/context/integrity.mjs';
 import { estimateTokens, estimateTokensDetailed } from '../ai/context/tokens.mjs';
-import { LAYERS, PROVENANCE, trimPriorityOf, RETRIEVAL } from '../ai/context/layers.mjs';
+import { LAYERS, PROVENANCE, CONDITIONAL_LAYERS, trimPriorityOf, RETRIEVAL } from '../ai/context/layers.mjs';
 
 let pass = 0;
 const fails = [];
@@ -148,9 +148,12 @@ console.log('\n【5. 溯源表与层规格同源（不许各写一份）】');
 {
   ok(`PROVENANCE 覆盖全部 ${LAYERS.length} 层`, LAYERS.every((l) => !!PROVENANCE[l.id]),
     LAYERS.filter((l) => !PROVENANCE[l.id]).map((l) => l.id).join(','));
-  ok('PROVENANCE 里没有多余的层（防"改了层 id 忘了改溯源"）',
-    Object.keys(PROVENANCE).every((id) => LAYERS.some((l) => l.id === id)),
-    Object.keys(PROVENANCE).filter((id) => !LAYERS.some((l) => l.id === id)).join(','));
+  // 条件层（CONDITIONAL_LAYERS）会真的产生 manifest 行、也需要溯源，但不在 LAYERS 里；
+  // 白名单只放开这些已登记的 id，**拼错的 id 照样判红**（这条断言的原意不变）。
+  const knownLayerIds = [...LAYERS.map((l) => l.id), ...CONDITIONAL_LAYERS];
+  ok('PROVENANCE 里没有多余的层（防"改了层 id 忘了改溯源"；条件层白名单见 CONDITIONAL_LAYERS）',
+    Object.keys(PROVENANCE).every((id) => knownLayerIds.includes(id)),
+    Object.keys(PROVENANCE).filter((id) => !knownLayerIds.includes(id)).join(','));
   ok('凡参与收缩的层都声明了 floor（与 FLEX_ORDER 一致）',
     LAYERS.filter((l) => trimPriorityOf(l.id) !== null && trimPriorityOf(l.id) !== 'never').every((l) => Number.isFinite(l.floor)));
   ok('溯源里的查回路径与 RETRIEVAL 同源（清单里的 recoveryPath 不是另编的）',
@@ -161,6 +164,36 @@ console.log('\n【5. 溯源表与层规格同源（不许各写一份）】');
       if (!decl) return row.recoveryPath === null;
       return row.recoveryPath && row.recoveryPath.tool === (decl.tool || '') && row.recoveryPath.intrinsic === (decl.intrinsic === true);
     }));
+  // P1-07 回归（2026-12-08）：必达层是条件层，也必须自带溯源。
+  // 缺 PROVENANCE.mandatory 时 C7 会对每一章报「无溯源声明：mandatory」，
+  // integrity 从 PASS 掉到 WARNING → 既有验收 golden-novel 的 8c（要求 PASS）转红，
+  // 而且每次真实装配都落一条 warn，把真警告淹没。这里直接装一个带必达层的上下文钉住它。
+  {
+    const withMandatory = assemble([
+      { id: 'work', label: '作品', kind: 'fixed', cap: 900, text: '书名：契约\n简介：一句话' },
+      { id: 'mandatory', label: '必达条目（本章契约 / 钉死的设定）', kind: 'fixed', cap: 12000,
+        text: '【必须遵守的事实与边界（逐条送达，缺一条就不许生成）】\n[contract.required_beat.1] 主角必须在天亮前拿到钥匙',
+        sourceIds: ['contract.required_beat.1'] },
+    ], { mode: 'full', workId: 1, chapterId: 1, requestId: 'ctx-mandatory-1' });
+    const mrow = withMandatory.manifest.find((m) => m.id === 'mandatory');
+    ok('必达层（条件层）在清单里带溯源声明（C7 不误报）', !!mrow && !!mrow.source, mrow ? String(mrow.source) : 'no-row');
+    ok('带必达层的装配 integrity 仍是 PASS（回归：8c 不再转红）',
+      withMandatory.integrity.status === 'PASS',
+      JSON.stringify(withMandatory.integrity.checks.filter((c) => !c.ok).map((c) => c.id)));
+
+    // P2-02 回归（2026-12-09）：条件层必须能把 cap 计入本次总预算，否则
+    // 「必达 cap 12,000 + 其它层排满」必然突破 TOTAL_BUDGET，只能靠 C4 记 warn。
+    const base = assemble([
+      { id: 'work', label: '作品', kind: 'fixed', cap: 900, text: '书名：预算\n简介：一句话' },
+    ], { mode: 'full', workId: 1, chapterId: 1, requestId: 'ctx-budget-base' });
+    const counted = assemble([
+      { id: 'work', label: '作品', kind: 'fixed', cap: 900, text: '书名：预算\n简介：一句话' },
+      { id: 'mandatory', label: '必达条目（本章契约 / 钉死的设定）', kind: 'fixed', cap: 12000,
+        countsInBudget: true, text: '[contract.required_beat.1] 整条送达' },
+    ], { mode: 'full', workId: 1, chapterId: 1, requestId: 'ctx-budget-counted' });
+    ok('未声明 countsInBudget 时预算不变（既有作品逐字节不变）', base.envelope.budget === 26000, String(base.envelope.budget));
+    ok('声明 countsInBudget 的层把 cap 计入本次预算（26000 + 12000）', counted.envelope.budget === 38000, String(counted.envelope.budget));
+  }
 }
 
 console.log('\n【6. 接线：token 估算不得参与任何决策（预算一律以字符核算）】');

@@ -50,6 +50,7 @@
     acceptedWarnings: false,
   }
   let root = null
+  let boundRoot = null
   let evtSource = null
   let pollTimer = null
   let renderTimer = null
@@ -250,12 +251,13 @@
         <p class="ocbv-muted">直连与 Harness 都会复用同一份服务端上下文装配与 usage 记账。Harness 不回传 token usage 时，实际费用会如实显示为未知。</p>
       </section>
 
-      <section class="ocbv-card">
-        <h2>3. 开始</h2>
-        <p class="ocbv-muted">向导会逐步保存到服务端；刷新浏览器或重启服务后仍可恢复。</p>
-        <button class="btn primary" data-ocbv="new-work">新建作品并开始向导</button>
+      <!-- 启动做成常驻底栏：这是整页唯一的出口，滚到哪都在手边（原来在第 3 节里，要滚到底才看见） -->
+      <div class="ocbv-launch-bar">
+        <span class="ocbv-launch-sum">向导会逐步保存到服务端；刷新浏览器或重启服务后仍可恢复。</span>
+        <span class="grow"></span>
         <button class="btn secondary" data-ocbv="resume-last" ${S.workOptions ? '' : 'disabled'}>恢复上次向导 / 运行</button>
-      </section>`
+        <button class="btn primary" data-ocbv="new-work">新建作品并开始向导</button>
+      </div>`
   }
 
   function renderWizard() {
@@ -289,6 +291,7 @@
           <h2>${idx + 1}. ${esc(meta[step] || STEP_TITLES[step])}</h2>
           <span class="ocbv-muted">${esc(STEP_TITLES[step] || '')}</span>
         </div>
+        ${step === 'basis' ? '<div class="ocbv-actions ocbv-actions-top"><button class="btn primary" data-ocbv="next-step">保存基础设定并进入下一步</button></div>' : ''}
         ${body}
         <div class="ocbv-actions">
           <button class="btn secondary" data-ocbv="prev-step" ${idx === 0 ? 'disabled' : ''}>上一步</button>
@@ -458,6 +461,7 @@
         <label class="ocbv-check"><input type="checkbox" id="ocbv-auto-propose-memory" ${on(a.auto_propose_memory, true) ? 'checked' : ''}> 自动生成记忆提案</label>
         <label class="ocbv-check"><input type="checkbox" id="ocbv-auto-commit-memory" ${a.auto_commit_memory ? 'checked' : ''}> 自动提交记忆提案（进正典）</label>
         <label class="ocbv-check"><input type="checkbox" id="ocbv-auto-repair" ${on(a.auto_repair, true) ? 'checked' : ''}> 允许自动修复</label>
+        <label class="ocbv-check"><input type="checkbox" id="ocbv-auto-review" ${a.review_enabled ? 'checked' : ''}> 每章 AI 审稿（提交后复审，不阻断）</label>
         <label class="ocbv-check"><input type="checkbox" id="ocbv-auto-pause" ${on(a.pause_near_budget, true) ? 'checked' : ''}> 接近预算上限时自动暂停</label>
         <label class="ocbv-check"><input type="checkbox" id="ocbv-auto-export" ${on(a.enter_export_ready, true) ? 'checked' : ''}> 门禁通过后进入导出准备</label>
       </div>
@@ -466,7 +470,7 @@
         ${fieldText('ocbv-auto-range-to', '到（含）', a.chapter_range ? a.chapter_range.to : '', 'type="number" min="1" max="500"')}
         ${fieldText('ocbv-auto-repairs', '每章最大修复次数', a.max_repairs_per_chapter ?? 2, 'type="number" min="0" max="5"')}
         ${fieldText('ocbv-auto-calls', 'API 调用次数上限', a.api_call_limit ?? 120, 'type="number" min="1" max="10000"')}
-        ${fieldText('ocbv-auto-budget', '费用上限（元，单次运行 ≤ 2）', a.budget_cny ?? 2, 'type="number" min="0.01" max="2" step="0.01"')}
+        ${fieldText('ocbv-auto-budget', '费用上限（元；默认单次 ≤ 2，服务端按上限校验）', a.budget_cny ?? 2, 'type="number" min="0.01" max="10000" step="0.01"')}
         ${fieldText('ocbv-auto-words', '每章目标字数提示', a.words_hint ?? 2000, 'type="number" min="300" max="20000"')}
       </div>
       ${fieldArea('ocbv-auto-notes', '备注（会写进运行记录）', a.notes, 2)}
@@ -491,12 +495,16 @@
   }
 
   function formPreflight() {
-    const pre = S.preflight || (S.wizard && S.wizard.preflight)
+    // 向导记录里 preflight 的默认值是空对象 {}，不是 null。只判断真值会把 {} 当成
+    // 「已扫描」，随后读 pre.summary.passed 直接抛 TypeError，整步渲染崩掉（点了作品没反应）。
+    // 判据与服务端 preflightDigest 保持一致：必须有 summary 且 items 是数组才算有效摘要。
+    const raw = S.preflight || (S.wizard && S.wizard.preflight)
+    const pre = raw && raw.summary && Array.isArray(raw.items) ? raw : null
     if (!pre) {
       return `<p class="ocbv-muted">还没有扫描结果。</p>
         <button class="btn primary" data-ocbv="scan-preflight">开始完整性检测</button>`
     }
-    const items = pre.items || []
+    const items = pre.items
     const groups = [['metadata', '基础信息'], ['structure', '结构'], ['settings', '设定'], ['story', '剧情与故事状态'], ['ai', 'AI 与工具'], ['plan', '计划']]
     const groupHtml = groups.map(([key, label]) => {
       const list = items.filter((i) => i.group === key)
@@ -560,6 +568,105 @@
   }
 
   // ── 运行中 ─────────────────────────────────────────────────────────────
+  /**
+   * 门禁与提交证据（anti-drift P2）：把"检查到底做成没有"如实显示出来。
+   *
+   * 为什么要单独一块：进度条只说明"跑到第几章"，它无法回答"这一章的连续性检查真的做了吗"。
+   * 旧界面在连续性守卫不可用时显示"通过"、在提案非法时显示"没有新状态"——作者无从发现。
+   * 现在状态词由服务端步骤落库值决定：DONE→已核验，FAILED→发现冲突，UNKNOWN→尚未完成核验，
+   * 其它（PENDING/RUNNING/SKIPPED）如实显示原值，绝不默认成"通过"。
+   */
+  function gateRowsOf(detail) {
+    const steps = Array.isArray(detail && detail.steps) ? detail.steps : []
+    const run = (detail && detail.run) || {}
+    const chapterId = Number(run.current_chapter_id) || null
+    const ofStep = (name) => steps.filter((s) => s.step === name && (chapterId ? Number(s.chapter_id) === chapterId : true))
+      .sort((a, b) => String(b.started_at || '').localeCompare(String(a.started_at || '')))[0] || null
+    const gateLabel = (step, kind) => {
+      if (!step) return { label: '未开始', cls: 'pending', reason: '' }
+      // SKIPPED 单独处理：它不是 stale（"正文变过、要重核"），也不是 pass。
+      // 它表示这一步**被跳过**——对关键检查来说等于没核验，所以既不显示绿、也不显示"需重新核验"，
+      // 而是明说"已跳过（不算通过）"，让作者知道这一项没有结论。
+      if (step.status === 'SKIPPED') {
+        return { label: '已跳过（不算通过）', cls: 'pending', reason: String(step.detail?.reason || step.detail?.skipped_reason || '') }
+      }
+      //  旧记录（三态改造之前写入的步骤）没有 `detail.status`：
+      // 那时"检查没做成"也会写 DONE，所以 DONE 本身不足以证明核验过。
+      // 只对**需要三态**的检查（连续性/红线）这样处理；确定性质量检查按 `detail.ok` 判。
+      const needsTriState = kind === 'tri'
+      const legacy = !step.detail || (needsTriState ? step.detail.status === undefined : step.detail.ok === undefined)
+      if (step.status === 'DONE' && legacy) {
+        return { label: '旧记录（未带三态，不算通过）', cls: 'pending', reason: '该步骤写入时还没有三态记录；如需确认请重跑本章' }
+      }
+      const QS = (typeof NovelQualityStrict !== 'undefined' && NovelQualityStrict) ? NovelQualityStrict : null
+      const map = { DONE: 'pass', FAILED: 'fail', UNKNOWN: 'unknown' }
+      // 服务端只写这四种状态；未知状态一律按 pending 显示，绝不猜成 pass。
+      const status = map[step.status] || 'pending'
+      const view = QS ? QS.gatePresentation(status, '') : { label: status === 'pass' ? '已核验通过' : '尚未完成核验' }
+      return { label: view.label, cls: status, reason: String(step.detail?.reason || step.detail?.skipped_reason || '') }
+    }
+    const rows = []
+    for (const [name, title, kind] of [
+      ['CONTINUITY_CHECK', '连续性检查', 'tri'], ['QUALITY_CHECK', '质量检查', 'ok'], ['REDLINE_SCAN', '红线扫描', 'tri'],
+    ]) {
+      const step = ofStep(name)
+      const v = gateLabel(step, kind)
+      const extra = name === 'QUALITY_CHECK' && step && Array.isArray(step.detail?.issues)
+        ? `（${step.detail.issues.length} 条问题${step.detail?.ok === false ? '，未全部通过' : ''}）`
+        : ''
+      rows.push({ title, label: v.label, cls: v.cls, note: `${v.reason}${extra}` })
+    }
+    const ctxStep = ofStep('CONTEXT')
+    if (ctxStep) {
+      const req = Number(ctxStep.detail?.mandatory_required) || 0
+      const over = Array.isArray(ctxStep.detail?.mandatory_oversized) ? ctxStep.detail.mandatory_oversized.length : 0
+      rows.push({
+        title: '必达约束', label: req ? `逐条送达 ${req} 条` : '本章无硬约束条目', cls: req ? 'pass' : 'pending',
+        note: over ? `${over} 条超长条目已降级/阻断（见决策账本）` : '',
+      })
+    }
+    const propStep = ofStep('STATE_PROPOSALS')
+    if (propStep) {
+      const pending = Array.isArray(propStep.detail?.pending) ? propStep.detail.pending.length : 0
+      const authorized = Array.isArray(propStep.detail?.authorized) ? propStep.detail.authorized.length : 0
+      rows.push({
+        title: '状态提案', label: pending ? `${pending} 条待作者确认` : (authorized ? `${authorized} 条随正文入账` : '没有新状态'),
+        cls: pending ? 'pending' : 'pass', note: authorized ? '与正文同一事务提交' : '',
+      })
+    }
+    const commitStep = ofStep('COMMIT')
+    if (commitStep && commitStep.status === 'DONE') {
+      const applied = Array.isArray(commitStep.detail?.applied_proposals) ? commitStep.detail.applied_proposals.length : 0
+      // 回执是"正文/状态/游标同事务"的唯一证据（ocb_commits）。旧版本提交没有 `receipt_key`，
+      // 那时正文与提案是两个事务——不能因为步骤是 DONE 就显示"已入账"。
+      const hasReceipt = String(commitStep.detail?.receipt_key || '') !== ''
+      rows.push({
+        title: '提交回执',
+        label: hasReceipt ? (commitStep.detail?.replayed ? '回放（未重复写入）' : '已入账') : '旧提交（无回执）',
+        cls: hasReceipt ? 'pass' : 'pending',
+        note: hasReceipt
+          ? `${applied} 条状态 · 正文 ${String(commitStep.detail?.text_sha256 || commitStep.output_hash || '').slice(0, 12)}… · 存储 ${String(commitStep.detail?.stored_sha256 || '').slice(0, 12)}…`
+          : '这次提交发生在回执改造之前（或走了旧路径）：无法证明正文与已授权状态同事务落地',
+      })
+    }
+    return rows
+  }
+
+  function renderGateSummary(detail) {
+    const rows = gateRowsOf(detail)
+    if (!rows.length) return ''
+    return `
+      <section class="ocbv-card">
+        <h3>门禁与提交证据</h3>
+        <p class="ocbv-muted">状态来自服务端步骤记录：只有「已核验通过」才等于可以自动提交；「尚未完成核验」不算通过。</p>
+        <div class="ocbv-table">${rows.map((r) => `<div class="ocbv-export-row">
+          <code>${esc(r.title)}</code>
+          <span class="gate-${esc(r.cls)}">${esc(r.label)}</span>
+          <span class="ocbv-muted">${esc(r.note || '')}</span>
+        </div>`).join('')}</div>
+      </section>`
+  }
+
   function renderRun() {
     const d0 = S.detail || {}
     const run = S.run || (d0.run) || {}
@@ -570,65 +677,93 @@
     const stage = String(run.stage || prog.stage || '')
     const currentRank = STAGE_RANK[stage] ?? (stage === 'FINAL_REVIEW' ? 9 : stage === 'EXPORT_READY' ? 10 : -1)
     const terminal = ['BLOCKED', 'FAILED', 'CANCELLED', 'PAUSED'].includes(run.status)
+    // 按钮一律以服务端返回的 can 为准；没有 can 时按"只有活动态才可暂停"退回。
+    // 历史事故：面板缓存了旧 run（显示 PROSE_GENERATION），点暂停被服务端回 NOT_PAUSABLE，
+    // 作者看到的是"1% 还在跑、却暂停不了"。按钮必须反映真实状态，而不是渲染时的旧快照。
+    const can = (d0.can && typeof d0.can === 'object') ? d0.can : null
+    const activeStatuses = ['PLAN_READY', 'CONTEXT', 'BLUEPRINT', 'PROSE_GENERATION', 'REPAIRING', 'QUALITY_CHECK', 'STATE_PROPOSAL', 'COMMIT', 'RUNNING', 'EXPORTING']
+    const canPause = can ? !!can.pause : activeStatuses.includes(run.status)
+    const canResume = can ? !!can.resume : run.status === 'PAUSED'
+    const canCancel = can ? !!can.cancel : !['COMPLETED', 'CANCELLED'].includes(run.status)
+    const canRetry = can ? !!can.retry : ['BLOCKED', 'FAILED'].includes(run.status)
+    const ended = ['COMPLETED', 'CANCELLED', 'FAILED'].includes(run.status)
     return `
-      <section class="ocbv-card">
-        <div class="ocbv-run-head">
-          <div>
-            <h2>${esc(d0.work_title || (run.plan && run.plan.title) || '运行 ' + run.run_id)}</h2>
-            <span class="ocbv-muted">状态：<code>${esc(run.status)}</code> · 阶段：${esc(stage || '-')} · 运行 ${esc(run.run_id)} · 作品 #${esc(run.work_id)}</span>
-          </div>
-          <div class="ocbv-run-actions">
-            ${run.status === 'PAUSED' ? '' : '<button class="btn small secondary" data-ocbv="pause">暂停</button>'}
-            <button class="btn small secondary" data-ocbv="resume" ${run.status === 'PAUSED' ? '' : 'disabled'}>恢复</button>
-            <button class="btn small secondary" data-ocbv="cancel" ${['COMPLETED', 'CANCELLED'].includes(run.status) ? 'disabled' : ''}>取消</button>
-            <button class="btn small secondary" data-ocbv="retry" ${['BLOCKED', 'FAILED'].includes(run.status) ? '' : 'disabled'}>重试</button>
-          </div>
-        </div>
-        <div class="ocbv-progress"><div style="width:${percent}%"></div></div>
-        <div class="ocbv-progress-line">
-          <strong>${percent}%</strong>
-          <span>第 ${esc(prog.chapters_done ?? 0)} / ${esc(prog.chapters_total ?? 0)} 章</span>
-          <span>当前章：${esc(run.current_chapter_id ?? '-')}</span>
-          <span>${esc(prog.current_step || '')}</span>
-        </div>
-        ${run.failure_code ? `<div class="ocbv-notice bad">失败阶段：${esc(run.stage || '')} · 失败章节：${esc(run.current_chapter_id ?? '-')} · 原因 ${esc(run.failure_code)}：${esc(run.failure_message || '')}<br>下一步：修复后点「重试」（已完成步骤不会重复付费）。</div>` : ''}
-        ${run.status === 'PAUSED' ? '<div class="ocbv-notice warn">已暂停：在安全断点停止。点「恢复」继续。</div>' : ''}
-      </section>
+      <div class="ocbv-run-grid">
+        <div class="ocbv-run-col">
+          <section class="ocbv-card">
+            <div class="ocbv-run-head">
+              <div>
+                <h2>${esc(d0.work_title || (run.plan && run.plan.title) || '运行 ' + run.run_id)}</h2>
+                <span class="ocbv-muted">状态：<code>${esc(run.status)}</code> · 阶段：${esc(stage || '-')} · 运行 ${esc(run.run_id)} · 作品 #${esc(run.work_id)}</span>
+              </div>
+              <div class="ocbv-run-actions">
+                <button class="btn small secondary" data-ocbv="pause" ${canPause ? '' : 'disabled title="当前状态不可暂停"'}>暂停</button>
+                <button class="btn small secondary" data-ocbv="resume" ${canResume ? '' : 'disabled'}>恢复</button>
+                <button class="btn small secondary" data-ocbv="cancel" ${canCancel ? '' : 'disabled'}>取消</button>
+                <button class="btn small secondary" data-ocbv="retry" ${canRetry ? '' : 'disabled'}>重试</button>
+              </div>
+            </div>
+            ${ended ? `<div class="ocbv-notice ${run.status === 'FAILED' ? 'bad' : 'warn'}">该运行已结束（<code>${esc(run.status)}</code>）：已提交 ${esc(prog.chapters_done ?? 0)} / ${esc(prog.chapters_total ?? 0)} 章，已结束的运行不能再暂停或恢复。<br>要再写一轮请点右上角「返回入口」重新发起；已提交的章节不会丢。</div>` : ''}
+            ${(() => {
+              const t = run.updated_at ? Date.parse(run.updated_at) : 0
+              const mins = t ? Math.floor((Date.now() - t) / 60000) : 0
+              return (!ended && canPause && mins >= 3)
+                ? `<div class="ocbv-notice warn">面板数据已 ${mins} 分钟没更新，可能不是真实进度：先点右上「刷新」核对，再决定是否暂停/取消。</div>`
+                : ''
+            })()}
+            <div class="ocbv-progress"><div style="width:${percent}%"></div></div>
+            <div class="ocbv-progress-line">
+              <strong>${percent}%</strong>
+              <span>第 ${esc(prog.chapters_done ?? 0)} / ${esc(prog.chapters_total ?? 0)} 章</span>
+              <span>当前章：${esc(run.current_chapter_id ?? '-')}</span>
+              <span>${esc(prog.current_step || '')}</span>
+            </div>
+            ${run.failure_code ? `<div class="ocbv-notice bad">失败阶段：${esc(run.stage || '')} · 失败章节：${esc(run.current_chapter_id ?? '-')} · 原因 ${esc(run.failure_code)}：${esc(run.failure_message || '')}<br>下一步：修复后点「重试」（已完成步骤不会重复付费）。</div>` : ''}
+            ${run.status === 'PAUSED' ? '<div class="ocbv-notice warn">已暂停：在安全断点停止。点「恢复」继续。</div>' : ''}
+          </section>
 
-      <section class="ocbv-card">
-        <h3>阶段时间线</h3>
-        <div class="ocbv-timeline">${STAGES.map(([id, label], i) => `
-          <div class="ocbv-tl ${i === currentRank ? 'active' : i < currentRank ? 'done' : ''}">
-            <i>${i + 1}</i><span>${esc(label)}</span>
-          </div>`).join('')}</div>
-      </section>
-
-      <section class="ocbv-card">
-        <h3>用量与费用</h3>
-        <div class="ocbv-grid3">
-          <div class="ocbv-metric"><span>API 调用</span><strong>${esc(usage.calls ?? 0)}</strong><span class="ocbv-muted">成功 ${esc(usage.succeeded ?? 0)} · 失败 ${esc(usage.failed ?? 0)} · 重试 ${esc(usage.retried ?? 0)}</span></div>
-          <div class="ocbv-metric"><span>输入 token</span><strong>${Number(usage.prompt_tokens || 0).toLocaleString()}</strong></div>
-          <div class="ocbv-metric"><span>输出 token</span><strong>${Number(usage.completion_tokens || 0).toLocaleString()}</strong></div>
-          <div class="ocbv-metric"><span>推理 token</span><strong>${Number(usage.reasoning_tokens || 0).toLocaleString()}</strong></div>
-          <div class="ocbv-metric"><span>缓存命中 token</span><strong>${Number(usage.prompt_cache_hit_tokens || 0).toLocaleString()}</strong></div>
-          <div class="ocbv-metric"><span>预计 / 实际费用</span><strong>${money(cost.estimated_cny)} / ${money(cost.actual_cny)}</strong><span class="ocbv-muted">已占用 ${money(cost.spent_cny)} / 预算 ${money(cost.budget_cny)}</span></div>
+          <section class="ocbv-card">
+            <h3>阶段时间线</h3>
+            <div class="ocbv-timeline">${STAGES.map(([id, label], i) => `
+              <div class="ocbv-tl ${i === currentRank ? 'active' : i < currentRank ? 'done' : ''}">
+                <i>${i + 1}</i><span>${esc(label)}</span>
+              </div>`).join('')}</div>
+          </section>
         </div>
-        ${cost.status === 'unknown' ? `<div class="ocbv-notice warn">实际费用未知：${esc(cost.unknown_reason || '未知原因')}（不会当成 0）</div>` : ''}
-        <details class="ocbv-details"><summary>逐次调用账本</summary>
-          <div class="ocbv-table">${renderUsageCalls(d0.usage && d0.usage.calls)}</div>
-        </details>
-      </section>
 
-      <section class="ocbv-card">
-        <h3>事件日志</h3>
-        <p class="ocbv-muted">最近状态消息：${esc((S.events[0] && (S.events[0].message || S.events[0].type)) || prog.current_step || '-')}</p>
-        <details class="ocbv-details" ${terminal ? 'open' : ''}><summary>展开事件日志（${S.events.length}）</summary>
-          <div class="ocbv-events">${renderEvents()}</div>
-        </details>
-        <div class="ocbv-actions">
-          ${run.status === 'EXPORT_READY' || run.status === 'COMPLETED' ? '<button class="btn primary" data-ocbv="to-complete">进入完成页</button>' : ''}
+        <div class="ocbv-run-col">
+          <section class="ocbv-card">
+            <h3>事件日志</h3>
+            <p class="ocbv-muted">最近状态消息：${esc((S.events[0] && (S.events[0].message || S.events[0].type)) || prog.current_step || '-')}</p>
+            <details class="ocbv-details" open><summary>展开事件日志（${S.events.length}）</summary>
+              <div class="ocbv-events">${renderEvents()}</div>
+            </details>
+            <div class="ocbv-actions">
+              ${run.status === 'EXPORT_READY' || run.status === 'COMPLETED' ? '<button class="btn primary" data-ocbv="to-complete">进入完成页</button>' : ''}
+            </div>
+          </section>
         </div>
-      </section>`
+
+        <div class="ocbv-run-col">
+          ${renderGateSummary(d0)}
+
+          <section class="ocbv-card">
+            <h3>用量与费用</h3>
+            <div class="ocbv-grid3">
+              <div class="ocbv-metric"><span>API 调用</span><strong>${esc(usage.calls ?? 0)}</strong><span class="ocbv-muted">成功 ${esc(usage.succeeded ?? 0)} · 失败 ${esc(usage.failed ?? 0)} · 重试 ${esc(usage.retried ?? 0)}</span></div>
+              <div class="ocbv-metric"><span>输入 token</span><strong>${Number(usage.prompt_tokens || 0).toLocaleString()}</strong></div>
+              <div class="ocbv-metric"><span>输出 token</span><strong>${Number(usage.completion_tokens || 0).toLocaleString()}</strong></div>
+              <div class="ocbv-metric"><span>推理 token</span><strong>${Number(usage.reasoning_tokens || 0).toLocaleString()}</strong></div>
+              <div class="ocbv-metric"><span>缓存命中 token</span><strong>${Number(usage.prompt_cache_hit_tokens || 0).toLocaleString()}</strong></div>
+              <div class="ocbv-metric"><span>预计 / 实际费用</span><strong>${money(cost.estimated_cny)} / ${money(cost.actual_cny)}</strong><span class="ocbv-muted">已占用 ${money(cost.spent_cny)} / 预算 ${money(cost.budget_cny)}</span></div>
+            </div>
+            ${cost.status === 'unknown' ? `<div class="ocbv-notice warn">实际费用未知：${esc(cost.unknown_reason || '未知原因')}（不会当成 0）</div>` : ''}
+            <details class="ocbv-details"><summary>逐次调用账本</summary>
+              <div class="ocbv-table">${renderUsageCalls(d0.usage && d0.usage.calls)}</div>
+            </details>
+          </section>
+        </div>
+      </div>`
   }
 
   function renderUsageCalls(calls) {
@@ -708,9 +843,10 @@
 
   // ── 事件绑定 ───────────────────────────────────────────────────────────
   function bindAll() {
-    if (!root || root.dataset.ocbvBound === '1') return
-    root.dataset.ocbvBound = '1'
+    if (!root || boundRoot === root) return
+    if (boundRoot) boundRoot.removeEventListener('click', onClick)
     root.addEventListener('click', onClick)
+    boundRoot = root
   }
 
   async function onClick(ev) {
@@ -810,6 +946,9 @@
         auto_propose_memory: checked('ocbv-auto-propose-memory'),
         auto_commit_memory: checked('ocbv-auto-commit-memory'),
         auto_repair: checked('ocbv-auto-repair'),
+        // 每章审稿此前只能靠 API 传 automation.review_enabled，界面上没有开关 →
+        // 作者勾不到、引擎也不执行（2026-11-23 审计）。补上勾选项，语义与估算里的 review 调用一致。
+        review_enabled: checked('ocbv-auto-review'),
         pause_near_budget: checked('ocbv-auto-pause'),
         enter_export_ready: checked('ocbv-auto-export'),
         max_repairs_per_chapter: num('ocbv-auto-repairs'),
@@ -991,7 +1130,12 @@
     if (!S.run) return
     cleanup()
     const runId = S.run.run_id
-    evtSource = new EventSource(`${API}/runs/${encodeURIComponent(runId)}/events`)
+    // 终态运行不要开实时流：服务端会从头回放历史事件，回放帧会把面板一路拖回
+    // "1% 第1章 生成中"（2026-11-24 实测：CANCELLED 的运行在面板上显示成 9%、第 4 章）。
+    if (['COMPLETED', 'CANCELLED', 'FAILED'].includes(S.run.status)) { renderAll(); return }
+    // 从当前已知最大 seq 之后订阅，避免把整段历史再放一遍。
+    const maxSeq = (S.events || []).reduce((m, e) => Math.max(m, Number(e.seq || 0)), 0)
+    evtSource = new EventSource(`${API}/runs/${encodeURIComponent(runId)}/events?last_event_id=${maxSeq}`)
     evtSource.onmessage = (ev) => {
       try {
         const data = JSON.parse(ev.data)
@@ -1055,6 +1199,14 @@
 
   async function runControl(action) {
     if (!S.run) return
+    // 先用服务端 can 挡一次：状态不允许时不要发请求，而是把面板刷新成真实状态。
+    const can = (S.detail && S.detail.can) || null
+    if (can && can[action] === false) {
+      await refreshRunQuiet()
+      notice(`${action === 'pause' ? '暂停' : action === 'resume' ? '恢复' : action === 'cancel' ? '取消' : '重试'}不可用：该运行当前是 ${(S.run && S.run.status) || '未知状态'}（面板状态已刷新）`, 'warn')
+      renderAll()
+      return
+    }
     S.busy = true
     try {
       const r = await api('POST', `/runs/${encodeURIComponent(S.run.run_id)}/${action}`)
@@ -1078,8 +1230,22 @@
     }
   }
 
-  async function loadPreview() {
-    if (!S.run) return
+  /**
+   * 静默刷新当前运行详情。
+   * 用途：面板缓存了旧 run（显示"1% 生成中"）但服务端早已结束，任何控制按钮点下去都会被拒；
+   * 先把真实状态拉回来，再让作者看到能做什么。
+   */
+  async function refreshRunQuiet() {
+    if (!S.run || !S.run.run_id) return
+    try {
+      const d = await api('GET', `/runs/${encodeURIComponent(S.run.run_id)}`)
+      S.run = d.run
+      S.detail = d
+      if (Array.isArray(d.events)) S.events = d.events.slice().sort((a, b) => Number(b.seq || 0) - Number(a.seq || 0))
+    } catch (_) { /* 刷新失败时保留原面板，不覆盖 */ }
+  }
+
+  async function loadPreview() {    if (!S.run) return
     const p = await api('GET', `/runs/${encodeURIComponent(S.run.run_id)}/preview`)
     S.preview = p
   }
@@ -1157,7 +1323,6 @@
   function render(container, ctx) {
     root = container
     ctx = ctx || {}
-    root.dataset.ocbvBound = '0'
     cleanup()
     S.workId = ctx.workId || S.workId || null
     // 已进入作品时，入口默认选中该作品（仍需作者自己点选/预检）
@@ -1166,7 +1331,8 @@
 
   function destroy() {
     cleanup()
-    if (root) { root.dataset.ocbvBound = '0' }
+    if (boundRoot) { boundRoot.removeEventListener('click', onClick); boundRoot = null }
+    root = null
   }
 
   window.OneClickBookView = { render, destroy, _state: S }

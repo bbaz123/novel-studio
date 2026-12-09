@@ -21,6 +21,8 @@ import { createHash } from 'node:crypto'
 import { normalizeUsage, computeCostMicros, formatCny, estimateNextCallMicros } from './pricing.mjs'
 import { progressPercent, runnableChapters, sha256, stableStringify } from './wizard.mjs'
 import { ACTIVE_RUN_STATUSES } from './store.mjs'
+import { buildMandatoryBlock, preflightMandatory, mandatoryDeliveryProblems } from '../../context/mandatory.mjs'
+import { normalizeLegacyGate } from '../../quality/strict-report.mjs'
 
 export const CHAPTER_STEPS = Object.freeze([
   'CONTEXT', 'PREFLIGHT', 'BLUEPRINT', 'PROSE_GENERATION', 'REDLINE_SCAN',
@@ -42,6 +44,10 @@ const STAGE_STATUS = Object.freeze({
 })
 
 const PROMPT_VERSION = 'ocb-prompts-v1'
+
+/** 状态提案 item 级 schema：容器形状合法 ≠ 每一条都能入账（见 parseProposalOutput）。 */
+const PROPOSAL_KINDS = new Set(['event', 'foreshadow', 'relationship', 'state'])
+const PROPOSAL_FORESHADOW_STATUS = new Set(['', 'open', 'resolved'])
 
 export class AutopilotBlock extends Error {
   constructor(code, message, detail = null) {
@@ -93,10 +99,240 @@ function charCount(text) {
 }
 
 /**
+ * 状态提案的**严格解析**：非法输出 ≠ 合法的空结果。
+ *
+ * 旧写法 `extractJson(text) || {}` 把下面三种完全不同的情况折叠成同一个"没有提案"：
+ *   · 模型返回非法 JSON / 被 max_tokens 截断 / 返回数组或字符串；
+ *   · 模型返回 `{}`（字段缺失，说明它没按契约输出）；
+ *   · 模型合法地表示"本章没有产生新状态"（`{"events":[],"memory":""}`）。
+ * 前两种必须停下并保留原因，第三种才是正常终态。
+ *
+ * 为什么"未声明字段"也算非法而不是忽略：模型换了协议（例如回 `{proposals:[...]}`）时，
+ * 忽略未知字段会得到"0 条提案"——一个**看起来成功、实际什么都没入账**的终态。
+ * 宁可停下来让人看见协议变了，也不要让它在账本上消失。
+ *
+ * @param {string} raw 模型原始输出
+ * @returns {{events:Array, memory:string, empty:boolean}} `empty=true` 仅表示"合法的空结果"
+ */
+export function parseProposalOutput(raw) {
+  const text = String(raw || '')
+  if (!text.trim()) {
+    const err = new AutopilotBlock('STATE_PROPOSAL_INVALID', '状态提案输出为空：不能当成"没有新状态"')
+    err.detail = { reason: 'EMPTY_OUTPUT' }
+    throw err
+  }
+  const parsed = extractJson(text)
+  if (parsed === null || parsed === undefined) {
+    const err = new AutopilotBlock('STATE_PROPOSAL_INVALID', '状态提案不是合法 JSON（可能被截断）：不能退化成空提案')
+    err.detail = { reason: 'MALFORMED_JSON', chars: text.length }
+    throw err
+  }
+  if (typeof parsed !== 'object' || Array.isArray(parsed)) {
+    const err = new AutopilotBlock('STATE_PROPOSAL_INVALID', '状态提案必须是 JSON 对象')
+    err.detail = { reason: 'INVALID_SHAPE', type: Array.isArray(parsed) ? 'array' : typeof parsed }
+    throw err
+  }
+  const allowed = new Set(['events', 'memory'])
+  const extra = Object.keys(parsed).filter((k) => !allowed.has(k))
+  if (extra.length) {
+    const err = new AutopilotBlock('STATE_PROPOSAL_INVALID', `状态提案包含未声明字段：${extra.join('、')}`)
+    err.detail = { reason: 'UNDECLARED_FIELDS', fields: extra.slice(0, 8) }
+    throw err
+  }
+  if (parsed.events !== undefined && !Array.isArray(parsed.events)) {
+    const err = new AutopilotBlock('STATE_PROPOSAL_INVALID', 'status.events 必须是数组')
+    err.detail = { reason: 'INVALID_EVENTS' }
+    throw err
+  }
+  if (parsed.memory !== undefined && typeof parsed.memory !== 'string') {
+    const err = new AutopilotBlock('STATE_PROPOSAL_INVALID', 'status.memory 必须是字符串')
+    err.detail = { reason: 'INVALID_MEMORY' }
+    throw err
+  }
+  const events = Array.isArray(parsed.events) ? parsed.events : []
+  const memory = String(parsed.memory || '')
+  // item 级校验：旧写法只校验 events 是数组，于是 `{events:[{}]}` / 空 summary / 错误 kind
+  // 都能通过，随后 proposeEvents 用 `continue` 把它们静默丢掉——"模型说了 API 返回 500"
+  // 最后在账本上变成"没有新状态"，正是 P0-2 要消除的静默漂移。
+  for (const [index, e] of events.entries()) {
+    if (!e || typeof e !== 'object' || Array.isArray(e)) {
+      const err = new AutopilotBlock('STATE_PROPOSAL_INVALID', `状态提案第 ${index + 1} 条不是对象`)
+      err.detail = { reason: 'ITEM_NOT_OBJECT', index }
+      throw err
+    }
+    if (typeof e.summary !== 'string' || !e.summary.trim()) {
+      const err = new AutopilotBlock('STATE_PROPOSAL_INVALID', `状态提案第 ${index + 1} 条缺少非空 summary`)
+      err.detail = { reason: 'ITEM_SUMMARY_INVALID', index }
+      throw err
+    }
+    if (e.kind !== undefined && e.kind !== null && !PROPOSAL_KINDS.has(String(e.kind))) {
+      const err = new AutopilotBlock('STATE_PROPOSAL_INVALID', `状态提案第 ${index + 1} 条的 kind 非法：${String(e.kind)}`)
+      err.detail = { reason: 'ITEM_KIND_INVALID', index, kind: String(e.kind).slice(0, 40) }
+      throw err
+    }
+    if (e.foreshadow_status !== undefined && e.foreshadow_status !== null
+      && !PROPOSAL_FORESHADOW_STATUS.has(String(e.foreshadow_status))) {
+      const err = new AutopilotBlock('STATE_PROPOSAL_INVALID', `状态提案第 ${index + 1} 条的 foreshadow_status 非法：${String(e.foreshadow_status)}`)
+      err.detail = { reason: 'ITEM_FORESHADOW_STATUS_INVALID', index }
+      throw err
+    }
+  }
+  // 超过协议上限**不静默裁剪**：`slice(0,8)` 会让多出来的状态无声消失，正是"状态入账不完整"
+  // 的漂移入口。提示词已写明 0–8 条，超出就是模型没守契约 → 停下（作者可重试或改切分方案）。
+  if (events.length > STATE_PROPOSAL_MAX_EVENTS) {
+    const err = new AutopilotBlock('STATE_PROPOSAL_TOO_LARGE', `状态提案 ${events.length} 条，超过上限 ${STATE_PROPOSAL_MAX_EVENTS}：不做静默裁剪`)
+    err.detail = { reason: 'TOO_MANY_EVENTS', count: events.length, max: STATE_PROPOSAL_MAX_EVENTS }
+    throw err
+  }
+  if (memory.length > STATE_PROPOSAL_MAX_MEMORY_CHARS) {
+    const err = new AutopilotBlock('STATE_PROPOSAL_TOO_LARGE', `状态提案 memory 段 ${memory.length} 字，超过上限 ${STATE_PROPOSAL_MAX_MEMORY_CHARS}：不做静默裁剪`)
+    err.detail = { reason: 'MEMORY_TOO_LONG', chars: memory.length, max: STATE_PROPOSAL_MAX_MEMORY_CHARS }
+    throw err
+  }
+  // 提示词**永远**要求两个字段（未授权的那个要求返回空数组/空串），所以"两个字段都没有"
+  // 只可能是模型没按契约输出——那不是合法的空结果。
+  if (parsed.events === undefined && parsed.memory === undefined) {
+    const err = new AutopilotBlock('STATE_PROPOSAL_INVALID', '状态提案缺少 events/memory 字段（不是合法的空结果）')
+    err.detail = { reason: 'MISSING_FIELDS' }
+    throw err
+  }
+  return { events, memory: memory.trim(), empty: events.length === 0 && !memory.trim() }
+}
+
+/**
+ * 连续性门禁的三态归一。**未知不能变成通过**：
+ * 兼容层（宿主 ocbAutopilotContinuityCheck）在计算不可用/抛异常时给 skipped_reason，
+ * 绝不是 `ok:true`。旧 `{ok:true}` 只有在适配器明确给出 `status:'pass'` 时才算通过——
+ * 否则一律 unknown，让本章停在"未完成核验"，而不是一路提交进正典。
+ * @param {object} result
+ * @returns {{status:'pass'|'fail'|'unknown', reason:string|null, ok:boolean, findings:Array, checked:Array}}
+ */
+export function normalizeContinuityGate(result) {
+  const base = {
+    findings: Array.isArray(result?.findings) ? result.findings : [],
+    checked: Array.isArray(result?.checked) ? result.checked : [],
+  }
+  const normalized = normalizeLegacyGate(result)
+  if (normalized.status === 'pass') return { ...base, status: 'pass', reason: null, ok: true }
+  if (normalized.status === 'fail') return { ...base, status: 'fail', reason: null, ok: false }
+  return {
+    ...base, status: 'unknown', ok: false,
+    reason: String(normalized.reason || result?.skipped_reason || 'GATE_NOT_CHECKED'),
+  }
+}
+
+/**
+ * 每章目标字数：**章节自身的 target_words 才是权威**（已有作品允许逐章设定）。
+ * 向导里的 words_hint 只用于费用估算，不能覆盖章节设定——否则作者改一个估算值
+ * 就会把整本书的篇幅口径改掉。50 章实测超长来自 work.default_chapter_words=4000，
+ * 属于作品配置，不是执行器缺陷。
+ */
+export function resolveTargetWords(run, meta, planned) {
+  return Number(meta?.target_words) || Number(planned?.target_words) || 2000
+}
+
+/**
+ * 模型偶尔把章节标题抄成正文第一行（2026-11-23 第 13 章实测：正文以「第十三章 战斗社邀请」开头）。
+ * 标题由章节记录承载，正文里出现就是重复与排版瑕疵，入稿前剥掉。
+ */
+export function stripLeadingChapterTitle(text, title = '') {
+  const src = String(text || '')
+  const lines = src.split('\n')
+  const head = String(lines[0] || '').trim()
+  if (!head) return src
+  const t = String(title || '').trim()
+  const titleLike = /^第[0-9一二三四五六七八九十百零两]{1,4}章/.test(head)
+  const sameAsTitle = t && (head === t || (head.startsWith(t) && head.length <= t.length + 12))
+  if (!titleLike && !sameAsTitle) return src
+  const rest = lines.slice(1).join('\n').replace(/^[\s\u3000]+/, '')
+  // 剥掉后若没有正文了，宁可保留原文，交给质检判空/过短，而不是在这里制造空章。
+  return rest.trim() ? rest : src
+}
+
+/**
+ * 相邻两章重复度：把上一章按 8 字段建集合，统计本章开头/结尾 240 字里的命中数。
+ * 第 33/34 章实测整段同场景复述（同一张纸条、同一句台词），确定性检出后走定向修复。
+ */
+export function duplicationOverlap(text, prevText) {
+  const norm = (s) => String(s || '').replace(/[^\u4e00-\u9fa5]/g, '')
+  const a = norm(text)
+  const b = norm(prevText)
+  // 太短的文本重叠统计没有意义（夹具/片段会误判），真实章节 2000+ 字，压测实测命中有效。
+  if (a.length < 800 || b.length < 800) return { opening: 0, ending: 0 }
+  const grams = new Set()
+  for (let i = 0; i + 8 <= b.length; i += 2) grams.add(b.slice(i, i + 8))
+  const count = (s) => {
+    let n = 0
+    for (let i = 0; i + 8 <= s.length; i += 2) if (grams.has(s.slice(i, i + 8))) n += 1
+    return n
+  }
+  return { opening: count(a.slice(0, 240)), ending: count(a.slice(-240)) }
+}
+
+/**
+ * 模板化节拍判据（网页版免费 AI 诊断 + 50 章实测计数得出）：用高频惯性动作/类比词
+ * 与"微小动作收束"识别"每章同一模板"。这些是 minor（可修可不修），但必须留痕供复审。
+ *
+ * ⚠ 共享代码里**不能**写某部作品的人名/题材词：执行器是通用的，其他作品运行时模型会看到
+ * 一个上下文里根本不存在的人名（P2-07）。作品特有的惯性词走 `run.plan.style.tic_words`
+ * （向导 style 步骤的 additive 字段），默认词表只保留跨作品通用的动作/比喻。
+ */
+const DEFAULT_TIC_WORDS = ['看了一眼', '停了一下', '张了张嘴', '像是']
+export const TIC_WORD_MAX = 20
+export const TIC_WORD_MAX_CHARS = 20
+
+function escapeRegExp(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/**
+ * 本次作品实际使用的惯性词：默认通用词 + 配置词（去重、截长、限量）。
+ * 为什么是"追加"而不是"替换"：默认词是跨作品都成立的模板信号；替换会让写了 tic_words 的
+ * 作品反而丢掉通用判据。要退出某条默认词，可在配置里写空串/等价的忽略方式（暂不提供删除语义）。
+ */
+export function ticWordsOf(style) {
+  const raw = style && style.tic_words
+  const extra = Array.isArray(raw)
+    ? raw
+    : (typeof raw === 'string' ? raw.split(/[,，、;；\s]+/) : [])
+  const out = []
+  const seen = new Set()
+  for (const word of [...DEFAULT_TIC_WORDS, ...extra]) {
+    const s = String(word || '').trim().slice(0, TIC_WORD_MAX_CHARS)
+    if (!s || seen.has(s)) continue
+    seen.add(s)
+    out.push(s)
+    if (out.length >= TIC_WORD_MAX) break
+  }
+  return out
+}
+
+export function evaluateTemplateTics({ text, ticWords = null }) {
+  const plain = String(text || '')
+  const issues = []
+  const words = [...new Set((Array.isArray(ticWords) && ticWords.length ? ticWords : DEFAULT_TIC_WORDS)
+    .map((w) => String(w || '').trim()).filter(Boolean))]
+  for (const key of words) {
+    const re = new RegExp(escapeRegExp(key), 'g')
+    const n = (plain.match(re) || []).length
+    // 6 次以上是"同一个动作被当标点用"（R0/R1 实测 43/38 章超限），进 style 类阻断触发定向修复；
+    // 3–5 次只记 minor：避免为了一个词把整轮卡死。
+    if (n >= 6) issues.push({ code: 'TIC_OVERUSE', severity: 'major', tier: 'style', message: `惯性词「${key}」本章 ${n} 次（上限建议 2 次）：换动作/换句式，别把它当标点` })
+    else if (n >= 3) issues.push({ code: 'TIC_OVERUSE', severity: 'minor', tier: 'style', message: `惯性词「${key}」本章 ${n} 次（上限建议 1 次）` })
+  }
+  // 章末微小动作收束 / 固定声音收束：拉力弱，但不知道作品道具名，只留通用动作与"某一声响"。
+  const tail = plain.trim().slice(-40)
+  if (/(了一下|了一点|按下去|然后过|转身走|铃响|提示音)/.test(tail)) {
+    issues.push({ code: 'TIC_TAIL_TEMPLATE', severity: 'minor', message: `章末像模板收束：「…${tail.slice(-18)}」应改为引入新问题/代价` })
+  }
+  return issues
+}
+
+/**
  * 确定性章节质量判据（不调用模型）。
  * 返回 `{ok, issues:[{code,severity,message}]}`；只有 severity 为 major/critical 会阻断提交。
  */
-export function evaluateChapterQuality({ text, targetWords = 2000, redlines = null, continuity = null, looksLikeBlueprint = null }) {
+export function evaluateChapterQuality({ text, targetWords = 2000, redlines = null, continuity = null, looksLikeBlueprint = null, duplication = null }) {
   const issues = []
   const plain = String(text || '')
   const chars = charCount(plain)
@@ -111,6 +347,17 @@ export function evaluateChapterQuality({ text, targetWords = 2000, redlines = nu
   // 所以两种都算段落边界——否则"恢复后重新过门禁"会把正常正文误判成单段。
   const paragraphs = plain.split(/\n+/).filter((p) => p.trim()).length
   if (chars >= 300 && paragraphs < 3) issues.push({ code: 'TOO_FEW_PARAGRAPHS', severity: 'major', message: `正文只有 ${paragraphs} 段，无法确认场景/段落结构` })
+  // 对话过载：50 章实测均值 56%、中段 76–78%，叙述退化成舞台提示，信息密度塌陷。
+  // 2026-11-23 R1 第 11 章反例：实测 65.1% 被判 major、两次定向修复仍停在 65% 附近 → 整轮 BLOCKED。
+  // 对话密集首先是风格问题，不是"写错了"，用 0.65 的硬线卡死会把可发布的章节挡在门外；
+  // 因此硬线放到 72%（真的塌成剧本才拦），58% 以上只提示。
+  if (chars >= 600 && paragraphs >= 3) {
+    const dialogParas = plain.split(/\n+/).filter((p) => /[「“"]/.test(p)).length
+    const dialogRatio = dialogParas / paragraphs
+    const pct = (dialogRatio * 100).toFixed(1)
+    if (dialogRatio > 0.72) issues.push({ code: 'DIALOGUE_OVERLOAD', severity: 'major', tier: 'style', message: `对话段落占比 ${pct}%（上限 72%）：叙述退化成舞台提示，需要补动作结果/环境变化/设定信息等非对话推进` })
+    else if (dialogRatio > 0.58) issues.push({ code: 'DIALOGUE_HEAVY', severity: 'minor', tier: 'style', message: `对话段落占比 ${pct}%（建议 ≤58%）` })
+  }
   if (typeof looksLikeBlueprint === 'function' && looksLikeBlueprint(plain)) {
     issues.push({ code: 'BLUEPRINT_AS_PROSE', severity: 'critical', message: '生成结果是写作规划（蓝图 JSON），不是章节正文' })
   }
@@ -130,26 +377,64 @@ export function evaluateChapterQuality({ text, targetWords = 2000, redlines = nu
       if (warn.length) issues.push({ code: 'CONTINUITY_WARNING', severity: 'minor', message: `连续性告警 ${warn.length} 条` })
     }
   }
+  // 与上一章高度重合：整段复述（第 33/34 章）属于硬伤，不能当"风格一致"放过。
+  if (duplication && (Number(duplication.opening) >= 30 || Number(duplication.ending) >= 30)) {
+    issues.push({
+      code: 'REPEATED_SCENE', severity: 'major',
+      message: `与上一章高度重复（开头命中 ${Number(duplication.opening) || 0} / 结尾命中 ${Number(duplication.ending) || 0} 个八字段）：疑似复述上一章场景，需要换切入方式重写`,
+    })
+  }
   const blocking = issues.filter((i) => i.severity === 'major' || i.severity === 'critical')
   return { ok: blocking.length === 0, issues, chars, paragraphs, target_words: target, blocking_count: blocking.length }
 }
 
-function buildBlueprintPrompt({ contextText, chapter, run }) {
+/**
+ * 风格类硬伤（对话过载等）与"内容写错了"必须分开处理。
+ * 实据：2026-11-23 R1 第 11/37 章因对话占比 65–78% 判 major，两次定向修复后仍不改 → 整轮 BLOCKED。
+ * 修复达上限时，只有 style 类问题允许"带标记提交"，correctness 类一律继续阻塞。
+ */
+export function styleOnlyBlocking(issues) {
+  const blocking = (issues || []).filter((i) => i.severity === 'major' || i.severity === 'critical')
+  return blocking.length > 0 && blocking.every((i) => i.tier === 'style')
+}
+
+export function buildBlueprintPrompt({ contextText, chapter, run, prev = null, mandatoryBlock = '' }) {
   return [
     '你是长篇小说的结构编辑。只输出**一个** JSON 对象本身（不要解释、不要 Markdown 代码块、不要在 JSON 前后写任何文字）。',
     'JSON 结构：{"goal": "本章目标（一句话）", "beats": ["3-6 个必须发生的节拍"], "must_include": ["必须出现的情节点/物件/对话要点"], "hook": "章末钩子", "target_words": 数字}',
     '约束：goal 不超过 80 字；beats 3–6 条、每条不超过 60 字；must_include 最多 5 条、每条不超过 40 字；hook 不超过 60 字。保持简短，这是规划不是正文。',
     '你的输出会被程序直接 JSON.parse：多一个字符（解释/注释/尾随逗号）就会导致整章无法生成。',
+    // 必达约束放在**被裁剪的上下文之前**：上下文可以按预算截断，硬约束不行。
+    // 这一段由 ai/context/mandatory.mjs 生成并按条目校验送达（缺一条就不调用模型）。
+    ...(mandatoryBlock ? ['', mandatoryBlock] : []),
     '',
     '【服务端装配的本章上下文（含作品设定、角色、前文衔接、未闭合伏笔等，已按预算裁剪）】',
     String(contextText || '').slice(0, 26000),
+    ...(prev && (prev.goal || prev.beats.length || prev.tail) ? [
+      '',
+      '【上一章已经写完的事实（本章不得重演）】',
+      `- 上一章：第 ${prev.index} 章《${prev.title}》`,
+      ...(prev.goal ? [`- 上一章目标：${prev.goal}`] : []),
+      ...(prev.beats.length ? ['- 上一章已发生的节拍：', ...prev.beats.map((b) => `  · ${b}`)] : []),
+      ...(prev.hook ? [`- 上一章章末钩子：${prev.hook}`] : []),
+      ...(prev.tail ? ['- 上一章结尾原文（本章必须从它之后的新时间/新场景开始）：', `  ${prev.tail}`] : []),
+      '',
+      '【反重演硬规则（违反会被质检退回重写）】',
+      '① 本章从上一章结束之后开始；上一章写过的动作、场景、对话、结局，本章一个都不能重写一遍。',
+      '② 上一章已经解决的冲突不能在本章重新解决；需要写后果、代价或新问题。',
+      '③ 若上一章结尾是战斗的最后一击，本章不得从这一击写起。',
+      '④ beats 的第一条必须是「新发生」的事件，而不是对上一章的延续描述或回顾。',
+      '⑤ hook 必须在最后三段内真正落地（新问题 / 新代价 / 新决定），不得在中段提前展开把悬念消耗掉；hook 不能写成总结或抒情。',
+    ] : []),
     '',
     `【本章】第 ${chapter.index} 章《${chapter.title || ''}》；目标字数约 ${chapter.target_words || 2000} 字；运行模式：${run.mode}。`,
     '要求：不要引入上下文里不存在的新角色/新设定；蓝图只规划，不写正文。',
   ].join('\n')
 }
 
-function buildProsePrompt({ contextText, blueprint, chapter, run, style }) {
+function buildProsePrompt({ contextText, blueprint, chapter, run, style, mandatoryBlock = '' }) {
+  const ticWords = ticWordsOf(style)
+  const actionWords = ticWords.filter((w) => w !== '像是')
   const rules = []
   if (style?.narrative_style) rules.push(`叙事风格：${style.narrative_style}`)
   if (style?.syntax) rules.push(`句式要求：${style.syntax}`)
@@ -159,7 +444,10 @@ function buildProsePrompt({ contextText, blueprint, chapter, run, style }) {
   if (style?.banned_ai_phrases) rules.push(`禁止的 AI 腔表达：${style.banned_ai_phrases}`)
   return [
     '你是这部长篇小说的作者，正在写一章正文。只输出章节正文本身：不要标题、不要解释、不要 JSON、不要 Markdown 代码块。',
+    '正文第一句不能是「第 X 章」或章节名（标题由章节记录承载，正文重复就是排版瑕疵）。',
     '必须遵守下面由服务端装配的上下文；不得引入上下文中不存在的角色、设定或事实。',
+    // 硬约束先于可裁剪的上下文出现（见 ai/context/mandatory.mjs 的送达契约）。
+    ...(mandatoryBlock ? ['', mandatoryBlock] : []),
     '',
     '【本章上下文】',
     String(contextText || '').slice(0, 26000),
@@ -169,20 +457,86 @@ function buildProsePrompt({ contextText, blueprint, chapter, run, style }) {
     '',
     `【本章要求】第 ${chapter.index} 章《${chapter.title || ''}》，目标 ${chapter.target_words || 2000} 字：请控制在 ${Math.round((chapter.target_words || 2000) * 0.9)}–${Math.round((chapter.target_words || 2000) * 1.15)} 字之间，**不要超过上限**（超出会被质检标记并退回修复）。`,
     ...(rules.length ? ['【文风与红线】', ...rules] : []),
+    '【反模板硬约束（违反会被退回重写）】',
+    '- 不得复述上一章已经写过的场景/对话/关键物件；上一章结尾说过的话，本章不能原句再来一遍。',
+    '- 开场切入方式必须与上一章不同：上一章若是「清晨出门」「某一声响之后」「第二天早上」，本章改用别的入口（场景中段、对话中段、视角切换、物件特写、时间跳跃后置）。',
+    `- 惯性动作词每章各不超过 1 次：${actionWords.join('、') || '（按作品配置）'}${ticWords.includes('像是') ? '；比喻词「像是」每章不超过 1 次' : ''}。`,
+    '- 对话段落占比不超过 55%；每 1000 字至少 2 处非对话推进（动作结果 / 环境变化 / 设定信息 / 关系变化），不能靠对白解释设定。',
+    '- 每章至少推进三项状态：时间或地点、任务或数值、人物关系、关键道具位置；这些状态都不变的章节视为无效章。',
+    '- 章末最后一句不得是「他/她 + 动作 + 了一下」这类微小动作收束，也不得用某一声响（铃声/提示音/广播）收尾；要么引出新问题，要么让主角付出代价。',
+    '- 每章至少有 2 处「可触摸的具体物件」推进情节（票据、旧物、文件这类），不要只靠心理活动与对话推进。',
+    '- 设定/提示类台词单次不超过 2 句、全章不超过 15 次；不得替主角做心理总结或点破主题，主角动机要靠行动与代价呈现。',
     '写完整这一章：有场景、有推进、有章末钩子；结束在一个自然段落边界。字数上限是硬约束，宁可写到下限也不要超写。',
   ].join('\n')
 }
 
-function buildRepairPrompt({ text, issues, chapter }) {
+/**
+ * 每章 AI 复审（向导里的 review_enabled）。
+ * 定为**非阻断**：产出评语与引证供作者/审计使用；审稿失败或模型乱回不得卡住已提交的正文。
+ * quote 必须逐字来自正文，程序侧不做"猜引文"，只原样落库。
+ */
+export function buildReviewPrompt({ text, chapter, blueprint }) {
+  return [
+    '你是网文编辑，正在复审一章正文。只输出一个 JSON 对象，不要解释、不要 Markdown 代码块。',
+    'JSON 结构：{"verdict":"pass|issues","severity":"none|minor|major","summary":"一句话结论","findings":[{"quote":"原文逐字片段","issue":"问题","impact":"对读者的影响","severity":"minor|major"}]}',
+    '检查项：①是否复述了前文/上一章的场景与对话；②对话段落是否占比过高、叙述是否退化成舞台提示；③情绪转折有没有动作/物件支撑；④章末钩子是不是微小动作收束；⑤是否出现抽象抒情或模板化金句；⑥篇幅是否与目标严重偏离；⑦主角动机是否清楚可追。',
+    'findings 最多 5 条，每条 quote 不超过 40 字，必须是正文里逐字存在的片段；没有问题就 verdict=pass、findings 为空数组。',
+    '',
+    `【本章】第 ${chapter.index} 章《${chapter.title || ''}》 目标 ${chapter.target_words || 2000} 字`,
+    '【本章蓝图】',
+    JSON.stringify(blueprint || {}, null, 2).slice(0, 3000),
+    '【正文】',
+    String(text || '').slice(0, 12000),
+  ].join('\n')
+}
+
+/** 状态提案的协议上限（与提示词一致）。超出即停，**不**静默裁剪。 */
+export const STATE_PROPOSAL_MAX_EVENTS = 8
+export const STATE_PROPOSAL_MAX_MEMORY_CHARS = 4000
+
+/**
+ * 修稿请求的输入上限。**不是截断阈值**：超过就停下来报错，而不是"只修前 30000 字再声称整章修过"。
+ * 真实章节 2000–4000 字，这个上限只用于挡住异常输入（把整本书粘进一章）。
+ */
+export const REPAIR_TEXT_MAX_CHARS = 30000
+/** 状态抽取的输入上限（同上：超限即停，不静默截掉尾部事实）。 */
+export const EXTRACTION_TEXT_MAX_CHARS = 20000
+
+function buildRepairPrompt({ text, issues, chapter, mandatoryBlock = '', blueprint = null, ticWords = null }) {
+  const ticList = (Array.isArray(ticWords) && ticWords.length ? ticWords : DEFAULT_TIC_WORDS)
+    .filter((w) => String(w || '').trim())
+    .join(' / ')
   return [
     '你是小说修稿编辑。下面是一章正文和它的质检问题。请**只输出修好后的完整正文**，不要解释、不要 JSON。',
     '要求：只做定向修复，保留原有情节与人物，不要整章重写；修完必须仍然是一章完整正文。',
+    '未获授权不得新增世界规则、改写既定事实或改变人物身份；已成立的事件、视角与章末落点必须保留。',
+    // 修稿必须带**同一份**硬约束与冻结蓝图：只给"质检问题"会让修复把设定改回去。
+    ...(mandatoryBlock ? ['', mandatoryBlock] : []),
+    ...(blueprint ? ['', '【冻结的本章蓝图（不得改动）】', JSON.stringify(blueprint, null, 2).slice(0, 4000)] : []),
+    ...(issues.some((i) => i.code === 'DIALOGUE_OVERLOAD' || i.code === 'DIALOGUE_HEAVY') ? [
+      '本轮重点（对话过载）：把**至少三分之一**的对白段落改写成非对白推进——动作结果、环境变化、设定信息、关系变化；对白不能连续两段没有动作包裹；允许删掉重复寒暄。改完对话段落占比要明显低于 55%。',
+    ] : []),
+    ...(issues.some((i) => i.code === 'REPEATED_SCENE') ? [
+      '本轮重点（复述上一章）：删掉与上一章重复的场景与对白，换一个切入方式重写开场（场景中段 / 对话中段 / 物件特写 / 时间跳跃后置），只保留本章独有的推进。',
+    ] : []),
+    ...(issues.some((i) => i.code === 'TIC_OVERUSE') ? [
+      `本轮重点（惯性词过量）：把「${ticList}」压到每章各不超过 1 次；重复的动作句改成具体动作、环境结果，或直接删。`,
+    ] : []),
+    ...(issues.some((i) => i.code === 'TIC_TAIL_TEMPLATE') ? [
+      '本轮重点（章末收束）：最后一句不要停在"他做了个小动作"，要引出新问题、付出代价，或把钩子落到具体物件/决定上。',
+    ] : []),
+    ...(issues.some((i) => i.code === 'REDLINE_HITS') ? (() => {
+      // 把红线命中的具体词从质检消息里取出来，逐词交代"必须消失"——只说"有红线命中"模型改不动。
+      const msg = issues.find((i) => i.code === 'REDLINE_HITS')?.message || '';
+      const words = msg.split('：').slice(1).join('：').split(/[、，,]/).map((s) => s.trim()).filter(Boolean);
+      return [`本轮重点（红线词必须消失）：${words.join('、') || '见质检清单'} 这些词一个都不能留，换成具体动作或删掉整句；不要用近义词替换。`];
+    })() : []),
     '',
     '【质检问题】',
     ...issues.map((i) => `- [${i.severity}] ${i.code}: ${i.message}`),
     '',
-    '【原正文】',
-    String(text || '').slice(0, 30000),
+    '【原正文（完整，不得只修开头）】',
+    String(text || ''),
     '',
     `【本章目标】第 ${chapter.index} 章《${chapter.title || ''}》，约 ${chapter.target_words || 2000} 字。`,
   ].join('\n')
@@ -191,15 +545,17 @@ function buildRepairPrompt({ text, issues, chapter }) {
 function buildProposalPrompt({ text, chapter, wants }) {
   return [
     '你是小说状态记录员。请从本章正文抽取可以入账的状态变化，只输出一个 JSON 对象。',
-    'JSON 结构：{"events": [{"kind": "event|foreshadow|relationship|state", "summary": "一句话事实", "foreshadow_status": "open|resolved|", "note": "证据说明"}], "memory": "本章之后仍需要长期记住的事实（没有就留空）"}',
+    'JSON 结构：{"events": [{"kind": "event|foreshadow|relationship|state", "summary": "一句话事实", "foreshadow_status": "open|resolved|", "note": "证据说明"}], "memory": "本章新增、后续章节仍需要知道的事实增量"}',
     '只写正文里**确实发生**的事；不要推测、不要补充背景。事件 0–8 条。',
+    // memory 只能是**增量**：单章摘要不能替换全书长期摘要（否则前 30 章的事实会被这一章挤掉）。
+    'memory 只写"这一章新出现的事实"，不要写全书摘要、不要重复已有记忆、不要写"前文回顾"。',
     ...(wants.events ? [] : ['本次运行未授权事件提案：events 返回空数组。']),
     ...(wants.memory ? [] : ['本次运行未授权记忆提案：memory 返回空字符串。']),
     '',
     '【作品】' + (chapter.work_title || ''),
     '【本章】第 ' + chapter.index + ' 章《' + (chapter.title || '') + '》',
-    '【正文】',
-    String(text || '').slice(0, 20000),
+    '【正文（完整）】',
+    String(text || ''),
   ].join('\n')
 }
 
@@ -309,7 +665,10 @@ export class AutopilotEngine {
         if (outcome === 'cancelled' || outcome === 'paused') return this.#finishStop(runId, outcome)
         if (outcome === 'committed') {
           done += 1
-          this.store.updateRun(runId, { chapters_done: done })
+          // 章节游标由宿主在**提交事务内**推进（advanceCursor）；这里只在宿主没有推进时补齐，
+          // 避免事务外再写一次"游标"把 CAS 的结论覆盖掉。
+          const current = this.store.getRun(runId)
+          if ((Number(current?.chapters_done) || 0) < done) this.store.updateRun(runId, { chapters_done: done })
         }
       }
 
@@ -428,6 +787,41 @@ export class AutopilotEngine {
     const meta = this.deps.getChapterMeta
       ? await this.deps.getChapterMeta({ run, chapterId })
       : { has_content: false, title: planned.title, target_words: planned.target_words, blueprint_json: '' }
+    // ⚠ 崩溃窗口：提交事务**已经成功**（回执在库），但 COMMIT 步骤还没写就重启了。
+    // 这时若按"已有正文"判成 SKIPPED，会形成"正文在库里、回执也在库里，但成书预览/导出
+    // 没有这一章（`previewOf` 只认 COMMIT.status==='DONE'）"的半状态——运行却显示 EXPORT_READY。
+    // 回执是**提交状态**的独立事实，与本次是否授权覆盖无关：覆盖授权只影响"没有回执时是否
+    // 重新生成"。旧写法把回执检查塞在 `!overwrite` 分支里，覆盖模式下会重写正文并撞
+    // IDEMPOTENCY_CONFLICT（P2-03）。
+    const receipt = this.store.loadCommitReceipt
+      ? this.store.loadCommitReceipt(`${runId}:chapter:${chapterId}`)
+      : null
+    if (receipt) {
+      this.store.beginStep({ runId, chapterId, step: 'COMMIT', inputHash: String(receipt.digest || '') })
+      this.store.finishStep({
+        runId, chapterId, step: 'COMMIT', status: 'DONE', outputHash: String(receipt.text_sha256 || ''),
+        detail: {
+          sha256: receipt.text_sha256, stored_sha256: receipt.stored_html_sha256,
+          context_id: receipt.context_id || '', receipt_key: receipt.key,
+          applied_proposals: Array.isArray(receipt.applied_proposals) ? receipt.applied_proposals : [],
+          version_id: receipt.detail?.version_id ?? null,
+          // 回填的步骤无法还原当时的质检明细：`quality_ok:null` 表示"未知"，不伪造成 true。
+          quality_ok: null, gate_status: receipt.gate_status || '',
+          text_sha256: receipt.text_sha256, recovered: true, recovered_from: 'ocb_commits',
+        },
+      })
+      this.store.addDecision({
+        runId, chapterId, decision: 'COMMIT_STEP_BACKFILLED',
+        reason: '发现本章提交回执但 COMMIT 步骤缺失（提交后崩溃）：按回执回填，避免成书漏章',
+        automationScope: 'one_run', evidenceRefs: [`receipt:${receipt.key}`],
+      })
+      this.#emit(runId, {
+        type: 'chapter_committed', status: this.store.getRun(runId).status, stage: 'CHAPTER_COMMIT',
+        chapter_id: chapterId, message: `第 ${planned.index} 章：按提交回执恢复（不重复写入、不计费）`,
+        payload: { recovered: true, text_sha256: receipt.text_sha256 },
+      })
+      return 'committed'
+    }
     if (meta.has_content && !run.consent?.flags?.overwrite_existing_content) {
       this.store.addDecision({
         runId, chapterId, decision: 'SKIP_EXISTING_CHAPTER',
@@ -450,8 +844,17 @@ export class AutopilotEngine {
       ...planned,
       chapter_id: chapterId,
       work_title: this.deps.workTitle ? this.deps.workTitle(run.work_id) : '',
-      target_words: Number(meta.target_words) || Number(planned.target_words) || 2000,
+      target_words: resolveTargetWords(run, meta, planned),
+      // 运行开始时看到的正文指纹：提交时用它做 CAS，防止覆盖作者的并发编辑。
+      expected_content_sha256: String(meta?.content_sha256 || ''),
+      // 章节游标（已完成章数）在**本次章节开始时**的值：提交时用它做 CAS。
+      // 注意它统计的是"已提交章数"，不是计划里的章序（跳过的章不增加它），所以不能用 chapter.index。
+      expected_cursor: Number(run.chapters_done) || 0,
     }
+    // 上一章已提交正文：用于确定性「整段复述」判据（第 33/34 章实测同场景重复）。
+    // 内存优先、回库兜底：运行中重启后内存为空，只靠内存会让重复判据静默失效。
+    const prevText = await this.#prevProseText(runId, planned)
+    const prevBrief = await this.#prevChapterBrief(runId, planned)
     this.store.updateRun(runId, { current_chapter_id: chapterId, current_step: `第 ${planned.index} 章` })
 
     // ── CONTEXT ──
@@ -460,6 +863,16 @@ export class AutopilotEngine {
     if (!ctx || !String(ctx.text || '').trim()) {
       throw new AutopilotBlock('CONTEXT_EMPTY', '上下文装配为空：拒绝在缺少设定/前文的情况下生成正文', { evidence_refs: [`chapter:${chapterId}`] })
     }
+    // 宿主**必须**给出必达清单（哪怕是空数组）。缺这个字段意味着"宿主没接线"，
+    // 不能当成"作者没有设硬约束"——那是"空对象/缺失默认值被误判为有效数据"的同一类错误。
+    if (!ctx.mandatory || typeof ctx.mandatory !== 'object' || Array.isArray(ctx.mandatory)) {
+      throw new AutopilotBlock('MANDATORY_NOT_PROVIDED',
+        '上下文没有提供必达约束清单：拒绝在不知道硬约束的情况下生成')
+    }
+    // 宿主按权威状态（章契约 + 置顶世界规则）给出必达条目；引擎只负责"是否整条送达"。
+    const mandatory = ctx.mandatory
+    const mandatoryItems = Array.isArray(mandatory.items) ? mandatory.items : []
+    const mandatoryBlock = buildMandatoryBlock(mandatoryItems)
     const inputHash = sha256(stableStringify({
       prompt_version: PROMPT_VERSION, work_id: run.work_id, chapter_id: chapterId,
       context_id: ctx.context_id, integrity: ctx.integrity?.status || '', target_words: chapterCtx.target_words,
@@ -474,12 +887,19 @@ export class AutopilotEngine {
         context_id: ctx.context_id, integrity: ctx.integrity?.status || null,
         manifest_layers: (ctx.manifest || []).length, sources: (ctx.sources || []).slice(0, 40),
         trimmed_layers: (ctx.manifest || []).filter((m) => Number(m.trimmed_chars) > 0 || Number(m.trimmed) > 0).map((m) => m.id).slice(0, 40),
+        // 必达条目必须逐条可数：界面/审计要能回答"这一章硬约束有几条、有没有超长被降级"。
+        mandatory_required: mandatoryItems.length,
+        mandatory_oversized: (mandatory.oversized || []).map((o) => ({ id: o.id, chars: o.chars })).slice(0, 20),
+        mandatory_ids: mandatoryItems.map((i) => i.id).slice(0, 40),
+        // 契约状态：none=本章没有契约；active=生效中；其它=有契约但未生效（不当作硬约束）。
+        // 记下来才能解释"为什么这一章 0 条契约硬约束"，而不是让作者以为契约没生效。
+        mandatory_contract_status: String(mandatory.contract_status || ''),
       },
     })
     if (ctx.integrity && ctx.integrity.status === 'FAIL') {
       this.store.addDecision({
         runId, chapterId, decision: 'CONTEXT_INTEGRITY_FAIL_OBSERVED',
-        reason: '上下文完整性 FAIL：按项目既有口径不拦截生成，但必须留痕',
+        reason: '上下文完整性 FAIL：已记录并继续生成（硬约束另有逐条送达校验，缺失会在这里之前阻断）',
         automationScope: 'one_run', evidenceRefs: [`context:${ctx.context_id}`],
       })
       this.#emit(runId, {
@@ -487,6 +907,23 @@ export class AutopilotEngine {
         chapter_id: chapterId, message: `上下文完整性 FAIL（context_id=${ctx.context_id}）：已记录，继续生成`,
       })
     }
+    // 必达条目构造失败（契约/置顶读不出来）不是"没有硬约束"：那是**不知道**有哪些硬约束。
+    // 在不知道约束的情况下生成并提交，正是本轮要消除的静默漂移，所以直接停在 CONTEXT。
+    if (mandatory.error) {
+      this.store.addDecision({
+        runId, chapterId, decision: 'MANDATORY_BUILD_FAILED',
+        reason: `必达约束读不出来：${mandatory.error}`,
+        automationScope: 'one_run', evidenceRefs: [`context:${ctx.context_id}`],
+      })
+      throw new AutopilotBlock('MANDATORY_BUILD_FAILED',
+        `第 ${planned.index} 章的必达约束读取失败（${mandatory.error}）：拒绝在不知道硬约束的情况下生成`,
+        { error: String(mandatory.error) })
+    }
+    // ── MANDATORY（必达约束）──
+    // 「装配成功」不等于「硬约束送到了模型」：层内 cap、收敛循环、外层 slice 任何一处都可能把它切掉。
+    // 这里先做**容器级**判定（区块超长 / 条目数超限 / 契约条目超长），之后每次付费调用前
+    // 再按条目校验最终 prompt（见 #assertMandatoryDelivery）。
+    this.#guardMandatoryBudget({ runId, chapterId, planned, ctx, mandatory, mandatoryBlock });
 
     // ── BLUEPRINT ──
     if (this.#stopReason(runId)) return this.#stopReason(runId)
@@ -496,10 +933,13 @@ export class AutopilotEngine {
       : this.#readBlueprint(meta)
     if (!blueprint) {
       this.#stage(runId, 'BLUEPRINT', chapterId, `第 ${planned.index} 章：生成蓝图`)
+      const blueprintPrompt = buildBlueprintPrompt({ contextText: ctx.text, chapter: chapterCtx, run, prev: prevBrief, mandatoryBlock: mandatoryBlock.text })
+      const blueprintSystem = '你是长篇小说的结构编辑，只输出 JSON。'
+      this.#assertMandatoryDelivery({ runId, chapterId, stage: 'BLUEPRINT', items: mandatoryItems, prompt: blueprintPrompt, system: blueprintSystem })
       const bp = await this.#callPaid({
         runId, chapterId, stage: 'BLUEPRINT', signal,
-        prompt: buildBlueprintPrompt({ contextText: ctx.text, chapter: chapterCtx, run }),
-        system: '你是长篇小说的结构编辑，只输出 JSON。',
+        prompt: blueprintPrompt,
+        system: blueprintSystem,
         // 思考模式默认 high 时，思考 token 与正文共用 max_tokens：1400 会被全部吃在思考里，
         // 真正吐出的 JSON 被截断。JSON 结构阶段关闭思考 + 给足输出预算，两个都要做。
         maxTokens: 2600,
@@ -546,15 +986,19 @@ export class AutopilotEngine {
       const prosePrompt = buildProsePrompt({
         contextText: ctx.text, blueprint, chapter: chapterCtx, run,
         style: (run.plan && run.plan.style) || null,
+        mandatoryBlock: mandatoryBlock.text,
       })
-      // 思考 token 与正文共用 max_tokens：按目标字数只给 1.8 倍，思考一多正文就被截短。
-      // 正文阶段用 low（仍保留思考、但预算可控），预算按"思考 + 正文"留足。
-      const proseBudget = Math.max(2400, Math.min(16000, Math.round(chapterCtx.target_words * 1.8) + 1800))
-      const callProse = (reasoningEffort, retryIndex) => this.#callPaid({
+      const proseSystem = '你是这部长篇小说作者，只输出章节正文。'
+      this.#assertMandatoryDelivery({ runId, chapterId, stage: 'PROSE_GENERATION', items: mandatoryItems, prompt: prosePrompt, system: proseSystem })
+      // 2026-11-23 R2 实测：1.3x+1200 的预算让 44/88 次正文调用以 finish_reason=length 收尾，
+      // 正文是被切断的（最短 1400 字）。思考 token 与正文共用预算，所以预算必须留足；
+      // 篇幅靠提示词区间 + 质检上界控制，不靠把 token 掐死。
+      const proseBudget = Math.max(2600, Math.min(20000, Math.round(chapterCtx.target_words * 1.6) + 1600))
+      const callProse = (reasoningEffort, retryIndex, budget = proseBudget) => this.#callPaid({
         runId, chapterId, stage: 'PROSE_GENERATION', signal, retryIndex, reasoningEffort,
         prompt: prosePrompt,
-        system: '你是这部长篇小说的作者，只输出章节正文。',
-        maxTokens: proseBudget,
+        system: proseSystem,
+        maxTokens: budget,
         onDelta: (delta, acc) => {
           this.#emit(runId, {
             type: 'delta', status: this.store.getRun(runId).status, stage: 'PROSE_GENERATION',
@@ -566,6 +1010,21 @@ export class AutopilotEngine {
       })
       let proseResult = await callProse('low', 0)
       prose = String(proseResult.text || '').trim()
+      // 截断兜底：finish_reason=length 且明显短于目标 → 关思考、放大预算重发一次。
+      // 不这么做，"写一半"的稿子会一路过检并被提交（R2 有 44 次 length，最短 1400 字）。
+      if (String(proseResult.finish_reason || '') === 'length' && charCount(prose) < chapterCtx.target_words) {
+        const retry = await callProse('off', 2, Math.round(proseBudget * 1.5))
+        const again = String(retry.text || '').trim()
+        if (charCount(again) > charCount(prose)) {
+          prose = again
+          proseResult = retry
+        }
+        this.store.addDecision({
+          runId, chapterId, decision: 'TRUNCATION_RETRY',
+          reason: `第 ${planned.index} 章正文被 max_tokens 截断（${charCount(prose)} 字），已关思考放大预算重发一次`,
+          automationScope: 'one_run', evidenceRefs: [`call:${retry.call_id}`],
+        })
+      }
       if (!prose) {
         // "空正文"常见根因不是模型没写，而是思考 token 把 max_tokens 吃满、正文一个字没吐出来
         // （2026-11-17 实测：completion 3600 = reasoning 3600、finish=length、text 为空）。
@@ -577,6 +1036,7 @@ export class AutopilotEngine {
       if (this.deps.looksLikeBlueprint && this.deps.looksLikeBlueprint(prose)) {
         throw new AutopilotBlock('BLUEPRINT_AS_PROSE', '模型返回的是写作规划（蓝图），拒绝写入正文')
       }
+      prose = stripLeadingChapterTitle(prose, chapterCtx.title)
       const saved = await this.deps.saveDraft({ run: this.store.getRun(runId), chapterId, text: prose })
       draftId = Number(saved?.draft_id) || null
       this.store.beginStep({ runId, chapterId, step: 'PROSE_GENERATION', inputHash: proseResult.input_hash })
@@ -593,12 +1053,55 @@ export class AutopilotEngine {
 
     const maxRepairs = run.consent?.flags?.auto_repair === false ? 0
       : Math.max(0, Math.min(5, Number(run.consent?.max_repairs_per_chapter) || 0))
+    // 带风格例外提交时留下的问题码：进入提交命令的 gate bundle，供服务端复核"例外是否只含风格类"。
+    let styleExceptionCodes = []
     for (;;) {
       if (this.#stopReason(runId)) return this.#stopReason(runId)
-      const scans = await this.#runGates(runId, chapterId, prose, chapterCtx, signal)
+      const scans = await this.#runGates(runId, chapterId, prose, chapterCtx, signal, prevText)
       gates = scans
+      // 关键检查"没做成"不能当"通过"：红线扫描/连续性 unknown（未接线、守卫不可用、异常、被跳过）
+      // 时停下，保留草稿、不提交、不开始下一章。改写正文无法修复一个没跑起来的检查器。
+      if (scans.redlines && scans.redlines.status === 'unknown') {
+        this.store.addDecision({
+          runId, chapterId, decision: 'REDLINE_SCAN_UNKNOWN',
+          reason: `红线扫描未完成（${scans.redlines.skipped_reason || 'REDLINE_SCAN_NOT_WIRED'}）：本章停在安全检查点`,
+          automationScope: 'one_run',
+          evidenceRefs: [`draft:${draftId}`, `context:${ctx.context_id}`],
+        })
+        throw new AutopilotBlock('REDLINE_SCAN_UNKNOWN',
+          `第 ${planned.index} 章红线扫描未完成（${scans.redlines.skipped_reason || 'REDLINE_SCAN_NOT_WIRED'}）：已保留草稿，本章不提交`,
+          { reason: scans.redlines.skipped_reason || 'REDLINE_SCAN_NOT_WIRED' })
+      }
+      if (scans.continuity && scans.continuity.status === 'unknown') {
+        this.store.addDecision({
+          runId, chapterId, decision: 'CONTINUITY_GATE_UNKNOWN',
+          reason: `连续性检查未完成（${scans.continuity.reason || 'GATE_NOT_CHECKED'}）：本章停在安全检查点`,
+          automationScope: 'one_run',
+          evidenceRefs: [`draft:${draftId}`, `context:${ctx.context_id}`],
+        })
+        throw new AutopilotBlock('CONTINUITY_CHECK_UNKNOWN',
+          `第 ${planned.index} 章连续性检查未完成（${scans.continuity.reason || 'GATE_NOT_CHECKED'}）：已保留草稿，本章不提交`,
+          { reason: scans.continuity.reason || 'GATE_NOT_CHECKED', findings: (scans.continuity.findings || []).slice(0, 12) })
+      }
       if (scans.quality.ok) break
       if (repairsUsed >= maxRepairs) {
+        // 风格类硬伤不卡死整轮：带标记提交 + 审计留痕，correctness 类仍然阻塞。
+        if (styleOnlyBlocking(scans.quality.issues)) {
+          const codes = scans.quality.issues.filter((i) => i.severity !== 'minor').map((i) => i.code)
+          styleExceptionCodes = codes
+          this.store.addDecision({
+            runId, chapterId, decision: 'COMMIT_WITH_STYLE_EXCEPTION',
+            reason: `第 ${planned.index} 章修复 ${repairsUsed} 次达上限，仅剩风格类问题（${codes.join('、')}）：带标记提交，进审计`,
+            automationScope: 'one_run',
+            evidenceRefs: [`draft:${draftId}`, `context:${ctx.context_id}`],
+          })
+          this.#emit(runId, {
+            type: 'warning', status: this.store.getRun(runId).status, stage: 'QUALITY_EXCEPTION', chapter_id: chapterId,
+            message: `第 ${planned.index} 章带风格例外提交：${codes.join('、')}`,
+            payload: { codes },
+          })
+          break
+        }
         throw new AutopilotBlock('QUALITY_GATE_FAILED', `第 ${planned.index} 章质检未通过（已修复 ${repairsUsed} 次，达上限）`, {
           issues: scans.quality.issues,
           evidence_refs: [`draft:${draftId}`, `context:${ctx.context_id}`],
@@ -613,12 +1116,25 @@ export class AutopilotEngine {
         automationScope: 'one_run',
         evidenceRefs: [`draft:${draftId}`, `context:${ctx.context_id}`],
       })
-      const repairPrompt = buildRepairPrompt({ text: prose, issues: scans.quality.issues, chapter: chapterCtx })
+      // 修稿必须带**同一份**硬约束与冻结蓝图（否则模型会把已成立的设定改回去）；
+      // 超过单章上限就停下，不做"只修前 N 字"的静默截断。
+      if (prose.length > REPAIR_TEXT_MAX_CHARS) {
+        throw new AutopilotBlock('REPAIR_INPUT_TOO_LONG',
+          `第 ${planned.index} 章正文 ${prose.length} 字，超过单次修稿上限 ${REPAIR_TEXT_MAX_CHARS}：拒绝只修开头就声称整章已修`,
+          { chars: prose.length, max: REPAIR_TEXT_MAX_CHARS })
+      }
+      const repairPrompt = buildRepairPrompt({
+        text: prose, issues: scans.quality.issues, chapter: chapterCtx,
+        mandatoryBlock: mandatoryBlock.text, blueprint,
+        ticWords: ticWordsOf(run.plan?.style),
+      })
+      const repairSystem = '你是小说修稿编辑，只输出修好后的完整正文。'
+      this.#assertMandatoryDelivery({ runId, chapterId, stage: 'REPAIRING', items: mandatoryItems, prompt: repairPrompt, system: repairSystem })
       const repairBudget = Math.max(2400, Math.min(16000, Math.round(chapterCtx.target_words * 1.8) + 1800))
       const callRepair = (reasoningEffort, retryIndex) => this.#callPaid({
         runId, chapterId, stage: 'REPAIRING', signal, retryIndex, reasoningEffort,
         prompt: repairPrompt,
-        system: '你是小说修稿编辑，只输出修好后的完整正文。',
+        system: repairSystem,
         maxTokens: repairBudget,
       })
       let repaired = await callRepair('low', repairsUsed)
@@ -630,6 +1146,7 @@ export class AutopilotEngine {
         if (!next) throw new AutopilotBlock('EMPTY_REPAIR', '修复调用返回空正文（关闭思考重试后仍为空）', { evidence_refs: [`call:${repaired.call_id}`] })
       }
       prose = next
+      prose = stripLeadingChapterTitle(prose, chapterCtx.title)
       const saved = await this.deps.saveDraft({ run: this.store.getRun(runId), chapterId, text: prose, reason: 'repair' })
       if (saved?.draft_id) draftId = Number(saved.draft_id)
       this.store.beginStep({ runId, chapterId, step: 'PROSE_GENERATION', inputHash: repaired.input_hash })
@@ -642,13 +1159,43 @@ export class AutopilotEngine {
     }
 
     // ── STATE_PROPOSALS ──
+    // 这里**只产生提案**，不在这里入账：正文与获授权状态必须在同一个事务里落地（见下方 COMMIT）。
+    // 旧顺序是「先 settle（事务 A）→ 再 commit 正文（事务 B）」：两个事务之间崩溃会留下
+    // "正典说发生了、正文里却没有"的半状态，下一章会把它当既有事实继续写。
     if (this.#stopReason(runId)) return this.#stopReason(runId)
     const wants = {
       events: run.consent?.flags?.auto_propose_events !== false,
       memory: run.consent?.flags?.auto_propose_memory !== false,
     }
-    if ((wants.events || wants.memory) && !this.#stepDone(runId, chapterId, 'STATE_PROPOSALS')) {
+    let authorizedRefs = []
+    let pendingRefs = []
+    const proposalStep = this.store.getStep(runId, chapterId, 'STATE_PROPOSALS')
+    if (proposalStep && proposalStep.status === 'DONE') {
+      // 断点续跑：提案步骤已完成、但 COMMIT 失败（护栏拒绝 / 回执写入抛错后回滚）。
+      // **必须**从步骤明细恢复已授权的引用，否则重试时 `commitCommand.proposals=[]`：
+      // 正文会先落库成功，而已经获授权的状态提案永远留在 pending —— 正是本轮要消除的
+      // "正文与状态分开提交"。step.detail.authorized 存的形如 `event:12` / `memory:3`。
+      const refsOf = (list) => (Array.isArray(list) ? list : [])
+        .map((raw) => {
+          const m = /^(event|memory):(\d+)$/.exec(String(raw || ''))
+          return m ? { type: m[1], id: Number(m[2]) } : null
+        })
+        .filter(Boolean)
+      authorizedRefs = refsOf(proposalStep.detail?.authorized)
+      pendingRefs = refsOf(proposalStep.detail?.pending)
+      if (authorizedRefs.length) {
+        this.#emit(runId, {
+          type: 'stage', status: this.store.getRun(runId).status, stage: 'STATE_PROPOSAL', chapter_id: chapterId,
+          message: `第 ${planned.index} 章：从断点恢复 ${authorizedRefs.length} 条已授权提案（将随正文提交）`,
+        })
+      }
+    } else if (wants.events || wants.memory) {
       this.#stage(runId, 'STATE_PROPOSALS', chapterId, `第 ${planned.index} 章：抽取状态提案`)
+      if (prose.length > EXTRACTION_TEXT_MAX_CHARS) {
+        throw new AutopilotBlock('EXTRACTION_INPUT_TOO_LONG',
+          `第 ${planned.index} 章正文 ${prose.length} 字，超过状态抽取上限 ${EXTRACTION_TEXT_MAX_CHARS}：拒绝只抽取前半章就当作整章已入账`,
+          { chars: prose.length, max: EXTRACTION_TEXT_MAX_CHARS })
+      }
       const extraction = await this.#callPaid({
         runId, chapterId, stage: 'STATE_PROPOSALS', signal,
         prompt: buildProposalPrompt({ text: prose, chapter: chapterCtx, wants }),
@@ -657,60 +1204,53 @@ export class AutopilotEngine {
         // 与蓝图同理：JSON 结构阶段关闭思考，避免思考 token 吃掉输出预算导致被截断。
         reasoningEffort: 'off',
       })
-      const parsed = extractJson(extraction.text) || {}
-      const events = Array.isArray(parsed.events) ? parsed.events.slice(0, 8) : []
-      const memory = String(parsed.memory || '').slice(0, 4000)
+      // 严格解析：非法 JSON / 截断 / 换协议 一律停下；只有合法的空结果才算"没有新状态"。
+      const parsed = parseProposalOutput(extraction.text)
       const refs = []
-      if (wants.events && events.length && this.deps.proposeEvents) {
-        const created = await this.deps.proposeEvents({ run: this.store.getRun(runId), chapterId, events })
+      if (wants.events && parsed.events.length && this.deps.proposeEvents) {
+        const created = await this.deps.proposeEvents({ run: this.store.getRun(runId), chapterId, events: parsed.events })
         for (const item of created || []) refs.push(item)
       }
-      if (wants.memory && memory.trim() && this.deps.proposeMemory) {
-        const created = await this.deps.proposeMemory({ run: this.store.getRun(runId), chapterId, summary: memory })
+      if (wants.memory && parsed.memory.trim() && this.deps.proposeMemory) {
+        // 单章记忆是**增量**（delta）：宿主把它合并进既有长期摘要，而不是替换整份摘要。
+        const created = await this.deps.proposeMemory({ run: this.store.getRun(runId), chapterId, delta: parsed.memory })
         if (created) refs.push(created)
       }
-      let settled = null
-      const autoCommit = run.consent?.flags?.auto_commit_events || run.consent?.flags?.auto_commit_memory
-      if (autoCommit && refs.length && this.deps.settleProposals) {
-        try {
-          settled = await this.deps.settleProposals({
-            run: this.store.getRun(runId), chapterId, refs,
-            allowEvents: run.consent?.flags?.auto_commit_events === true,
-            allowMemory: run.consent?.flags?.auto_commit_memory === true,
-          })
-          if (settled && settled.ok === false) {
-            throw new AutopilotBlock('PROPOSAL_COMMIT_FAILED', `提案自动提交被拒绝：${settled.reason || '未知原因'}`)
-          }
-          this.store.addDecision({
-            runId, chapterId, decision: 'PROPOSAL_AUTO_COMMIT',
-            reason: `按本次授权自动提交提案 ${refs.length} 条`,
-            automationScope: 'one_run',
-            evidenceRefs: refs.map((r) => `proposal:${r.type}:${r.id}`), inputHash: extraction.input_hash,
-          })
-        } catch (e) {
-          if (e instanceof AutopilotBlock) throw e
-          // 保留上游错误码（例如 PROPOSAL_GUARD_FAILED），否则界面只能看到笼统的失败。
-          throw new AutopilotBlock(e?.code || 'PROPOSAL_COMMIT_FAILED', `提案自动提交失败：${e && e.message}`, { refs, detail: e?.detail ?? null })
-        }
-      } else if (refs.length) {
-        this.store.addDecision({
-          runId, chapterId, decision: 'PROPOSAL_PENDING_AUTHOR',
-          reason: `本次授权不自动提交：${refs.length} 条提案留在待确认区`,
-          automationScope: 'one_run', evidenceRefs: refs.map((r) => `proposal:${r.type}:${r.id}`),
-        })
-      }
+      const allowEvents = run.consent?.flags?.auto_commit_events === true
+      const allowMemory = run.consent?.flags?.auto_commit_memory === true
+      authorizedRefs = refs.filter((r) => (r.type === 'event' && allowEvents) || (r.type === 'memory' && allowMemory))
+      pendingRefs = refs.filter((r) => !authorizedRefs.includes(r))
       this.store.beginStep({ runId, chapterId, step: 'STATE_PROPOSALS', inputHash: extraction.input_hash })
       this.store.finishStep({
         runId, chapterId, step: 'STATE_PROPOSALS', status: 'DONE',
         detail: {
-          proposals: refs.length, auto_committed: !!settled,
+          proposals: refs.length, empty: parsed.empty,
+          // auto_committed 指的是"已进入正典"：它发生在 COMMIT 事务里，这里只能如实写 false。
+          auto_committed: false,
+          authorized: authorizedRefs.map((r) => `${r.type}:${r.id}`).slice(0, 20),
+          pending: pendingRefs.map((r) => `${r.type}:${r.id}`).slice(0, 20),
           refs: refs.map((r) => `${r.type}:${r.id}`).slice(0, 20), call_id: extraction.call_id,
         },
       })
+      if (authorizedRefs.length) {
+        this.store.addDecision({
+          runId, chapterId, decision: 'PROPOSAL_AUTHORIZED_FOR_COMMIT',
+          reason: `按本次授权，${authorizedRefs.length} 条提案将与正文在同一事务入账`,
+          automationScope: 'one_run',
+          evidenceRefs: authorizedRefs.map((r) => `proposal:${r.type}:${r.id}`), inputHash: extraction.input_hash,
+        })
+      }
+      if (pendingRefs.length) {
+        this.store.addDecision({
+          runId, chapterId, decision: 'PROPOSAL_PENDING_AUTHOR',
+          reason: `本次授权不自动提交：${pendingRefs.length} 条提案留在待确认区（不进正典、不阻塞正文）`,
+          automationScope: 'one_run', evidenceRefs: pendingRefs.map((r) => `proposal:${r.type}:${r.id}`),
+        })
+      }
       this.#emit(runId, {
         type: 'stage', status: this.store.getRun(runId).status, stage: 'STATE_PROPOSAL', chapter_id: chapterId,
         message: refs.length
-          ? `第 ${planned.index} 章：${refs.length} 条状态提案${settled ? '已按授权自动提交' : '待作者确认'}`
+          ? `第 ${planned.index} 章：${refs.length} 条状态提案（${authorizedRefs.length} 条将随正文入账，${pendingRefs.length} 条待确认）`
           : `第 ${planned.index} 章：没有需要入账的新状态`,
       })
     }
@@ -718,39 +1258,228 @@ export class AutopilotEngine {
     // ── COMMIT ──
     if (this.#stopReason(runId)) return this.#stopReason(runId)
     this.#stage(runId, 'COMMIT', chapterId, `第 ${planned.index} 章：通过门禁，提交正文`)
-    const committed = await this.deps.commitChapter({
-      run: this.store.getRun(runId), chapterId, text: prose,
-      gates: {
-        redlines: gates.redlines, continuity: gates.continuity, quality: gates.quality,
-        context_id: ctx.context_id, draft_id: draftId,
+    const textSha = sha256(prose)
+    const gateBundle = {
+      // 服务端凭这份 bundle 复核"检查的是不是这份稿、检查是否真的跑完"，不采信客户端结论。
+      //
+      // `status:'pass'` 的准确含义是：**门禁结论里没有未获准的阻断**。
+      // 唯一例外是"只剩风格类问题且修复已尽力"——那时 `quality.ok=false`，由
+      // `quality_exception:'style_only'` + `style_exception_codes` 显式声明，服务端会再核
+      // 一遍"阻断项是否全带 tier:'style'、例外码是否与当前问题逐项对应"，
+      // 任一处不符就整次提交失败。把例外塞进 status（例如自造 'pass_with_exception'）
+      // 会让结构判据无法识别，所以这里坚持用三态词表 + 独立例外字段。
+      status: 'pass',
+      text_sha256: textSha,
+      required_checks: ['redlines', 'continuity', 'quality', 'context'],
+      // 红线：只给"扫描确实跑过"的证据（总数 + 前若干命中），不是通过/失败结论。
+      redlines: { total: Number(gates.redlines?.total) || 0, hits: (gates.redlines?.hits || []).slice(0, 20) },
+      // 上下文：服务端要能核对"这次提交用的上下文就是本次装配的那个"。
+      // 只传 id 与必达条数，不传正文（正文哈希已单独给 context_sha256）。
+      context: { context_id: String(ctx.context_id || ''), mandatory_required: mandatoryItems.length },
+      continuity: {
+        status: gates.continuity?.status || 'unknown',
+        ok: gates.continuity?.ok === true,
+        reason: gates.continuity?.reason || null,
+        findings: (gates.continuity?.findings || []).slice(0, 12),
+        checked: gates.continuity?.checked || [],
       },
-    })
-    const outputHash = committed?.sha256 || sha256(prose)
-    const storedSha = committed?.stored_sha256 || ''
+      quality: { ok: gates.quality.ok, issues: gates.quality.issues },
+      quality_exception: styleExceptionCodes.length ? 'style_only' : '',
+      style_exception_codes: styleExceptionCodes,
+      context_id: ctx.context_id, draft_id: draftId,
+      context_hash: sha256(stableStringify({ context_id: ctx.context_id, text: ctx.text })),
+    }
+    const commitCommand = {
+      run: this.store.getRun(runId),
+      chapterId,
+      chapterNumber: Number(planned.index) || 0,
+      text: prose,
+      gates: gateBundle,
+      expected_content_sha256: chapterCtx.expected_content_sha256,
+      consent_hash: String(run.consent_hash || ''),
+      context_id: String(ctx.context_id || ''),
+      context_sha256: gateBundle.context_hash,
+      // 回执要能回答"按哪一版契约提交"：宿主在 mandatory 里给了 contract_hash，
+      // 之前 chapterCtx 没有这个字段，于是回执里的 contract_revision 恒为空（P3-02）。
+      contract_revision: String(mandatory.contract_hash || chapterCtx.contract_revision || ''),
+      proposals: authorizedRefs,
+      // 要应用的是**这一份**草稿（含修复中间稿的最新一份），而不是"该章最新未应用草稿"：
+      // 后者在"作者同时手动保存过草稿"时会把别人的稿标成已应用。
+      draft_id: Number(draftId) || 0,
+      // 章节游标 CAS 的期望旧值（本开始时的已提交章数）。
+      expected_cursor: Number(chapterCtx.expected_cursor) || 0,
+      allow_events: run.consent?.flags?.auto_commit_events === true,
+      allow_memory: run.consent?.flags?.auto_commit_memory === true,
+    }
+    const committed = await this.deps.commitChapter(commitCommand)
+    const outputHash = committed?.sha256 || committed?.receipt?.text_sha256 || textSha
+    if (committed?.receipt?.text_sha256 && committed.receipt.text_sha256 !== textSha) {
+      throw new AutopilotBlock('COMMIT_RECEIPT_MISMATCH', '提交回执绑定的是另一份正文：不能当作本章已提交', {
+        receipt_sha256: committed.receipt.text_sha256, text_sha256: textSha,
+      })
+    }
+    const storedSha = committed?.stored_sha256 || committed?.receipt?.stored_html_sha256 || ''
     this.store.beginStep({ runId, chapterId, step: 'COMMIT', inputHash, outputHash })
     this.store.finishStep({
       runId, chapterId, step: 'COMMIT', status: 'DONE', outputHash,
       detail: {
         sha256: outputHash, stored_sha256: storedSha, chars: charCount(prose), version_id: committed?.version_id ?? null,
         context_id: ctx.context_id, draft_id: draftId, repairs_used: repairsUsed,
+        // 审计要能回答"这一章按哪一版契约提交"（P3-02：此前恒为空串）。
+        contract_revision: String(mandatory.contract_hash || ''),
         quality_ok: gates.quality.ok,
+        // 回执字段与既有 ocb_steps 的映射：导出链依赖 detail.stored_sha256，不能只增新名字。
+        receipt_key: committed?.receipt?.key || '',
+        applied_proposals: committed?.receipt?.applied_proposals || [],
+        replayed: !!committed?.replayed,
+        notification: committed?.notification?.status || '',
+        gate_status: gateBundle.status,
+        required_checks: gateBundle.required_checks,
+        text_sha256: textSha,
       },
     })
     this.store.addDecision({
       runId, chapterId, decision: 'CHAPTER_COMMIT_AUTO',
-      reason: `质量门禁通过（红线 ${gates.redlines?.total || 0} 处、连续性 ${gates.continuity?.ok ? '通过' : '告警'}），按授权自动提交`,
+      reason: `质量门禁通过（红线 ${gates.redlines?.total || 0} 处、连续性 ${gates.continuity?.status || 'unknown'}），正文与 ${authorizedRefs.length} 条授权状态同事务入账`,
       automationScope: 'one_run',
       evidenceRefs: [
         `context:${ctx.context_id}`, `draft:${draftId}`, `sha256:${outputHash}`,
+        ...(committed?.receipt?.key ? [`receipt:${committed.receipt.key}`] : []),
       ],
       inputHash, outputHash,
     })
     this.#emit(runId, {
       type: 'chapter_committed', status: this.store.getRun(runId).status, stage: 'CHAPTER_COMMIT',
       chapter_id: chapterId, message: `第 ${planned.index} 章已提交（${charCount(prose)} 字，sha256 ${outputHash.slice(0, 12)}）`,
-      payload: { sha256: outputHash, chars: charCount(prose) },
+      payload: {
+        sha256: outputHash, chars: charCount(prose),
+        applied_proposals: (committed?.receipt?.applied_proposals || []).length,
+        replayed: !!committed?.replayed,
+      },
     })
+    // 记住本章正文：下一章用它做「整段复述」判据（内存优先，回库兜底见 #prevProseText）。
+    if (!(this._ocbLastProse instanceof Map)) this._ocbLastProse = new Map()
+    this._ocbLastProse.set(runId, prose)
+
+    // ── AI_REVIEW（非阻断）──
+    // 向导里的「每章审稿」此前只进费用估算、在引擎里零消费点（2026-11-23 审计实据：
+    // consent.flags.review_enabled 有值，engine 全文没有任何读取）。这里把它接上：
+    // 提交后复审，结论落 step + 事件。失败只记录不阻断，避免审稿把已写好的正文卡死。
+    if (run.consent?.flags?.review_enabled === true && !this.#stepDone(runId, chapterId, 'AI_REVIEW')) {
+      await this.#runAiReview(runId, chapterId, prose, chapterCtx, blueprint, signal)
+    }
     return 'committed'
+  }
+
+  /** 上一章正文：内存里的已提交正文优先，否则回库读（重启续跑也成立）。 */
+  async #prevProseText(runId, planned) {
+    const cached = this._ocbLastProse instanceof Map ? (this._ocbLastProse.get(runId) || '') : ''
+    if (cached) return cached
+    const prev = this.#prevPlannedOf(runId, planned)
+    return prev ? this.#chapterPlainText(prev.chapter_id) : ''
+  }
+
+  /** 按章序找到上一章的 plan 条目；第一章没有上一章。 */
+  #prevPlannedOf(runId, planned) {
+    const run = this.store.getRun(runId)
+    const list = Array.isArray(run?.plan?.chapters) ? run.plan.chapters : []
+    const index = Number(planned.index)
+    return list.find((c) => Number(c.index) === index - 1) || null
+  }
+
+  /** 章节正文转纯文本；读不到就返回空串（判据据此跳过，而不是抛错中断整轮）。 */
+  #chapterPlainText(chapterId) {
+    try {
+      const raw = this.deps.rawContent ? this.deps.rawContent(chapterId) : ''
+      if (!raw) return ''
+      return String(this.deps.plainText ? this.deps.plainText(raw) : raw)
+    } catch { return '' }
+  }
+
+  /** 上一章的规划 + 结尾原文：蓝图阶段用它挡住"整章重演上一章"。 */
+  async #prevChapterBrief(runId, planned) {
+    const prev = this.#prevPlannedOf(runId, planned)
+    if (!prev) return null
+    let bp = null
+    const step = this.store.getStep(runId, prev.chapter_id, 'BLUEPRINT')
+    if (step?.detail?.blueprint) bp = step.detail.blueprint
+    if (!bp && this.deps.getChapterMeta) {
+      try {
+        const meta = await this.deps.getChapterMeta({ run: this.store.getRun(runId), chapterId: prev.chapter_id })
+        bp = this.#readBlueprint(meta)
+      } catch { /* 缺蓝图不影响生成，只是少了上一章节拍这一层约束 */ }
+    }
+    const text = this.#chapterPlainText(prev.chapter_id)
+    return {
+      index: Number(prev.index),
+      title: String(prev.title || ''),
+      goal: String(bp?.goal || ''),
+      beats: Array.isArray(bp?.beats) ? bp.beats.slice(0, 8).map((b) => String(b).slice(0, 120)) : [],
+      hook: String(bp?.hook || ''),
+      tail: text.trim().slice(-600),
+    }
+  }
+
+  async #runAiReview(runId, chapterId, text, chapterCtx, blueprint, signal) {
+    this.#stage(runId, 'AI_REVIEW', chapterId, `第 ${chapterCtx.index} 章：AI 复审`)
+    this.store.beginStep({ runId, chapterId, step: 'AI_REVIEW', inputHash: sha256(text) })
+    try {
+      const res = await this.#callPaid({
+        runId, chapterId, stage: 'AI_REVIEW', signal,
+        prompt: buildReviewPrompt({ text, chapter: chapterCtx, blueprint }),
+        system: '你是网文编辑，只输出 JSON。',
+        maxTokens: 1800,
+        reasoningEffort: 'off',
+      })
+      const parsed = extractJson(res.text) || null
+      const findings = Array.isArray(parsed?.findings) ? parsed.findings.slice(0, 5).map((f) => ({
+        quote: String(f?.quote || '').slice(0, 60),
+        issue: String(f?.issue || '').slice(0, 160),
+        impact: String(f?.impact || '').slice(0, 160),
+        severity: ['minor', 'major'].includes(f?.severity) ? f.severity : 'minor',
+      })) : []
+      const verdict = parsed ? (parsed.verdict === 'pass' ? 'pass' : 'issues') : 'unparsed'
+      // 落工坊审稿表（chapter_reviews）：不落库的复审只活在运行步骤里，
+      // 作者在「审稿工作区」看不到，等于功能没被调用。saveReview 缺失时降级为只写步骤。
+      let reviewId = null
+      if (typeof this.deps.saveReview === 'function') {
+        try {
+          const saved = await this.deps.saveReview({
+            run: this.store.getRun(runId), chapterId, chapterIndex: chapterCtx.index,
+            verdict, severity: String(parsed?.severity || ''), summary: String(parsed?.summary || ''),
+            findings,
+          })
+          reviewId = Number(saved?.review_id) || null
+        } catch (e) {
+          this.#emit(runId, {
+            type: 'warning', status: this.store.getRun(runId).status, stage: 'AI_REVIEW', chapter_id: chapterId,
+            message: `第 ${chapterCtx.index} 章复审落库失败（不阻断）：${String(e?.message || e).slice(0, 120)}`,
+          })
+        }
+      }
+      this.store.finishStep({
+        runId, chapterId, step: 'AI_REVIEW', status: 'DONE', outputHash: sha256(String(res.text || '')),
+        detail: {
+          verdict, severity: String(parsed?.severity || ''),
+          summary: String(parsed?.summary || '').slice(0, 300),
+          findings, call_id: res.call_id, review_id: reviewId,
+        },
+      })
+      this.#emit(runId, {
+        type: 'stage', status: this.store.getRun(runId).status, stage: 'AI_REVIEW', chapter_id: chapterId,
+        message: `第 ${chapterCtx.index} 章 AI 复审：${verdict === 'pass' ? '通过' : `${findings.length} 条意见`}`,
+        payload: { verdict, findings: findings.length },
+      })
+    } catch (e) {
+      this.store.finishStep({
+        runId, chapterId, step: 'AI_REVIEW', status: 'FAILED',
+        detail: { error: String(e?.message || e).slice(0, 300), code: String(e?.code || '') },
+      })
+      this.#emit(runId, {
+        type: 'warning', status: this.store.getRun(runId).status, stage: 'AI_REVIEW', chapter_id: chapterId,
+        message: `第 ${chapterCtx.index} 章 AI 复审失败（不阻断）：${String(e?.message || e).slice(0, 120)}`,
+      })
+    }
   }
 
   #readBlueprint(meta) {
@@ -795,43 +1524,191 @@ export class AutopilotEngine {
     }
   }
 
-  async #runGates(runId, chapterId, text, chapterCtx, signal) {
+  /**
+   * 必达约束的**容器级**准入：三种"装不下"必须在**发起任何付费调用之前**停下。
+   *
+   * 为什么不在排版阶段"尽量装"：一旦允许截断/丢弃，就会回到本轮要修的那个故障——
+   * 硬约束静默缺席，而运行看起来一切正常。三种情况各自的处置边界不同：
+   *
+   *   ① `mandatoryBlock.overflow`（区块 > 12000 字）：总量超限。只能由作者拆规则；
+   *   ② `mandatory.overflow`（条目 > 40 条）：**数量**超限。注意这条以前只记进 `dropped_by_count`
+   *      就没了下文——那等于"后 N 条硬约束静默丢弃"，和截断是同一类错误，必须一起拦；
+   *   ③ `oversized` 里 `blocking: true` 的条目（本章契约单条 > 600 字）：单条超长。
+   *      置顶世界观超长**不**阻断：它已降级为"标题+首句"并要求逐字送达，正文其余部分是
+   *      摘要性重复，不是本章契约；把它当阻断会让几乎所有长篇作品无法开跑。
+   *
+   * 三者都会先把条目 ID 写进决策账本（`ocb_decisions`）再抛错，保证"为什么没跑"可追溯；
+   * 抛的是 `AutopilotBlock`，运行会进 BLOCKED 并保留已生成的草稿。
+   */
+  #guardMandatoryBudget({ runId, chapterId, planned, ctx, mandatory, mandatoryBlock }) {
+    if (mandatoryBlock.overflow) {
+      this.store.addDecision({
+        runId, chapterId, decision: 'MANDATORY_CONTEXT_OVERFLOW',
+        reason: `必达约束 ${mandatoryBlock.chars} 字，超过单章上限：需要在作者侧拆分规则，不能截半条生成`,
+        automationScope: 'one_run', evidenceRefs: [`context:${ctx.context_id}`],
+      })
+      throw new AutopilotBlock('MANDATORY_CONTEXT_OVERFLOW',
+        `第 ${planned.index} 章必达约束共 ${mandatoryBlock.chars} 字，超过单章上限：拒绝截断后生成`,
+        { ids: mandatoryBlock.ids, chars: mandatoryBlock.chars })
+    }
+    // ② 条目数超限：`buildMandatoryItems` 只保留前 N 条，把余下的 id 放进 dropped_by_count。
+    //    若这里不拦，"前 40 条送达、后面全部消失"就会被当成正常完成。
+    if (mandatory.overflow === true) {
+      const dropped = Array.isArray(mandatory.dropped_by_count) ? mandatory.dropped_by_count : []
+      this.store.addDecision({
+        runId, chapterId, decision: 'MANDATORY_TOO_MANY_ITEMS',
+        reason: `必达条目超过单章上限，后 ${dropped.length} 条无法整条送达：${dropped.slice(0, 12).join('、')}`,
+        automationScope: 'one_run', evidenceRefs: dropped.slice(0, 40).map((id) => `mandatory:${id}`),
+      })
+      throw new AutopilotBlock('MANDATORY_TOO_MANY_ITEMS',
+        `第 ${planned.index} 章必达条目超出单章上限：后 ${dropped.length} 条会被丢弃，拒绝继续`,
+        { ids: dropped })
+    }
+    // ③ 契约单条超长（blocking）。置顶世界观超长已降级，不在此列。
+    const oversizedBlocking = (mandatory.oversized || []).filter((o) => o.blocking === true)
+    if (oversizedBlocking.length) {
+      this.store.addDecision({
+        runId, chapterId, decision: 'MANDATORY_ITEM_TOO_LONG',
+        reason: `契约条目超长，无法整条送达：${oversizedBlocking.map((o) => o.id).join('、')}`,
+        automationScope: 'one_run', evidenceRefs: oversizedBlocking.map((o) => `mandatory:${o.id}`),
+      })
+      throw new AutopilotBlock('MANDATORY_ITEM_TOO_LONG',
+        `第 ${planned.index} 章的契约条目超过单条上限：${oversizedBlocking.map((o) => `${o.id}(${o.chars}字)`).join('、')}`,
+        { ids: oversizedBlocking.map((o) => o.id) })
+    }
+    // ④ 契约条目没有文字（只给了 entity_id/event_id 之类）：无法送达、无法核对。
+    //    这不是"可以忽略的空条目"，而是作者需要补一句话的缺口——静默跳过等于该条约束不存在。
+    const emptyBlocking = (mandatory.empty_items || []).filter((o) => o.blocking === true)
+    if (emptyBlocking.length) {
+      this.store.addDecision({
+        runId, chapterId, decision: 'MANDATORY_ITEM_EMPTY',
+        reason: `契约条目缺少可核对文字：${emptyBlocking.map((o) => o.id).join('、')}`,
+        automationScope: 'one_run', evidenceRefs: emptyBlocking.map((o) => `mandatory:${o.id}`),
+      })
+      throw new AutopilotBlock('MANDATORY_ITEM_EMPTY',
+        `第 ${planned.index} 章有 ${emptyBlocking.length} 条契约条目没有文字（无法送达）：请在契约里补上具体要求`,
+        { ids: emptyBlocking.map((o) => o.id) })
+    }
+    // 兜底：上面四条覆盖了当前全部已知条件；若共享判据新增了"装不下"的类别而这里还没来得及
+    // 给出专用错误码，也必须停下，不能落回"没命中就当通过"。
+    const problems = mandatoryDeliveryProblems(mandatory, mandatoryBlock)
+    if (problems.blocked) {
+      this.store.addDecision({
+        runId, chapterId, decision: 'MANDATORY_CONTEXT_INCOMPLETE',
+        reason: `必达约束无法完整送达（${problems.reasons.join('/')}）：${problems.ids.slice(0, 12).join('、')}`,
+        automationScope: 'one_run', evidenceRefs: problems.ids.slice(0, 40).map((id) => `mandatory:${id}`),
+      })
+      throw new AutopilotBlock('MANDATORY_CONTEXT_INCOMPLETE',
+        `第 ${planned.index} 章必达约束无法完整送达：拒绝截断或丢弃后生成`,
+        { reasons: problems.reasons, ids: problems.ids })
+    }
+  }
+
+  /**
+   * 付费调用前的必达约束校验：在**最终 prompt + system** 上逐条核对。
+   * 这里失败必须停在"还没花钱"的位置（装配、裁剪都在调用之前完成）。
+   */
+  #assertMandatoryDelivery({ runId, chapterId, stage, items, prompt, system }) {
+    const list = Array.isArray(items) ? items : []
+    if (!list.length) return
+    const check = preflightMandatory({ items: list, messages: [String(system || ''), String(prompt || '')] })
+    if (check.ok) return
+    this.store.addDecision({
+      runId, chapterId, decision: 'MANDATORY_NOT_DELIVERED',
+      reason: `${stage}：${check.reason}（${(check.ids || []).join('、')}）——未发起付费调用`,
+      automationScope: 'one_run', evidenceRefs: (check.ids || []).map((id) => `mandatory:${id}`),
+    })
+    throw new AutopilotBlock(
+      check.reason === 'MANDATORY_OVERFLOW' ? 'MANDATORY_CONTEXT_OVERFLOW' : 'MANDATORY_CONTEXT_MISSING',
+      `${stage} 的必达约束未完整送达（${check.reason}）：${(check.ids || []).join('、')}。已停止，未发起付费调用。`,
+      { stage, ids: check.ids, reason: check.reason },
+    )
+  }
+
+  async #runGates(runId, chapterId, text, chapterCtx, signal, prevText = '') {
     const run = this.store.getRun(runId)
     this.#stage(runId, 'REDLINE_SCAN', chapterId, `第 ${chapterCtx.index} 章：红线扫描`)
-    const redlines = this.deps.scanRedlines
+    // 未接线 ≠ 零命中：旧写法在 `deps.scanRedlines` 缺失时伪造 `{total:0,hits:[]}` 并记 DONE，
+    // 界面于是显示"红线扫描 · 已核验通过"。没扫过就是没扫过，必须如实 UNKNOWN 并由循环停下。
+    const rawRedlines = this.deps.scanRedlines
       ? await this.deps.scanRedlines({ run, chapterId, text })
-      : { total: 0, hits: [] }
+      : null
+    const redlines = rawRedlines && typeof rawRedlines === 'object'
+      ? { total: Number(rawRedlines.total) || 0, hits: Array.isArray(rawRedlines.hits) ? rawRedlines.hits : [], status: 'pass' }
+      : { total: 0, hits: [], status: 'unknown', skipped_reason: 'REDLINE_SCAN_NOT_WIRED' }
     this.store.beginStep({ runId, chapterId, step: 'REDLINE_SCAN', inputHash: sha256(text) })
     this.store.finishStep({
-      runId, chapterId, step: 'REDLINE_SCAN', status: 'DONE',
-      detail: { total: Number(redlines?.total) || 0, hits: (redlines?.hits || []).slice(0, 10) },
+      runId, chapterId, step: 'REDLINE_SCAN',
+      status: redlines.status === 'unknown' ? 'UNKNOWN' : 'DONE',
+      detail: {
+        total: redlines.total, hits: redlines.hits.slice(0, 10),
+        status: redlines.status, reason: redlines.skipped_reason || '',
+      },
     })
     this.#emit(runId, {
       type: 'stage', status: this.store.getRun(runId).status, stage: 'REDLINE_SCAN', chapter_id: chapterId,
-      message: `第 ${chapterCtx.index} 章：红线命中 ${Number(redlines?.total) || 0} 处`,
+      message: redlines.status === 'unknown'
+        ? `第 ${chapterCtx.index} 章：红线扫描未接线（不算通过）`
+        : `第 ${chapterCtx.index} 章：红线命中 ${redlines.total} 处`,
     })
 
     if (this.#stopReason(runId)) throw new AutopilotBlock('RUN_STOPPED', '运行已停止')
 
     this.#stage(runId, 'CONTINUITY_CHECK', chapterId, `第 ${chapterCtx.index} 章：连续性检查`)
-    const continuity = this.deps.continuityCheck
+    // 未接线时默认 **unknown**（不是 ok:true）：一个没跑过的检查不能变成"通过"。
+    const rawContinuity = this.deps.continuityCheck
       ? await this.deps.continuityCheck({ run, chapterId, text, signal })
-      : { ok: true, findings: [], checked: [] }
+      : { status: 'unknown', skipped_reason: 'CONTINUITY_CHECK_NOT_WIRED', findings: [], checked: [] }
+    const continuity = normalizeContinuityGate(rawContinuity)
     this.store.beginStep({ runId, chapterId, step: 'CONTINUITY_CHECK', inputHash: sha256(text) })
     this.store.finishStep({
-      runId, chapterId, step: 'CONTINUITY_CHECK', status: 'DONE',
-      detail: { ok: continuity?.ok !== false, findings: (continuity?.findings || []).slice(0, 12) },
+      runId, chapterId, step: 'CONTINUITY_CHECK',
+      // 三态如实落库：UNKNOWN 是"没核验完"，不是"通过"。
+      status: continuity.status === 'pass' ? 'DONE' : (continuity.status === 'fail' ? 'FAILED' : 'UNKNOWN'),
+      detail: {
+        status: continuity.status, ok: continuity.status === 'pass',
+        reason: continuity.reason, skipped_reason: continuity.status === 'unknown' ? continuity.reason : '',
+        findings: (continuity.findings || []).slice(0, 12), checked: (continuity.checked || []).slice(0, 12),
+      },
     })
     this.#emit(runId, {
       type: 'stage', status: this.store.getRun(runId).status, stage: 'CONTINUITY_CHECK', chapter_id: chapterId,
-      message: `第 ${chapterCtx.index} 章：连续性 ${continuity?.ok === false ? '有告警' : '通过'}`,
+      message: continuity.status === 'pass'
+        ? `第 ${chapterCtx.index} 章：连续性通过`
+        : (continuity.status === 'fail'
+          ? `第 ${chapterCtx.index} 章：连续性有冲突（${(continuity.findings || []).length} 条）`
+          : `第 ${chapterCtx.index} 章：连续性未完成核验（${continuity.reason || 'unknown'}）`),
+      payload: { status: continuity.status, reason: continuity.reason },
     })
 
     this.#stage(runId, 'QUALITY_CHECK', chapterId, `第 ${chapterCtx.index} 章：质量检查`)
+    const duplication = prevText ? duplicationOverlap(text, prevText) : null
     const quality = evaluateChapterQuality({
-      text, targetWords: chapterCtx.target_words, redlines, continuity,
+      text, targetWords: chapterCtx.target_words, redlines, continuity, duplication,
       looksLikeBlueprint: this.deps.looksLikeBlueprint,
     })
+    // 模板化节拍：3–5 次记 minor（只提示），≥6 次记 **major + tier:'style'**（触发一次定向修复）。
+    // 作品特有的惯性词来自 run.plan.style.tic_words；共享代码不写死某部作品的人名。
+    for (const tic of evaluateTemplateTics({ text, ticWords: ticWordsOf(run.plan?.style) })) quality.issues.push(tic)
+    // 一致性：连续性门禁**自己**判 fail，但确定性质检没把它算成阻断时，不能"以质检为准"放行。
+    // 原因有两类：① 宿主给的 severity 是 warning/major 而质检只拦 critical；② 门禁结论与
+    // 质检的判据映射不一致。无论哪一种，提交端都会因 `continuity !== 'pass'` 拒绝整次事务，
+    // 结果是作者白花一次提案调用、运行停在 COMMIT。这里把它提升为 critical，走**同一条**
+    // 有界修复路径：修得动就修，修不动就 QUALITY_GATE_FAILED（而不是带例外提交）。
+    if (continuity.status === 'fail' && !quality.issues.some((i) => i.code === 'CONTINUITY_CRITICAL')) {
+      const first = (continuity.findings || [])[0]
+      quality.issues.push({
+        code: 'CONTINUITY_CRITICAL', severity: 'critical',
+        message: `连续性门禁判为冲突（${(continuity.findings || []).length} 条）${first ? `：${String(first.message || first.code || '')}` : ''}`,
+      })
+    }
+    // ⚠ `ok` 必须由**最终** issues 决定。历史 bug：`evaluateChapterQuality` 先算好 ok，
+    // 之后才把上面两类问题 push 进去，于是"明细里有 major、ok 却是 true"——循环据此 break，
+    // 服务端又信任 ok，提交门禁里"major 阻断"的契约被静默绕过（明细与结论自相矛盾）。
+    // 这里统一重算一次，让 issues 成为唯一事实来源。
+    const blockingIssues = quality.issues.filter((i) => i.severity === 'major' || i.severity === 'critical')
+    quality.ok = blockingIssues.length === 0
+    quality.blocking_count = blockingIssues.length
     this.store.beginStep({ runId, chapterId, step: 'QUALITY_CHECK', inputHash: sha256(text) })
     this.store.finishStep({
       runId, chapterId, step: 'QUALITY_CHECK',
@@ -914,6 +1791,9 @@ export class AutopilotEngine {
       this.#emitUsage(runId)
       return {
         text: String(result?.text || ''), usage, call_id: callId,
+        // finish_reason 必须回传：它只落库不进返回值时，"被 max_tokens 截断"在引擎里根本看不见
+        // （2026-11-23 R2：44 次 length 但引擎毫无感知，半截稿直接送检）。
+        finish_reason: String(result?.finish_reason || ''),
         input_hash: sha256(stableStringify({ prompt_version: PROMPT_VERSION, stage, system: !!system, chars: String(prompt || '').length })),
         model: result?.model || model,
       }
@@ -950,6 +1830,13 @@ export class AutopilotEngine {
       if (!committed && !skipped) unresolved.push(chapter.chapter_id)
     }
     const totalChars = commitSteps.reduce((n, s) => n + (Number(s.detail?.chars) || 0), 0)
+    // 提交回执是"正文/状态/游标同事务落地"的唯一证据（`ocb_commits`）。
+    // 这里**只报告不阻断**：历史运行（本轮改造之前提交的章节）本来就没有回执，
+    // 把它们判成失败等于让所有旧作品无法续跑。有回执却对不上（receipts < committed）
+    // 才是值得追的信号，所以单独给一个 `receipts_missing` 计数供审计查看。
+    let receipts = 0
+    try { receipts = this.store.countCommitReceipts ? this.store.countCommitReceipts(runId) : 0 } catch { receipts = 0 }
+    const receiptsMissing = Math.max(0, commitSteps.length - receipts)
     return {
       ok: unresolved.length === 0,
       reason: unresolved.length === 0 ? '全部目标章节已提交或按授权跳过' : `${unresolved.length} 章没有提交记录`,
@@ -957,8 +1844,12 @@ export class AutopilotEngine {
       skipped: skippedSteps.length,
       chars: totalChars,
       quality_retries: qualityFailures.length,
+      // 回执数 < 已提交章节数 = 这些章节不是走原子提交落的（旧数据，或有人绕过了提交命令）。
+      commit_receipts: receipts,
+      receipts_missing: receiptsMissing,
       evidence: [
         `steps:${steps.length}`, `committed:${commitSteps.length}`, `skipped:${skippedSteps.length}`,
+        `receipts:${receipts}`,
       ],
     }
   }

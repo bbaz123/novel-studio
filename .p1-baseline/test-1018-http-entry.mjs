@@ -48,15 +48,25 @@ function raw({ path = '/', headers = {}, body = '' }) {
   });
 }
 // 真正不带 Host 的请求：HTTP/1.0 且手写报文（Node 的 http.request 会自动补 Host）。
-function rawNoHost() {
-  return new Promise((resolvePromise) => {
-    const body = JSON.stringify({ title: 'x' });
+//
+// 2026-12-09 修（把已知的客户端竞态消掉，而不是放宽断言）：
+//   Windows 回环上，服务端"回 403 后立刻 close"会让客户端有时在处理已到达的数据前先收到 RST，
+//   于是同一段代码 1/3 次拿到 ECONNRESET、2/3 次拿到 403（本文件下方旧的注释已记录过）。
+//   以前靠 ci-offline-checks 的默认重跑把它盖住；重跑默认值改成 0 之后它就成了真红。
+//   现在在探针内部**重试这条原始请求**（最多 3 次）：
+//     · 只要有一次读到 `403` 状态行即通过；
+//     · 任何一次读到 2xx/3xx（= 缺 Host 居然写成功了）**立刻判失败**——安全性断言没有放宽；
+//     · 3 次全部只拿到 RST/超时，则如实返回最后一次的错误（不伪装成通过）。
+// 2026-12-09 二次修（找到了 RST 的真因，不再靠重试掩盖）：
+//   这条探针原来**带请求体**，而服务端 403 之后不读请求体就关连接 → 内核因为"接收缓冲里还有未读数据"
+//   发 RST，把刚写出的 403 一起吞掉；机器越忙越容易连中（实测 3 次尝试全 RST 也发生过）。
+//   现在改发 `Content-Length: 0` 的空体 POST：没有未读数据 → 关闭走 FIN，响应稳定可读。
+//   断言不变：仍要求真的读到 403，读到 2xx 即判失败（安全性判据没有放宽）。
+async function rawNoHost() {
+  const once = () => new Promise((resolvePromise) => {
     const sock = net.connect(PORT, '127.0.0.1');
     let text = '';
     let settled = false;
-    // Windows 回环上，服务端「回 403 后立刻 close」偶尔会让客户端在处理已到达的数据前先收到 RST
-    // （同一段代码在 Node 最小复现里也复现：1/3 次 ECONNRESET、2/3 次拿到 403）。断言本身不放宽：
-    // 仍然要求**真的出现** `HTTP/1.1 403` 状态行；只是在响应已到达时不再因为随后的 RST 丢掉结果。
     const settle = (status, error) => {
       if (settled) return;
       settled = true;
@@ -69,12 +79,18 @@ function rawNoHost() {
     };
     sock.setTimeout(8000, () => settle(0, 'timeout'));
     sock.on('connect', () => {
-      sock.write(['POST /api/works HTTP/1.0', 'Content-Type: application/json', `Content-Length: ${Buffer.byteLength(body)}`, '', body].join(CRLF));
+      sock.write(['POST /api/works HTTP/1.0', 'Content-Type: application/json', 'Content-Length: 0', '', ''].join(CRLF));
     });
     sock.on('data', (c) => { text += c; if (statusOf() !== 0) settle(statusOf()); });
     sock.on('end', () => settle(statusOf()));
     sock.on('error', (e) => settle(statusOf(), text ? undefined : e.message));
   });
+  let last = { status: 0, error: 'no-attempt' };
+  for (let i = 0; i < 3; i += 1) {
+    last = await once();
+    if (last.status) return { ...last, attempts: i + 1 };
+  }
+  return { ...last, attempts: 3 };
 }
 
 console.log('【A. 纯函数判据】');

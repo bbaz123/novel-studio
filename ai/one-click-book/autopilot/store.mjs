@@ -644,6 +644,74 @@ export class AutopilotStore {
     }))
   }
 
+  // ── 章节提交回执（anti-drift P0-3）────────────────────────────────────────
+  // 回执是"正文/状态/游标在同一个事务里一起落地"的唯一证据。它的读写必须发生在
+  // **同一个事务、同一个连接**里：跨连接读回执会让"已提交"与"看到已提交"之间出现窗口。
+  loadCommitReceipt(key) {
+    const row = this.db.prepare('SELECT * FROM ocb_commits WHERE key = ?').get(String(key || ''))
+    if (!row) return null
+    return {
+      key: row.key,
+      run_id: row.run_id,
+      chapter_id: Number(row.chapter_id) || 0,
+      digest: row.digest,
+      chapter_number: Number(row.chapter_number) || 0,
+      text_sha256: row.text_sha256,
+      stored_html_sha256: row.stored_html_sha256,
+      request_sha256: row.request_sha256,
+      context_sha256: row.context_sha256,
+      context_id: row.context_id,
+      contract_revision: row.contract_revision,
+      consent_hash: row.consent_hash,
+      gate_status: row.gate_status,
+      required_checks: parseJson(row.required_checks, []),
+      applied_proposals: parseJson(row.applied_proposals, []),
+      created_at: row.created_at,
+      detail: parseJson(row.detail_json, {}),
+    }
+  }
+
+  /**
+   * 写入回执。key 已存在时**不覆盖**：幂等冲突必须由调用方在事务内显式判定
+   * （先 `loadCommitReceipt` 比对 digest，再决定"回放"还是"冲突"）。
+   *
+   * `detail_json` 必须一起落库：回放时调用方要从回执里取 `version_id` 等派生信息，
+   * 不落库的话"回放"只能返回一个空 detail，提交步骤里就会出现 version_id=null
+   * ——看起来像"没写进版本表"，实际只是回执丢了细节。
+   */
+  saveCommitReceipt(receipt) {
+    const at = nowIso()
+    const info = this.db.prepare(`
+      INSERT INTO ocb_commits (
+        key, run_id, chapter_id, digest, chapter_number, text_sha256, stored_html_sha256,
+        request_sha256, context_sha256, context_id, contract_revision, consent_hash,
+        gate_status, required_checks, applied_proposals, detail_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      String(receipt.key), String(receipt.run_id), Number(receipt.chapter_id) || 0,
+      String(receipt.digest), Number(receipt.chapter_number) || 0,
+      String(receipt.text_sha256 || ''), String(receipt.stored_html_sha256 || ''),
+      String(receipt.request_sha256 || ''), String(receipt.context_sha256 || ''),
+      String(receipt.context_id || ''), String(receipt.contract_revision || ''),
+      String(receipt.consent_hash || ''), String(receipt.gate_status || ''),
+      JSON.stringify(Array.isArray(receipt.required_checks) ? receipt.required_checks : []),
+      JSON.stringify(Array.isArray(receipt.applied_proposals) ? receipt.applied_proposals : []),
+      JSON.stringify(receipt.detail && typeof receipt.detail === 'object' ? receipt.detail : {}),
+      at,
+    )
+    return Number(info.lastInsertRowid) || 0
+  }
+
+  listCommitReceipts(runId) {
+    return this.db.prepare('SELECT key, chapter_id, chapter_number, text_sha256, stored_html_sha256, created_at FROM ocb_commits WHERE run_id = ? ORDER BY chapter_number ASC, created_at ASC')
+      .all(String(runId))
+  }
+
+  countCommitReceipts(runId) {
+    const row = this.db.prepare('SELECT COUNT(*) AS n FROM ocb_commits WHERE run_id = ?').get(String(runId))
+    return Number(row?.n) || 0
+  }
+
   // ── 导出产物 ────────────────────────────────────────────────────────────
   addExport(record) {
     const info = this.db.prepare(`

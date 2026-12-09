@@ -20,6 +20,7 @@ import {
   checkCharacterTimePoint, checkSystemFrequency, checkChapterLength, checkPlotlineProgress,
   runContinuityChecks, partitionExempt, dropExempt, findingKey, plainLen, summarizeFindings,
   findingsPromptText, DEFAULT_SYSTEM_MENTION_MAX, VOLUME_END_LEAD_CHAPTERS,
+  computePlotlineHealth, resolvePlotlineStallThreshold, DEFAULT_PLOTLINE_STALL_CHAPTERS,
 } from '../ai/continuity-guard.mjs';
 import { gatherContinuityInput, computeContinuityGuard, CONTINUITY_EXEMPTIONS_PREFIX } from '../ai/continuity-guard-source.mjs';
 
@@ -250,6 +251,105 @@ console.log('\n【9. 静态接线：模块必须真的被用上（防"写了没�
   ok('前端把预检结果内联进审稿提示词（Step 4）', /buildContinuityGuardText/.test(app));
   ok('前端渲染对消息做了转义（不注入原始文本）', /esc\(String\(f\.message/.test(app));
   ok('前端有"标记为故意"动作', /continuity-exempt/.test(app));
+}
+
+console.log('\n【10. 剧情线体检（M3）：停线 / 交汇 / 未收束 + 零点空线】');
+{
+  const plotlines = [
+    { id: 1, title: '主线甲', kind: 'main' },
+    { id: 2, title: '支线乙', kind: 'side' },
+    { id: 3, title: '空线丙', kind: 'side' },
+  ];
+  // 事件 11 双挂（1+2）、事件 12 只挂主线、事件 13 挂主线且 role=resolve。
+  const associations = [
+    { plotline_id: 1, event_id: 11, role: 'start', summary: '交汇事件', chapter_index: 0 },
+    { plotline_id: 2, event_id: 11, role: 'beat', summary: '交汇事件', chapter_index: 0 },
+    { plotline_id: 1, event_id: 12, role: 'beat', summary: '主线推进', chapter_index: 1 },
+    { plotline_id: 1, event_id: 13, role: 'resolve', summary: '主线收束', chapter_index: 2 },
+  ];
+  const latestIndex = 6;
+  const r = computePlotlineHealth({ plotlines, associations, latestIndex, stallThreshold: 4 });
+
+  ok('交汇：双挂事件进 interwoven（带线 id 与线名）',
+    r.interwoven.length === 1 && r.interwoven[0].event_id === 11
+    && r.interwoven[0].plotline_ids.join(',') === '1,2'
+    && r.interwoven[0].plotlines.join('、') === '主线甲、支线乙',
+    JSON.stringify(r.interwoven));
+  ok('阴性对照：单挂事件不进 interwoven',
+    !r.interwoven.some((x) => x.event_id === 12 || x.event_id === 13));
+
+  ok('未收束：有事件无 resolve 的线进 unclosed（event_count 对、resolve_count=0）',
+    r.unclosed.length === 1 && r.unclosed[0].plotline_id === 2
+    && r.unclosed[0].event_count === 1 && r.unclosed[0].resolve_count === 0,
+    JSON.stringify(r.unclosed));
+  ok('阴性对照：有 resolve 的线与零事件空线都不进 unclosed',
+    !r.unclosed.some((x) => x.plotline_id === 1 || x.plotline_id === 3));
+
+  ok('停线：idle ≥ 阈值 4 进 stalled（主线 4、支线 6，带 last_event_chapter）',
+    r.stalled.some((x) => x.plotline_id === 1 && x.idle_chapters === 4 && x.last_event_chapter === 2)
+    && r.stalled.some((x) => x.plotline_id === 2 && x.idle_chapters === 6 && x.last_event_chapter === 0),
+    JSON.stringify(r.stalled));
+  ok('零点空线进 stalled：last_event_chapter=null / idle=latestIndex+1 / reason=没有任何关联事件',
+    r.stalled.some((x) => x.plotline_id === 3 && x.last_event_chapter === null
+      && x.idle_chapters === latestIndex + 1 && x.reason === '没有任何关联事件'),
+    JSON.stringify(r.stalled));
+  ok('stalled 按 idle 降序（空线 7 → 支线 6 → 主线 4）',
+    r.stalled.map((x) => x.plotline_id).join(',') === '3,2,1',
+    r.stalled.map((x) => `${x.plotline_id}:${x.idle_chapters}`).join(','));
+
+  const r5 = computePlotlineHealth({ plotlines, associations, latestIndex, stallThreshold: 5 });
+  ok('阈值边界：主线 idle=4 在阈值 5 下不进 stalled；支线 idle=6 仍进',
+    !r5.stalled.some((x) => x.plotline_id === 1) && r5.stalled.some((x) => x.plotline_id === 2));
+
+  // 有事件但都没有章节归属（章已删 / 旧事件）≠ 零关联空线：无法定位就不猜。
+  const rNoChapter = computePlotlineHealth({
+    plotlines: [{ id: 9, title: '无章线', kind: 'side' }],
+    associations: [{ plotline_id: 9, event_id: 99, role: 'beat', summary: 'x', chapter_index: null }],
+    latestIndex: 6, stallThreshold: 4,
+  });
+  ok('有事件但无章节归属：不冒充「没有任何关联事件」',
+    rNoChapter.stalled.length === 0, JSON.stringify(rNoChapter.stalled));
+
+  // 全书还没有章节 → 连零关联空线也不判（没有"停了多少章"这回事），其余两组照常。
+  const rNoChapters = computePlotlineHealth({ plotlines, associations, latestIndex: null, stallThreshold: 4 });
+  ok('全书无章节（latestIndex=null）→ stalled 为空，提示交汇/未收束不受影响',
+    rNoChapters.stalled.length === 0
+    && rNoChapters.interwoven.length === 1 && rNoChapters.unclosed.length === 1);
+
+  const empty = computePlotlineHealth({});
+  ok('空作品 → 三组都空（不报错）',
+    Array.isArray(empty.stalled) && empty.stalled.length === 0
+    && empty.interwoven.length === 0 && empty.unclosed.length === 0);
+
+  ok('阈值归一：0 / 负数 / 非数字 → 默认 4；正数照用（与预检同一口径）',
+    resolvePlotlineStallThreshold(0) === DEFAULT_PLOTLINE_STALL_CHAPTERS
+    && resolvePlotlineStallThreshold(-3) === DEFAULT_PLOTLINE_STALL_CHAPTERS
+    && resolvePlotlineStallThreshold('abc') === DEFAULT_PLOTLINE_STALL_CHAPTERS
+    && resolvePlotlineStallThreshold(undefined) === DEFAULT_PLOTLINE_STALL_CHAPTERS
+    && resolvePlotlineStallThreshold('7') === 7);
+
+  // interwoven 上限：51 个双挂事件 → 只回 50 条（按线数降序截断）。
+  const manyAssoc = [];
+  for (let i = 0; i < 51; i++) {
+    manyAssoc.push({ plotline_id: 1, event_id: 1000 + i, role: 'beat', summary: 'e', chapter_index: 0 });
+    manyAssoc.push({ plotline_id: 2, event_id: 1000 + i, role: 'beat', summary: 'e', chapter_index: 0 });
+  }
+  const big = computePlotlineHealth({
+    plotlines: [{ id: 1, title: 'A' }, { id: 2, title: 'B' }],
+    associations: manyAssoc, latestIndex: 0, stallThreshold: 4,
+  });
+  ok('interwoven 最多 50 条（51 个双挂事件 → 50）', big.interwoven.length === 50, String(big.interwoven.length));
+
+  // 静态接线：判据必须真的被用上（防"写了没接、路由里又内联一份"）。
+  // M13 起这组路由被抽到 `server/routes/plotline-routes.mjs`：因此同时检查
+  //   ① server.js 确实在建/委派这个路由模块；② 判据与阈值归一在模块里被调用。
+  // 任何一边缺失都算接线断了——比原先只看 server.js 更严，不是放宽。
+  const server = fs.readFileSync('server.js', 'utf8');
+  const plotlineRoutes = fs.readFileSync('server/routes/plotline-routes.mjs', 'utf8');
+  ok('server.js 委派路由模块，且模块内调用体检纯函数、阈值走模块归一（判据不内联）',
+    /createPlotlineRoutes/.test(server)
+    && /computePlotlineHealth/.test(plotlineRoutes)
+    && /resolvePlotlineStallThreshold\(getContinuityThresholds/.test(plotlineRoutes));
 }
 
 console.log(`\n══════════════════════════════`);

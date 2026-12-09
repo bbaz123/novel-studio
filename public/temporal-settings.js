@@ -53,7 +53,7 @@
   function headHtml({ statusText = '', backView = 'ai-board' } = {}) {
     return `<div class="ts-head">
   <div class="ts-head-main">
-    <h1 class="page-title">⚙ 时态引擎设置</h1>
+    <h1 class="page-title"> 时态引擎设置</h1>
     <div class="page-sub">${escOf(statusText) || '开关 / 迁移 / 重建 / 回填；这里只改界面层级，不改任何后端语义'}</div>
   </div>
   <div class="ts-head-actions">
@@ -62,9 +62,9 @@
 </div>`;
   }
 
-  /** 故事状态页右上角那个入口（方案 §9.1：「右上：⚙ 时态引擎设置」）。 */
+  /** 故事状态页右上角那个入口（方案 §9.1：「右上： 时态引擎设置」）。 */
   function entryButtonHtml() {
-    return '<button class="btn small secondary" data-action="go-view" data-view="temporal-settings" title="时态引擎的开关、迁移、逐章重建与回填都在独立页面里，不再和角色列表堆在同一页">⚙ 时态引擎设置</button>';
+    return '<button class="btn small secondary" data-action="go-view" data-view="temporal-settings" title="时态引擎的开关、迁移、逐章重建与回填都在独立页面里，不再和角色列表堆在同一页"> 时态引擎设置</button>';
   }
 
   /**

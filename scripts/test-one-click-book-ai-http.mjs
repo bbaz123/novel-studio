@@ -16,6 +16,7 @@ import net from 'node:net'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { spawn } from 'node:child_process'
+import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -88,7 +89,8 @@ const provider = http.createServer((req, res) => {
     let parsed = {}
     try { parsed = JSON.parse(body) } catch { parsed = {} }
     const user = (parsed.messages || []).map((m) => String(m.content || '')).join('\n')
-    providerLog.push({ model: parsed.model, stream: parsed.stream === true, chars: user.length })
+    // user 正文也留一份：P2-01 要证明"同一份必达约束只注入一次"，只能数真实请求里的区块头。
+    providerLog.push({ model: parsed.model, stream: parsed.stream === true, chars: user.length, user })
     let content
     if (user.includes('结构编辑')) {
       content = JSON.stringify({ goal: '进入旧站台', beats: ['压票', '听轨', '进门'], must_include: ['车票'], hook: '登记簿', target_words: 600 })
@@ -167,6 +169,10 @@ try {
       PORT: String(PORT),
       NOVELSTUDIO_DATA_DIR: DATA_DIR,
       NOVELSTUDIO_OCB_ROOT: OCB_ROOT,
+      // 2026-12-08（审查 P2-17）：这个套件没有断言任何 OpenViking 行为，却不关 OV —— 隔离实例
+      // 一旦连上作者本机 127.0.0.1:1933，就会把测试作品的记忆写进**真实**记忆库。
+      // 与 `.p1-baseline/test-import-guard.mjs` 同口径：零计费套件只碰临时目录。
+      NOVELSTUDIO_OV_DISABLED: '1',
       NOVELSTUDIO_ALLOW_LEGACY_AGENT_HEADER: '1',
       // 本机/CI 的 Edge 无头打印在受限 shell 里可能挂到超时：显式关闭 PDF，
       // 让"不支持"分支被真实覆盖（不生成空文件，也不把导出标成成功）。
@@ -259,7 +265,7 @@ try {
 
   await step('E4 逐章执行：真实调用 fake provider，按章提交（非离线 compose）', async () => {
     const detail = await waitRun(runId)
-    assertEqual(detail.run.status, 'EXPORT_READY', `结束状态 ${detail.run.status} / ${detail.run.failure_code || ''}`)
+    assertEqual(detail.run.status, 'EXPORT_READY', `结束状态 ${detail.run.status} / ${detail.run.failure_code || ''} / ${detail.run.failure_message || ''}`)
     assertEqual(detail.progress.chapters_done, 2, '已提交章数')
     assertEqual(detail.progress.chapters_total, 2, '总章数')
     assertEqual(detail.progress.percent, 98, '进度按完成量')
@@ -412,6 +418,13 @@ try {
     assert(js.includes('EventSource'), '必须使用 SSE（EventSource）驱动进度')
     const css = await fetch(`${BASE}/one-click-book.css`).then((r) => r.text())
     assert(css.includes('.ocbv'), '样式必须作用域化')
+    // anti-drift：严格质检判据必须以**经典脚本**被服务出去，且页面在 app.js 之前引用它。
+    const strictJs = await fetch(`${BASE}/quality-strict.js`).then((r) => r.text())
+    assert(strictJs.includes('NovelQualityStrict'), '严格质检判据必须暴露 NovelQualityStrict')
+    assert(!/^\s*(import|export)\s/m.test(strictJs), 'quality-strict.js 必须是经典脚本（无 ESM import/export）')
+    const strictAt = page.indexOf('/quality-strict.js')
+    const appAt = page.indexOf('"/app.js"')
+    assert(strictAt > 0 && appAt > strictAt, 'quality-strict.js 必须在 app.js 之前加载')
     const compat = await fetch(`${BASE}/one-click-book.js`).then((r) => r.text())
     assert(!compat.includes("id = 'ocb-toggle'"), '兼容脚本不得再创建旧浮动入口')
     assert(!compat.includes("call('/start'"), '兼容脚本不得调用旧离线 start API')
@@ -500,6 +513,12 @@ try {
     const allWarningIds = pre.json.preflight.warning_ids || []
     const preAcceptedAll = await api('POST', `/api/one-click-book/wizard/${wizardId3}/preflight`, { accepted_warning_ids: allWarningIds })
     assertEqual(preAcceptedAll.status, 200, '完整接受风险的预检')
+    // P2-01：把一条世界设定置顶，让 OCB 的必达层真的存在；随后数真实请求里的区块头必须只有 1 份。
+    const worldRows = await api('GET', `/api/world_entries?work_id=${existingWorkId}`)
+    const worldRow = (Array.isArray(worldRows.json) ? worldRows.json : [])[0]
+    assert(worldRow && worldRow.id, '已有作品至少有一条世界设定（E12 已确认写入）')
+    const pinned = await api('PUT', `/api/world_entries/${worldRow.id}`, { ...worldRow, is_pinned: 1 })
+    assertEqual(pinned.status, 200, `置顶世界设定 HTTP ${pinned.status}`)
     const est = await api('POST', `/api/one-click-book/wizard/${wizardId3}/estimate`)
     assertEqual(est.status, 200, `估算 ${est.status} ${est.text.slice(0, 300)}`)
     const needAccept = await api('POST', `/api/one-click-book/wizard/${wizardId3}/confirm`, { confirmed: true, consent_hash: est.json.consent.hash })
@@ -507,11 +526,12 @@ try {
       assertEqual(needAccept.status, 409, '警告未接受必须 409')
       assertEqual(needAccept.json.code, 'WARNINGS_NOT_ACCEPTED', '错误码')
     }
+    const logStart = providerLog.length
     const ok = await api('POST', `/api/one-click-book/wizard/${wizardId3}/confirm`, { confirmed: true, consent_hash: est.json.consent.hash, accept_warnings: true })
     assertEqual(ok.status, 201, `确认 ${ok.status} ${ok.text.slice(0, 300)}`)
     existingRunId = ok.json.run.run_id
     const detail = await waitRun(existingRunId)
-    assertEqual(detail.run.status, 'EXPORT_READY', `已有作品成书状态 ${detail.run.status} / ${detail.run.failure_code || ''}`)
+    assertEqual(detail.run.status, 'EXPORT_READY', `已有作品成书状态 ${detail.run.status} / ${detail.run.failure_code || ''} / ${detail.run.failure_message || ''}`)
     assertEqual(detail.run.work_id, existingWorkId, 'run 绑定真实 work_id')
     const preview = await api('GET', `/api/one-click-book/runs/${existingRunId}/preview`)
     assertEqual(preview.json.summary.committed, 1, '1 章提交')
@@ -520,7 +540,13 @@ try {
     const chapters = await api('GET', `/api/chapters?work_id=${existingWorkId}`)
     const row = (chapters.json || []).find((c) => c.id === preview.json.chapters[0].chapter_id)
     assert(row && String(row.content || '').length > 100, '正文必须写入正式 SQLite 作品库')
-    return `${existingRunId} / 1 章提交 / 正式库正文 ${String(row.content).length} 字符`
+    // P2-01：旧实现把 mandatory 层放进 ctx.text，引擎又单独加一块 → 同一份硬约束发两遍。
+    const MANDATORY_HEADER = '【必须遵守的事实与边界（逐条送达，缺一条就不许生成）】'
+    const promptHeaderCounts = providerLog.slice(logStart)
+      .map((x) => String(x.user || '').split(MANDATORY_HEADER).length - 1)
+    assert(promptHeaderCounts.some((n) => n === 1), `至少一条生成请求应带必达区块：${promptHeaderCounts.join(',')}`)
+    assert(promptHeaderCounts.every((n) => n <= 1), `同一份必达区块不得重复注入：${promptHeaderCounts.join(',')}`)
+    return `${existingRunId} / 1 章提交 / 正式库正文 ${String(row.content).length} 字符 / 必达区块只注入 1 次`
   })
 
   await step('E17 已有作品未跑预检不能直接确认（服务端强制，不依赖前端）', async () => {
@@ -530,6 +556,119 @@ try {
     assertEqual(confirm.status, 409, `必须 409，实际 ${confirm.status}`)
     assertEqual(confirm.json.code, 'PREFLIGHT_REQUIRED', '错误码')
     return '409 PREFLIGHT_REQUIRED'
+  })
+
+  await step('E18 已有作品：预检后改文风/策略不得把预检作废（否则向导永远确认不了）', async () => {
+    const wiz = await api('POST', '/api/one-click-book/wizard', { mode: 'existing', work_id: existingWorkId, channel: 'direct', config_id: configId })
+    const wizardId6 = wiz.json.wizard.wizard_id
+    const pre = await api('POST', `/api/one-click-book/wizard/${wizardId6}/preflight`)
+    assertEqual(pre.status, 200, '预检')
+    const scanned = await api('GET', `/api/one-click-book/wizard/${wizardId6}`)
+    const scannedAt = scanned.json.wizard.preflight && scanned.json.wizard.preflight.scanned_at
+    assert(scannedAt, '预检必须落库')
+    // 向导的真实操作顺序：预检 → 填文风 → 填策略 → 确认。这两步不改变被扫描的事实。
+    await api('POST', `/api/one-click-book/wizard/${wizardId6}/step`, { step: 'style', data: { style_positive: '克制' } })
+    await api('POST', `/api/one-click-book/wizard/${wizardId6}/step`, { step: 'automation', data: { budget_cny: 2, api_call_limit: 12, skip_existing_content: true, overwrite_existing_content: false } })
+    const still = await api('GET', `/api/one-click-book/wizard/${wizardId6}`)
+    assertEqual(still.json.wizard.preflight && still.json.wizard.preflight.scanned_at, scannedAt, 'style/automation 保存后预检仍在')
+    const est = await api('POST', `/api/one-click-book/wizard/${wizardId6}/estimate`)
+    assertEqual(est.status, 200, '估算')
+    const confirm = await api('POST', `/api/one-click-book/wizard/${wizardId6}/confirm`, { confirmed: true, consent_hash: est.json.consent.hash, accept_warnings: true })
+    assert(!(confirm.status === 409 && confirm.json.code === 'PREFLIGHT_REQUIRED'), `不得再报 PREFLIGHT_REQUIRED，实际 ${confirm.status} ${confirm.json.code}`)
+    return '预检跨 style/automation 保留'
+  })
+
+  await step('E19 复验回执闸：无回执 409 → 回执 verdict 必须 VERIFIED_CANDIDATE → 同一候选可合并（P2-06/R2-06）', async () => {
+    const work = await api('POST', '/api/works', { title: '回执闸之书', description: '复验回执测试', default_chapter_words: 600 })
+    assertEqual(work.status, 201, `建作品 HTTP ${work.status} ${work.text.slice(0, 200)}`)
+    const workId = work.json.id
+    const ch = await api('POST', '/api/chapters', { work_id: workId, title: '第1章', content: '<p>原正文。</p>', position: 0 })
+    assertEqual(ch.status, 201, `建章 HTTP ${ch.status} ${ch.text.slice(0, 200)}`)
+    const chapterId = ch.json.id
+    const candidate = '<p>候选正文（复验后合并）。</p>'
+    const base = {
+      work_id: workId, chapter_id: chapterId, content: candidate,
+      mode: 'normal', adopt_kind: 'review_merge',
+      expected: { candidate_hash: 'cand-hash-1' },
+    }
+    const denied = await api('POST', '/api/novel/adopt', { ...base, operation_key: 'rev-gate-op-1' })
+    assertEqual(denied.status, 409, `无回执必须 409（实际 ${denied.status} ${denied.text.slice(0, 200)}）`)
+    assertEqual(denied.json.code, 'REVISION_NOT_VERIFIED', `错误码 ${denied.json.code}`)
+    // R2-06：回执的 verdict 必须与"验过了"的语义一致；写别的结论不得落库，更不能让 adopt 通过。
+    const wrongVerdict = await api('POST', '/api/novel/revision/verified', {
+      work_id: workId, chapter_id: chapterId, candidate_hash: 'cand-hash-1',
+      verdict: 'NOT_VERIFIED', content: candidate,
+    })
+    assertEqual(wrongVerdict.status, 400, `非 VERIFIED_CANDIDATE 回执必须 400（实际 ${wrongVerdict.status} ${wrongVerdict.text.slice(0, 160)}）`)
+    assertEqual(wrongVerdict.json.code, 'REVISION_RECEIPT_VERDICT_INVALID', `错误码 ${wrongVerdict.json.code}`)
+    const stillDenied = await api('POST', '/api/novel/adopt', { ...base, operation_key: 'rev-gate-op-invalid' })
+    assertEqual(stillDenied.status, 409, `坏回执不得留下可用的复验记录（实际 ${stillDenied.status}）`)
+    const receipt = await api('POST', '/api/novel/revision/verified', {
+      work_id: workId, chapter_id: chapterId, candidate_hash: 'cand-hash-1',
+      verdict: 'VERIFIED_CANDIDATE', content: candidate,
+    })
+    assertEqual(receipt.status, 200, `回执上报 HTTP ${receipt.status} ${receipt.text.slice(0, 200)}`)
+    const adopted = await api('POST', '/api/novel/adopt', { ...base, operation_key: 'rev-gate-op-2' })
+    assertEqual(adopted.status, 200, `有回执后合并 HTTP ${adopted.status} ${adopted.text.slice(0, 300)}`)
+    const read = await api('GET', `/api/chapters/${chapterId}`)
+    assert(String((read.json && read.json.content) || '').includes('候选正文'), '合并后正文必须落库')
+    await api('DELETE', `/api/works/${workId}`)
+    return '409 REVISION_NOT_VERIFIED → 坏 verdict 400 → 回执 → 200'
+  })
+
+  await step('E20 手工写作必达闸：短契约通过；超限/超长 409（P1-04）', async () => {
+    const work = await api('POST', '/api/works', { title: '必达闸之书', description: '手工上下文测试' })
+    assertEqual(work.status, 201, `建作品 HTTP ${work.status}`)
+    const workId = work.json.id
+    const ch = await api('POST', '/api/chapters', { work_id: workId, title: '第1章', content: '', position: 0 })
+    assertEqual(ch.status, 201, `建章 HTTP ${ch.status}`)
+    const chapterId = ch.json.id
+    const putContract = (contract) => api('PUT', '/api/novel/story_state/contract', { work_id: workId, chapter_id: chapterId, contract })
+    const ctxOf = () => api('GET', `/api/novel/context?work_id=${workId}&chapter_id=${chapterId}&mode=full`)
+
+    const small = await putContract({
+      required_beats: [{ text: '本章必须让主角拿到车票' }],
+      forbidden_beats: [{ text: '不得提前揭示站长身份' }],
+    })
+    assertEqual(small.status, 200, `短契约写入 HTTP ${small.status} ${small.text.slice(0, 200)}`)
+    const okCtx = await ctxOf()
+    assertEqual(okCtx.status, 200, `短契约装配 HTTP ${okCtx.status} ${okCtx.text.slice(0, 200)}`)
+    const asm = String((okCtx.json || {}).assembled || '')
+    assert(asm.includes('【必须遵守的事实与边界'), '必达层必须进入 assembled')
+    assert(asm.includes('本章必须让主角拿到车票') && asm.includes('不得提前揭示站长身份'), '每一条必达约束都必须完整出现')
+
+    // 读不出来 ≠ 里面没有（P0-2 同族）：active 契约的原始 JSON 损坏时，手工路径也必须 fail-closed，
+    // 不能因为 readContract 的 safeParse 折成 {} 就当成"0 条必达"继续写。
+    const corruptDb = new DatabaseSync(path.join(DATA_DIR, 'novel.db'))
+    try {
+      const info = corruptDb.prepare("UPDATE chapter_contracts SET contract_json = ? WHERE chapter_id = ? AND status = 'active'")
+        .run('{bad-json', chapterId)
+      assertEqual(Number(info.changes), 1, `损坏契约 UPDATE 必须命中 1 行（实际 ${info.changes}）`)
+    } finally { corruptDb.close() }
+    // 直接改库绕过了 touchWork，装配缓存还留着上一份合法上下文；用一次普通 PUT 作废缓存再读。
+    const bump = await api('PUT', `/api/chapters/${chapterId}`, { title: '第1章' })
+    assertEqual(bump.status, 200, `损坏契约后作废上下文缓存 HTTP ${bump.status}`)
+    const corruptCtx = await ctxOf()
+    assertEqual(corruptCtx.status, 409, `损坏契约必须 409（实际 ${corruptCtx.status} ${corruptCtx.text.slice(0, 200)}）`)
+    assertEqual(corruptCtx.json.code, 'MANDATORY_CONTEXT_INCOMPLETE', `损坏契约错误码 ${corruptCtx.json.code}`)
+    const restored = await putContract({ required_beats: [{ text: '恢复后的短契约' }] })
+    assertEqual(restored.status, 200, `恢复契约 HTTP ${restored.status} ${restored.text.slice(0, 200)}`)
+
+    const heavy = await putContract({
+      required_beats: Array.from({ length: 40 }, (_, i) => ({ text: `${'规'.repeat(600)}${i}` })),
+    })
+    assertEqual(heavy.status, 200, `超量契约写入 HTTP ${heavy.status}`)
+    const blocked = await ctxOf()
+    assertEqual(blocked.status, 409, `40×600 必须 409（实际 ${blocked.status} ${blocked.text.slice(0, 200)}）`)
+    assertEqual(blocked.json.code, 'MANDATORY_CONTEXT_INCOMPLETE', `错误码 ${blocked.json.code}`)
+
+    const longOne = await putContract({ required_beats: [{ text: '规'.repeat(601) }] })
+    assertEqual(longOne.status, 200, `单条超长契约写入 HTTP ${longOne.status}`)
+    const blocked2 = await ctxOf()
+    assertEqual(blocked2.status, 409, `单条 601 必须 409（实际 ${blocked2.status}）`)
+    assertEqual(blocked2.json.code, 'MANDATORY_CONTEXT_INCOMPLETE', `错误码 ${blocked2.json.code}`)
+    await api('DELETE', `/api/works/${workId}`)
+    return '短契约 200 且两条都在；40×600 / 单条 601 均 409'
   })
 
   await step('E14 已有正文默认不被覆盖（跳过且不计费）', async () => {

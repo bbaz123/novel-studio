@@ -65,7 +65,11 @@ async function factsFromCode() {
     { id: 'story_tail', label: '前文衔接', kind: 'flex', cap: 1600, floor: 400, text: '上一章的结尾……', sourceIds: [12] },
     { id: 'redlines', label: '写作风格红线', kind: 'fixed', cap: 4000, text: '禁止「心中一凛」', sourceIds: [1, 2] },
   ];
-  const r = A.assemble(layers, { mode: 'full', workId: 7, chapterId: 12, requestId: 'ctx-contract-1' });
+  // ⚠ 采集口径必须与**生产调用**同参：server.js 的装配端点恒传 perspectiveMode
+  // （`/api/novel/context` 与 `/api/ai_context`），envelope 因此总有 perspective_mode。
+  // 早先这里不传，于是「契约的 envelope_fields 由真实代码导出」这条自我约束被测试自己的
+  // 输入口径规避掉了：生产多出来的字段永远看不见（2026-12-08 审查 P1-08）。
+  const r = A.assemble(layers, { mode: 'full', workId: 7, chapterId: 12, requestId: 'ctx-contract-1', perspectiveMode: 'author' });
   const listOf = (text, name) => {
     const m = text.match(new RegExp(name + String.raw`\s*=\s*\[([^\]]*)\]`));
     return m ? m[1].split(',').map((s) => s.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean) : null;
@@ -228,6 +232,19 @@ console.log('\n【C. 边界 → 代码（契约禁止的事，代码里真的禁
     const withoutGated = L.computeFloor('full').floor;
     ok('门控层默认不计入可执行下限（既有作品预算不变）', withoutGated <= withGated,
       `默认 ${withoutGated} ≤ 含门控 ${withGated}`);
+    // 2026-12-06（M1）：4 个门控层改为 flex + floor。未开门控时下限必须与契约冻结值
+    // 逐值一致；开满 / 单开时下限必须仍 ≤ 各自总预算，否则「预算可达」不变量为假。
+    const floorOff = { full: withoutGated, settings: L.computeFloor('settings').floor };
+    ok('未开门控时下限与契约冻结值一致（既有作品预算不变）',
+      floorOff.full === contract.context.floor.full && floorOff.settings === contract.context.floor.settings,
+      `full ${floorOff.full}/${contract.context.floor.full}，settings ${floorOff.settings}/${contract.context.floor.settings}`);
+    for (const [mode, budget] of [['full', L.TOTAL_BUDGET.default], ['settings', L.TOTAL_BUDGET.settings]]) {
+      const all = L.computeFloor(mode, { includeGated: true }).floor;
+      ok(`开满 4 个门控层时 [${mode}] 下限仍 ≤ 总预算`, all <= budget, `floor=${all} budget=${budget}`);
+    }
+    const specSettings = L.computeFloor('settings', { enabledGated: ['story_state'] }).floor;
+    ok('单开 story_state 时 settings 下限 ≤ 总预算', specSettings <= L.TOTAL_BUDGET.settings,
+      `floor=${specSettings}`);
   }
 
   // C-6 端点面：契约里每条端点都能在 server.js 找到对应处理

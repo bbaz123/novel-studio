@@ -134,20 +134,81 @@ export function readForeshadows(workId) {
   // 章序与 chapterIndexOf 同源：按 (position, id) 排序后的**下标**，不是原始 position。
   const ordered = prepare('SELECT id FROM chapters WHERE work_id = ? ORDER BY position ASC, id ASC').all(Number(workId));
   const posById = new Map(ordered.map((c, i) => [Number(c.id), i]));
-  const items = rows.map((r) => ({
-    id: Number(r.id),
-    work_id: Number(r.work_id),
-    chapter_id: r.chapter_id === null ? null : Number(r.chapter_id),
-    chapter_index: r.chapter_id === null || r.chapter_id === undefined ? null : (posById.has(Number(r.chapter_id)) ? posById.get(Number(r.chapter_id)) : null),
-    summary: String(r.summary || ''),
-    foreshadow_status: String(r.foreshadow_status || ''),
-    resolves_event_id: r.resolves_event_id === null ? null : Number(r.resolves_event_id),
-    payload: safeParse(r.payload),
-    created_index: r.chapter_id === null || r.chapter_id === undefined ? 0 : num(posById.get(Number(r.chapter_id))),
-    target_chapter_index: targetIndexOf(safeParse(r.payload)),
-    last_touch_index: lastTouchIndex(r, events, posById),
-  }));
+  // 引用索引：一次遍历 story_events，把「摘要提到 #<伏笔id>」的事件按伏笔归组。
+  // 为什么不再让每条伏笔对全部事件做 includes（旧实现）：那是 O(伏笔×事件)，而长篇里
+  // 伏笔上百、事件上千，且 composition / 快照哈希每次都会读这里。
+  // 命中口径必须与旧 `String(summary).includes('#' + id)` 逐字等价：
+  //   · `#12` 也命中 id=1（数字串的所有前缀都算命中）；
+  //   · `#012` 不命中 id=12（前缀按字符串比较，不能 Number 化后再比）；
+  //   · 同一事件里同一 id 只计一次（旧判据是布尔，一个事件只算一次触碰）。
+  const refsById = foreshadowRefIndex(rows, events);
+  const items = rows.map((r) => {
+    const refs = refsById.get(Number(r.id)) || [];
+    const plantIndex = r.chapter_id === null || r.chapter_id === undefined
+      ? null
+      : (posById.has(Number(r.chapter_id)) ? posById.get(Number(r.chapter_id)) : null);
+    // 两个计数都只算「埋下之后」的事件（事件账本顺序更晚）；埋下自身与更早事件不算。
+    // touch_count   = 其中摘要含 `#<id>` 的事件数（即"被提及/强化"的次数）；
+    // reinforce_count = 其中章序严格晚于埋下章的事件数（与 lastTouch 同源口径）。
+    let touchCount = 0;
+    let reinforceCount = 0;
+    for (const ev of refs) {
+      if (Number(ev.id) <= Number(r.id)) continue;
+      touchCount += 1;
+      // 未归属章节的事件没有章序，不计入 reinforce_count。
+      if (plantIndex !== null && ev.chapter_id !== null && ev.chapter_id !== undefined) {
+        const evIndex = posById.get(Number(ev.chapter_id));
+        if (Number.isFinite(evIndex) && evIndex > plantIndex) reinforceCount += 1;
+      }
+    }
+    return {
+      id: Number(r.id),
+      work_id: Number(r.work_id),
+      chapter_id: r.chapter_id === null ? null : Number(r.chapter_id),
+      chapter_index: r.chapter_id === null || r.chapter_id === undefined ? null : (posById.has(Number(r.chapter_id)) ? posById.get(Number(r.chapter_id)) : null),
+      summary: String(r.summary || ''),
+      foreshadow_status: String(r.foreshadow_status || ''),
+      resolves_event_id: r.resolves_event_id === null ? null : Number(r.resolves_event_id),
+      payload: safeParse(r.payload),
+      created_index: r.chapter_id === null || r.chapter_id === undefined ? 0 : num(posById.get(Number(r.chapter_id))),
+      target_chapter_index: targetIndexOf(safeParse(r.payload)),
+      last_touch_index: lastTouchIndex(r, refs, eventsById, posById),
+      touch_count: touchCount,
+      reinforce_count: reinforceCount,
+    };
+  });
   return { items, eventsById };
+}
+
+/**
+ * 伏笔引用索引：伏笔 id → 摘要里提到它的全部事件（保持 story_events 的读取顺序）。
+ * 只遍历一次事件；命中判据与旧 `includes('#<id>')` 等价（细节见 readForeshadows 注释）。
+ */
+function foreshadowRefIndex(rows, events) {
+  const idByString = new Map(rows.map((r) => [String(Number(r.id)), Number(r.id)]));
+  const out = new Map();
+  if (!idByString.size) return out;
+  for (const ev of events) {
+    const text = String(ev.summary || '');
+    if (!text.includes('#')) continue;
+    const hits = new Set();
+    const re = /#(\d+)/g;
+    let m = re.exec(text);
+    while (m !== null) {
+      const run = m[1];
+      for (let i = 1; i <= run.length; i += 1) {
+        const id = idByString.get(run.slice(0, i));
+        if (id !== undefined) hits.add(id);
+      }
+      m = re.exec(text);
+    }
+    for (const id of hits) {
+      const list = out.get(id);
+      if (list) list.push(ev);
+      else out.set(id, [ev]);
+    }
+  }
+  return out;
 }
 
 function targetIndexOf(payload) {
@@ -157,16 +218,14 @@ function targetIndexOf(payload) {
 }
 
 /** 最近一次"碰到"这条伏笔的章序：埋下、被回收、或被后续事件引用。 */
-function lastTouchIndex(row, events, posById) {
+function lastTouchIndex(row, refs, eventsById, posById) {
   let best = row.chapter_id === null || row.chapter_id === undefined ? 0 : num(posById.get(Number(row.chapter_id)));
   if (row.resolves_event_id) {
-    const ev = events.find((e) => Number(e.id) === Number(row.resolves_event_id));
+    const ev = eventsById.get(Number(row.resolves_event_id));
     if (ev && ev.chapter_id) best = Math.max(best, num(posById.get(Number(ev.chapter_id))));
   }
-  for (const ev of events) {
-    if (String(ev.summary || '').includes(`#${row.id}`) && ev.chapter_id) {
-      best = Math.max(best, num(posById.get(Number(ev.chapter_id))));
-    }
+  for (const ev of refs) {
+    if (ev.chapter_id) best = Math.max(best, num(posById.get(Number(ev.chapter_id))));
   }
   return best;
 }

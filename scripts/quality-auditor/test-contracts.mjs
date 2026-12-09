@@ -7,14 +7,19 @@
  * 因此不拉起模型、不产生费用 —— 而协议、鉴权、状态机、幂等、事务都走真实路径。
  */
 import { DatabaseSync } from 'node:sqlite';
+import fs from 'node:fs';
 import { join } from 'node:path';
 import { createChecks } from '../../tests/narrative-repair/harness.mjs';
 import {
-  jfetch, startServer, stopServer, waitReady, freePort, tempDir, cleanup,
+  jfetch, startServer, stopServer, waitReady, freePort, tempDir, cleanup, provisionIsolatedDshHome,
   ARTICLE, BLUEPRINT, INITIAL_REPORT, seedReview,
 } from './harness.mjs';
 
 const { check, finish } = createChecks();
+
+// 干净 CI 没有作者的 ~/.dsh novel profile；创建审计会先检查审计插件是否可用。
+// 用临时 profile 自证（不依赖本机环境，也不把断言藏进 SKIP）。
+provisionIsolatedDshHome();
 
 const PORT = await freePort();
 const DATA = tempDir('novel-qa-ct-');
@@ -501,13 +506,19 @@ const goodFinal = () => ({
 {
   const env = await jfetch(base, '/api/env/tools');
   const q = env.data && env.data.dsh && env.data.dsh.plugins ? env.data.dsh.plugins.qualityAuditor : null;
+  // dry-run 的契约是"只报告、不改盘"：不看"这台机器装没装"，而看 profile 文件是否逐字节不变、
+  // ready 是否原样。干净 CI 没有本机 profile 时，旧断言（必须 already ready）会恒红（R2-01）。
+  const pkgPath = join(process.env.HOME || process.env.USERPROFILE || '', '.dsh', 'profiles', 'novel', 'package.json');
+  const pkgBefore = fs.readFileSync(pkgPath, 'utf8');
   const inst = await jfetch(base, '/api/env/plugins/install', { method: 'POST', body: { name: 'quality-auditor', dry_run: true } });
+  const pkgAfter = fs.readFileSync(pkgPath, 'utf8');
   check('CT-13', '/env/tools 暴露审计插件状态与 dsh 版本/启动方式；一键安装 dry-run 只报告不改盘',
     env.status === 200 && q && typeof q.ready === 'boolean' && Array.isArray(q.installs)
       && typeof env.data.dsh.version === 'string' && env.data.dsh.launcher
       && Array.isArray(env.data.dsh.missing_dependencies)
-      && inst.status === 200 && inst.data.dry_run === true && inst.data.ready === true,
-    JSON.stringify({ ready: q && q.ready, version: env.data && env.data.dsh && env.data.dsh.version, launcher: env.data && env.data.dsh && env.data.dsh.launcher && env.data.dsh.launcher.kind, inst: inst.data && { ready: inst.data.ready, dry: inst.data.dry_run } }));
+      && inst.status === 200 && inst.data.dry_run === true
+      && inst.data.ready === q.ready && pkgBefore === pkgAfter,
+    JSON.stringify({ ready: q && q.ready, version: env.data && env.data.dsh && env.data.dsh.version, launcher: env.data && env.data.dsh && env.data.dsh.launcher && env.data.dsh.launcher.kind, inst: inst.data && { ready: inst.data.ready, dry: inst.data.dry_run, changed: inst.data.changed }, pkgSame: pkgBefore === pkgAfter }));
 }
 
 // ── CT-10 / CT-12 需要重启：先标一条"运行中且租约过期"的 run ──────────────────

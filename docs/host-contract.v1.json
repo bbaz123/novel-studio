@@ -1,7 +1,7 @@
 {
   "$comment": "Host Contract 的可机读契约面（由真实代码导出，不是手抄）。任何字段的变化都必须走主体变更流程：改代码 → 改本文件 → 改 docs/host-contract.md → 跑 .p1-baseline/test-host-contract.mjs。",
-  "host_contract": "1.22.0",
-  "frozen_at": "2026-10-09",
+  "host_contract": "1.23.0",
+  "frozen_at": "2026-12-06",
   "host": {
     "service": "novel-studio",
     "engine": "novel-core",
@@ -56,10 +56,10 @@
       },
       {
         "id": "library",
-        "kind": "cond",
+        "kind": "flex",
         "cap": 1200,
         "cap_continuation": null,
-        "floor": null,
+        "floor": 600,
         "entity_cap": null,
         "gated": true
       },
@@ -137,28 +137,28 @@
       },
       {
         "id": "story_state",
-        "kind": "cond",
+        "kind": "flex",
         "cap": 2400,
         "cap_continuation": null,
-        "floor": null,
+        "floor": 800,
         "entity_cap": null,
         "gated": true
       },
       {
         "id": "edit_rules",
-        "kind": "cond",
+        "kind": "flex",
         "cap": 2400,
         "cap_continuation": null,
-        "floor": null,
+        "floor": 800,
         "entity_cap": null,
         "gated": true
       },
       {
         "id": "author_intent",
-        "kind": "cond",
+        "kind": "flex",
         "cap": 2400,
         "cap_continuation": null,
-        "floor": null,
+        "floor": 800,
         "entity_cap": null,
         "gated": true
       },
@@ -172,6 +172,10 @@
       }
     ],
     "flex_order": [
+      "library",
+      "story_state",
+      "edit_rules",
+      "author_intent",
       "story_tail",
       "outline",
       "world"
@@ -183,7 +187,7 @@
       400
     ],
     "total_budget": {
-      "settings": 19000,
+      "settings": 22000,
       "default": 26000
     },
     "floor": {
@@ -299,6 +303,7 @@
       "integrity",
       "length",
       "mode",
+      "perspective_mode",
       "requestId",
       "selected",
       "tokenEstimateNote",
@@ -541,6 +546,7 @@
       "chapter_save_versions",
       "chapter_state_snapshots",
       "chapters",
+      "character_arcs",
       "character_knowledge",
       "character_relations",
       "characters",
@@ -566,6 +572,7 @@
       "novel_index_world",
       "ov_projection_audit",
       "plotline_characters",
+      "plotline_events",
       "plotlines",
       "projection_outbox",
       "quality_audit_events",
@@ -709,6 +716,10 @@
     ],
     "tables_added_in_v1_21": [
       "chapter_blueprints"
+    ],
+    "tables_added_in_v1_23": [
+      "character_arcs",
+      "plotline_events"
     ]
   },
   "plugin_adapter": {
@@ -836,6 +847,7 @@
       403,
       404,
       405,
+      409,
       413,
       429,
       500,
@@ -846,6 +858,7 @@
       "403": false,
       "404": false,
       "405": false,
+      "409": false,
       "413": false,
       "429": true,
       "500": true,
@@ -1002,6 +1015,11 @@
       "version": "1.22.0",
       "frozen_at": "2026-10-09",
       "note": "附加式：新增表 revision_selections（修稿选择记录：work_id/chapter_id/review_id/snapshot_id/base_hash/selection_hash/plan_hash/selected_issue_ids_json/source），记录「每一次发起修稿的输入快照」；新增作者侧 PUT/GET /api/novel/revision/selection（空勾选 400；每章保留最近 20 次）；PUT /api/novel/review 追加 additive 返回字段 structure/findings_accepted/findings_rejected/rejected，并把结构化 findings 过**引用核验**（定位不到或出现多次的条目被拒收，只有行文本时逐字沿用旧行为）。插件工具面与端点白名单不变（仍 26 工具 / 75 条声明）；既有表结构、端点语义、预算、层序、默认 route 均未变。"
+    },
+    {
+      "version": "1.23.0",
+      "frozen_at": "2026-12-06",
+      "note": "附加式：新增**必达条目层**（层 id `mandatory`，kind=fixed，正文由 ai/context/mandatory.mjs 产生）——本章 active 契约（required_beats / forbidden_beats / required_events / continuity_constraints）与作者 is_pinned 的世界观条目合成一层，排在红线之前参加装配；装不下时 fail-closed 返回 409 MANDATORY_CONTEXT_INCOMPLETE（BLOCK_OVERFLOW / ITEM_TOO_LONG / ITEM_EMPTY / ITEM_COUNT_OVERFLOW）。该层不在 LAYERS 里（不改变层数、层序与 computeFloor），无契约且无置顶条目的作品装配结果与 1.22.0 逐字节一致。context_envelope 新增 perspective_mode（author / character；未启用时态游标时一律 author，缺参数时该键不出现）。manifest 每层新增可选字段 mandatory（items / dropped / oversized），仅必达层出现。errors.statuses 增列 409（REVISION_NOT_VERIFIED / REVISION_VERIFICATION_STALE / MANDATORY_CONTEXT_INCOMPLETE / REVISION_FORCE_NOT_CONFIRMED 等），409 不可重试。profile 与 policy 面未变。"
     }
   ]
 }

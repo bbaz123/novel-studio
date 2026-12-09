@@ -450,7 +450,11 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
       return idx >= 0 && idx < steps.length - 1 ? steps[idx + 1] : step
     })()
     // 任何普通步骤写入都可能改变预检事实或风险集合；接受记录也必须重新勾选。
-    const nextData = { ...normalized, accepted_warning_ids: [] }
+    // 例外：已有作品模式下的 style / automation 只影响写作策略与预算，不改变被扫描的
+    // 结构 / 设定 / 剧情事实。若也作废预检，流程必然变成「预检通过 → 填文风 → 填策略 →
+    // 确认时永远 PREFLIGHT_REQUIRED」（向导里根本走不完）。
+    const preservesPreflight = session.mode === 'existing' && (step === 'style' || step === 'automation')
+    const nextData = preservesPreflight ? normalized : { ...normalized, accepted_warning_ids: [] }
     const updated = autopilotStore.updateWizard(session.wizard_id, {
       data: nextData,
       // 新建作品在"最终确认"之前并没有真正落库：不得把状态写成 WORK_CREATED。
@@ -458,7 +462,7 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
       current_step: String(body?.next_step || nextStep),
       // 预检结论绑定的是当时的向导数据；修改设定/策略后必须重新扫描，
       // 否则旧的 warning 集合可能把新风险误当成已接受。
-      preflight: null,
+      preflight: preservesPreflight ? (session.preflight || null) : null,
       estimate: null,
     })
     return sendJSON(res, 200, { ok: true, wizard: wizardView(updated) })

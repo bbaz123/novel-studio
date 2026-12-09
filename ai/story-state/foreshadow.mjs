@@ -50,6 +50,11 @@ export function normalizeForeshadow(row = {}) {
     target_chapter_index: row.target_chapter_index === null || row.target_chapter_index === undefined
       ? null : num(row.target_chapter_index),
     last_touch_index: num(row.last_touch_index, num(row.chapter_index)),
+    // store.readForeshadows 一次遍历补出的引用计数（见那里的口径注释）：
+    //   touch_count     埋下之后摘要含 `#<id>` 的事件数（同章后续引用也算）；
+    //   reinforce_count 其中章序严格晚于埋下章的事件数。
+    touch_count: num(row.touch_count),
+    reinforce_count: num(row.reinforce_count),
   };
 }
 
@@ -132,8 +137,17 @@ export function deriveForeshadowState(row, ctx = {}) {
   }
 
   // ④ 还没到该回收的位置：按推进程度分 planted / reinforced / advanced。
-  const advanceRefs = num(ctx.advanceRefs);
-  const reinforceRefs = num(ctx.reinforceRefs);
+  // 引用计数三条来源，优先级从高到低（显式 ctx 优先，旧调用方语义不变）：
+  //   ctx.advanceRefsById / ctx.reinforceRefsById（按 id 的显式覆盖）
+  //   → ctx.advanceRefs / ctx.reinforceRefs（旧标量参数）
+  //   → store 行内计数（readForeshadows 的 fallback）
+  // ⚠ 映射方向与字段名看似相反，是按**状态语义**定的：
+  //   · advanced    = 有"中间事件"推进（章序晚于埋下章的引用，即 reinforce_count 的口径）；
+  //   · reinforced  = 埋下之后又被提及（同章后续引用也算，即 touch_count）。
+  // 不能把 advanceRefs 指向 touch_count：touch_count 包含 reinforce_count 的全部事件，
+  // 而 advanced 又先于 reinforced 判定，那样 reinforced 会被完全遮蔽、重新变成死状态。
+  const advanceRefs = num(ctx.advanceRefsById?.[f.id] ?? ctx.advanceRefs ?? f.reinforce_count);
+  const reinforceRefs = num(ctx.reinforceRefsById?.[f.id] ?? ctx.reinforceRefs ?? f.touch_count);
   const target = f.target_chapter_index;
 
   // ⑤ / ⑥ 逾期与长期不推进（只在"还没回收"时有意义）。
@@ -173,11 +187,9 @@ export function deriveForeshadowState(row, ctx = {}) {
  */
 export function deriveForeshadows(rows = [], ctx = {}) {
   const items = rows.map((row) => {
-    const d = deriveForeshadowState(row, {
-      ...ctx,
-      advanceRefs: (ctx.advanceRefsById || {})[row.id] ?? 0,
-      reinforceRefs: (ctx.reinforceRefsById || {})[row.id] ?? 0,
-    });
+    // 不在这里预先覆盖 advanceRefs/reinforceRefs：覆盖成 `?? 0` 会把 readForeshadows 的
+    // 行内计数挡掉（死状态就是这么来的）。按 id 的显式覆盖由 deriveForeshadowState 统一裁决。
+    const d = deriveForeshadowState(row, ctx);
     const f = normalizeForeshadow(row);
     return { id: f.id, summary: f.summary, host_status: f.host_status, ...d };
   });

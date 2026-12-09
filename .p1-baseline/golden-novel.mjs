@@ -123,6 +123,13 @@ async function buildFixture() {
   // 用来在**真实装配**里触发"层被截断 → 必须留查回路径"这条红线（不是纸面声明）。
   for (let i = 1; i <= 7; i++) {
     await api('POST', '/api/world_entries', { work_id: fx.work, title: `（设定集·卷${i}）`, content: `第${i}卷设定：` + '潮汐历法、灯语与雾港的旧规矩在此逐条列明。'.repeat(40), keywords: '设定集', priority: 90, is_pinned: 1 });
+  }
+  // ⚠ 2026-12-09（P2-04 之后必须补这一段）：置顶条目现在会先走必达层、并从 world 层摘掉，
+  // 上面那 7 条因此**不再**压世界层——8q/8s 想钉的"截断真实发生 + 带查回工具"就失去了触发条件。
+  // 截断改由**非置顶**的长词条制造：关键词取"的"（任何中文正文都必然命中，避免依赖某章具体措辞），
+  // 每条 600 字 × 7 条 = 4200 > world 层 cap 3000 → 真实装配里必然截断。
+  for (let i = 1; i <= 7; i++) {
+    await api('POST', '/api/world_entries', { work_id: fx.work, title: `（长词条·卷${i}）`, content: `第${i}卷长词条：` + '潮汐历法、灯语与雾港的旧规矩在此逐条列明。'.repeat(40), keywords: '的', priority: 95 });
   }  // 事件账本：早期伏笔（ch1，计划第 9 章回收）、无归属章伏笔、错误回收（自称已回收但无回收事件）
   const e1 = await api('POST', '/api/novel/events', { work_id: fx.work, chapter_id: ch(1), kind: 'foreshadow', summary: '潮门将在钟响三次后开启', foreshadow_status: 'open', payload: { target_chapter_index: 8 } });
   fx.events.foreshadow = e1.json.id;
@@ -298,13 +305,20 @@ function buildProsePrompt({ initial, blueprintText, targetWords, assembled }) {
     '【本章蓝图 · 写作必须遵守】',
     blueprintText || '（未提供蓝图，按用户需求自由成文）',
     '',
-    `【篇幅要求（重要）】整章正文以纯文本计约 ${targetWords} 字（区间 ${Math.max(2000, targetWords - 1000)}～${targetWords + 1000} 字）；先把蓝图里的 3～5 个场景写完整：每个场景必须有明确地点、出场人物、身体动作和冲突/转折，再在场景内部补环境、动作、心理、对话与节奏（用具体动作、感官细节替换模板句）。**不得为凑字数新增场景或情节点**，不得引入后续章节的动机、悬念或身份曝光线索，不得新增未登记的具名角色/地点/妖兽；不要提前收尾，也不要注水。`,
+    `【篇幅要求（重要）】整章正文以纯文本计约 ${targetWords} 字（区间 ${Math.max(2000, targetWords - 1000)}～${targetWords + 1000} 字，只作区间参考，不设配额）。`,
+    '【场面写法：功能驱动（不是每个场面都要写满）】',
+    '- 关键场面展开：写清"发生了什么 / 谁做了什么选择 / 什么发生了变化"。',
+    '- 过渡场面允许略写、跳过、只写一个结果或一句反应。',
+    '- 同类流程第二次出现时：不重新完整解释规则，不重新完整演示过程，优先写**结果、差异与人物反应**。',
+    '- 只有当第二次出现带来新规则、新异常、新人物关系或新风险时，才重新展开过程。',
+    '- 同一类机制**第一次**出现要写足（读者需要那一次）；不要为了"避免重复"把首次展示也压掉。',
+    '- **不得为凑字数新增场景或情节点**，不得引入后续章节的动机、悬念或身份曝光线索，不得新增未登记的具名角色/地点/妖兽；不要提前收尾，也不要注水。',
     '',
     '【章节边界（硬约束）】只写"本章摘要 + 本章蓝图"覆盖的内容。大纲里标注【未来章·禁止写入】的条目只用于避免矛盾，正文不得提前消费其中任何一条。',
     '',
     '【本章自检（写完后逐项自查，未通过就改）】',
     '① 对手/妖兽的阶位必须与本章摘要一致；本章内不得无依据升级对手强度。',
-    '② 系统有效出场保持 5～15 次，其中至少 2～3 次是对话/吐槽；纯播报式【】不超过一半。',
+    '② 系统按本章剧情需要出场，不设次数配额；每次发言都应带来新信息或改变人物处境，纯播报式【】不要占多数。',
     '③ 若出现未登记的具名角色/地点/妖兽，先停下并报告作者，不要直接写进正文。',
     '',
     '【当前小说上下文】',
@@ -325,11 +339,12 @@ function driftGuard() {
     ...WRITING_DISCIPLINE_COPY.split('\n'),
     '【本章蓝图 · 写作必须遵守】',
     '（未提供蓝图，按用户需求自由成文）',
-    '【篇幅要求（重要）】整章正文以纯文本计约 ${targetWords} 字（区间 ${Math.max(2000, targetWords - 1000)}～${targetWords + 1000} 字）',
+    '【篇幅要求（重要）】整章正文以纯文本计约 ${targetWords} 字（区间 ${Math.max(2000, targetWords - 1000)}～${targetWords + 1000} 字，只作区间参考，不设配额）',
+    '【场面写法：功能驱动（不是每个场面都要写满）】',
     '【章节边界（硬约束）】只写"本章摘要 + 本章蓝图"覆盖的内容。',
     '【本章自检（写完后逐项自查，未通过就改）】',
     '① 对手/妖兽的阶位必须与本章摘要一致；本章内不得无依据升级对手强度。',
-    '② 系统有效出场保持 5～15 次，其中至少 2～3 次是对话/吐槽；纯播报式【】不超过一半。',
+    '② 系统按本章剧情需要出场，不设次数配额；每次发言都应带来新信息或改变人物处境，纯播报式【】不要占多数。',
     '③ 若出现未登记的具名角色/地点/妖兽，先停下并报告作者，不要直接写进正文。',
     '【当前小说上下文】',
     '【用户最初请求】',
@@ -421,10 +436,20 @@ async function main() {
   const routeMissing = docEndpoints.filter((e) => {
     const m = String(e).match(/(GET|POST|PUT|DELETE)\s+(\S+)/);
     if (!m) return false;
-    const alts = m[2].split('?')[0].split('/').filter(Boolean).pop().split('|');
-    return !alts.every((a) => serverSrc0e.includes("'" + a + "'") || serverSrc0e.includes('"' + a + '"'));
+    // 2026-12-09 修（P0-0e 判据失配）：原实现取**最后一段**当叶子，遇到 `:id` 就去找字面量 `':id'`，
+    // 于是所有参数化路由（branch/sandboxes/:id、branch/candidates/:id、library/doc/:id）恒判缺失。
+    // 真实现的分段判定（`segments[2]==='branch' && segments[3]==='sandboxes'`）也不可能命中整串字面量。
+    // 现在：先剔除参数段，再要求叶子（含 a|b 简写）与紧邻的上一段都以**带引号字面量**出现，
+    // 这样 `doc` 这类通用名不会被别处同名词蒙混过关。
+    const segs = m[2].split('?')[0].split('/').filter(Boolean).filter((s) => !s.startsWith(':'));
+    if (!segs.length) return false;
+    const quoted = (x) => serverSrc0e.includes(`'${x}'`) || serverSrc0e.includes(`"${x}"`);
+    const alts = segs[segs.length - 1].split('|');
+    const parent = segs.length >= 2 ? segs[segs.length - 2] : null;
+    const parentRequired = parent && parent !== 'novel' && parent !== 'api';
+    return !(alts.every(quoted) && (!parentRequired || quoted(parent)));
   }).map((e) => String(e));
-  ok('0e 冻结清单里的每条端点都能在 server.js 里找到路由（含 a|b 简写，按带引号字面量判定）',
+  ok('0e 冻结清单里的每条端点都能在 server.js 里找到路由（含 a|b 简写与 :id 参数段，按带引号字面量判定）',
     routeMissing.length === 0, routeMissing.join(' | ').slice(0, 240));
   const cfgs = await api('GET', '/api/api_configs');
   const cfg1 = (cfgs.json || [])[0] || {};
@@ -757,8 +782,16 @@ async function main() {
     metrics.ladder = l1.calls;
   }
   const l2 = await ladderProbe({ emptyCalls: 2, finishReason: 'length', completionTokens: 4096 });
-  ok('8G 预算被思考吃光时（finish_reason=length 且吃满）直接进入降级，不做无效的等强度重试',
-    l2.ok && l2.calls.length === 2 && l2.calls[1].reasoning_effort === 'low', JSON.stringify(l2.calls));
+  // 2026-12-09 修（断言过期，不是实现回归）：`public/app.js` 的 `directAIWrite` 注释写明
+  // 2026-09-25 起策略是「第一次重试**一律保持原思考强度**、只放宽输出上限；仍为空才降到 low」，
+  // 并给出三条理由（函数头注释自述、纪律要求、禁止"降思考强度换速度"）。
+  // 本断言原来要求"预算吃满 → 直接跳降档（2 次调用）"，与现行策略相反；现改为钉住**现行**策略，
+  // 并保留"第二次不能做无效的等强度重试"这一实质要求（max_tokens 必须真的变大）。
+  ok('8G 预算被思考吃光时（finish_reason=length 且吃满）仍先按原强度放宽上限重试，第二次才降档',
+    l2.ok && l2.calls.length === 3
+      && l2.calls[1].reasoning_effort === null && l2.calls[1].max_tokens > l2.calls[0].max_tokens
+      && l2.calls[2].reasoning_effort === 'low',
+    JSON.stringify(l2.calls));
 
   // ── 九、开关隔离与兼容 ──────────────────────────────────────────────────
   section('九、开关隔离（门控）与兼容');

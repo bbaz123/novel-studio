@@ -110,6 +110,62 @@ function hit(body, item) {
   return probes.some((p) => body.includes(p));
 }
 
+/**
+ * 发生性（modality）：只说"正文里出现过这几个字"会把下面三种全都算成"已发生"——
+ *   · 否定：「岳宸炎还没有完成检测」（含「完成检测」四个字）
+ *   · 计划：「主角计划拿到钥匙」（≠ 已持有钥匙）
+ *   · 转述/回忆：「他说自己已经拿到钥匙」「梦见检测完成」
+ * 这三种都不改变当前场景的事实状态，所以**不得**满足 required_beats / required_events。
+ *
+ * 判据是确定性的（不调用模型），因此必然会误判边界情形；纪律是"宁可判不成立、不可判成立"：
+ * 误判会让作者看到一条明确的 fail（可人工复核），反方向则会让"未完成"静悄悄通过。
+ * 条目可以显式写 `allow_any_modality: true` 退出这项收紧（例如"禁止出现 X"本来就该按字面判）。
+ */
+const NEGATION = /(?:还没有|还没|尚未|并未|未曾|不曾|没有|没能|未能|没|未(?![来年必知]))/;
+const PLANNED = /(?:打算|计划|准备|想要|欲|将要|即将|将|如果|若是|要是|假如|一旦|等到|待)/;
+const RECALL = /(?:记得|想起|回忆|梦到|梦见|据说|听说|传闻|据传|转述|回想|假装)/;
+
+/** 分句边界：模态词只在**同一分句**内才算数，跨句的"没"不属于这条情节点。 */
+const CLAUSE_BREAKS = ['。', '！', '？', '；', '\n', '，', ',', '：'];
+
+/**
+ * @param {string} body 已 normalizeForMatch 的正文
+ * @param {object} item 契约条目
+ * @returns {{status:'occurred'|'negated'|'planned'|'recalled'|'absent'|'unknown', index:number, probe:string|null}}
+ */
+export function occurrenceOf(body, item) {
+  const probes = probeList(item).map(normalizeForMatch).filter(Boolean);
+  if (!probes.length) return { status: 'unknown', index: -1, probe: null };
+  let best = null;
+  for (const p of probes) {
+    const idx = body.indexOf(p);
+    if (idx < 0) continue;
+    if (best === null || idx < best.index) best = { index: idx, probe: p };
+  }
+  if (!best) return { status: 'absent', index: -1, probe: null };
+  if (item && item.allow_any_modality === true) return { status: 'occurred', index: best.index, probe: best.probe };
+  const clauseStart = Math.max(-1, ...CLAUSE_BREAKS.map((c) => body.lastIndexOf(c, best.index - 1))) + 1;
+  // 12 字窗口足够覆盖「他其实还没有」这类修饰，又不至于把上一句的否定带进来。
+  const prefix = body.slice(Math.max(clauseStart, best.index - 12), best.index);
+  if (RECALL.test(prefix)) return { status: 'recalled', index: best.index, probe: best.probe };
+  if (NEGATION.test(prefix)) return { status: 'negated', index: best.index, probe: best.probe };
+  if (PLANNED.test(prefix)) return { status: 'planned', index: best.index, probe: best.probe };
+  return { status: 'occurred', index: best.index, probe: best.probe };
+}
+
+/** 发生性 → 检查结论（required_* 用的方向）。 */
+function occurrenceVerdict(occ) {
+  if (occ.status === 'unknown') return { status: 'unknown', actual: '' };
+  if (occ.status === 'absent') return { status: 'fail', actual: '未命中' };
+  if (occ.status === 'occurred') return { status: 'pass', actual: '命中' };
+  const label = {
+    negated: '只在否定句中出现，不算已发生',
+    planned: '只在计划句中出现，不算已发生',
+    recalled: '只在回忆/转述中出现，不算当前场景已发生',
+  }[occ.status] || '不是已经发生的陈述';
+  return { status: 'fail', actual: label };
+}
+
 function checkOf(id, kind, item, status, expected, actual, evidence = {}) {
   return { id, kind, status, expected, actual, evidence, text: str(item && item.text) };
 }
@@ -134,11 +190,12 @@ export function checkContract(contract, draft, opts = {}) {
   }
 
   for (const [i, item] of (c.required_beats || []).entries()) {
-    const ok = hit(body, item);
+    // 发生性判据：否定/计划/转述不算"这一章做到了"（见 occurrenceOf 的说明）。
+    const occ = occurrenceOf(body, item);
+    const v = occurrenceVerdict(occ);
     checks.push(checkOf(`C_REQ_BEAT_${i + 1}`, 'required_beat', item,
-      ok === null ? 'unknown' : (ok ? 'pass' : 'fail'),
-      str(item.text), ok === null ? '' : (ok ? '命中' : '未命中'),
-      { probes: probeList(item).slice(0, 6) }));
+      v.status, str(item.text), v.actual,
+      { probes: probeList(item).slice(0, 6), modality: occ.status, offset: occ.index }));
   }
   for (const [i, item] of (c.forbidden_beats || []).entries()) {
     const ok = hit(body, item);
@@ -156,11 +213,11 @@ export function checkContract(contract, draft, opts = {}) {
       { entity_id: item.entity_id ?? null }));
   }
   for (const [i, item] of (c.required_events || []).entries()) {
-    const ok = hit(body, item);
+    const occ = occurrenceOf(body, item);
+    const v = occurrenceVerdict(occ);
     checks.push(checkOf(`C_REQ_EVENT_${i + 1}`, 'required_event', item,
-      ok === null ? 'unknown' : (ok ? 'pass' : 'fail'),
-      str(item.text), ok === null ? '' : (ok ? '命中' : '未命中'),
-      { event_id: item.event_id ?? null, probes: probeList(item).slice(0, 6) }));
+      v.status, str(item.text), v.actual,
+      { event_id: item.event_id ?? null, probes: probeList(item).slice(0, 6), modality: occ.status, offset: occ.index }));
   }
 
   // 状态变化：白名单允许、黑名单禁止；黑名单优先。
@@ -219,11 +276,11 @@ export function checkContract(contract, draft, opts = {}) {
   }
 
   for (const [i, item] of (c.acceptance_checks || []).entries()) {
-    const ok = hit(body, item);
+    const occ = occurrenceOf(body, item);
+    const v = occurrenceVerdict(occ);
     checks.push(checkOf(`C_ACCEPT_${i + 1}`, 'acceptance_check', item,
-      ok === null ? 'unknown' : (ok ? 'pass' : 'fail'),
-      str(item.text), ok === null ? '' : (ok ? '满足' : '未满足'),
-      { probes: probeList(item).slice(0, 6) }));
+      v.status, str(item.text), v.actual,
+      { probes: probeList(item).slice(0, 6), modality: occ.status }));
   }
 
   const fails = checks.filter((x) => x.status === 'fail');

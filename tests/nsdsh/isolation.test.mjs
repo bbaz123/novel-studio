@@ -9,7 +9,9 @@
  *
  * 关于第 4 条的"实证"方式（本机受限沙箱的实测事实）：DSH 文件沙箱会拦掉**子进程的 HTTP**
  * （`fetch` / `http.get` 零响应直到超时），但裸 TCP `net.connect` 仍然可用。因此"证明假模型收到了
- * 请求体"改用裸 socket 手工发一条 HTTP/1.0 请求 —— 它同样经过真实服务端，但不需要沙箱放行 HTTP。
+ * 请求体"改用裸 socket 手工发一条 HTTP 请求 —— 它同样经过真实服务端，但不需要沙箱放行 HTTP。
+ * 用 HTTP/1.1 + keep-alive（客户端读完再关）：HTTP/1.0 + Connection: close 在 Windows 上
+ * 有"服务端先关、客户端还没读走响应"的关闭竞态（详见 rawHttp 注释），与本条要证明的事无关。
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -44,21 +46,46 @@ async function suite(name, cases) {
   return { pass, failed: failed.length };
 }
 
-/** 用裸 TCP 发一条最小 HTTP/1.0 请求，并把响应原文取回来（绕开沙箱对子进程 HTTP 的限制）。 */
+/**
+ * 用裸 TCP 发一条最小 HTTP/1.1 请求，并把响应正文取回来（绕开沙箱对子进程 HTTP 的限制）。
+ *
+ * 为什么不是 HTTP/1.0 + `Connection: close`（2026-12-07 实测）：Windows/Node 24 上，
+ * 服务端 `res.end()` 后会立刻销毁连接；裸 socket 客户端有约 10–15% 的概率**先收到 RST**
+ * （`read ECONNRESET`、0 字节），与业务代码无关——最小复现只需一个裸 `http.createServer`
+ * 加一个裸 socket。改用 keep-alive、按 `Content-Length` 读完再由客户端主动关闭，就没有
+ * "服务端先关、客户端还没读走响应"这个竞态；断言（请求体被完整捕获）一条没动。
+ */
 function rawHttp(port, method, urlPath, body) {
   return new Promise((resolve, reject) => {
     const payload = body ? Buffer.from(body, 'utf8') : Buffer.alloc(0);
-    const head = `${method} ${urlPath} HTTP/1.0\r\nHost: 127.0.0.1:${port}\r\n`
-      + `Content-Type: application/json\r\nContent-Length: ${payload.length}\r\nConnection: close\r\n\r\n`;
-    const chunks = [];
+    const head = `${method} ${urlPath} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n`
+      + `Content-Type: application/json\r\nContent-Length: ${payload.length}\r\nConnection: keep-alive\r\n\r\n`;
+    let buf = Buffer.alloc(0);
+    let settled = false;
+    const finish = (why) => {
+      if (settled) return;
+      settled = true;
+      try { sock.destroy(); } catch (_) { /* 已关闭 */ }
+      const text = buf.toString('utf8');
+      if (/^HTTP\/1\.[01] \d{3}/.test(text)) resolve(text);
+      else reject(new Error(`rawHttp 未拿到 HTTP 响应（${why}）：${text.slice(0, 80)}`));
+    };
     const sock = net.connect(port, '127.0.0.1', () => {
       sock.write(head);
       if (payload.length) sock.write(payload);
     });
-    sock.on('data', (c) => chunks.push(c));
-    sock.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-    sock.on('error', reject);
-    setTimeout(() => { try { sock.destroy(); } catch (_) { /* 已关闭 */ } reject(new Error('rawHttp 超时')); }, 10000);
+    sock.on('data', (c) => {
+      buf = Buffer.concat([buf, c]);
+      const idx = buf.indexOf('\r\n\r\n');
+      if (idx < 0) return;
+      const headText = buf.subarray(0, idx).toString('utf8');
+      const m = /content-length:\s*(\d+)/i.exec(headText);
+      if (!m) { finish('缺 content-length'); return; }
+      if (buf.length >= idx + 4 + Number(m[1])) finish('complete');
+    });
+    sock.on('end', () => finish('end'));
+    sock.on('error', (e) => { if (settled) return; settled = true; reject(e); });
+    setTimeout(() => { if (settled) return; settled = true; try { sock.destroy(); } catch (_) { /* 已关闭 */ } reject(new Error('rawHttp 超时')); }, 10000);
   });
 }
 

@@ -340,6 +340,41 @@ try {
       `status=${out.status} body=${out.body.slice(0, 90)}`);
   }
   {
+    // R2-02：慢速上传（>5s）也必须等接收完再回 413。
+    // 旧实现从开始丢弃起算**固定 5s**，一到点就回 413 并关连接；此时客户端还在写，
+    // 挂起写与连接拆除相撞，有概率先读到 ECONNRESET（B14b 在全量套件里间歇失败的形状）。
+    // 现在按"空闲 5s"计时、每收到数据就重置：仍在出数据的客户端会被读干净后再拒。
+    const before = await worksCount();
+    const total = 40 * 1024 * 1024;
+    const chunk = Buffer.alloc(512 * 1024, 0x78);
+    const perTick = 2; // 每 200ms 1MB ⇒ 40MB 约 8s，稳定跨过旧的 5s 截止
+    const startedAt = Date.now();
+    let requestFinishedAt = 0;
+    const slow = await new Promise((res2) => {
+      const rq = http.request({
+        host: '127.0.0.1', port: PORT, path: '/api/import', method: 'POST',
+        headers: { 'content-type': 'application/json', 'content-length': String(total) }
+      }, (rs) => {
+        let d = ''; rs.on('data', (c) => { d += c; }); rs.on('end', () => res2({ status: rs.statusCode, body: d, ms: Date.now() - startedAt }));
+      });
+      rq.on('error', (e) => res2({ status: 0, body: String(e.message), ms: Date.now() - startedAt }));
+      rq.on('finish', () => { requestFinishedAt = Date.now() - startedAt; });
+      let sent = 0;
+      const pump = () => {
+        for (let i = 0; i < perTick && sent < total; i += 1) { sent += chunk.length; rq.write(chunk); }
+        if (sent >= total) { rq.end(); return; }
+        setTimeout(pump, 200);
+      };
+      pump();
+    });
+    ok('B14c 慢速上传（>5s）仍等待接收完再回 413：不得提前断连（旧实现 5s 截止 → 连接重置）',
+      // 判据不写死毫秒数：响应不得早于"客户端发完最后一块"这个事实。
+      // 旧实现在 5s 就回 413，requestFinishedAt 要么 ≈8s（被提前拒绝）、要么根本没触发。
+      slow.status === 413 && /过大|上限/.test(slow.body) && requestFinishedAt > 0 && slow.ms >= requestFinishedAt,
+      `status=${slow.status} ms=${slow.ms} finishedAt=${requestFinishedAt} body=${String(slow.body).slice(0, 90)}`);
+    ok('B14c 慢速超限请求同样没有半导入', before === (await worksCount()));
+  }
+  {
     const before = await worksCount();
     const r = await jfetch('/api/import', { method: 'POST', body: { title: '坏 base64', base64: '!!!not-base64!!!' } });
     ok('B15 非法 base64 → 400（既有行为不变）', r.status === 400 && before === (await worksCount()), `status=${r.status}`);

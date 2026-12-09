@@ -174,6 +174,8 @@ export function normalizeWizardData(input = {}) {
       banned_words: str(style.banned_words, 1000).trim(),
       keep_features: str(style.keep_features, 1000).trim(),
       style_positive: str(style.style_positive, 4000).trim(),
+      // 作品特有的惯性词：只在本作品的提示词/判据里出现，不进共享默认词表（P2-07）。
+      tic_words: str(style.tic_words, 500).trim(),
       samples: str(style.samples, 8000).trim(),
       auto_review: bool(style.auto_review, false),
       auto_repair: bool(style.auto_repair, true),
@@ -187,6 +189,11 @@ export function normalizeWizardData(input = {}) {
 export function normalizeAutomation(input = {}) {
   const a = input && typeof input === 'object' ? input : {}
   const words = int(a.words_hint, 2000, 300, 20000)
+  // 单次运行的费用上限默认 2 元（防手滑）。长跑/压测需要更大额度时用环境变量放开：
+  // NOVELSTUDIO_OCB_BUDGET_CAP_CNY。默认值不变，安全语义与既有断言都不受影响；
+  // 上限只允许「放大」，非法值一律回落 2，避免配置写错时把保护变成无上限。
+  const capFromEnv = Number(process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY)
+  const budgetCap = Number.isFinite(capFromEnv) && capFromEnv > 0 ? capFromEnv : 2
   return {
     generate_empty_chapters: bool(a.generate_empty_chapters, true),
     skip_existing_content: bool(a.skip_existing_content, true),
@@ -207,7 +214,7 @@ export function normalizeAutomation(input = {}) {
     review_enabled: bool(a.review_enabled, false),
     pause_near_budget: bool(a.pause_near_budget, true),
     enter_export_ready: bool(a.enter_export_ready, true),
-    budget_cny: Math.min(2, Math.max(0.01, Number(a.budget_cny) || 2)),
+    budget_cny: Math.min(budgetCap, Math.max(0.01, Number(a.budget_cny) || 2)),
     api_call_limit: int(a.api_call_limit, 120, 1, 10000),
     words_hint: words,
     // 未定价模型的显式接受位：必须进授权对象，否则执行器无法证明"作者已知费用未知"。
@@ -331,6 +338,9 @@ export function validateStep(step, rawData, ctx = {}) {
           dialogue_ratio: str(raw.dialogue_ratio, 40), pace: str(raw.pace, 80),
           banned_ai_phrases: str(raw.banned_ai_phrases, 2000), banned_words: str(raw.banned_words, 1000),
           keep_features: str(raw.keep_features, 1000), style_positive: str(raw.style_positive, 4000),
+          // 作品特有的惯性动作/比喻词（逗号/顿号分隔）。共享提示词里不再写死任何作品的人名：
+          // 执行器是通用的，写死的人名会污染其他作品的生成（P2-07）。
+          tic_words: str(raw.tic_words, 500),
           samples: str(raw.samples, 8000), auto_review: autoReview, auto_repair: autoRepair,
           allow_partial_rewrite: bool(raw.allow_partial_rewrite, true),
           author_intent: str(raw.author_intent, 2000),
@@ -393,6 +403,10 @@ export function buildConsent({ data, workId, mode, channel, configId, model, est
       review_enabled: automation.review_enabled,
       pause_near_budget: automation.pause_near_budget,
       enter_export_ready: automation.enter_export_ready,
+      // 每章目标字数必须进授权：它决定费用估算的篇幅口径。真正的写作目标以章节
+      // target_words 为准（resolveTargetWords：章节 > 计划 > 2000）；这里不覆盖章节设定，
+      // 否则作者改一个估算值就会把整本书的篇幅口径改掉。
+      words_hint: automation.words_hint,
       allow_partial_rewrite: data?.style ? data.style.allow_partial_rewrite !== false : true,
     },
     chapter_range: automation.chapter_range,

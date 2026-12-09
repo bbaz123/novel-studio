@@ -10,11 +10,11 @@ const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 //   quality（QUALITY_AI_MODEL）—— 结果会喂给之后每一章的环节：AI 审稿、AI 修稿、
 //                              **设定生成的成文轮**、AI 自动创建小说、长期记忆压缩（后者在 server.js）。
 //
-// ⚠️ 2026-09-18：两档**模型相同**（都是 V4.1 Flash = `deepseek-flash`），差别改由**思考强度**表达
+//  2026-09-18：两档**模型相同**（都是 V4.1 Flash = `deepseek-flash`），差别改由**思考强度**表达
 //    （`effort_by_tier.quality = 'high'`）。所以质量档的调用点必须同时带上 reasoning_effort，
 //    否则它就和快档毫无区别 —— 那不是"质量优先"，只是"少花算力"。详见 ai/policy.mjs 文件头。
 //
-// ⚠️ 注释更正（P4）：此前这里写的是「QUALITY 管成文轮」，与实现不符——
+//  注释更正（P4）：此前这里写的是「QUALITY 管成文轮」，与实现不符——
 //    **章节正文成文实际走 fast**（见 performToolbarAIWrite / streamAIDirectWrite）。
 //    走 quality 的只有「设定生成」的成文轮（runGenAskLoop 的 harness 分支）。
 //
@@ -88,7 +88,11 @@ const state = {
   refTab: 'terms',
   refPreview: localStorage.getItem('ns_ref_preview') === '1',
   outlineMode: localStorage.getItem('ns_outline_mode') || 'mind',
-  settingsTab: 'terms',
+  settingsTab: 'outline',
+  // 故事设计 · 细纲：当前选中的章节 + 正在编辑的草稿（切章/增删场景时保留未保存的输入）。
+  detailChapterId: null,
+  detailDraft: null,
+  detailDraftChapterId: null,
   aiTab: 'ai',
   aiCreateHomeTab: localStorage.getItem('ns_ai_create_tab') || 'auto',
   // T6：章末状态面板（编辑器正文下方；真实后端时态状态，不进入正文与字数统计）
@@ -216,8 +220,8 @@ const state = {
 };
 
 // 合并后的侧栏板块：小说设定 / AI创造板块（进入作品后）
-// 初始页（未进入作品）另有顶层视图：works（我的作品）、ai-create（✨ AI 创作）、ai（AI 设置）
-const SETTINGS_VIEWS = ['plot', 'outline', 'terms', 'characters', 'memory'];
+// 初始页（未进入作品）另有顶层视图：works（我的作品）、ai-create（ AI 创作）、ai（AI 设置）
+const SETTINGS_VIEWS = ['outline', 'detail', 'terms', 'characters', 'memory'];
 // T6：AI 板块拆分为独立页面后，这些 route key 都能直接定位（st 为创作上下文的兼容别名）。
 const AI_VIEWS = ['ai-create', 'ai', 'st', 'rules', 'style', 'story-state', 'branch', 'rebuild'];
 const HOME_AI_VIEWS = ['ai-create', 'ai'];
@@ -271,7 +275,7 @@ async function api(path, options = {}) {
   const { timeout = 60000, ...rest } = options;
   const opts = { ...rest, headers: { 'Content-Type': 'application/json', ...(options.headers || {}) } };
   if (opts.body && typeof opts.body !== 'string') opts.body = JSON.stringify(opts.body);
-  // 🐞 运行追踪：把这次请求归属到当前用户操作（后端据此把前后端节点合成同一条记录）。
+  // 运行追踪：把这次请求归属到当前用户操作（后端据此把前后端节点合成同一条记录）。
   const traceH = typeof traceHeaders === 'function' ? traceHeaders() : null;
   if (traceH) Object.assign(opts.headers, traceH);
   let traceStatus = 0;
@@ -321,7 +325,7 @@ async function api(path, options = {}) {
         context: { path, duration_ms: Math.round(ms) }
       });
     }
-    // 🐞 运行追踪：记录这次前后端往返（形状摘要，不含正文）。
+    // 运行追踪：记录这次前后端往返（形状摘要，不含正文）。
     if (typeof traceApiRecord === 'function' && traceH && !path.startsWith('/debug')) {
       traceApiRecord(path, opts.method || 'GET', ms, traceStatus, traceErr ? undefined : traceResult, traceErr);
     }
@@ -342,6 +346,12 @@ async function api(path, options = {}) {
   let lastTick = performance.now();
   let lastReportAt = 0;
   let hiddenSinceLastTick = false;
+  // 2026-12-06 真机日志：同一窗口出现几十条「页面主线程阻塞 59000ms」，但界面操作正常。
+  // 59s 整的重复值是 Chromium 把**后台/失焦窗口**的定时器节流到 1 分钟一次的指纹；
+  // 在 Electron/嵌入视图里窗口被遮挡时 document.visibilityState 常常仍是 visible，
+  // 光看 hidden 挡不住它。因此失焦期间的间隔与 hidden 同等看待：都不算卡顿证据。
+  let lostFocusSinceLastTick = false;
+  window.addEventListener('blur', () => { lostFocusSinceLastTick = true; });
   document.addEventListener('visibilitychange', () => {
     if (document.hidden || document.visibilityState === 'hidden') hiddenSinceLastTick = true;
   });
@@ -349,6 +359,7 @@ async function api(path, options = {}) {
     if (document.hidden || document.visibilityState === 'hidden') {
       lastTick = performance.now();
       hiddenSinceLastTick = true; // 记下「这段间隔里页面确实被切走过」
+      lostFocusSinceLastTick = true; // 隐藏期间必然也失焦，一并标记，避免恢复瞬间误报
       return;
     }
     const nowMs = performance.now();
@@ -357,9 +368,16 @@ async function api(path, options = {}) {
     const wasHidden = hiddenSinceLastTick;
     hiddenSinceLastTick = false;
     lastTick = nowMs;
+    // 前端桩（vm + 最小 DOM）没有 document.hasFocus：缺该能力时按「仍聚焦」处理，
+    // 不把测试环境变成一次假阴性；真实浏览器里用它区分「窗口失焦被节流」与「真卡顿」。
+    const hasFocusFn = typeof document.hasFocus === 'function' ? document.hasFocus.bind(document) : () => true;
+    const hadFocus = hasFocusFn() && !lostFocusSinceLastTick;
+    lostFocusSinceLastTick = false;
     // 页面在两次采样之间曾隐藏：这 1000ms 的间隔不可信（浏览器会节流后台/遮挡页面的定时器），
     // 上报它只会制造无法归因的假象 —— 直接跳过。
     if (wasHidden) return;
+    // 同理：窗口失焦期间的超长间隔是定时器节流，不是主线程被占住。真卡顿发生在本窗口聚焦时。
+    if (!hadFocus) return;
     if (lag >= 400 && nowMs - lastReportAt >= 30000) {
       lastReportAt = nowMs;
       reportClientLog({
@@ -486,7 +504,7 @@ function toast(message, type = '') {
   if (toastRecent.some((x) => x.full === full)) return; // F-44：相同 message 短时间去重
   toastRecent.push({ full, time: now });
   const short = full.length > 240 ? full.slice(0, 240) + '…' : full;
-  // 🐞 运行追踪：记录本次操作引发的界面提示（第 9 题：代码响应的一部分）。
+  // 运行追踪：记录本次操作引发的界面提示（第 9 题：代码响应的一部分）。
   if (typeof trace !== 'undefined' && trace.on) trace.toasts.push({ text: short.slice(0, 120), type: type || '' });
   const root = $('#toast-root');
   while (root.children.length >= 3) root.firstChild.remove(); // F-44：同显上限 3 条，超出移除最旧
@@ -602,7 +620,7 @@ const HELP_TEXT = {
   },
   outline: {
     title: '大纲',
-    body: '把卷、章、剧情线摆成一棵树（思维导图），看的是"整本书的结构长什么样"。'
+    body: '大纲是故事的骨架：一句话、主题、三幕、冲突先立住，剧情线负责把线索横着穿起来，卷章结构再按卷 / 章竖着看。'
   },
   plotline_vs_outline: {
     title: '剧情线和大纲是什么关系？',
@@ -730,7 +748,7 @@ const GEN_FILL_KIND_BY_ACTION = {
   'save-plotline-char': 'pstate'
 };
 
-// 在可生成实体的新建/编辑弹窗页脚自动插入「✨ AI 填充」按钮。
+// 在可生成实体的新建/编辑弹窗页脚自动插入「 AI 填充」按钮。
 function enhanceModalGenFill() {
   const foot = $('.modal-foot');
   if (!foot) return;
@@ -743,7 +761,7 @@ function enhanceModalGenFill() {
   btn.className = 'btn secondary';
   btn.dataset.action = 'gen-fill';
   btn.dataset.kind = kind;
-  btn.textContent = '✨ AI 填充';
+  btn.textContent = 'AI 填充';
   btn.title = 'AI 先提问澄清后生成并回填该表单，可再修改后保存';
   foot.insertBefore(btn, saveBtn);
 }
@@ -1040,7 +1058,7 @@ function applyTheme(theme, { persist = true } = {}) {
   }
   const button = $('#theme-toggle');
   if (button) {
-    button.textContent = next === 'dark' ? '☼ 浅色' : '☾ 深色';
+    button.textContent = next === 'dark' ? ' 浅色' : ' 深色';
     button.title = next === 'dark' ? '切换到浅色主题' : '切换到深色主题';
     button.setAttribute('aria-label', button.title);
   }
@@ -1119,7 +1137,7 @@ function workStatusLabel(work, meta) {
 
 async function loadWorkData(force = false) {
   // 读取新页面之前尽力把本页待落的稿子写完，但**绝不因为保存态中断任何操作**。
-  // ⚠️ 2026-10-05（作者要求"不得影响用户的所有操作"）：这里原先会 `throw new Error('本地内容尚未保存…')`，
+  //  2026-10-05（作者要求"不得影响用户的所有操作"）：这里原先会 `throw new Error('本地内容尚未保存…')`，
   // 于是"某一次保存没落地"会被升级成**整页操作失败**（典型现象：合并/取回已经成功，界面却报
   // "合并失败：本地内容尚未保存，请先处理保存冲突"）。现在只尽力落盘，结论由 flushSave 的提醒与重试承担。
   await flushSave();
@@ -1163,7 +1181,7 @@ async function loadWorkData(force = false) {
 }
 
 // 所有会替换编辑器或作品上下文的入口共用这一闸门。
-// ⚠️ 2026-10-05（作者要求"用户所做的一切为最高优先级……不得影响用户的所有操作"）：
+//  2026-10-05（作者要求"用户所做的一切为最高优先级……不得影响用户的所有操作"）：
 // **这个闸门不再拦人**。旧实现有两条会返回 false（输入法组字中 / 409 真冲突），于是 20 多处
 // 导航调用全部失灵 —— 而"保存没成功"从来不是"不许你继续操作"的理由。现在它只做两件事：
 // 尽力把本页稿子落盘、发现有未保存内容就给提醒并安排自动重试，然后**一律放行**。
@@ -1178,7 +1196,7 @@ function updateNavVisibility() {
   $$('#sidebar-nav button[data-view]').forEach((b) => {
     const v = b.dataset.view;
     if (v === 'works' || v === 'ai-create' || v === 'thanks') {
-      // 「我的作品」「✨ AI 创作」「🙏 借鉴与致谢」只在未进入作品时显示
+      // 「我的作品」「 AI 创作」「借鉴与致谢」只在未进入作品时显示
       b.classList.toggle('hidden', !!state.workId);
     } else if (v === 'logs' || v === 'trace' || v === 'library' || v === 'one-click-book') {
       // 日志页 / 运行追踪页 / 资料库 / 一键成书在作品内外都可访问：
@@ -1219,7 +1237,7 @@ async function renderView() {
     if (logsAutoTimer) { clearInterval(logsAutoTimer); logsAutoTimer = null; }
   }
   if (state.view !== 'trace' && typeof trace !== 'undefined' && trace.renderTimer) {
-    // 🐞 运行追踪：离开追踪页时清掉待执行的列表重绘，避免在别的页面上空转。
+    // 运行追踪：离开追踪页时清掉待执行的列表重绘，避免在别的页面上空转。
     clearTimeout(trace.renderTimer);
     trace.renderTimer = null;
   }
@@ -1230,20 +1248,20 @@ async function renderView() {
     if (state.view === 'logs') {
       setActiveNav();
       updateSidebarTitle();
-      setTopbarTitle('🧾 日志');
+      setTopbarTitle('日志');
       return renderLogs(content);
     }
     if (state.view === 'trace') {
       setActiveNav();
       updateSidebarTitle();
-      setTopbarTitle('🐞 运行追踪');
+      setTopbarTitle('运行追踪');
       return renderTrace(content);
     }
     // 一键成书是独立全屏视图：未进入作品时也要能打开（先选作品或新建）。
     if (state.view === 'one-click-book') {
       setActiveNav();
       updateSidebarTitle();
-      setTopbarTitle('⚡ 一键成书');
+      setTopbarTitle('一键成书');
       if (typeof window.OneClickBookView === 'undefined') {
         content.innerHTML = '<div class="empty">一键成书界面模块未加载（/one-click-book-view.js）</div>';
         return;
@@ -1254,21 +1272,21 @@ async function renderView() {
     if (state.view === 'thanks') {
       setActiveNav();
       updateSidebarTitle();
-      setTopbarTitle('🙏 借鉴与致谢');
+      setTopbarTitle('借鉴与致谢');
       return renderThanks(content);
     }
     // P4：资料库是跨作品视图（作品内外都可用；每个作品的开关在页内单独操作）
     if (state.view === 'library') {
       setActiveNav();
       updateSidebarTitle();
-      setTopbarTitle('📎 资料库');
+      setTopbarTitle('共享资料');
       return renderLibrary(content);
     }
     // 初始页：我的作品（works）与首页 AI 视图（ai-create / ai）可切换
     if (HOME_AI_VIEWS.includes(state.view)) {
       setActiveNav();
       updateSidebarTitle();
-      setTopbarTitle(state.view === 'ai-create' ? '✨ AI 创作' : 'AI 设置');
+      setTopbarTitle(state.view === 'ai-create' ? 'AI 创作' : 'AI 设置');
       try {
         await ensureApiConfigs();
         if (state.view === 'ai-create') return renderAICreateHome(content);
@@ -1362,15 +1380,17 @@ function restoreSession() {
     // 视图归一化（F-35）：旧会话可能直接存了子视图名（plot/terms/st 等），统一映射到合并后的板块视图，
     // 初始页视图（works/ai-create/ai）在作品内没有意义，恢复为总览。
     const savedView = saved.view || 'overview';
-    const tabSettings = SETTINGS_VIEWS.includes(saved.settingsTab) ? saved.settingsTab : 'terms';
+    // 2026-12-08 故事设计改版：旧的「剧情线」页签已并入大纲，旧会话里的 plot 映射到 outline。
+    const savedTab = saved.settingsTab === 'plot' ? 'outline' : saved.settingsTab;
+    const tabSettings = SETTINGS_VIEWS.includes(savedTab) ? savedTab : 'outline';
     const tabAi = AI_BOARD_TABS.includes(saved.aiTab) ? saved.aiTab : 'ai';
     if (HOME_AI_VIEWS.includes(savedView) || savedView === 'works' || savedView === 'thanks') {
       state.view = 'overview';
       state.settingsTab = tabSettings;
       state.aiTab = tabAi;
-    } else if (SETTINGS_VIEWS.includes(savedView)) {
+    } else if (SETTINGS_VIEWS.includes(savedView) || savedView === 'plot') {
       state.view = 'settings';
-      state.settingsTab = savedView; // 旧会话的 view 本身就是 tab
+      state.settingsTab = savedView === 'plot' ? 'outline' : savedView; // 旧会话的 view 本身就是 tab
       state.aiTab = tabAi;
     } else if (AI_VIEWS.includes(savedView)) {
       state.view = 'ai-board';
@@ -1419,7 +1439,7 @@ function renderLogRow(l) {
         <span class="log-kind">${esc(l.kind)}</span>
         <span class="log-msg">${esc(l.message)}</span>
       </div>
-      ${loc ? `<div class="log-loc" title="文件地址：${esc(loc)}">📄 ${esc(locShort)}${l.code_func ? ' · ' + esc(l.code_func) : ''}</div>` : ''}
+      ${loc ? `<div class="log-loc" title="文件地址：${esc(loc)}"> ${esc(locShort)}${l.code_func ? ' · ' + esc(l.code_func) : ''}</div>` : ''}
       ${hasExtra ? `<details class="log-details"><summary>堆栈 / 上下文</summary><pre>${esc(extraText)}</pre></details>` : ''}
     </div>`;
 }
@@ -1505,7 +1525,7 @@ function renderLogs(content) {
 }
 
 async function render() {
-  // ⚠️ 2026-10-05（作者要求"不得影响用户的所有操作"）：**不再因为保存态而拒绝渲染**。
+  //  2026-10-05（作者要求"不得影响用户的所有操作"）：**不再因为保存态而拒绝渲染**。
   // 旧实现在这里是 `if (!(await flushSave())) { …; return false; }`，于是"编辑器是空的 / 409 冲突 /
   // 组字中"会让**整页停止更新**（视图切不动、内容不刷新）—— 那是最彻底的一种"保存影响操作"。
   // 现在只尽力把本页稿子落盘；落没落盘由 flushSave 的提醒 + 自动重试承担，渲染一律继续。
@@ -1599,20 +1619,20 @@ function recoveryBarHtml(current) {
   const items = [];
   if (bodyEmpty) {
     const held = knownChapterBodyChars(current.id);
-    items.push(`<span class="recovery-item">🛡 本章编辑器是空的，<b>自动保存已暂停</b>（正文没有被覆盖${held ? `：库里仍有 ${held} 字` : ''}）
+    items.push(`<span class="recovery-item">本章编辑器是空的，<b>自动保存已暂停</b>（正文没有被覆盖${held ? `：库里仍有 ${held} 字` : ''}）
       <button class="btn small" data-action="editor-empty-restore">取回历史版本</button>
       <button class="btn small secondary" data-action="editor-empty-clear">确认清空本章</button></span>`);
   }
   if (saveFailed) {
     // 空正文被服务端拦下时"重试保存"只会再被拦一次；先给能走通的那两步。
     const blocked = state.editorSaveFailedSnapshot.code === 'EMPTY_OVERWRITE_BLOCKED';
-    items.push(`<span class="recovery-item">⚠ 正文${blocked ? '空内容写入被服务端拦下，正文未被改动' : `保存失败：${esc(state.editorSaveFailedSnapshot.message || '请重试')}`}
+    items.push(`<span class="recovery-item">正文${blocked ? '空内容写入被服务端拦下，正文未被改动' : `保存失败：${esc(state.editorSaveFailedSnapshot.message || '请重试')}`}
       ${blocked
         ? '<button class="btn small" data-action="editor-empty-restore">取回历史版本</button><button class="btn small secondary" data-action="editor-empty-clear">确认清空本章</button>'
         : '<button class="btn small" data-action="manual-save-chapter">重试保存</button>'}</span>`);
   }
   if (pendingUnsaved) {
-    items.push(`<span class="recovery-item">💾 这一章的改动还没保存 <button class="btn small" data-action="editor-save-now">立即保存</button>
+    items.push(`<span class="recovery-item">这一章的改动还没保存 <button class="btn small" data-action="editor-save-now">立即保存</button>
       <span class="muted" style="font-size:12px">（后台已在自动重试，不会打断你现在的操作）</span></span>`);
   }
   // 已保存的蓝图：**每一份都要显示出来**（作者 2026-10-06 要求），每条带「生成」「查看」「删除」。
@@ -1620,7 +1640,7 @@ function recoveryBarHtml(current) {
   if (bps.length) {
     const limit = Number(state.chapterBlueprintLimit) || BLUEPRINT_LIMIT_FALLBACK;
     bps.forEach((b, i) => {
-      const head = i === 0 ? `📐 已保存蓝图 ${i + 1}/${limit}（最新）` : `📐 蓝图 ${i + 1}/${limit}`;
+      const head = i === 0 ? ` 已保存蓝图 ${i + 1}/${limit}（最新）` : ` 蓝图 ${i + 1}/${limit}`;
       items.push(`<span class="recovery-item bp-item">${head} · ${esc(blueprintLineSummary(b.blueprint))}
         <span class="muted" style="font-size:12px">${esc(fmtTraceTime(b.created_at))}</span>
         <button class="btn small" data-action="bp-generate" data-id="${Number(b.id)}" title="按这份蓝图生成正文：先打开蓝图确认框（可改），点「按此蓝图成文」后才开始生成">生成</button>
@@ -1634,31 +1654,31 @@ function recoveryBarHtml(current) {
     // 蓝图轮**不是**「AI 写作」：整条写作管线里它的产物是一份计划，不是正文（作者 2026-10-06 要求
     // 「蓝图生成的显示成『蓝图』，而不是『AI 写作』」）。历史遗留行由服务端 is_blueprint 兜住。
     const isBp = isBlueprintJob(j);
-    const what = isBp ? '📐 蓝图' : (j.stage || (j.kind === 'review' ? 'AI 审稿' : j.kind === 'revision' ? 'AI 修稿' : 'AI 写作'));
+    const what = isBp ? '蓝图' : (j.stage || (j.kind === 'review' ? 'AI 审稿' : j.kind === 'revision' ? 'AI 修稿' : 'AI 写作'));
     const actions = [];
     if (st.canResume) actions.push(`<button class="btn small" data-action="resume-job" data-id="${esc(j.id)}">接回进度</button>`);
-    // ⚠️ 蓝图不提供「取回结果并应用」：那会把一份【蓝图】JSON 当成正文写进章节（2026-10-01 /
+    //  蓝图不提供「取回结果并应用」：那会把一份【蓝图】JSON 当成正文写进章节（2026-10-01 /
     // 2026-10-04 两次真实事故的同一形状）。蓝图的正路是下面的「已保存蓝图」块 →「生成」。
     if (st.canFetch && !isBp) actions.push(`<button class="btn small" data-action="fetch-job" data-id="${esc(j.id)}">取回结果并应用</button>`);
     // 「关闭」只出现在**已经结束**的任务上（2026-10-04：作者截图里三条「已完成，结果待应用」同样没有出口，
     // 那些结果他永远不想要，提示却一直挂着）。判据直接用 canResume —— 还在跑的行只能停止/接回：
     // 把一条还在跑的任务"关掉"，等于把"它还在跑"这件事藏起来，那是误导，不是关闭。
     if (!st.canResume) actions.push(`<button class="btn small secondary" data-action="dismiss-job" data-id="${esc(j.id)}" title="这条结果不要了：以后不再提示（任务记录与产出仍留在库里，正文不受影响）">✕ 关闭</button>`);
-    items.push(`<span class="recovery-item">${st.cls === 'err' ? '⚠️' : '⏳'} ${esc(what)}：<b class="recovery-${st.cls}">${st.text}</b>
+    items.push(`<span class="recovery-item">${esc(what)}：<b class="recovery-${st.cls}">${st.text}</b>
       ${j.output_chars ? `· 产出 ${j.output_chars} 字符` : ''}
       ${j.error ? `· ${esc(String(j.error).slice(0, 60))}` : ''}
       ${actions.join(' ')}</span>`);
   }
   if (draftOk) {
-    items.push(`<span class="recovery-item">🗂 有未应用的生成稿（${Number(d.chars) || 0} 字，${fmtTraceTime(d.created_at)}）
+    items.push(`<span class="recovery-item">有未应用的生成稿（${Number(d.chars) || 0} 字，${fmtTraceTime(d.created_at)}）
       <button class="btn small" data-action="restore-draft">取回生成稿</button>
       <button class="btn small secondary" data-action="preview-draft">预览</button>
       <button class="btn small secondary" data-action="dismiss-draft" title="这一版不要了：以后不再提示（不会改动正文，内容也不删除）">✕ 关闭</button></span>`);
   }
   if (reviewOk) {
     const label = r.parsed
-      ? `🔍 上次审稿（${Number(r.issue_count) || 0} 个问题，${fmtTraceTime(r.created_at)}）`
-      : `🔍 上次审稿格式异常，已存原文（${fmtTraceTime(r.created_at)}）`;
+      ? `上次审稿（${Number(r.issue_count) || 0} 个问题，${fmtTraceTime(r.created_at)}）`
+      : `上次审稿格式异常，已存原文（${fmtTraceTime(r.created_at)}）`;
     items.push(`<span class="recovery-item">${label}
       <button class="btn small secondary" data-action="open-last-review">查看</button>
       <button class="btn small secondary" data-action="dismiss-review" data-id="${Number(r.id) || 0}" title="这条提示不要了：以后不再提示（审稿报告仍留在库里，正文不受影响）">✕ 关闭</button></span>`);
@@ -1691,7 +1711,7 @@ function refreshRecoveryBar(chapterId = 0) {
 /**
  * 拉取当前章节的草稿与最近审稿状态（失败静默：这只是辅助提示，不该影响写作）。
  *
- * ⚠️ 末尾**必须**就地重画一次恢复条（2026-10-04 事故）：本函数是"让恢复条反映最新状态"的
+ *  末尾**必须**就地重画一次恢复条（2026-10-04 事故）：本函数是"让恢复条反映最新状态"的
  * 主入口，而取数据与画界面此前被拆在两处（画的那句写在 render() 的 .then 里）。
  * 于是"调了 refreshChapterRecovery 就等于界面会更新"这个假设是错的 —— 空稿护栏那三条路
  * 正是这么调的，作者看到"用恢复条取回原稿，或明确选择清空本章"，恢复条上却什么都没有。
@@ -1807,7 +1827,7 @@ function jobStatusLabel(job) {
   return { text: '失败', cls: 'err', canResume: false, canFetch: !!job.has_output };
 }
 
-// ---------- 🐞 运行追踪（客户端侧） ----------
+// ---------- 运行追踪（客户端侧） ----------
 // 录制开关打开后，把「一次用户操作」实际执行的前端代码路径记录下来：
 //   操作分组（opId） → 处理链耗时 → 该操作触发的 API 调用 → 界面渲染 / toast / 报错
 // 通过 X-Trace-Op 头与后端关联，前端节点与后端节点在同一个操作里按时间排序展示。
@@ -2176,7 +2196,7 @@ function traceStartStream() {
       }
     };
     es.onerror = () => {
-      // ⚠️ 重连策略只能有一条：自己重连。
+      //  重连策略只能有一条：自己重连。
       // 之前按 readyState 分叉（CONNECTING 时"交给浏览器自动重试"），但代码前面已经
       // es.close() 了 —— 连接被我们自己关掉，浏览器根本不会再自动重试，
       // 结果是「录制中」状态下既没有浏览器重连、也没有自己的重连：流永久死亡。
@@ -2277,7 +2297,7 @@ function traceRenderTopbarButton() {
   const btn = $('#trace-toggle');
   if (!btn) return;
   btn.classList.toggle('recording', !!trace.on);
-  btn.textContent = trace.on ? '● 录制中' : '🐞 运行追踪';
+  btn.textContent = trace.on ? '● 录制中' : '运行追踪';
   btn.title = trace.on
     ? '正在记录每一次操作的代码运行路径；再次点击停止并保存'
     : '开始记录：你接下来的每一次操作跑了哪些代码、花了多久、调了什么 AI';
@@ -2306,7 +2326,7 @@ function traceStart() {
 
 async function traceStop() {
   if (!trace.on) return;
-  // ⚠️ 顺序关键：先把在途操作/长流程冲洗出去（此时 trace.on 仍为 true，
+  //  顺序关键：先把在途操作/长流程冲洗出去（此时 trace.on 仍为 true，
   // traceFlushOp → traceSendOp → traceSendPending 的「未录制不发送」闸门才放行），再关录制。
   if (trace.pingTimer) { clearInterval(trace.pingTimer); trace.pingTimer = null; }
   if (trace.flushTimer) { clearTimeout(trace.flushTimer); trace.flushTimer = null; }
@@ -2360,7 +2380,7 @@ async function traceRestore() {
   } catch (_) { /* 后端不可用时不阻塞界面 */ }
 }
 
-// ---------- 界面：🐞 运行追踪 ----------
+// ---------- 界面： 运行追踪 ----------
 const TRACE_KIND_LABELS = { fn: '函数', api: 'API', ai: 'AI', db: 'SQL', harness: '慢通道', ui: '界面', http: '外部', note: '标注', op: '操作' };
 
 function fmtTraceTime(ts) {
@@ -2472,7 +2492,7 @@ function renderTraceList() {
           <span class="trace-title">${esc(s.title)}</span>
           ${badge}
           ${s.truncated ? `<span class="trace-badge warn" title="节点数超过上限，后续节点被丢弃">已截断(${s.dropped_nodes})</span>` : ''}
-          ${s.auto_closed ? '<span class="trace-badge warn" title="这条操作没有正常收尾，是追踪器在空闲/停录时补的收尾记录：耗时与结束时间不代表业务真实耗时">⏱ 自动收尾</span>' : ''}
+          ${s.auto_closed ? '<span class="trace-badge warn" title="这条操作没有正常收尾，是追踪器在空闲/停录时补的收尾记录：耗时与结束时间不代表业务真实耗时"> 自动收尾</span>' : ''}
           ${s.cost_untrusted ? '<span class="trace-badge err" title="操作内存在跨时钟域算出的耗时（|耗时| 超过 1 天），本行耗时与「最慢节点」都不可用于性能判断">耗时不可信</span>' : ''}
           <span class="trace-grow"></span>
           ${tokens ? `<span class="trace-tokens" title="本次操作的 AI 用量">↑${s.prompt_tokens} ↓${s.completion_tokens} tok</span>` : ''}
@@ -2512,7 +2532,7 @@ function renderTraceDetail(opId, op) {
         <span class="trace-node-kind k-${esc(n.kind)}">${esc(TRACE_KIND_LABELS[n.kind] || n.kind)}</span>
         <span class="trace-node-name" title="${esc(n.name)}">${esc(n.name)}</span>
         <span class="trace-node-cost"><i style="width:${pct}%"></i><b>${fmtCost(n.cost_ms)}</b></span>
-        ${file ? `<span class="trace-node-loc" title="${esc(n.code.file)}">📄 ${esc(file)}${line}${fn ? ' · ' + esc(fn) : ''}</span>` : ''}
+        ${file ? `<span class="trace-node-loc" title="${esc(n.code.file)}"> ${esc(file)}${line}${fn ? ' · ' + esc(fn) : ''}</span>` : ''}
         ${usage ? `<span class="trace-node-usage">${esc(usage)}</span>` : ''}
         ${noUsage}
         ${hasDetail ? `<details class="trace-node-detail"><summary>详情</summary><pre>${esc(JSON.stringify(detail, (k, v) => (v === undefined ? undefined : v), 2))}</pre></details>` : ''}
@@ -2549,6 +2569,12 @@ async function loadTraceDetail(opId) {
 
 function renderTrace(content) {
   content.innerHTML = `
+    <div class="page-head">
+      <div>
+        <h1 class="page-title">运行追踪</h1>
+        <div class="page-sub">把一次操作跑了哪些代码、在哪一行、花了多久、调了什么模型，录成能回看的调用链。不记录正文内容，长文只记长度。</div>
+      </div>
+    </div>
     <div class="trace-page">
       <div class="trace-toolbar">
         <button class="btn ${trace.on ? 'danger' : 'primary'}" data-action="trace-toggle">${trace.on ? '■ 停止录制' : '● 开始录制'}</button>
@@ -2694,7 +2720,7 @@ async function renderWorks() {
     state.demoStatusLoaded = true;
   }
   const demoExists = !!(demo && demo.exists);
-  // D9：示例小说已在下方「🧪 示例小说」区块展示，作品列表里排除它，避免同一本书出现两次。
+  // D9：示例小说已在下方「示例小说」区块展示，作品列表里排除它，避免同一本书出现两次。
   // F-41：demo.work_id 可能是字符串，比较前 Number() 归一化，避免类型不一致导致示例书重复出现。
   const demoWorkId = demoExists && demo.work_id ? Number(demo.work_id) : null;
   const visibleWorks = demoWorkId ? works.filter((w) => w.id !== demoWorkId) : works;
@@ -2718,21 +2744,20 @@ async function renderWorks() {
       </div>
       <div class="page-actions">
         <input id="works-filter" class="works-filter" type="search" placeholder="筛选作品…" value="${esc(state.worksQuery)}" aria-label="筛选作品">
-        <button class="btn secondary" data-action="import-work">📥 导入作品</button>
+        <button class="btn secondary" data-action="import-work"> 导入作品</button>
         <button class="btn" data-action="new-work">＋ 新建作品</button>
       </div>
       <input type="file" id="import-file" accept=".txt,.md,.epub" hidden>
     </div>
     ${visibleWorks.length ? '' : demoWorkId
-      ? '<div class="empty">还没有你自己的作品：《雾都缝匠》是下方示例数据，可直接打开体验；点击右上角“新建作品”或在左侧「✨ AI 创作」用 AI 一键生成，开始你自己的创作。</div>'
-      : '<div class="empty">还没有作品：可点击右上角“新建作品”手动创建，或在左侧「✨ AI 创作」用 AI 一键生成，也可导入下方示例小说体验。</div>'}
+      ? '<div class="empty">还没有你自己的作品：《雾都缝匠》是下方示例数据，可直接打开体验；点击右上角“新建作品”或在左侧「 AI 创作」用 AI 一键生成，开始你自己的创作。</div>'
+      : '<div class="empty">还没有作品：可点击右上角“新建作品”手动创建，或在左侧「 AI 创作」用 AI 一键生成，也可导入下方示例小说体验。</div>'}
     ${sortedWorks.length ? `<div class="works-grid">
       ${sortedWorks.map((w, index) => {
         const meta = state.workMeta.get(Number(w.id)) || {};
         const status = workStatusLabel(w, meta);
         return `
         <article class="card work-card work-card-rich" data-work-search="${esc(`${w.title || ''} ${w.description || ''}`.toLowerCase())}"${state.worksQuery && !`${w.title || ''} ${w.description || ''}`.toLowerCase().includes(state.worksQuery.trim().toLowerCase()) ? ' hidden' : ''}>
-          <div class="work-spine" aria-hidden="true"><span>${String(index + 1).padStart(2, '0')}</span></div>
           <div class="work-card-content">
             <div class="work-card-topline">
               <span class="work-status ${esc(status.cls)}">${esc(status.label)}</span>
@@ -2756,28 +2781,30 @@ async function renderWorks() {
         </article>`;
       }).join('')}
     </div>` : ''}
-    <div class="card mt-12">
-      <div class="card-head">
-        <span class="card-title">🧪 示例小说</span>
-        <span class="muted" style="font-size:12px">演示 dsh 创作内核：世界观词条激活 / 角色卡 / 长期记忆 / 事件账本 / 反 AI 腔红线</span>
+    <div class="section-label">示例与致谢</div>
+    <div class="card rowlist">
+      <div class="row">
+        <div class="row-main">
+          <div class="row-title">示例小说《雾都缝匠》</div>
+          <div class="row-desc">织忆师沈砚的都市奇幻：2 卷 3 线 6 章（前 4 章含正文、后 2 章可续写），4 张角色卡、5 条世界观词条、伏笔与状态事件。演示词条激活 / 长期记忆 / 事件账本 / 反 AI 腔红线。</div>
+        </div>
+        <div class="row-actions">
+          ${demoExists
+            ? `<button class="btn small" data-action="demo-open" data-id="${demo.work_id}">打开</button>
+               <button class="btn small secondary" data-action="demo-reinstall" title="删除后重新导入，覆盖示例数据">重新导入</button>
+               <button class="btn small danger" data-action="demo-remove">删除示例数据</button>`
+            : `<button class="btn small" data-action="demo-install">一键导入《雾都缝匠》</button>`}
+        </div>
       </div>
-      <div class="muted">《雾都缝匠》：织忆师沈砚的都市奇幻（2 卷 3 线 6 章：前 4 章含正文、后 2 章留空可续写；4 张角色卡、5 条世界观词条、伏笔与状态事件）。可随时删除。</div>
-      <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
-        ${demoExists
-          ? `
-            <button class="btn" data-action="demo-open" data-id="${demo.work_id}">打开《雾都缝匠》</button>
-            <button class="btn small secondary" data-action="demo-reinstall" title="删除后重新导入，覆盖示例数据">重新导入</button>
-            <button class="btn small danger" data-action="demo-remove">删除示例数据</button>`
-          : `<button class="btn" data-action="demo-install">✨ 一键导入示例小说《雾都缝匠》</button>`}
+      <div class="row">
+        <div class="row-main">
+          <div class="row-title">借鉴与致谢</div>
+          <div class="row-desc">实际运行的开源组件（DeepSeek Harness / OpenViking / 本地向量模型）、设计方法参考来源，以及随仓库分发的资产。只写真实关系，不显示会过期的人气计数。</div>
+        </div>
+        <div class="row-actions">
+          <button class="btn small secondary" data-action="go-view" data-view="thanks">查看详情</button>
+        </div>
       </div>
-    </div>
-    <div class="card mt-12">
-      <div class="card-head">
-        <span class="card-title">🙏 借鉴与致谢</span>
-        <span class="muted" style="font-size:12px">实际运行组件与设计参考的来源、作用、许可核验记录</span>
-      </div>
-      <div class="muted">本工坊实际运行的开源组件（DeepSeek Harness / OpenViking / 本地向量模型）、设计 / 方法参考来源，以及确实随仓库分发的资产。只写真实关系，不显示会过期的人气计数，也不暗示官方合作或背书。</div>
-      <div style="margin-top:10px"><button class="btn small secondary" data-action="go-view" data-view="thanks">查看详情</button></div>
     </div>`;
 }
 
@@ -2892,52 +2919,56 @@ const ATTRIBUTIONS = [
 
 function renderThanks(content) {
   const card = (c) => `
-    <div class="card">
-      <div class="card-title">${esc(c.name)}</div>
-      <div class="desc">${esc(c.role)}</div>
-      <div class="muted" style="font-size:12px;margin-top:8px">工坊中的对应实现：${esc(c.here)}</div>
-      <div class="muted" style="font-size:12px;margin-top:6px">状态：${esc(c.status)}</div>
-      <div class="muted" style="font-size:12px;margin-top:6px">许可：${esc(c.license)}</div>
-      ${c.url ? `<div style="margin-top:10px"><a class="btn small secondary" href="${esc(c.url)}" target="_blank" rel="noopener noreferrer">打开上游仓库 ↗</a></div>` : ''}
-    </div>`;
+    <article class="card thanks-card">
+      <div class="thanks-head">
+        <h3>${esc(c.name)}</h3>
+      </div>
+      <div class="thanks-role">${esc(c.role)}</div>
+      <div class="thanks-status">状态：${esc(c.status)}</div>
+      <div class="thanks-here">工坊中的对应实现：${esc(c.here)}</div>
+      <div class="thanks-foot">
+        <span class="thanks-license">许可：${esc(c.license)}</span>
+        ${c.url ? `<a class="btn small secondary" href="${esc(c.url)}" target="_blank" rel="noopener noreferrer">打开上游仓库 ↗</a>` : ''}
+      </div>
+    </article>`;
   content.innerHTML = `
     <div class="page-head">
       <div>
-        <h1 class="page-title">🙏 借鉴与致谢</h1>
-        <div class="page-sub">本工坊实际用到的开源组件、设计参考与方法来源（许可核验日期 2026-09-27）</div>
+        <h1 class="page-title">借鉴与致谢</h1>
+        <div class="page-sub">本工坊实际用到的开源组件、设计参考与方法来源（许可核验日期 2026-09-27）。</div>
       </div>
       <div class="page-actions"><button class="btn secondary" data-action="go-view" data-view="works">← 返回我的作品</button></div>
     </div>
-    <div class="muted" style="margin:6px 0 12px">
+    <div class="thanks-intro">
       这里区分三类关系：<b>实际运行组件</b>（工坊真的在调用）、<b>设计 / 方法参考</b>（借用思路，未搬运代码）、
       <b>实际引入的代码 / 规则 / 资产</b>（真的在本仓库里）。不显示随时会过期的人气计数，也不表示与任何项目存在官方合作或背书。
     </div>
     ${ATTRIBUTIONS.map((g) => `
-      <div class="card mt-12">
-        <div class="card-head"><span class="card-title">${esc(g.group)}</span></div>
-        <div class="muted" style="font-size:12px">${esc(g.note)}</div>
-        <div class="grid cols-3" style="margin-top:10px">${g.cards.map(card).join('')}</div>
-      </div>`).join('')}`;
+      <div class="section-label">${esc(g.group)}</div>
+      <p class="thanks-note">${esc(g.note)}</p>
+      <div class="thanks-cards">${g.cards.map(card).join('')}</div>`).join('')}`;
 }
 
 // ---------- 合并板块：小说设定 ----------
+// 2026-12-08 改版：剧情线不再单独占页签 —— 它是大纲的一部分（第 5 节），
+// 大纲按「基石 → 结构」组织；新增「细纲」页签承接章节施工图。
 const SETTINGS_TABS = [
-  ['plot', '🛤️ 剧情线'],
-  ['outline', '📋 大纲'],
-  ['terms', '📚 设定库'],
-  ['characters', '👥 角色'],
-  ['memory', '🧠 长期记忆']
+  ['outline', '大纲'],
+  ['detail', '细纲'],
+  ['terms', '设定库'],
+  ['characters', '角色'],
+  ['memory', '长期记忆']
 ];
 
 async function renderSettingsBoard(content, tab) {
-  if (!SETTINGS_VIEWS.includes(tab)) tab = 'terms';
+  if (!SETTINGS_VIEWS.includes(tab)) tab = 'outline';
   state.settingsTab = tab;
   state.view = 'settings';
   content.innerHTML = `
     <div class="page-head">
       <div>
-        <h1 class="page-title">📘 小说设定</h1>
-        <div class="page-sub">剧情线、大纲、设定、角色与长期记忆都在这里集中管理</div>
+        <h1 class="page-title">小说设定 ${helpDot('outline')}</h1>
+        <div class="page-sub">大纲是骨架、细纲是施工图：一句话、主题、三幕与冲突先立住，剧情线把线索横着穿起来，细纲再把每条线落到每一章。</div>
         ${fieldHelp('plotline_vs_outline')}
       </div>
     </div>
@@ -2946,8 +2977,8 @@ async function renderSettingsBoard(content, tab) {
     </div>
     <div id="board-content" class="board-content"></div>`;
   const target = $('#board-content');
-  if (tab === 'plot') await renderPlot(target);
-  else if (tab === 'outline') await renderOutline(target);
+  if (tab === 'outline') await renderOutline(target);
+  else if (tab === 'detail') await renderDetail(target);
   else if (tab === 'terms') await renderTerms(target);
   else if (tab === 'characters') await renderCharacters(target);
   else await renderMemory(target);
@@ -2960,13 +2991,13 @@ async function renderSettingsBoard(content, tab) {
 // 每页有稳定 route key、独立 load / render / 空态 / 错误态，刷新（sessionStorage）后回到原页；
 // 旧路由键 `st` 保留为「创作上下文」的兼容别名（旧会话、旧链接、旧帮助锚点不失效）。
 const AI_TABS = [
-  ['ai', '⚙️ AI 设置'],
-  ['st', '🧩 创作上下文'],
-  ['rules', '📐 编辑规则'],
-  ['style', '🖋️ 作者样文与文风'],
-  ['story-state', '🧭 故事状态与披露'],
-  ['branch', '🌿 剧情分支沙盘'],
-  ['rebuild', '📥 导入后重建']
+  ['ai', 'AI 设置'],
+  ['st', '创作上下文'],
+  ['rules', '编辑规则'],
+  ['style', '作者样文与文风'],
+  ['story-state', '故事状态与披露'],
+  ['branch', '剧情分支沙盘'],
+  ['rebuild', '导入后重建']
 ];
 const AI_BOARD_TABS = AI_TABS.map(([key]) => key);
 
@@ -2977,14 +3008,16 @@ async function renderAIBoard(content, tab) {
   content.innerHTML = `
     <div class="page-head">
       <div>
-        <h1 class="page-title">🤖 AI创造板块</h1>
-        <div class="page-sub">各页面独立加载：打开一页不会连带读取其余页面</div>
+        <h1 class="page-title">故事状态与工具</h1>
+        <div class="page-sub">不写正文时才需要打开：AI 通道、上下文、编辑规则、文风、状态披露、分支沙盘、导入重建。各页独立加载，打开一页不会连带读取其余页面。</div>
       </div>
     </div>
-    <div class="board-tabs">
-      ${AI_TABS.map(([key, label]) => `<button class="board-tab ${tab === key ? 'active' : ''}" data-action="board-tab" data-board="ai" data-tab="${key}">${label}</button>`).join('')}
-    </div>
-    <div id="board-content" class="board-content"></div>`;
+    <div class="ai-board-wrap">
+      <div class="board-tabs ai-subnav" role="tablist" aria-label="工具分区">
+        ${AI_TABS.map(([key, label]) => `<button class="board-tab ${tab === key ? 'active' : ''}" data-action="board-tab" data-board="ai" data-tab="${key}">${label}</button>`).join('')}
+      </div>
+      <div id="board-content" class="board-content"></div>
+    </div>`;
   const target = $('#board-content');
   switch (tab) {
     case 'ai': return renderAI(target);
@@ -3036,87 +3069,260 @@ async function renderOverview(content) {
         <div class="page-sub">${esc(state.work.description || '暂无简介')}</div>
       </div>
       <div class="page-actions">
-        <button class="btn secondary" data-action="export-work-txt" title="整书导出为 TXT">📤 TXT</button>
-        <button class="btn secondary" data-action="export-work-md" title="整书导出为 Markdown">📤 MD</button>
-        <button class="btn secondary" data-action="batch-generate">⚡ 批量生成</button>
+        <button class="btn secondary" data-action="export-work-txt" title="整书导出为 TXT">导出 TXT</button>
+        <button class="btn secondary" data-action="export-work-md" title="整书导出为 Markdown">导出 MD</button>
+        <button class="btn secondary" data-action="batch-generate">批量生成</button>
         <button class="btn secondary" data-action="edit-work" data-id="${workId}">编辑信息</button>
         <button class="btn danger" data-action="delete-work" data-id="${workId}">删除作品</button>
         <button class="btn" data-action="new-chapter">＋ 新建章节</button>
       </div>
     </div>
-    <div class="grid cols-4 mb-12">
-      <div class="card stat-card"><div class="num">${stats.chapters ?? 0}</div><div class="label">章节/场景</div></div>
-      <div class="card stat-card"><div class="num">${stats.terms ?? 0}</div><div class="label">设定词条</div></div>
-      <div class="card stat-card"><div class="num">${stats.characters ?? 0}</div><div class="label">角色</div></div>
-      <div class="card stat-card"><div class="num">${stats.plotlines ?? 0}</div><div class="label">剧情线</div></div>
+    <div class="ov-summary">
+      <span class="ov-metric"><b class="num">${stats.chapters ?? 0}</b><span>章 / 场景</span></span>
+      <span class="ov-sep" aria-hidden="true"></span>
+      <span class="ov-metric"><b class="num">${stats.terms ?? 0}</b><span>设定词条</span></span>
+      <span class="ov-sep" aria-hidden="true"></span>
+      <span class="ov-metric"><b class="num">${stats.characters ?? 0}</b><span>角色</span></span>
+      <span class="ov-sep" aria-hidden="true"></span>
+      <span class="ov-metric"><b class="num">${stats.plotlines ?? 0}</b><span>剧情线</span></span>
     </div>
-    <div class="grid cols-2">
+    <div class="ov-cols">
       <div class="card">
-        <div class="card-head"><span class="card-title">剧情线</span><button class="btn small secondary" data-action="go-view" data-view="plot">管理</button></div>
-        <div class="muted">主线：${mainPlotlines.map((p) => esc(plotlineDisplayTitle(p))).join('、') || '未设置'}</div>
-        <div class="muted mt-8">支线：${sidePlotlines.map((p) => esc(plotlineDisplayTitle(p))).join('、') || '未设置'}</div>
+        <div class="card-head"><span class="card-title">最近更新</span><div class="grow"></div><button class="btn small secondary" data-action="go-view" data-view="writing">去写作</button></div>
+        <div class="ov-list">
+          ${recentChapters.length ? recentChapters.map((c) => `
+            <div class="ov-row" data-action="open-chapter" data-id="${c.id}">
+              <span class="ov-row-main">${esc(c.title)}</span>
+              <span class="ov-row-meta">${esc(formatWorkTime(c.updated_at || c.created_at))}</span>
+            </div>`).join('') : '<div class="muted" style="padding:12px 14px">暂无正文</div>'}
+        </div>
       </div>
       <div class="card">
-        <div class="card-head"><span class="card-title">最近更新</span><button class="btn small secondary" data-action="go-view" data-view="writing">去写作</button></div>
-        ${recentChapters.length ? recentChapters.map((c) => `<div class="tree-item" data-action="open-chapter" data-id="${c.id}">${esc(c.title)}</div>`).join('') : '<div class="muted">暂无正文</div>'}
+        <div class="card-head"><span class="card-title">剧情线</span><div class="grow"></div><button class="btn small secondary" data-action="go-view" data-view="outline">管理</button></div>
+        <div class="ov-kv">
+          <div class="ov-kv-row"><span class="ov-kv-k">主线</span><span class="ov-kv-v">${mainPlotlines.map((p) => esc(plotlineDisplayTitle(p))).join('、') || '未设置'}</span></div>
+          <div class="ov-kv-row"><span class="ov-kv-k">支线</span><span class="ov-kv-v">${sidePlotlines.map((p) => esc(plotlineDisplayTitle(p))).join('、') || '未设置'}</span></div>
+        </div>
       </div>
     </div>`;
 }
 
-// ---------- plot view ----------
-async function renderPlot(content) {
+
+/**
+ * M3：剧情线体检（只读）。
+ *
+ * 为什么放在「剧情线」视图里而不是新开一页：它回答的是"这本书的线索现在健康吗"，
+ * 属于剧情线的元信息；单开顶级导航会让作者为了看一眼状态而离开正在编辑的结构视图。
+ * 三组判据全部由服务端 `GET /api/novel/plotline_health` 算好（与连续性预检同源），
+ * 前端只负责显示——前端不重算，避免"界面说 4 章、预检说 3 章"这种双口径漂移。
+ */
+async function openPlotlineHealth() {
   const workId = state.workId;
-  const plotlines = state.plotlines;
-  if (!state.currentPlotlineId && plotlines.length) state.currentPlotlineId = plotlines[0].id;
-  const selected = plotlines.find((p) => p.id === state.currentPlotlineId) || null;
-  const nodes = state.chapters.filter((c) => selected && c.plotline_id === selected.id);
-  content.innerHTML = `
-    <div class="plot-container">
-      <div class="panel plot-list-panel">
-        <div class="row mb-8">
-          <h3 style="margin:0">剧情线 ${helpDot('plotline')}</h3>
-          <div class="grow"></div>
-          <button class="btn small secondary" data-action="ai-gen-plotlines-new" title="AI 生成剧情线（可一次生成多条）">✨ AI</button>
-          <button class="btn small" data-action="new-plotline">＋</button>
-        </div>
-        ${plotlines.length ? plotlines.map((p) => `
-          <div class="card plotline-card ${selected && selected.id === p.id ? 'active' : ''} mb-8" data-action="select-plotline" data-id="${p.id}">
-            <div class="row">
-              <span class="chip ${p.kind === 'side' ? 'warn' : ''}">${p.kind === 'main' ? '主线' : '支线'}</span>
-              <b class="grow">${esc(plotlineDisplayTitle(p))}</b>
-            </div>
-            <div class="muted" style="font-size:12px">${esc(p.summary || '暂无简介')}</div>
-            <div class="row mt-8">
-              <button class="btn small secondary" data-action="edit-plotline" data-id="${p.id}">编辑</button>
-              <button class="btn small danger" data-action="delete-plotline" data-id="${p.id}">删除</button>
-            </div>
-          </div>
-        `).join('') : '<div class="empty">还没有剧情线：点击本列表右上角的 ＋ 新建第一条剧情线</div>'}
+  if (!workId) { toast('请先选择作品', 'error'); return; }
+  let data;
+  try {
+    data = await api(`/novel/plotline_health?work_id=${workId}`);
+  } catch (e) {
+    toast(`剧情线体检失败：${e.message}`, 'error');
+    return;
+  }
+  const kindLabel = (kind) => (kind === 'side' ? '支线' : '主线');
+  const kindChip = (kind) => `<span class="chip ${kind === 'side' ? 'warn' : ''}">${kindLabel(kind)}</span>`;
+  const listOf = (list, renderOne) => (Array.isArray(list) && list.length
+    ? list.map((item) => `<div class="tree-item">${renderOne(item)}</div>`).join('')
+    : '<div class="muted" style="padding:4px 0">无</div>');
+  const section = (title, hint, list, renderOne) => `
+    <div class="mb-12">
+      <div style="font-weight:600">${title} <span class="muted" style="font-weight:400">${hint}</span></div>
+      ${listOf(list, renderOne)}
+    </div>`;
+  const stallThreshold = Number(data.thresholds && data.thresholds.stall_chapters) || 0;
+  const stalled = Array.isArray(data.stalled) ? data.stalled : [];
+  const interwoven = Array.isArray(data.interwoven) ? data.interwoven : [];
+  const unclosed = Array.isArray(data.unclosed) ? data.unclosed : [];
+  const divergence = Array.isArray(data.divergence) ? data.divergence : [];
+  const divergenceNote = String(data.divergence_note || '');
+  const body = `
+    <div class="muted" style="margin-bottom:8px">阈值：连续 ${stallThreshold} 章没有关联事件算「断线」（与连续性预检共用同一设置）</div>
+    ${section(` 断线（${stalled.length}）`, '很久没有新事件的剧情线', stalled, (x) => `
+      ${kindChip(x.kind)}
+      <b class="grow">${esc(x.title || '未命名')}</b>
+      <span class="muted">${esc(x.reason || '')}</span>
+      <button class="btn small secondary" data-action="open-plotline-link" data-plotline="${Number(x.plotline_id)}" data-title="${esc(x.title || '')}"> 关联事件</button>`)}
+    ${section(` 交汇（${interwoven.length}）`, '同一事件被多条剧情线共用', interwoven, (x) => `
+      <b class="grow">${esc(String(x.summary || '').slice(0, 60) || `事件 #${Number(x.event_id) || ''}`)}</b>
+      <span class="muted">${esc((Array.isArray(x.plotlines) ? x.plotlines : []).join('、') || '—')}</span>`)}
+    ${section(` 未登记收束（${unclosed.length}）`, '有事件但没有登记 resolve 的剧情线', unclosed, (x) => `
+      ${kindChip(x.kind)}
+      <b class="grow">${esc(x.title || '未命名')}</b>
+      <span class="muted">${Number(x.event_count) || 0} 个事件 · 回填只补 beat，收束需手动登记 role=resolve</span>
+      <button class="btn small secondary" data-action="open-plotline-link" data-plotline="${Number(x.plotline_id)}" data-title="${esc(x.title || '')}"> 关联事件</button>`)}
+    ${section(` 摘要与已确认状态不一致（${divergence.length}）`, '作者摘要与已确认状态不同', divergence, (x) => `
+      <b class="grow">${esc(x.title || '未命名')}</b>
+      <span class="muted">作者：${esc(String(x.author_summary || '').slice(0, 120))}</span>
+      <span class="muted">已确认：${esc(String(x.state_summary || '').slice(0, 120))}</span>
+      <span class="muted">上下文以已确认为准</span>`)}
+    ${divergenceNote ? `<div class="muted" style="margin-bottom:8px">${esc(divergenceNote)}</div>` : ''}
+    <div id="plotline-link-panel"></div>
+    <div class="mt-8" style="border-top:1px solid rgba(255,255,255,.08);padding-top:8px">
+      <div class="muted" style="margin-bottom:6px">回填只补「事件 → 章节所属剧情线」的 beat 关联（可反复执行，已存在的会跳过）；不推断 start/resolve。</div>
+      <div class="row">
+        <button class="btn small secondary" data-action="plotline-backfill-preview">预览回填</button>
+        <button class="btn small secondary" data-action="plotline-backfill-execute"> 执行回填</button>
+        <span class="muted" id="plotline-backfill-status"></span>
       </div>
-      <div class="plot-main">
-        <div class="card mb-12">
-          <div class="row">
-            <h3 style="margin:0">${selected ? esc(plotlineDisplayTitle(selected)) : '全局预览'}</h3>
-            <div class="grow"></div>
-            <button class="btn small secondary" data-action="new-chapter-with-plot" data-id="${selected ? selected.id : ''}">在此线新增章节</button>
-          </div>
-          <div class="muted mt-8">${selected ? esc(selected.summary || '暂无剧情简介') : (plotlines.length ? '选择左侧剧情线查看节点' : '新建剧情线后，这里会展示该线的章节节点')}</div>
-        </div>
-        ${!selected ? (plotlines.length ? '<div class="empty">请选择一条剧情线</div>' : '<div class="empty">还没有剧情线：点击左侧「剧情线」列表右上角的 ＋ 新建第一条剧情线</div>') : nodes.length ? `
-          <div class="timeline">
-            ${nodes.map((c, i) => `
-              <div class="card timeline-node ${selected.kind === 'side' ? 'side' : ''}" data-action="open-chapter" data-id="${c.id}">
-                <div class="row">
-                  <b>${i + 1}. ${esc(c.title)}</b>
-                  <span class="chip">${esc(c.volume_id ? (state.volumes.find((v) => v.id === c.volume_id)?.title || '未分卷') : '未分卷')}</span>
-                </div>
-                <div class="muted">${esc(c.summary || '暂无大纲摘要')}</div>
-              </div>
-            `).join('')}
-          </div>
-        ` : '<div class="empty">这条剧情线还没有节点，点击右上角新增。</div>'}
+    </div>
+  `;
+  openModal({
+    title: '剧情线体检',
+    body,
+    footer: '<button class="btn secondary" data-close-modal>关闭</button>',
+    large: true,
+    // 纯只读信息：点遮罩就关（与「按此蓝图生成」等只读预览弹窗同一条例外）。
+    protectedBackdrop: false,
+  });
+}
+
+/** 读弹层里某个具名输入值（无弹层 / 无该字段时返回空串）。 */
+function plotlineLinkField(name) {
+  const el = document.querySelector(`.modal [name="${name}"]`);
+  return el ? String(el.value || '') : '';
+}
+
+/**
+ * 「关联事件」子面板（挂在体检弹层内，不新开顶级页 / 弹层）。
+ *
+ * 数据源全部用既有端点：GET /novel/plotline_events（这条线现有挂载）、
+ * GET /novel/events（可选事件）、POST / DELETE /novel/plotline_event（作者通道 api()，不带 X-Novel-Agent）。
+ * 成功后「刷新该面板 + 三组体检数据」：先重拉体检重画弹层，再重开同一面板（面板内部重拉一次关联）。
+ * 失败把后端 message 原样 toast（api() 抛出的就是后端 error 文本）。
+ */
+async function openPlotlineLinkPanel(plotlineId, title) {
+  const workId = state.workId;
+  const pid = Number(plotlineId) || 0;
+  const panel = $('#plotline-link-panel');
+  if (!workId || !pid || !panel) return;
+  let assoc;
+  let events;
+  try {
+    const [a, e] = await Promise.all([
+      api(`/novel/plotline_events?work_id=${workId}&plotline_id=${pid}`),
+      api(`/novel/events?work_id=${workId}&limit=200`),
+    ]);
+    assoc = a;
+    events = Array.isArray(e && e.events) ? e.events : [];
+  } catch (err) {
+    toast(`关联事件读取失败：${err.message}`, 'error');
+    return;
+  }
+  const rows = Array.isArray(assoc && assoc.associations) ? assoc.associations : [];
+  const listHtml = rows.length ? rows.map((r) => `
+    <div class="tree-item">
+      <span class="chip">${esc(r.role)}</span>
+      <span class="grow">${esc((r.event && r.event.summary) || '')}</span>
+      <button class="btn small danger" data-action="delete-plotline-link" data-plotline="${pid}" data-title="${esc(title || '')}" data-event="${Number(r.event_id)}" data-role="${esc(r.role)}">删除</button>
+    </div>`).join('') : '<div class="muted" style="padding:4px 0">这条线还没有关联事件</div>';
+  const roleOptions = ['start', 'beat', 'turn', 'resolve'].map((r) => `<option value="${r}">${r}</option>`).join('');
+  panel.innerHTML = `
+    <div class="card mt-8">
+      <div class="row">
+        <b>${esc(title || '剧情线')} · 关联事件</b>
+        <div class="grow"></div>
+        <button class="btn small secondary" data-action="close-plotline-link">收起</button>
+      </div>
+      <div class="muted" style="margin:4px 0 8px">同一事件挂到第二条线 → 交汇 +1；resolve 用于登记收束。</div>
+      ${listHtml}
+      <div class="row mt-8">
+        <select name="link-event" class="grow">
+          ${events.length ? events.map((ev) => `<option value="${Number(ev.id)}">${esc(String(ev.summary || '').slice(0, 60) || `事件 #${Number(ev.id)}`)}</option>`).join('') : '<option value="">（暂无事件）</option>'}
+        </select>
+        <select name="link-role">${roleOptions}</select>
+        <button class="btn small" data-action="save-plotline-link" data-plotline="${pid}" data-title="${esc(title || '')}">关联</button>
       </div>
     </div>`;
+}
+
+async function savePlotlineLink(actionEl) {
+  const workId = state.workId;
+  const pid = Number(actionEl.dataset.plotline) || 0;
+  const eventId = Number(plotlineLinkField('link-event')) || 0;
+  const role = plotlineLinkField('link-role') || 'beat';
+  const title = actionEl.dataset.title || '';
+  if (!workId || !pid) { toast('请先打开一条剧情线', 'error'); return; }
+  if (!eventId) { toast('请先选择要关联的事件', 'error'); return; }
+  try {
+    await api('/novel/plotline_event', { method: 'POST', body: { work_id: workId, plotline_id: pid, event_id: eventId, role } });
+  } catch (e) {
+    toast(e.message, 'error'); // 后端 message 原样
+    return;
+  }
+  toast('关联已保存', 'success');
+  await openPlotlineHealth();
+  await openPlotlineLinkPanel(pid, title);
+}
+
+async function deletePlotlineLink(actionEl) {
+  const workId = state.workId;
+  const pid = Number(actionEl.dataset.plotline) || 0;
+  const eventId = Number(actionEl.dataset.event) || 0;
+  const role = actionEl.dataset.role || '';
+  const title = actionEl.dataset.title || '';
+  if (!workId || !pid || !eventId) return;
+  if (!confirm('确定摘除这条关联？')) return;
+  try {
+    await api('/novel/plotline_event', { method: 'DELETE', body: { work_id: workId, plotline_id: pid, event_id: eventId, role } });
+  } catch (e) {
+    toast(e.message, 'error');
+    return;
+  }
+  toast('关联已摘除', 'success');
+  await openPlotlineHealth();
+  await openPlotlineLinkPanel(pid, title);
+}
+
+function closePlotlineLinkPanel() {
+  const panel = $('#plotline-link-panel');
+  if (panel) panel.innerHTML = '';
+}
+
+/**
+ * 剧情线事件回填：作者两次显式动作，**绝不自动跑**。
+ *   预览 = dry_run:true 只统计；执行 = 真写（幂等，已存在 role='beat' 的跳过）。
+ * 为什么必须两步：老作品一次能补出几百条关联，得先让作者看到规模再决定。
+ */
+async function plotlineBackfillPreview() {
+  const workId = state.workId;
+  if (!workId) { toast('请先选择作品', 'error'); return; }
+  let out;
+  try {
+    out = await api('/novel/plotline_events/backfill', { method: 'POST', body: { work_id: workId, dry_run: true } });
+  } catch (e) {
+    toast(`预览回填失败：${e.message}`, 'error');
+    return;
+  }
+  // dry_run 里 inserted 恒为 0（"只统计不写"）：待新增 = candidates − skipped。
+  const willAdd = Math.max(0, (Number(out.candidates) || 0) - (Number(out.skipped) || 0));
+  const text = `将新增 ${willAdd} 条关联（已存在 ${Number(out.skipped) || 0} 条）`;
+  const status = $('#plotline-backfill-status');
+  if (status) status.textContent = text;
+  toast(`预览：${text}`, 'success');
+}
+
+async function plotlineBackfillExecute() {
+  const workId = state.workId;
+  if (!workId) { toast('请先选择作品', 'error'); return; }
+  let out;
+  try {
+    out = await api('/novel/plotline_events/backfill', { method: 'POST', body: { work_id: workId, dry_run: false } });
+  } catch (e) {
+    toast(`回填失败（整批已回滚，关联没变）：${e.message}`, 'error');
+    return;
+  }
+  toast(`回填完成：新增 ${Number(out.inserted) || 0} 条，跳过 ${Number(out.skipped) || 0} 条`, 'success');
+  // 三组数据要按回填后的关联重算：重新拉一次体检并重画弹层；状态行写在重画之后。
+  await openPlotlineHealth();
+  const status = $('#plotline-backfill-status');
+  if (status) status.textContent = `已新增 ${Number(out.inserted) || 0} 条关联（跳过 ${Number(out.skipped) || 0} 条）`;
 }
 
 // ---------- outline view ----------
@@ -3181,7 +3387,7 @@ function renderOutlineList(content) {
   const renderNode = (c, depth = 0) => `
     <li>
       <div class="tree-item" data-action="open-chapter" data-id="${c.id}" style="padding-left:${8 + depth * 14}px">
-        <span>📄</span> <span class="grow">${esc(c.title)}</span>
+        <span></span> <span class="grow">${esc(c.title)}</span>
         <span class="muted" style="font-size:12px">${chapterWordCount(c)}字</span>
         <span class="tree-actions">
           <button class="btn small secondary" data-action="edit-chapter" data-id="${c.id}">编辑</button>
@@ -3195,7 +3401,7 @@ function renderOutlineList(content) {
       <div class="card mb-12">
         <div class="card-head">
           <div>
-            <span class="card-title">📚 ${esc(v.title)}</span>
+            <span class="card-title"> ${esc(v.title)}</span>
             <div class="card-sub">${esc(v.summary || '暂无卷简介')}</div>
           </div>
           <div class="row">
@@ -3226,7 +3432,7 @@ function renderOutlineMind(content) {
     return `
       <div class="mind-node" data-node-id="${root.id}" data-node-type="${root.type}">
         <div class="mind-node-head" data-action="toggle-mind-node" data-node-id="${root.id}" data-node-type="${root.type}">
-          <span class="mind-node-icon">${root.type === 'volume' ? '📚' : root.type === 'unassigned' ? '📂' : '🛤️'}</span>
+          <span class="mind-node-icon">${root.type === 'volume' ? '<svg class="nav-ic" aria-hidden="true"><use href="#ic-book"></use></svg>' : root.type === 'unassigned' ? '<svg class="nav-ic" aria-hidden="true"><use href="#ic-clip"></use></svg>' : '<svg class="nav-ic" aria-hidden="true"><use href="#ic-pulse"></use></svg>'}</span>
           <span class="grow">
             <b>${esc(root.title)}</b>
             <span class="muted" style="display:block;font-size:12px">${esc(root.summary || (root.type === 'volume' ? '卷简介' : '剧情线简介'))}</span>
@@ -3246,7 +3452,7 @@ function renderOutlineMind(content) {
         <div class="mind-children">
           ${children.length ? children.map((c) => `
             <div class="mind-child" data-action="open-chapter" data-id="${c.id}">
-              <span>📄</span>
+              <span></span>
               <span class="grow">${esc(c.title)}</span>
               <span class="muted" style="font-size:12px">${chapterWordCount(c)}字</span>
               <span class="tree-actions">
@@ -3260,25 +3466,435 @@ function renderOutlineMind(content) {
   }).join('')}</div>`;
 }
 
+// ---------- 故事设计 · 大纲（故事圣经）与细纲 ----------
+// 2026-12-08 改版：剧情线并入大纲；大纲按「故事基石 → 结构」组织；新增细纲页签。
+// 数据落点：大纲存 works.outline_json，细纲存 chapters.detail_json。两者都是结构化文案，
+// 不参与正文/事件链；缺字段一律按空处理，存量作品零回填。
+const BIBLE_ACT_DEFAULT = [
+  { label: '第一幕 · 开端', pct: '25%' },
+  { label: '第二幕 · 对抗', pct: '50%' },
+  { label: '第三幕 · 结局', pct: '25%' }
+];
+
+function parseOutlineJson(work) {
+  let raw = {};
+  try { raw = JSON.parse(work?.outline_json || '{}') || {}; } catch (_) { raw = {}; }
+  const rawActs = Array.isArray(raw.acts) ? raw.acts : [];
+  return {
+    concept: String(raw.concept || ''),
+    theme: String(raw.theme || ''),
+    acts: BIBLE_ACT_DEFAULT.map((def, i) => {
+      const a = rawActs[i] || {};
+      return {
+        label: String(a.label || def.label),
+        pct: String(a.pct || def.pct),
+        beats: Array.isArray(a.beats)
+          ? a.beats.map((b) => ({ name: String(b?.name || ''), text: String(b?.text || '') }))
+          : []
+      };
+    }),
+    conflict: {
+      external: String(raw.conflict?.external || ''),
+      internal: String(raw.conflict?.internal || ''),
+      interwoven: String(raw.conflict?.interwoven || '')
+    }
+  };
+}
+
+function outlineBeatsText(beats) {
+  return (Array.isArray(beats) ? beats : []).map((b) => `${b.name}：${b.text}`).join('\n');
+}
+
+function outlineTextBeats(text) {
+  return String(text || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean).map((line) => {
+    const i = line.search(/[：:]/);
+    if (i < 0) return { name: line.slice(0, 8), text: line.slice(8) || line };
+    return { name: line.slice(0, i).trim(), text: line.slice(i + 1).trim() };
+  });
+}
+
+async function saveOutlineJson(patch) {
+  const workId = state.workId;
+  if (!workId) return null;
+  let current = {};
+  try { current = JSON.parse(state.work?.outline_json || '{}') || {}; } catch (_) { current = {}; }
+  const saved = await api(`/works/${workId}`, { method: 'PUT', body: { outline_json: JSON.stringify({ ...current, ...patch }) } });
+  state.work = { ...state.work, ...saved };
+  return saved;
+}
+
+function openBibleEditor(section) {
+  const o = parseOutlineJson(state.work);
+  const field = (label, name, value, opts = {}) => `
+    <div class="field"><label>${esc(label)}</label>
+      <textarea name="${name}" rows="${opts.rows || 4}" placeholder="${esc(opts.placeholder || '')}">${esc(value || '')}</textarea>
+      ${opts.hint ? `<div class="muted mt-4" style="font-size:12px">${esc(opts.hint)}</div>` : ''}
+    </div>`;
+  let title = '编辑大纲';
+  let body = '';
+  if (section === 'concept') {
+    title = '核心概念 · 一句话故事';
+    body = field('一句话说清你的故事', 'concept', o.concept, { rows: 4, placeholder: '一个〔特点鲜明〕的〔主角〕，为了〔目标〕，必须〔克服困难〕' })
+      + '<div class="muted" style="font-size:12px">公式：一个〔特点鲜明〕的〔主角〕，为了〔某个目标〕，必须〔克服某种困难〕。看不出主角 / 目标 / 障碍，就重写这一句。</div>';
+  } else if (section === 'theme') {
+    title = '主题';
+    body = field('你想通过故事探讨的核心议题', 'theme', o.theme, { rows: 4, placeholder: '例如：成长不是变得更强，而是知道自己为什么而强' })
+      + '<div class="muted" style="font-size:12px">主题是隐形骨架：它不直接写出来，但决定每一次选择往哪边倒。</div>';
+  } else if (section === 'acts') {
+    title = '三幕结构';
+    body = o.acts.map((a, i) => field(`${a.label}（${a.pct}）`, `act${i}`, outlineBeatsText(a.beats), {
+      rows: 5,
+      placeholder: '节拍名：内容（一行一个）',
+      hint: '一行一个节拍，例如：钩子：觉醒日，全校都在看天赋。'
+    })).join('');
+  } else if (section === 'conflict') {
+    title = '冲突';
+    body = field('外部冲突', 'external', o.conflict.external, { rows: 3, placeholder: '人与人 / 人与社会 / 人与自然' })
+      + field('内部冲突', 'internal', o.conflict.internal, { rows: 3, placeholder: '主角内心的挣扎' })
+      + field('交织', 'interwoven', o.conflict.interwoven, { rows: 3, placeholder: '外部情节如何逼主角直面内心缺陷' });
+  }
+  openModal({
+    title,
+    body,
+    footer: `<button class="btn secondary" data-close-modal>取消</button><button class="btn" data-action="save-bible" data-section="${section}">保存</button>`,
+    large: true
+  });
+}
+
+async function saveBibleSection(section) {
+  const modal = $('.modal');
+  const data = collectModalData(modal);
+  if (section === 'concept') await saveOutlineJson({ concept: data.concept || '' });
+  else if (section === 'theme') await saveOutlineJson({ theme: data.theme || '' });
+  else if (section === 'conflict') await saveOutlineJson({ conflict: { external: data.external || '', internal: data.internal || '', interwoven: data.interwoven || '' } });
+  else if (section === 'acts') {
+    const o = parseOutlineJson(state.work);
+    const acts = o.acts.map((a, i) => ({ ...a, beats: outlineTextBeats(data[`act${i}`] || '') }));
+    await saveOutlineJson({ acts });
+  }
+}
+
 async function renderOutline(content) {
+  const o = parseOutlineJson(state.work);
+  const plotlines = state.plotlines || [];
+  const chapters = state.chapters || [];
+  const chars = state.characters || [];
+  const terms = state.terms || [];
+  const mainLines = plotlines.filter((p) => p.kind === 'main');
+  const sideLines = plotlines.filter((p) => p.kind !== 'main');
+
+  const plotCard = (p) => {
+    const nodes = chapters
+      .filter((c) => c.plotline_id === p.id && !c.parent_id)
+      .sort((a, b) => (a.position ?? 0) - (b.position ?? 0) || a.id - b.id);
+    return `<div class="card bible-plot-card">
+      <div class="row" style="align-items:center">
+        <span class="chip ${p.kind === 'side' ? 'warn' : ''}">${p.kind === 'side' ? '支线' : '主线'}</span>
+        <b class="grow">${esc(plotlineDisplayTitle(p))}</b>
+        <button class="btn small secondary" data-action="edit-plotline" data-id="${p.id}">编辑</button>
+        <button class="btn small danger" data-action="delete-plotline" data-id="${p.id}">删</button>
+      </div>
+      <div class="bible-plot-sub">${esc(p.summary || '暂无简介')}</div>
+      ${nodes.length
+        ? `<div class="bible-nodes">${nodes.map((c, i) => `<div class="bible-node" data-action="open-chapter" data-id="${c.id}"><span class="bible-node-idx">${i + 1}</span><span class="grow">${esc(c.title)}</span><span class="muted" style="font-size:12px">${chapterWordCount(c)}字</span></div>`).join('')}</div>`
+        : '<div class="muted" style="font-size:12px;padding:4px 0">这条线还没有章节节点，可在下方「卷章结构」里给章节关联剧情线。</div>'}
+    </div>`;
+  };
+
+  const beatLine = (b) => `<div class="bible-beat"><span class="bd"></span><span>${b.name ? `<b>${esc(b.name)}</b>` : ''}${b.text ? `：${esc(b.text)}` : ''}</span></div>`;
+  const actCard = (a) => `
+    <div class="card bible-act">
+      <div class="bible-act-head"><b>${esc(a.label)}</b><span class="pct">${esc(a.pct)}</span></div>
+      ${a.beats.length
+        ? `<div class="bible-beats">${a.beats.map(beatLine).join('')}</div>`
+        : '<div class="muted" style="font-size:12px">这一幕还没有节拍，点右上角「编辑」补上。</div>'}
+    </div>`;
+
   content.innerHTML = `
-    <div class="page-head">
+    <div class="story-bible">
+      <nav class="bible-nav" aria-label="大纲目录">
+        <div class="bible-nav-group">故事基石</div>
+        <button class="bible-nav-link is-active" data-action="bible-jump" data-target="bible-concept"><svg class="nav-ic" aria-hidden="true"><use href="#ic-pencil"></use></svg>核心概念</button>
+        <button class="bible-nav-link" data-action="bible-jump" data-target="bible-theme"><svg class="nav-ic" aria-hidden="true"><use href="#ic-book"></use></svg>主题</button>
+        <button class="bible-nav-link" data-action="bible-jump" data-target="bible-acts"><svg class="nav-ic" aria-hidden="true"><use href="#ic-layers"></use></svg>三幕结构</button>
+        <button class="bible-nav-link" data-action="bible-jump" data-target="bible-conflict"><svg class="nav-ic" aria-hidden="true"><use href="#ic-clip"></use></svg>冲突</button>
+        <div class="bible-nav-group">结构</div>
+        <button class="bible-nav-link" data-action="bible-jump" data-target="bible-plot"><svg class="nav-ic" aria-hidden="true"><use href="#ic-pulse"></use></svg>剧情线 <span class="n">${plotlines.length}</span></button>
+        <button class="bible-nav-link" data-action="bible-jump" data-target="bible-volumes"><svg class="nav-ic" aria-hidden="true"><use href="#ic-lines"></use></svg>卷章结构 <span class="n">${chapters.length}</span></button>
+        <div class="bible-nav-group">引用</div>
+        <button class="bible-nav-link" data-action="go-view" data-view="characters"><svg class="nav-ic" aria-hidden="true"><use href="#ic-home"></use></svg>人物 <span class="n">${chars.length}</span></button>
+        <button class="bible-nav-link" data-action="go-view" data-view="terms"><svg class="nav-ic" aria-hidden="true"><use href="#ic-book"></use></svg>世界观 <span class="n">${terms.length}</span></button>
+        <p class="bible-nav-note">人物与世界观在「角色」「设定库」里维护，大纲只取它们的一句话摘要。</p>
+      </nav>
+
+      <div class="bible-body">
+        <section class="bible-sec" id="bible-concept">
+          <div class="bible-sec-head"><span class="k">01</span><h2>核心概念</h2><span class="grow"></span><button class="btn small secondary" data-action="edit-bible" data-section="concept">编辑</button></div>
+          <div class="card" style="padding:18px 20px">
+            ${o.concept ? `<p class="bible-concept">${esc(o.concept)}</p>` : '<p class="muted">还没写一句话故事。点「编辑」，用一行说清主角、目标、障碍。</p>'}
+            <div class="bible-formula">公式：一个〔特点鲜明〕的〔主角〕，为了〔某个目标〕，必须〔克服某种困难〕。</div>
+          </div>
+        </section>
+
+        <section class="bible-sec" id="bible-theme">
+          <div class="bible-sec-head"><span class="k">02</span><h2>主题</h2><span class="grow"></span><button class="btn small secondary" data-action="edit-bible" data-section="theme">编辑</button></div>
+          <div class="card" style="padding:16px 20px">
+            ${o.theme ? `<p class="bible-theme">${esc(o.theme)}</p>` : '<p class="muted">还没写主题。主题不直接写出来，但决定每一次选择往哪边倒。</p>'}
+          </div>
+        </section>
+
+        <section class="bible-sec" id="bible-acts">
+          <div class="bible-sec-head"><span class="k">03</span><h2>三幕结构</h2><span class="grow"></span><span class="muted" style="font-size:12px">按篇幅 25% / 50% / 25%</span><button class="btn small secondary" data-action="edit-bible" data-section="acts">编辑</button></div>
+          <div class="bible-acts">${o.acts.map(actCard).join('')}</div>
+        </section>
+
+        <section class="bible-sec" id="bible-conflict">
+          <div class="bible-sec-head"><span class="k">04</span><h2>冲突</h2><span class="grow"></span><button class="btn small secondary" data-action="edit-bible" data-section="conflict">编辑</button></div>
+          <div class="bible-conflict">
+            <div class="card"><h3>外部冲突</h3><p>${o.conflict.external ? esc(o.conflict.external) : '还没写：人与人 / 人与社会 / 人与自然。'}</p></div>
+            <div class="card"><h3>内部冲突</h3><p>${o.conflict.internal ? esc(o.conflict.internal) : '还没写：主角内心的挣扎。'}</p></div>
+          </div>
+          ${o.conflict.interwoven ? `<div class="bible-interweave"><p><b>交织</b>：${esc(o.conflict.interwoven)}</p></div>` : ''}
+        </section>
+
+        <section class="bible-sec" id="bible-plot">
+          <div class="bible-sec-head"><span class="k">05</span><h2>剧情线</h2>${helpDot('plotline')}<span class="grow"></span>
+            <span class="chip">大纲的一部分</span>
+            <button class="btn small secondary" data-action="plotline-health">剧情线体检</button>
+            <button class="btn small secondary" data-action="ai-gen-plotlines-new">AI 生成</button>
+            <button class="btn small" data-action="new-plotline">＋ 新建</button>
+          </div>
+          <p class="muted" style="font-size:12px;margin:-4px 0 12px">按线索横着看：主线走到哪了、支线在哪儿交汇。卷章结构按卷 / 章竖着看，同一章两处都能出现，改一边不会丢另一边。</p>
+          ${mainLines.length ? `<div class="bible-plot-group">${mainLines.map(plotCard).join('')}</div>` : ''}
+          ${sideLines.length ? `<div class="bible-plot-side-label">支线</div>${sideLines.map(plotCard).join('')}` : ''}
+          ${!mainLines.length && !sideLines.length ? '<div class="empty">还没有剧情线：点上方「＋ 新建」建第一条，或用「AI 生成」一次生成主线 + 支线。</div>' : ''}
+        </section>
+
+        <section class="bible-sec" id="bible-volumes">
+          <div class="bible-sec-head"><span class="k">06</span><h2>卷章结构</h2><span class="grow"></span>
+            <button class="btn small secondary" data-action="new-volume">＋ 新建卷</button>
+            <button class="btn small" data-action="new-chapter">＋ 新建章节/场景</button>
+          </div>
+          <div id="bible-volumes-body"></div>
+        </section>
+      </div>
+    </div>`;
+
+  // 卷章结构复用既有列表渲染（卷/章 + 编辑/删除/新增），避免两套口径。
+  renderOutlineList($('#bible-volumes-body'));
+}
+
+// ---------- 细纲 ----------
+function parseDetailJson(chapter) {
+  let raw = {};
+  try { raw = JSON.parse(chapter?.detail_json || '{}') || {}; } catch (_) { raw = {}; }
+  const str = (v) => String(v ?? '');
+  const num = (v) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : 0; };
+  return {
+    pov: str(raw.pov), time_place: str(raw.time_place), core_event: str(raw.core_event),
+    goal: str(raw.goal), conflict: str(raw.conflict), turn: str(raw.turn),
+    reveal: str(raw.reveal), foreshadow: str(raw.foreshadow), emotion: str(raw.emotion),
+    hook: str(raw.hook), target_words: num(raw.target_words ?? chapter?.target_words),
+    scenes: Array.isArray(raw.scenes)
+      ? raw.scenes.map((s) => ({ goal: str(s?.goal), pov: str(s?.pov), obstacle: str(s?.obstacle), result: str(s?.result) }))
+      : [],
+    timeline: Array.isArray(raw.timeline)
+      ? raw.timeline.map((t) => ({ time: str(t?.time), text: str(t?.text) }))
+      : []
+  };
+}
+
+function detailStatus(d) {
+  const filled = ['core_event', 'goal', 'conflict', 'turn', 'hook'].filter((k) => String(d[k] || '').trim()).length;
+  if (!filled) return 'none';
+  return filled >= 4 ? 'done' : 'half';
+}
+
+function detailDraftFor(chapter) {
+  if (!chapter) return null;
+  if (state.detailDraft && state.detailDraftChapterId === chapter.id) return state.detailDraft;
+  const d = parseDetailJson(chapter);
+  state.detailDraft = d;
+  state.detailDraftChapterId = chapter.id;
+  return d;
+}
+
+function readDetailForm() {
+  const chapter = state.chapters.find((c) => c.id === Number(state.detailChapterId)) || null;
+  const d = chapter ? { ...detailDraftFor(chapter) } : {};
+  const val = (name) => {
+    const el = document.querySelector(`.detail-editor [name="${name}"]`);
+    return el ? String(el.value || '') : '';
+  };
+  for (const k of ['pov', 'time_place', 'core_event', 'goal', 'conflict', 'turn', 'reveal', 'foreshadow', 'emotion', 'hook']) {
+    d[k] = val(`d-${k}`);
+  }
+  d.target_words = Number(val('d-target_words')) || 0;
+  const scenes = [];
+  document.querySelectorAll('.detail-editor [data-scene-row]').forEach((row) => {
+    const i = row.dataset.sceneRow;
+    scenes.push({ goal: val(`scene-${i}-goal`), pov: val(`scene-${i}-pov`), obstacle: val(`scene-${i}-obstacle`), result: val(`scene-${i}-result`) });
+  });
+  d.scenes = scenes;
+  const timeline = [];
+  document.querySelectorAll('.detail-editor [data-timeline-row]').forEach((row) => {
+    const i = row.dataset.timelineRow;
+    timeline.push({ time: val(`tl-${i}-time`), text: val(`tl-${i}-text`) });
+  });
+  d.timeline = timeline;
+  return d;
+}
+
+async function saveChapterDetail(chapterId) {
+  const d = readDetailForm();
+  const saved = await api(`/chapters/${chapterId}`, { method: 'PUT', body: { detail_json: JSON.stringify(d), target_words: d.target_words || 0 } });
+  upsertState('chapters', saved);
+  state.detailDraft = d;
+  state.detailDraftChapterId = Number(chapterId);
+  return saved;
+}
+
+async function aiFillChapterDetail(chapterId) {
+  const chapter = state.chapters.find((c) => c.id === Number(chapterId));
+  if (!chapter) return;
+  const d = readDetailForm();
+  const btn = document.querySelector('[data-action="ai-fill-detail"]');
+  if (btn) { btn.disabled = true; btn.textContent = '生成中…'; }
+  try {
+    await loadAIContext({ stage: 'draft' });
+    const messages = [
+      { role: 'system', content: '你是小说大纲策划助手。只输出一个 JSON 对象，不要 Markdown 代码块，不要任何解释。' },
+      { role: 'user', content: `请为下面这一章补全细纲，返回 JSON（所有字段都是字符串）：{"core_event":"","goal":"","conflict":"","turn":"","reveal":"","foreshadow":"","emotion":"","hook":""}\n\n章节标题：${chapter.title}\n现有大纲摘要：${chapter.summary || '无'}\n现有细纲：${JSON.stringify(d).slice(0, 1200)}` }
+    ];
+    const reply = await runHarnessFromMessages(messages, { model: policyModel('fast'), action: 'outline' });
+    const start = reply.indexOf('{');
+    const end = reply.lastIndexOf('}');
+    if (start < 0 || end <= start) throw new Error('模型没有返回 JSON');
+    let parsed = {};
+    try { parsed = JSON.parse(reply.slice(start, end + 1)); } catch (_) { throw new Error('模型返回的 JSON 解析失败'); }
+    const next = { ...d };
+    for (const k of ['core_event', 'goal', 'conflict', 'turn', 'reveal', 'foreshadow', 'emotion', 'hook']) {
+      if (typeof parsed[k] === 'string' && parsed[k].trim()) next[k] = parsed[k].trim();
+    }
+    state.detailDraft = next;
+    state.detailDraftChapterId = chapter.id;
+    await renderDetail($('#board-content'));
+    toast('AI 细纲已填入，确认后点保存', 'success');
+  } catch (e) {
+    toast(`AI 细纲失败：${e.message}`, 'error');
+    if (btn) { btn.disabled = false; btn.textContent = 'AI 生成细纲'; }
+  }
+}
+
+function detailEditorHtml(chapter) {
+  const d = detailDraftFor(chapter);
+  const volume = (state.volumes || []).find((v) => v.id === chapter.volume_id);
+  const estWords = Number(d.target_words) || chapterWordCount(chapter);
+  const inp = (name, value, placeholder = '') => `<input name="${name}" value="${esc(value || '')}" placeholder="${esc(placeholder)}">`;
+  const ta = (name, value, rows = 2, placeholder = '') => `<textarea name="${name}" rows="${rows}" placeholder="${esc(placeholder)}">${esc(value || '')}</textarea>`;
+  const sceneRow = (s, i) => `
+    <div class="detail-scene" data-scene-row="${i}">
+      <div class="row" style="align-items:center">
+        <b style="font-size:13px">场景 ${i + 1}</b><span class="grow"></span>
+        <button class="btn small danger" data-action="remove-detail-scene" data-idx="${i}">删除</button>
+      </div>
+      <div class="detail-scene-grid">
+        ${inp(`scene-${i}-goal`, s.goal, '场景目标')}
+        ${inp(`scene-${i}-pov`, s.pov, '视角人物')}
+        ${inp(`scene-${i}-obstacle`, s.obstacle, '阻碍')}
+        ${inp(`scene-${i}-result`, s.result, '结果 / 局面变化')}
+      </div>
+    </div>`;
+  const tlRow = (t, i) => `
+    <div class="detail-tl" data-timeline-row="${i}">
+      ${inp(`tl-${i}-time`, t.time, '时间')}
+      ${inp(`tl-${i}-text`, t.text, '发生了什么')}
+      <button class="btn small danger" data-action="remove-detail-tl" data-idx="${i}">删</button>
+    </div>`;
+  return `
+    <div class="detail-editor-head">
       <div>
-        <h1 class="page-title">大纲 ${helpDot('outline')}</h1>
-        <div class="page-sub">思维导图式查看重要节点与细分剧情，点击节点展开</div>
+        <h2>${esc(chapter.title)}</h2>
+        <div class="muted" style="font-size:13px">${esc(volume?.title || '未分卷')} · 本章推进</div>
       </div>
-      <div class="page-actions">
-        <button class="btn small ${state.outlineMode === 'mind' ? '' : 'secondary'}" data-action="set-outline-mode" data-mode="mind">思维导图</button>
-        <button class="btn small ${state.outlineMode === 'list' ? '' : 'secondary'}" data-action="set-outline-mode" data-mode="list">列表</button>
-        <button class="btn secondary" data-action="ai-gen-outline">✨ AI 大纲（整卷）</button>
-        <button class="btn secondary" data-action="new-volume">＋ 新建卷</button>
-        <button class="btn" data-action="new-chapter">＋ 新建章节/场景</button>
-      </div>
+      <div class="grow"></div>
+      <button class="btn small secondary" data-action="ai-fill-detail" data-id="${chapter.id}">AI 生成细纲</button>
+      <button class="btn small" data-action="save-chapter-detail" data-id="${chapter.id}">保存</button>
     </div>
-    <div id="outline-content"></div>`;
-  const target = $('#outline-content');
-  if (state.outlineMode === 'list') renderOutlineList(target);
-  else renderOutlineMind(target);
+    <div class="detail-meta">
+      ${d.pov ? `<span class="chip">视角 · ${esc(d.pov)}</span>` : ''}
+      <span class="chip">${estWords ? `预计 ${estWords} 字` : '未设字数'}</span>
+      ${d.emotion ? `<span class="chip warn">情绪 ${esc(d.emotion)}</span>` : ''}
+      <span class="chip">${detailStatus(d) === 'done' ? '细纲已完整' : detailStatus(d) === 'half' ? '细纲待补完' : '还没写细纲'}</span>
+    </div>
+    <dl class="detail-fields">
+      <dt>核心事件</dt><dd>${ta('d-core_event', d.core_event, 2, '一句话说清这一章发生了什么')}</dd>
+      <dt>人物目标</dt><dd>${ta('d-goal', d.goal, 2, '这一章里谁想要什么')}</dd>
+      <dt>冲突 / 障碍</dt><dd>${ta('d-conflict', d.conflict, 2, '什么在阻止他')}</dd>
+      <dt>转折 / 结果</dt><dd>${ta('d-turn', d.turn, 2, '局面变成了什么样')}</dd>
+      <dt>信息释放</dt><dd>${ta('d-reveal', d.reveal, 2, '读者新知道了什么')}</dd>
+      <dt>伏笔 / 呼应</dt><dd>${ta('d-foreshadow', d.foreshadow, 2, '埋了什么、回收了什么')}</dd>
+      <dt>情绪节奏</dt><dd>${inp('d-emotion', d.emotion, '紧张 / 舒缓 / 反转')}</dd>
+      <dt>结尾钩子</dt><dd>${ta('d-hook', d.hook, 2, '为什么想点下一章')}</dd>
+      <dt>视角</dt><dd>${inp('d-pov', d.pov, '谁的眼睛')}</dd>
+      <dt>时间 · 地点</dt><dd>${inp('d-time_place', d.time_place, '例如：深夜，旧档案馆')}</dd>
+      <dt>预计字数</dt><dd><input name="d-target_words" type="number" min="0" value="${Number(d.target_words) || ''}" placeholder="3000" style="max-width:140px"></dd>
+    </dl>
+
+    <div class="detail-subhead"><h3>场景清单</h3><span class="muted" style="font-size:12px">${d.scenes.length} 场</span><span class="grow"></span><button class="btn small secondary" data-action="add-detail-scene">＋ 加场景</button></div>
+    ${d.scenes.length
+      ? d.scenes.map(sceneRow).join('')
+      : '<div class="muted" style="font-size:12px;padding:4px 0">还没有场景。加一场，写清谁想要什么、什么在挡、结束时局面怎么变。</div>'}
+
+    <div class="detail-subhead"><h3>时间线</h3><span class="grow"></span><button class="btn small secondary" data-action="add-detail-tl">＋ 加时间点</button></div>
+    ${d.timeline.length
+      ? d.timeline.map(tlRow).join('')
+      : '<div class="muted" style="font-size:12px;padding:4px 0">还没有时间线。按先后记下关键事件，检查因果有没有漏洞。</div>'}
+
+    <div class="detail-foot">
+      <button class="btn" data-action="go-writing-from-detail" data-id="${chapter.id}">去写作台写这一章</button>
+      <span class="grow"></span>
+      <button class="btn small secondary" data-action="save-chapter-detail" data-id="${chapter.id}">保存细纲</button>
+    </div>`;
+}
+
+async function renderDetail(content) {
+  const chapters = state.chapters || [];
+  if (!chapters.length) {
+    content.innerHTML = `<div class="empty">还没有章节。先建一章，再来写细纲。<div class="mt-8"><button class="btn" data-action="new-chapter">＋ 新建章节/场景</button></div></div>`;
+    return;
+  }
+  const ordered = chapters.filter((c) => !c.parent_id).sort((a, b) => (a.position ?? 0) - (b.position ?? 0) || a.id - b.id);
+  if (!state.detailChapterId || !ordered.some((c) => c.id === state.detailChapterId)) {
+    state.detailChapterId = ordered[0].id;
+    state.detailDraft = null;
+    state.detailDraftChapterId = null;
+  }
+  const selected = ordered.find((c) => c.id === state.detailChapterId) || ordered[0];
+  state.detailChapterId = selected.id;
+  const volumes = state.volumes || [];
+  const volGroups = volumes.map((v) => ({ v, rows: ordered.filter((c) => c.volume_id === v.id) }));
+  const unassigned = ordered.filter((c) => !c.volume_id);
+  const rowOf = (c) => {
+    const st = detailStatus(parseDetailJson(c));
+    const no = String(ordered.indexOf(c) + 1).padStart(2, '0');
+    return `<button class="detail-ch ${c.id === selected.id ? 'is-active' : ''}" data-action="select-detail-chapter" data-id="${c.id}">
+      <span class="no">${no}</span>
+      <span class="tt">${esc(c.title)}</span>
+      <span class="st ${st === 'done' ? 'st--done' : st === 'half' ? 'st--half' : ''}" title="${st === 'done' ? '细纲已完整' : st === 'half' ? '细纲待补完' : '还没写细纲'}"></span>
+    </button>`;
+  };
+  content.innerHTML = `
+    <div class="detail-grid">
+      <div class="card detail-list">
+        <div class="detail-list-head"><span class="card-title">章节 · 细纲</span><span class="grow"></span><span class="muted" style="font-size:12px">${ordered.length}</span></div>
+        <div style="padding:4px">
+          ${volGroups.map(({ v, rows }) => (rows.length ? `<div class="detail-vol">${esc(v.title)}</div>${rows.map(rowOf).join('')}` : '')).join('')}
+          ${unassigned.length ? `<div class="detail-vol">未分卷</div>${unassigned.map(rowOf).join('')}` : ''}
+        </div>
+      </div>
+      <div class="card detail-editor" id="detail-editor">${detailEditorHtml(selected)}</div>
+    </div>`;
 }
 
 // ---------- writing view ----------
@@ -3350,7 +3966,7 @@ function openQualityProfileModal() {
   const profile = qualityProfileFor(workId);
   const payload = QP ? QP.exportTemplate(profile) : profile;
   openModal({
-    title: '🎛 作品级质量规则档案',
+    title: ' 作品级质量规则档案',
     body: `<div class="muted mb-8">这份档案会真正影响验收：篇幅硬下限会补进 'target_length' 的 <code>min_chars</code>，
       必落地字面会补进 'world_time_anchor'/'canon_conflict' 的 'must_contain'。
       它**不能**关掉语义复验、不能放宽授权跨度、不能改自动复修上限（那些是产品门禁，不是作品偏好）。</div>
@@ -3566,7 +4182,7 @@ function revisionClearWidening(issueId) {
 /**
  * 把"审稿前原文 / 未复验候选 / 已复验候选"落成**服务端历史版本**（2026-10-18 作者要求）。
  *
- * 为什么落 `chapter_save_versions` 而不是新表：作者已经有一个「🕘 历史版本」面板，
+ * 为什么落 `chapter_save_versions` 而不是新表：作者已经有一个「历史版本」面板，
  * 每一条都能查看 / 恢复，且恢复本身会先把当前正文再存一份（服务端固定安全底线）。
  * 也就是说"反悔"走的是**已经存在的通道**，不新增任何正文写入路径。
  *
@@ -3819,17 +4435,17 @@ async function renderWriting(content) {
       <button class="btn small" data-action="new-chapter">＋</button>
     </div>
     ${volumes.length ? volumes.map((v) => `
-      <div class="muted" style="padding:6px 8px">📚 ${esc(v.title)}</div>
+      <div class="muted" style="padding:6px 8px">${esc(v.title)}</div>
       <ul class="tree">
         ${rootsOfVolumeFn(v.id).length ? rootsOfVolumeFn(v.id).map((c) => `
-          <li><div class="tree-item ${current && current.id === c.id ? 'active' : ''}" data-action="open-chapter" data-id="${c.id}">📄 ${esc(c.title)}</div></li>
+          <li><div class="tree-item ${current && current.id === c.id ? 'active' : ''}" data-action="open-chapter" data-id="${c.id}">${esc(c.title)}</div></li>
         `).join('') : '<li class="muted" style="padding:2px 8px">空</li>'}
       </ul>
     `).join('') : ''}
     <div class="muted" style="padding:6px 8px">未分卷</div>
     <ul class="tree">
       ${unassigned.map((c) => `
-        <li><div class="tree-item ${current && current.id === c.id ? 'active' : ''}" data-action="open-chapter" data-id="${c.id}">📄 ${esc(c.title)}</div></li>
+        <li><div class="tree-item ${current && current.id === c.id ? 'active' : ''}" data-action="open-chapter" data-id="${c.id}"> ${esc(c.title)}</div></li>
       `).join('') || '<li class="muted" style="padding:2px 8px">暂无章节</li>'}
     </ul>`;
 
@@ -3866,16 +4482,16 @@ async function renderWriting(content) {
           </div>
           <span class="toolbar-sep"></span>
           <div class="toolbar-group" title="AI 生成">
-            <button class="btn small" data-action="toolbar-ai-write"${helpTitle('slow_channel')}>✍️ AI 写作</button>
-            <button class="btn small secondary" data-action="toolbar-ai-polish"${helpTitle('direct_channel')}>✨ 润色</button>
-            <button class="btn small secondary" data-action="toolbar-ai-expand"${helpTitle('direct_channel')}>📖 扩写</button>
+            <button class="btn small" data-action="toolbar-ai-write"${helpTitle('slow_channel')}> AI 写作</button>
+            <button class="btn small secondary" data-action="toolbar-ai-polish"${helpTitle('direct_channel')}> 润色</button>
+            <button class="btn small secondary" data-action="toolbar-ai-expand"${helpTitle('direct_channel')}> 扩写</button>
           </div>
           <span class="toolbar-sep"></span>
           <div class="toolbar-group" title="文档操作">
-            <button class="btn small" data-action="manual-save-chapter">💾 手动保存</button>
-            <button class="btn small secondary" data-action="open-save-history">🕘 历史版本</button>
-            <button class="btn small" data-action="link-term-modal">🔗 关联设定</button>
-            <button class="btn small secondary" data-action="export-chapter-txt" data-id="${current.id}" title="导出本章为 TXT">📤 本章</button>
+            <button class="btn small" data-action="manual-save-chapter"> 手动保存</button>
+            <button class="btn small secondary" data-action="open-save-history"> 历史版本</button>
+            <button class="btn small" data-action="link-term-modal"> 关联设定</button>
+            <button class="btn small secondary" data-action="export-chapter-txt" data-id="${current.id}" title="导出本章为 TXT"> 本章</button>
             ${state.editorLayout === 'single' ? `<select id="chapter-switcher" title="单栏布局下目录被隐藏，用这里切换章节" style="max-width:200px">${chapters.map((c) => `<option value="${c.id}" ${c.id === current.id ? 'selected' : ''}>${esc(c.title)}</option>`).join('')}</select>` : ''}
           </div>
         </div>
@@ -4063,7 +4679,7 @@ function chapterPanelHtml() {
   const p = state.chapterPanel;
   if (!p) return '<div class="muted">正在读取本章状态…</div>';
   if (p.enabled === false) {
-    return `<div class="muted">该作品未开启时态故事状态引擎：可在「🧭 故事状态与披露」页开启（开启后新保存的章节才会建立历史状态）。</div>`;
+    return `<div class="muted">该作品未开启时态故事状态引擎：可在「故事状态与披露」页开启（开启后新保存的章节才会建立历史状态）。</div>`;
   }
   if (p.error || p.ok === false) {
     return `<div class="redline-scan warn">本章状态读取失败：${esc(String(p.error || p.reason || '未知原因'))}。为避免误导，这里不显示推测内容。</div>`;
@@ -4204,11 +4820,11 @@ function renderReference(tab = 'terms') {
         <label class="muted">写作指令 / 补充要求（可留空）</label>
         <textarea id="ai-prompt" placeholder="例如：写出主角第一次觉醒天赋的场景，节奏先缓后急"></textarea>
         <div class="row">
-          <button class="btn small grow" data-action="ai-write">✍️ 续写/生成</button>
+          <button class="btn small grow" data-action="ai-write"> 续写/生成</button>
         </div>
         <div class="row">
-          <button class="btn small secondary grow" data-action="ai-outline">📋 生成细纲</button>
-          <button class="btn small secondary grow" data-action="ai-personality">🎭 性格校对</button>
+          <button class="btn small secondary grow" data-action="ai-outline"> 生成细纲</button>
+          <button class="btn small secondary grow" data-action="ai-personality"> 性格校对</button>
         </div>
         <div id="ai-output" class="ai-output">AI 结果会显示在这里</div>
         <button class="btn small secondary" data-action="ai-insert" id="ai-insert-btn" style="display:none">插入到光标处</button>
@@ -4311,7 +4927,7 @@ async function renderContextTab(list) {
   // OpenViking 语义召回层：状态 + 命中来源（写入 AI 上下文的新增分层）。
   const recall = ctx.semantic_recall || {};
   const recallStatusText = {
-    ok: '✓ 已召回', unavailable: '⚠ 记忆库不可用（不阻塞写作）', disabled: '已关闭',
+    ok: '✓ 已召回', unavailable: ' 记忆库不可用（不阻塞写作）', disabled: '已关闭',
     'no-hits': '无命中（阈值 0.3）', empty: '暂无查询内容', error: '召回出错', unknown: '—'
   }[recall.status] || '—';
   const recallHits = (recall.hits || []).map((h) => `
@@ -4328,13 +4944,13 @@ async function renderContextTab(list) {
     return `<label class="row tree-item context-char-row" style="gap:6px">
       <input type="checkbox" data-action="context-char-toggle" data-id="${c.id}" ${forced ? 'checked' : ''}>
       <span>${esc(c.name)}</span>
-      <span class="grow muted" style="font-size:11px">${inScene ? (forced ? '👤 强制带入' : '✓ 已自动带入') : '未带入'}</span>
+      <span class="grow muted" style="font-size:11px">${inScene ? (forced ? ' 强制带入' : '✓ 已自动带入') : '未带入'}</span>
     </label>`;
   }).join('');
   list.innerHTML = `
     <div class="muted" style="padding:4px 2px">上下文预览：AI 实际收到的分层装配与出场角色</div>
     <div class="row mb-8" style="gap:6px">
-      <button class="btn small grow" data-action="context-refresh">🔄 重新装配</button>
+      <button class="btn small grow" data-action="context-refresh"> 重新装配</button>
     </div>
     <div class="ref-group-title">出场角色（${(ctx.scene_characters || []).length}）· 勾选 = 强制带入本章</div>
     <div class="context-char-list">${charRows || '<div class="muted" style="padding:2px 4px">暂无角色</div>'}</div>
@@ -4387,7 +5003,7 @@ function setEditorEmptyHoldStatus(reason) {
   if (!status) return;
   const n = Number(state.editorSaveFailedSnapshot?.chapter_chars)
     || (state.editorEmptyBlocked ? knownChapterBodyChars(state.editorEmptyBlocked.id) : 0);
-  status.innerHTML = `<span class="err">⏸ ${esc(reason)}：已暂停保存，正文未被覆盖</span>` + (n ? ` · <span>原正文 ${n} 字仍在</span>` : '');
+  status.innerHTML = `<span class="err"> ${esc(reason)}：已暂停保存，正文未被覆盖</span>` + (n ? ` · <span>原正文 ${n} 字仍在</span>` : '');
 }
 
 function scheduleSave() {
@@ -4409,7 +5025,7 @@ function scheduleSave() {
     state.editorSaveTimer = null;
     const snap = state.editorSaveSnapshot;
     state.editorSaveSnapshot = null;
-    // 🛡 空内容保存护栏（2026-10-02 事故后重做）：正文本来有内容、编辑器却空了 —— 一次误触
+    // 空内容保存护栏（2026-10-02 事故后重做）：正文本来有内容、编辑器却空了 —— 一次误触
     // （全选删除 / 误按替换 / 另一条写通道把内容换掉了）就会在 800ms 后把整章覆盖成空白。
     //
     // 与旧实现的区别（事故复盘）：旧版在这里弹 confirm 让作者确认，而**判据是内存里的
@@ -4426,7 +5042,7 @@ function scheduleSave() {
       // 必须**当场**把恢复条画出来：两条出路（取回原稿 / 确认清空）都在那里，
       // 否则作者只看到一句"用恢复条…"却找不到任何按钮（2026-10-04 报障原文：
       // "你没有按钮让我选择清空本章，一刷新又恢复了"）。
-      // ⚠️ 只调 refreshChapterRecovery 不够：它以前只取数据不碰 DOM，而且"该章数据已取过"
+      //  只调 refreshChapterRecovery 不够：它以前只取数据不碰 DOM，而且"该章数据已取过"
       // （state.recoveryForChapter === snap.id，打开章节后必然如此）时连这个调用都会被跳过。
       refreshRecoveryBar(snap.id);
       if (snap.id && state.recoveryForChapter !== snap.id) refreshChapterRecovery(snap.id).catch(() => { /* 提示层失败不影响写作 */ });
@@ -4445,7 +5061,7 @@ function scheduleSave() {
 // F-01：立即落盘——清掉待执行的定时器并把最新快照同步保存（幂等：无待保存快照时为空操作）。
 // 在所有「切换章节 / 离开写作视图 / 切换作品 / 手动·批量保存前」路径调用，确保 800ms 内切章不丢字。
 //
-// 🚦 导航闸门的口径（2026-10-02 事故后修正）：**正文永远不会因为导航而丢**，所以"保存有问题"
+// 导航闸门的口径（2026-10-02 事故后修正）：**正文永远不会因为导航而丢**，所以"保存有问题"
 // 只该给出提示与出路，不该把作者锁在原地。旧实现只要存在未解决的空内容暂停 / 保存失败快照
 // 就返回 false，而它被 20 多处导航调用 —— 于是任何一次保存异常都会让切章、开面板、AI 工具
 // 全部失灵，"保存问题影响正常操作"的最大来源正是这里。
@@ -4799,7 +5415,7 @@ function clearEditorEmptyBlockIfStale() {
   if (editorSnapIsBlank(editor.innerHTML)) return false;   // 真的还是空的：保留暂停态
   state.editorEmptyBlocked = null;
   state.editorSaveFailedSnapshot = null;
-  // 恢复条上那条「🛡 编辑器是空的，自动保存已暂停」此刻已经过期（正文回来了）：
+  // 恢复条上那条「编辑器是空的，自动保存已暂停」此刻已经过期（正文回来了）：
   // 不刷新的话它会一直挂着，比不提示更误导。刷新失败不影响保存本身。
   const box = typeof document !== 'undefined' ? document.getElementById('chapter-recovery') : null;
   const cur = (state.chapters || []).find((c) => Number(c.id) === Number(blocked.id));
@@ -4871,7 +5487,7 @@ async function renderRedlineTab(list) {
         ${exceptions}
       </div>`;
   }
-  html += `<div class="row mt-8"><button class="btn small grow" data-action="redline-manage">⚙️ 管理红线</button></div>`;
+  html += `<div class="row mt-8"><button class="btn small grow" data-action="redline-manage"> 管理红线</button></div>`;
   list.innerHTML = html;
 }
 
@@ -4904,7 +5520,7 @@ async function openRedlineManager() {
     return;
   }
   openModal({
-    title: '⚙️ 写作红线管理',
+    title: ' 写作红线管理',
     body: `
       <div class="muted mb-8">反 AI 腔扫描按此清单执行；豁免词用于「单字慎用词」的整词放行（如 眸 → 豁免 眼眸/回眸/眸色）。保存后成为本作品的红线清单（覆盖全局默认）。</div>
       <div id="redline-rows">${rows.map((r) => redlineRowHtml(r)).join('') || '<div class="muted" id="redline-empty">暂无红线，点下方按钮添加</div>'}</div>
@@ -5026,7 +5642,7 @@ async function saveCurrentChapter() {
 // F-16：写通道注释——PUT /chapters/:id = 编辑器保存（自动/手动，乐观锁 + 白名单消毒）；
 // 另有 POST /novel/chapter_save = 审稿合并 / 批量生成写回（走 textToParagraphsHtml，旧稿自动存历史版本）。
 //
-// ⚠️ 手动保存空正文的护栏（2026-10-02 事故后补）：手动保存**不是**空正文的旁路。
+//  手动保存空正文的护栏（2026-10-02 事故后补）：手动保存**不是**空正文的旁路。
 // 事故形状：手动保存这条路只经过 saveCurrentChapter（没有任何空内容判据），而它的孪生调用方
 // applyAIReply 在"应用 AI 结果"前正是用它做备份 —— 于是"编辑器被清空"这件事既没有护栏
 // 也没有提示，一路写到库里。现在它与自动保存共用同一条判据，共享同一个显式出口。
@@ -5037,7 +5653,7 @@ async function manualSaveChapter() {
   const id = Number(editor.dataset.chapterId);
   if (!id) return;
   // F-01：取消待执行的自动保存定时器，避免与本次手动 PUT 重复写入（乐观锁下会误判 409）。
-  // ⚠️ 待写快照不能直接丢：它可能就是**别的章**还没落盘的那一份（作者刚切过来就点了手动保存）。
+  //  待写快照不能直接丢：它可能就是**别的章**还没落盘的那一份（作者刚切过来就点了手动保存）。
   // 属于本章的可以直接丢——本次 PUT 写的就是编辑器里同一份内容。
   if (state.editorSaveTimer) { clearTimeout(state.editorSaveTimer); state.editorSaveTimer = null; }
   if (state.editorSaveSnapshot && Number(state.editorSaveSnapshot.id) !== id) holdPendingEditorSnapshot(state.editorSaveSnapshot);
@@ -5396,7 +6012,7 @@ async function restoreChapterDraft() {
   if (!d || !chapterId) return;
   if (!confirm('取回这版生成稿并覆盖当前正文吗？（当前正文会自动存为一条历史版本）')) return;
   try {
-    // ⚠️ 必须转成段落 HTML 再写回（2026-10-01 实测缺陷）：草稿来自 AI 成文的**纯文本**，
+    //  必须转成段落 HTML 再写回（2026-10-01 实测缺陷）：草稿来自 AI 成文的**纯文本**，
     // 直接当 HTML 写进正文会让浏览器把全部换行折叠掉——正文变成一整段，看起来"取回后没重新排版"。
     // 服务端已在写入/读取两侧归一化，这里再兜一层：任何来源的草稿都不会再以裸文本进正文。
     // 已含 <p>/<br> 的草稿原样写回（不会被二次包装）。
@@ -5530,7 +6146,7 @@ async function dismissChapterReview() {
     return;
   }
   // 结构化报告：复用正常审稿弹窗。
-  // ⚠️ 底稿与绑定都用**函数自己算出的 chapterId**（来自 review.chapter_id），而不是 state.currentChapterId：
+  //  底稿与绑定都用**函数自己算出的 chapterId**（来自 review.chapter_id），而不是 state.currentChapterId：
   // 报告是"按章"读出来的，以它为准才不会张冠李戴；两者若不同，由 revisionBaseArticle 去取
   // 那一章已保存的正文（取不到就把底稿留空，让「按清单修稿」被前置校验拦下，而不是拿错章的正文去修）。
   let article = '';
@@ -5560,7 +6176,7 @@ async function resumeHarnessJob(jobId) {
     toast('已有 AI 任务进行中，请等它结束再接入其它任务', 'error');
     return;
   }
-  // ⚠️ 检查之后立即置位：与 runHarnessJob 同一条规则——检查与置位之间只要隔着一个
+  //  检查之后立即置位：与 runHarnessJob 同一条规则——检查与置位之间只要隔着一个
   // await（这里原本隔着 /harness/recovered 的 GET），两次点击就能同时穿过互斥检查。
   state.aiTaskRunning = true;
   try {
@@ -5580,7 +6196,7 @@ async function resumeHarnessJob(jobId) {
       return;
     }
     const label = isBlueprintJob(job)
-      ? '📐 蓝图'
+      ? ' 蓝图'
       : (job.stage || (job.kind === 'review' ? 'AI 审稿' : job.kind === 'revision' ? 'AI 修稿' : 'AI 写作'));
     if (typeof traceLongOp === 'function') traceLongOp(label);
     const progress = showAITaskProgress(`${label} · 已接回进度，正在等待完成…`);
@@ -5605,7 +6221,7 @@ async function resumeHarnessJob(jobId) {
       progress.close();
     }
   } finally {
-    // ⚠️ 无条件释放互斥锁：pollHarnessJob 会再次置位，但收尾只发生在 runHarnessJob
+    //  无条件释放互斥锁：pollHarnessJob 会再次置位，但收尾只发生在 runHarnessJob
     // 的 finally 里 —— 「接回进度」这条路不走它。这里不释放的话，一次失败/成功的
     // 接回（包括上面提前 return 的路径）都会让所有 AI 任务被永久锁死，直到刷新页面。
     state.aiTaskRunning = false;
@@ -5661,12 +6277,12 @@ async function revisionBaseArticle(chapterId) {
   const editor = $('#editor-content');
   if (!target) return editor ? editorPlainText(editor.innerHTML) : '';
   // 目标章就是当前章**且编辑器在 DOM 里** → 用编辑器（含未保存改动，最准）。
-  // ⚠️ 编辑器只在写作视图存在：切到总览/设定/日志等视图后 `#editor-content` 被卸载，
+  //  编辑器只在写作视图存在：切到总览/设定/日志等视图后 `#editor-content` 被卸载，
   // 此时若还走编辑器分支就会**静默拿到空串**（契约是"取不到就抛错，由调用方明确告知，不猜"）——
   // 「接回进度」等待期间切视图正好命中这条路（第五轮重审抓到）。所以这里退回库里的正文。
   if (target === current && editor) return editorPlainText(editor.innerHTML);
   const row = await api(`/chapters/${target}`);
-  // ⚠️ "读不到这一章"与"这一章没有正文"必须**分开**（本函数头注释的契约：取不到就抛错，不猜）：
+  //  "读不到这一章"与"这一章没有正文"必须**分开**（本函数头注释的契约：取不到就抛错，不猜）：
   // 下游（合并闸门）按指纹判断"正文有没有被动过"，而空正文是**合法**的底稿（AI 写作草稿链
   // 合并的就是一个空章）。这里若把"取不到行"也返回空串，两者就再也分不出来，
   // 闸门只能二选一：要么永远拦住空章（2026-10-06 报障的形状），要么把读失败当"正文没变"放行。
@@ -5777,7 +6393,7 @@ async function finalizeHarnessOutput(r) {
     }
     // 修稿产出有两种形态：补丁式（新的默认，输出 JSON）与整章重写（兜底/历史任务）。
     // 这里必须两种都认——否则刷新后接回进度，会把 JSON 当成正文塞进差异预览。
-    // ⚠️ 2026-10-09（审查修复）：这条路径以前**没传 ctx**，于是 v2 补丁在这里会跳过
+    //  2026-10-09（审查修复）：这条路径以前**没传 ctx**，于是 v2 补丁在这里会跳过
     //   "引用了未勾选问题"的校验（`selectedIssueIds` 为 null），章号还会回落成"当前打开的章"
     //   —— 同一份产物，刷新前拦得住、刷新后拦不住。现在按**本任务那一章**建快照并带上章号。
     // E03：勾选集合优先取**落库的选择记录**（刷新后内存里已经没有本次勾选）；
@@ -5897,7 +6513,7 @@ async function renderTerms(content) {
             <button class="btn small danger" data-action="delete-category" data-id="${c.id}">删</button>
           </div>
         `).join('')}
-        <div class="mt-12" style="display:flex;gap:6px"><button class="btn small secondary" data-action="new-term">＋ 新建词条</button><button class="btn small secondary" data-action="ai-gen-terms-new" title="AI 生成词条（可一次生成多条）">✨ AI 词条</button></div>
+        <div class="mt-12" style="display:flex;gap:6px"><button class="btn small secondary" data-action="new-term">＋ 新建词条</button><button class="btn small secondary" data-action="ai-gen-terms-new" title="AI 生成词条（可一次生成多条）">AI 词条</button></div>
       </div>
       <div class="panel terms-list">
         <div class="mb-8"><input id="term-search" placeholder="搜索词条..." value=""></div>
@@ -5947,7 +6563,8 @@ async function renderCharacters(content) {
         <div class="row mb-8">
           <b>角色</b>
           <div class="grow"></div>
-          <button class="btn small secondary" data-action="ai-gen-characters-new" title="AI 生成角色（完整档案，可一次生成多个）">✨ AI</button>
+          <button class="btn small secondary" data-action="ai-gen-characters-new" title="AI 生成角色（完整档案，可一次生成多个）"> AI</button>
+          <button class="btn small secondary" data-action="open-character-arcs" title="人物弧里程碑（只读 + 增删）"> 人物弧</button>
           <button class="btn small" data-action="new-character">＋</button>
         </div>
         <input id="character-search" placeholder="搜索角色..." class="mb-8">
@@ -5969,7 +6586,7 @@ async function renderCharacters(content) {
             <h3 style="margin:0">${esc(selected.name)}</h3>
             <div class="grow"></div>
             <button class="btn secondary small" data-action="edit-character" data-id="${selected.id}">编辑档案</button>
-            <button class="btn secondary small" data-action="char-status-events" data-id="${selected.id}" title="查看该角色相关事件，一键同步为当前状态">⏱ 状态事件</button>
+            <button class="btn secondary small" data-action="char-status-events" data-id="${selected.id}" title="查看该角色相关事件，一键同步为当前状态"> 状态事件</button>
             <button class="btn small" data-action="add-relation">＋ 关系</button>
             <button class="btn small danger" data-action="delete-character" data-id="${selected.id}">删除</button>
           </div>
@@ -6010,6 +6627,126 @@ async function renderCharacters(content) {
     </div>`;
 }
 
+/**
+ * M4 界面入口：人物弧里程碑（只读列表 + 新增/删除）。
+ *
+ * 后端已提供 GET/POST/DELETE /api/novel/character_arc(s)，此前没有任何入口。
+ * 互动约束：
+ *   · achievements 必须绑定章节：前端先拦（提示与后端 400 同一条理由），后端仍会再校验一次；
+ *   · 保存/删除成功后**重新拉取**列表再重画弹层（弹层里的列表才是权威视图）；
+ *   · 失败把后端 message 原样 toast（api() 抛出的就是后端 error 文本，不做二次包装）。
+ * 写请求走现有 api()（同源作者通道：不带 X-Novel-Agent，与项目其它写请求一致）。
+ */
+async function openCharacterArcsModal() {
+  const workId = state.workId;
+  if (!workId) { toast('请先选择作品', 'error'); return; }
+  let data;
+  try {
+    data = await api(`/novel/character_arcs?work_id=${workId}`);
+  } catch (e) {
+    toast(`人物弧读取失败：${e.message}`, 'error');
+    return;
+  }
+  const arcs = Array.isArray(data.arcs) ? data.arcs : [];
+  const characters = Array.isArray(state.characters) ? state.characters : [];
+  const chapters = Array.isArray(state.chapters) ? state.chapters : [];
+  const phaseLabel = (p) => (p === 'achieved' ? '已达成' : '计划中');
+  const rows = arcs.length ? arcs.map((a) => {
+    const chIdx = Number(a.chapter_index);
+    const chapterText = Number.isFinite(chIdx) && chIdx >= 0
+      ? `第 ${chIdx + 1} 章${a.chapter_title ? ` · ${esc(a.chapter_title)}` : ''}`
+      : '未指定章节';
+    return `<div class="tree-item">
+      <span class="chip">${esc(a.character_name || '未知角色')}</span>
+      <span class="grow">${esc(a.milestone || '')}</span>
+      <span class="chip ${a.phase === 'achieved' ? '' : 'warn'}">${phaseLabel(a.phase)}</span>
+      <span class="muted">${chapterText}</span>
+      ${a.evidence_event_id ? `<span class="muted">证据事件 #${Number(a.evidence_event_id)}</span>` : ''}
+      <button class="btn small danger" data-action="delete-character-arc" data-id="${Number(a.id)}">删除</button>
+    </div>`;
+  }).join('') : '<div class="muted" style="padding:4px 0">暂无里程碑</div>';
+  const body = `
+    <div class="muted" style="margin-bottom:8px">里程碑只在「已达成且章序 ≤ 当前章」时进入上下文；「计划中」只在这里展示，不会进模型输入。</div>
+    <div class="mb-12">${rows}</div>
+    <div class="mt-12" style="border-top:1px solid rgba(255,255,255,.08);padding-top:8px">
+      <div class="row">
+        <select name="arc-character" class="grow">
+          <option value="">选择角色…</option>
+          ${characters.map((c) => `<option value="${Number(c.id)}">${esc(c.name || '未命名')}</option>`).join('')}
+        </select>
+        <select name="arc-phase">
+          <option value="planned">计划中（planned）</option>
+          <option value="achieved">已达成（achieved）</option>
+        </select>
+      </div>
+      <input name="arc-milestone" placeholder="里程碑（一句话）" class="mt-8" style="width:100%">
+      <div class="row mt-8">
+        <select name="arc-chapter" class="grow">
+          <option value="">未指定（仅 planned）</option>
+          ${chapters.map((c) => `<option value="${Number(c.id)}">第 ${Number(c.position) + 1} 节 ${esc(c.title || '未命名')}</option>`).join('')}
+        </select>
+        <input name="arc-note" placeholder="备注（可选）" class="grow">
+      </div>
+    </div>
+  `;
+  openModal({
+    title: ' 人物弧',
+    body,
+    // 保存按钮放**页脚**而不是正文末尾（2026-12-06 真机点击报障）：
+    // 短窗口/里程碑行变多时，正文区会滚动或被 max-height 裁切；按钮留在正文末尾时，
+    // 它可能正好落在裁切边界上、被页脚覆盖——现象是"按钮看得见、点了没反应、也没有 toast"。
+    // 页脚不滚动，放这里保证任何窗口高度下都可点。
+    footer: '<button class="btn secondary" data-close-modal>关闭</button>'
+      + '<button class="btn" type="button" data-action="save-character-arc">保存里程碑</button>',
+    large: true,
+    // 有表单输入：保留默认的"脏了不关"，避免误点遮罩丢掉刚写的里程碑。
+  });
+}
+
+async function saveCharacterArc() {
+  const workId = state.workId;
+  const readField = (name) => {
+    const el = document.querySelector(`.modal [name="${name}"]`);
+    return el ? String(el.value || '') : '';
+  };
+  const characterId = Number(readField('arc-character')) || 0;
+  const milestone = readField('arc-milestone').trim();
+  const phase = readField('arc-phase') === 'achieved' ? 'achieved' : 'planned';
+  const chapterRaw = readField('arc-chapter');
+  const chapterId = chapterRaw ? Number(chapterRaw) : null;
+  const note = readField('arc-note').trim();
+  if (!workId) { toast('请先选择作品', 'error'); return; }
+  if (!characterId) { toast('请先选择角色', 'error'); return; }
+  if (!milestone) { toast('请填写里程碑', 'error'); return; }
+  // 前端先拦：已达成却没有绑定章节。后端同样会 400（双保险），提示口径保持一致。
+  if (phase === 'achieved' && !chapterId) { toast('已达成必须绑定已写章节', 'error'); return; }
+  try {
+    await api('/novel/character_arc', {
+      method: 'POST',
+      body: { work_id: workId, character_id: characterId, milestone, phase, chapter_id: chapterId, note },
+    });
+    toast('人物弧已保存', 'success');
+    await openCharacterArcsModal();
+  } catch (e) {
+    toast(e.message, 'error'); // 后端 message 原样（api() 直接用它构造 Error）
+  }
+}
+
+async function deleteCharacterArc(id) {
+  const arcId = Number(id) || 0;
+  if (!arcId) return;
+  if (!confirm('确定删除这条人物弧里程碑？删除后不可恢复。')) return;
+  const workId = state.workId;
+  if (!workId) { toast('请先选择作品', 'error'); return; }
+  try {
+    await api('/novel/character_arc', { method: 'DELETE', body: { work_id: workId, id: arcId } });
+    toast('人物弧已删除', 'success');
+    await openCharacterArcsModal();
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+}
+
 // ---------- 创作上下文（历史名 SillyTavern 设置；R06 只改用户面命名，内部 st/renderST 保持不变） ----------
 // R07：编辑规则卡（三档编辑 / 七项能力 / 题材档）。这一块只负责**作者意图**的读写与预览：
 // 规则块本身由宿主装配器产出（/novel/editing 返回目录与选择），打开后真的进入 assembled。
@@ -6039,7 +6776,7 @@ function renderEditRulesCard() {
     <div class="card mb-12">
       <div class="card-head">
         <span class="card-title">编辑规则（三档编辑 / 创作能力 / 题材）</span>
-        <button class="btn small secondary" data-action="scan-edit-rules" title="按已启用能力对当前章节做确定性检查（不调用模型、不花额度）">🔍 扫描本章</button>
+        <button class="btn small secondary" data-action="scan-edit-rules" title="按已启用能力对当前章节做确定性检查（不调用模型、不花额度）"> 扫描本章</button>
         <button class="btn small" data-action="save-edit-rules">保存编辑规则</button>
       </div>
       <div class="muted" style="font-size:12px">默认关闭；关闭时这些规则**不进入**发给模型的提示词（旧作品行为不变）。打开后规则块进入上下文，并在「运行追踪 / 上下文贡献记录」里留下版本与内容 hash。保护规则（保真底线）是例外：它**始终**会随润色 / 修稿提示词下发——"改错编号、删掉转场句"不属于创作偏好。</div>
@@ -6164,7 +6901,7 @@ function renderAuthorStyleCard() {
       <div class="card-head">
         <span class="card-title">作者样文与文风档案${helpDot('author_style')}</span>
         <button class="btn small secondary" data-action="new-author-sample">＋ 添加样文</button>
-        <button class="btn small secondary" data-action="analyze-author-profile" title="确定性计数：不调用模型、不花额度">📊 分析样文</button>
+        <button class="btn small secondary" data-action="analyze-author-profile" title="确定性计数：不调用模型、不花额度"> 分析样文</button>
       </div>
       <div class="muted" style="font-size:12px">样文是**独立数据来源**：只用于文风分析与风格证据（按预算选择后进入请求），<b>不会</b>变成本书的人物/地点/事件/正典事实，也不会改变工具授权。单篇 ≤ ${esc(String(limits.per_sample_chars || 20000))} 字、整书 ≤ ${esc(String(limits.total_chars || 200000))} 字 / ${esc(String(limits.max_samples || 20))} 篇。</div>
       <div class="st-character-list mt-8">
@@ -6204,7 +6941,7 @@ function renderAuthorStyleCard() {
         }).join('')}
         <div class="row mt-8">
           <div class="grow muted" style="font-size:12px">${conflicts.length
-            ? `⚠ 需要你裁决：${conflicts.map((c) => `${esc(c.other_tier)}「${esc(c.other_text)}」可能抵消长期方向`).join('；')}`
+            ? ` 需要你裁决：${conflicts.map((c) => `${esc(c.other_tier)}「${esc(c.other_text)}」可能抵消长期方向`).join('；')}`
             : '没有检测到跨档冲突。'}</div>
           <button class="btn small" data-action="save-author-intents">保存三级意图</button>
         </div>
@@ -6398,7 +7135,7 @@ function renderStoryStateCard() {
     <div class="card mb-12">
       <div class="card-head">
         <span class="card-title">故事状态与读者披露${helpDot('disclosure')}</span>
-        <button class="btn small secondary" data-action="refresh-disclosure" title="按当前章重算（只读，不改任何状态）">🔄 按当前章重算</button>
+        <button class="btn small secondary" data-action="refresh-disclosure" title="按当前章重算（只读，不改任何状态）"> 按当前章重算</button>
         <button class="btn small ${o.enabled ? 'secondary' : ''}" data-action="toggle-story-state">${o.enabled ? '关闭故事状态' : '开启故事状态'}</button>
       </div>
       <div class="muted" style="font-size:12px">机制${o.enabled ? '已开启' : '未开启'}｜正典事实 ${esc(String(o.facts ?? 0))}｜时间线 ${esc(String(o.timeline ?? 0))}｜角色知识 ${esc(String(o.knowledge ?? 0))}｜待确认提案 ${esc(String(o.proposals_pending ?? 0))}｜状态哈希 ${esc(String(o.state_hash || '').slice(0, 12))}</div>
@@ -7056,7 +7793,7 @@ function branchCandidateHtml(c) {
     </div>
     <div style="font-size:13px">核心行动：${esc(c.core_action || '')}</div>
     <div class="muted" style="font-size:12px">冲突：${esc(c.conflict || '')}｜人物选择 ${esc(String(counts.choices ?? 0))}｜节拍 ${esc(String(counts.beats ?? 0))}｜后果 ${esc(String(counts.consequences ?? 0))}｜风险 ${esc(String(counts.risks ?? 0))}｜必要铺垫 ${esc(String(counts.required_setup ?? 0))}｜关系/伏笔 ${esc(String(counts.relations_foreshadows ?? 0))}｜与意图 ${esc(c.intent_stance || 'neutral')}</div>
-    ${stale ? `<div style="font-size:12px;color:#b45309">⚠ 已过期（${esc((c.stale_changed || []).join('、') || '依赖基线已变化')}）：旧候选仍可阅读；重新采纳必须先复核。</div>` : ''}
+    ${stale ? `<div style="font-size:12px;color:#b45309"> 已过期（${esc((c.stale_changed || []).join('、') || '依赖基线已变化')}）：旧候选仍可阅读；重新采纳必须先复核。</div>` : ''}
     <div class="row mt-8" style="gap:6px">
       <button class="btn small secondary" data-action="branch-view" data-id="${esc(String(c.id))}">查看</button>
       ${c.status === 'candidate' ? `
@@ -7197,7 +7934,7 @@ async function branchView(id) {
       large: true,
       body: `
         <div class="muted" style="font-size:12px">章节 #${esc(String(c.chapter_id))}｜沙盘 #${esc(String(c.sandbox_id))}｜状态 ${esc(String(c.status))}｜来源 ${c.created_by === 'agent' ? '模型提交' : '作者/界面'}｜基线 ${esc(String(c.deps_hash || '').slice(0, 16))}</div>
-        ${c.stale_now ? `<div style="color:#b45309">⚠ 已过期（${esc((c.stale_changed || []).join('、'))}）：旧候选仍可阅读；重新采纳必须先复核。${c.status === 'candidate' ? '（可用下方「复核并采用」）' : ''}</div>` : '<div class="muted">依赖基线仍一致。</div>'}
+        ${c.stale_now ? `<div style="color:#b45309"> 已过期（${esc((c.stale_changed || []).join('、'))}）：旧候选仍可阅读；重新采纳必须先复核。${c.status === 'candidate' ? '（可用下方「复核并采用」）' : ''}</div>` : '<div class="muted">依赖基线仍一致。</div>'}
         <div class="mt-8"><b>核心行动</b>：${esc(c.core_action || '')}</div>
         <div><b>冲突</b>：${esc(c.conflict || '')}</div>
         <div class="mt-8"><b>人物选择</b><ul>${(c.character_choices || []).map((x) => li(`${x.name || '#' + x.character_id}：${x.choice}（依据 ${(x.basis_ids || []).join('、') || (x.basis_keys || []).join('、') || x.basis_note || '—'}）`)).join('') || '<li>（无）</li>'}</ul></div>
@@ -7496,12 +8233,12 @@ async function renderST(content) {
   content.innerHTML = `
     <div class="page-head">
       <div>
-        <h1 class="page-title">🧩 创作上下文 ${helpDot('creation_context')}</h1>
+        <h1 class="page-title"> 创作上下文 ${helpDot('creation_context')}</h1>
         <div class="page-sub">管理角色卡、世界观词条和作者注（本页只加载这三类素材；长期记忆在“小说设定 → 长期记忆”）</div>
       </div>
     </div>
     <div class="card mb-12">
-      <div class="card-head"><span class="card-title">作品作者注 ${helpDot('work_note')}</span><button class="btn small secondary" data-action="ai-gen-work-note" title="AI 起草作品作者注">✨ AI 起草</button><button class="btn small" data-action="save-st-work-note">保存作品作者注</button></div>
+      <div class="card-head"><span class="card-title">作品作者注 ${helpDot('work_note')}</span><button class="btn small secondary" data-action="ai-gen-work-note" title="AI 起草作品作者注"> AI 起草</button><button class="btn small" data-action="save-st-work-note">保存作品作者注</button></div>
       <textarea id="st-work-author-note" rows="3" placeholder="整部作品通用的 AI 提示，支持 {title} {work} {characters} {summary}">${esc(state.work?.author_note || '')}</textarea>
     </div>
     <div class="card mb-12">
@@ -7514,7 +8251,7 @@ async function renderST(content) {
         <div class="row mt-8">
           <span class="muted">章节级作者注会追加在作品作者注之后</span>
           <div class="grow"></div>
-          <button class="btn small secondary" data-action="ai-gen-chapter-note" title="AI 起草当前章节作者注">✨ AI 起草</button>
+          <button class="btn small secondary" data-action="ai-gen-chapter-note" title="AI 起草当前章节作者注"> AI 起草</button>
           <button class="btn small" data-action="save-st-chapter-note" data-id="${currentChapter?.id || ''}">保存章节作者注</button>
         </div>
       ` : '<div class="muted">当前作品还没有章节</div>'}
@@ -7576,13 +8313,13 @@ function aiSubPageHead(title, helpKey, note) {
 
 async function renderEditRulesPage(content) {
   await loadEditRules();
-  content.innerHTML = aiSubPageHead('📐 编辑规则', 'edit_rules', '三档编辑 / 创作能力 / 题材；独立读取、保存与生效预览')
+  content.innerHTML = aiSubPageHead(' 编辑规则', 'edit_rules', '三档编辑 / 创作能力 / 题材；独立读取、保存与生效预览')
     + renderEditRulesCard();
 }
 
 async function renderAuthorStylePage(content) {
   await loadAuthorStyle();
-  content.innerHTML = aiSubPageHead('🖋️ 作者样文与文风档案', 'author_style', '样文 / 文风档案 / 作者意图与版本；样文变化只使风格派生数据失效')
+  content.innerHTML = aiSubPageHead(' 作者样文与文风档案', 'author_style', '样文 / 文风档案 / 作者意图与版本；样文变化只使风格派生数据失效')
     + renderAuthorStyleCard();
 }
 
@@ -7590,11 +8327,11 @@ async function renderStoryStatePage(content) {
   await loadStoryState();
   // v1.2.4（P0F）：本页**只**保留故事状态摘要与入口。
   // 旧实现在这里依次挂上时态引擎卡 + 影响分析 + 逐章重建 + 存量回填，于是打开一页要滚好几屏
-  // （第二张报障截图就是这样）。那四块全部搬进「⚙ 时态引擎设置」独立视图；
+  // （第二张报障截图就是这样）。那四块全部搬进「时态引擎设置」独立视图；
   // 后端接口、权限、迁移与预算门禁一个字都没改，这里只是视图层级。
   const TS = (typeof globalThis !== 'undefined' && globalThis.NovelTemporalSettings) || null;
   const o = (state.storyState && state.storyState.overview) || {};
-  content.innerHTML = aiSubPageHead('🧭 故事状态与读者披露', 'disclosure', '时间轴 / 知识视图 / 审批；时态引擎的开关、迁移与重建在独立设置页')
+  content.innerHTML = aiSubPageHead(' 故事状态与读者披露', 'disclosure', '时间轴 / 知识视图 / 审批；时态引擎的开关、迁移与重建在独立设置页')
     + `<div class="row mb-8" style="align-items:center;gap:8px">
         ${TS ? TS.storyStateSummaryHtml(o) : ''}
         <div class="grow"></div>
@@ -7632,7 +8369,7 @@ async function renderTemporalSettingsPage(content) {
   };
   content.innerHTML = (TS
     ? TS.headHtml({ statusText })
-    : aiSubPageHead('⚙ 时态引擎设置', 'temporal_engine', statusText)
+    : aiSubPageHead(' 时态引擎设置', 'temporal_engine', statusText)
       + '<div class="row mb-8"><button class="btn small secondary" data-action="go-view" data-view="ai-board">‹ 返回故事状态</button></div>')
     + (TS
       ? TS.groupsHtml(bodies, 'runtime')
@@ -7641,13 +8378,13 @@ async function renderTemporalSettingsPage(content) {
 
 async function renderBranchPage(content) {
   await loadBranch();
-  content.innerHTML = aiSubPageHead('🌿 剧情分支沙盘', 'branch_sandbox', '规划候选比较与采用蓝图；沙盘候选与正典隔离')
+  content.innerHTML = aiSubPageHead(' 剧情分支沙盘', 'branch_sandbox', '规划候选比较与采用蓝图；沙盘候选与正典隔离')
     + renderBranchCard();
 }
 
 async function renderRebuildPage(content) {
   await loadRebuild();
-  content.innerHTML = aiSubPageHead('📥 导入后重建创作状态', 'import_rebuild', '导入分析、分批复核与恢复进度；与日常改稿重建共享底层抽取')
+  content.innerHTML = aiSubPageHead(' 导入后重建创作状态', 'import_rebuild', '导入分析、分批复核与恢复进度；与日常改稿重建共享底层抽取')
     + renderRebuildCard();
 }
 
@@ -7673,7 +8410,7 @@ function memoryAutoCompressRow(info = {}) {
     : '上次作业：无记录';
   return `
     <div class="row" style="gap:8px;align-items:center">
-      <label class="row" style="display:inline-flex;gap:6px" title="开启后：保存正文超过阈值会自动建一次压缩作业。⚠️ 每次自动压缩都会调用模型并产生费用。">
+      <label class="row" style="display:inline-flex;gap:6px" title="开启后：保存正文超过阈值会自动建一次压缩作业。 每次自动压缩都会调用模型并产生费用。">
         <input type="checkbox" data-action="memory-auto-compress-toggle" ${on ? 'checked' : ''}> 自动压缩长期记忆
       </label>
       <span class="muted" style="font-size:12px">阈值 ${Number(info.threshold) || 0} 字 · ${jobText}</span>
@@ -7695,23 +8432,23 @@ async function renderMemory(content) {
   content.innerHTML = `
     <div class="page-head">
       <div>
-        <h1 class="page-title">🧠 长期记忆 / 故事摘要 ${helpDot('long_memory')}</h1>
+        <h1 class="page-title">长期记忆 / 故事摘要 ${helpDot('long_memory')}</h1>
         <div class="page-sub">记录已经发生的重要剧情、伏笔、角色状态变化，AI 写作时会自动带入，用于长篇小说记忆与上下文压缩</div>
       </div>
     </div>
     <div class="card mb-12">
       <div class="card-head">
-        <span class="card-title">📚 故事记忆</span>
+        <span class="card-title">故事记忆</span>
         <div class="row">
-          <button class="btn small secondary" data-action="open-proposal-confirm" title="AI 生成任务里提交的事件/记忆提案，确认后才会写入账本">📥 待确认提案</button>
-          <button class="btn small secondary" data-action="ai-gen-memory" title="AI 起草/更新长期记忆">✨ AI 起草记忆</button>
-          <button class="btn small secondary" data-action="compress-story-memory">🧠 自动压缩记忆</button>
-          <button class="btn small secondary" data-action="open-memory-versions" title="每次保存记忆都会留版本快照，可回滚/对比">🕘 历史版本</button>
+          <button class="btn small secondary" data-action="open-proposal-confirm" title="AI 生成任务里提交的事件/记忆提案，确认后才会写入账本">待确认提案</button>
+          <button class="btn small secondary" data-action="ai-gen-memory" title="AI 起草/更新长期记忆">AI 起草记忆</button>
+          <button class="btn small secondary" data-action="compress-story-memory">自动压缩记忆</button>
+          <button class="btn small secondary" data-action="open-memory-versions" title="每次保存记忆都会留版本快照，可回滚/对比">历史版本</button>
           <button class="btn small" data-action="save-story-memory">保存记忆</button>
         </div>
       </div>
       <textarea id="story-memory-input" rows="8" placeholder="记录已经发生的重要剧情、伏笔、角色状态变化，AI 写作时会自动带入。"></textarea>
-      <div class="muted mt-8">💡 这条记忆与正文写作、AI 上下文联动，保存后会在 AI 写作时作为长期记忆传入。</div>
+      <div class="muted mt-8">这条记忆与正文写作、AI 上下文联动，保存后会在 AI 写作时作为长期记忆传入。</div>
       <div id="memory-auto-compress" class="mt-8"></div>
     </div>
     <div class="card mb-12">
@@ -7724,7 +8461,7 @@ async function renderMemory(content) {
         <div class="row mt-8">
           <span class="muted">章节级作者注会与作品作者注一起进入 AI 上下文</span>
           <div class="grow"></div>
-          <button class="btn small secondary" data-action="ai-gen-chapter-note" title="AI 起草当前章节作者注">✨ AI 起草</button>
+          <button class="btn small secondary" data-action="ai-gen-chapter-note" title="AI 起草当前章节作者注"> AI 起草</button>
           <button class="btn small" data-action="save-st-chapter-note" data-id="${currentChapter?.id || ''}">保存章节作者注</button>
         </div>
       ` : '<div class="muted">当前作品还没有章节</div>'}
@@ -7750,7 +8487,7 @@ async function refreshProposalBadge() {
   try {
     const data = await api(`/novel/proposals?work_id=${state.workId}`);
     const n = (data.proposals || []).length;
-    btn.textContent = n ? `📥 待确认提案（${n}）` : '📥 待确认提案';
+    btn.textContent = n ? ` 待确认提案（${n}）` : ' 待确认提案';
   } catch (_) { /* 忽略 */ }
 }
 
@@ -7767,7 +8504,7 @@ async function openProposalConfirm() {
     return;
   }
   openModal({
-    title: '📥 待审核提案（候选）',
+    title: ' 待审核提案（候选）',
     body: list.length
       ? `<div class="muted mb-8">以下内容仍是候选，不会自动修改正文或故事状态。请核对来源、时间和影响后再采纳：</div>
          <div class="proposal-box">${list.map(proposalItemHtml).join('')}</div>`
@@ -7845,7 +8582,7 @@ async function openMemoryVersions() {
     return;
   }
   openModal({
-    title: '🕘 记忆版本历史',
+    title: ' 记忆版本历史',
     body: versions.length
       ? `<div class="muted mb-8">每次保存/回滚都会留一份快照；回滚会把该版本写回当前记忆（并自动再记一条回滚快照）。</div>
          <div class="proposal-box">${versions.map((v) => `
@@ -7941,7 +8678,7 @@ async function showMemoryVersionDiff(id) {
     return `<div class="diff-p diff-add">${esc(op.x)}</div>`;
   }).join('');
   openModal({
-    title: `🆚 记忆差异 · 版本 #${v.id} → 当前`,
+    title: ` 记忆差异 · 版本 #${v.id} → 当前`,
     body: `<div class="muted mb-8"><span class="diff-add-inline">绿色</span>=当前新增，<span class="diff-del-inline">红色</span>=该版本有而当前没有。确认要恢复请关闭后点「回滚到此版本」。</div>
       <div class="diff-view">${body || '<div class="muted">无差异</div>'}</div>`,
     footer: '<button class="btn" data-close-modal>关闭</button>',
@@ -8150,7 +8887,7 @@ function toolListCardHtml() {
   return `
     <div class="card mt-12" id="tools-card">
       <div class="card-head">
-        <span class="card-title">📦 工具与环境清单 ${helpDot('tool_list')}</span>
+        <span class="card-title"> 工具与环境清单 ${helpDot('tool_list')}</span>
         <button class="btn small secondary" data-action="refresh-env-tools">重新检测</button>
       </div>
       <div id="tools-list" class="env-list"><div class="empty">检测中…</div></div>
@@ -8161,7 +8898,7 @@ function openVikingCardHtml() {
   return `
     <div class="card mt-12" id="ov-card">
       <div class="card-head">
-        <span class="card-title">🧠 OpenViking 记忆库 ${helpDot('openviking')}</span>
+        <span class="card-title"> OpenViking 记忆库 ${helpDot('openviking')}</span>
         <button class="btn small secondary" data-action="test-ov-connection">测试连接</button>
       </div>
       <div class="field">
@@ -8186,8 +8923,8 @@ function dshCardHtml() {
   return `
     <div class="card mt-12" id="dsh-card">
       <div class="card-head">
-        <span class="card-title">🛠 本地创作内核（dsh） ${helpDot('dsh')}</span>
-        <button class="btn small secondary" data-action="open-folder" data-target="dsh_repo">📂 打开目录</button>
+        <span class="card-title"> 本地创作内核（dsh） ${helpDot('dsh')}</span>
+        <button class="btn small secondary" data-action="open-folder" data-target="dsh_repo"> 打开目录</button>
       </div>
       <div class="field">
         <label>dsh 仓库路径 ${helpDot('dsh_repo')}</label>
@@ -8198,8 +8935,8 @@ function dshCardHtml() {
       <div class="row mt-8">
         <button class="btn small" data-action="save-dsh-repo">保存路径</button>
         <button class="btn small secondary" data-action="refresh-env-tools">重新检测</button>
-        <button class="btn small secondary" data-action="open-folder" data-target="plugin">📂 插件源码</button>
-        <button class="btn small secondary" data-action="open-folder" data-target="data">📂 数据目录</button>
+        <button class="btn small secondary" data-action="open-folder" data-target="plugin"> 插件源码</button>
+        <button class="btn small secondary" data-action="open-folder" data-target="data"> 数据目录</button>
       </div>
     </div>`;
 }
@@ -8238,7 +8975,7 @@ function renderOpenVikingStatus() {
       ? `已保存 ${s.workshop.api_key_mask}；留空=不改动（服务端当前用：${s.api_key_source_label}）`
       : `留空则沿用：${s.api_key_source_label}${s.has_api_key ? '（已配置）' : '（未配置）'}`;
   }
-  const health = s.healthy === null ? '未测试' : s.healthy ? '✅ 服务在线' : '⚠ 服务未响应（不影响手动写作）';
+  const health = s.healthy === null ? '未测试' : s.healthy ? ' 服务在线' : ' 服务未响应（不影响手动写作）';
   box.innerHTML = [
     `生效地址：<b>${esc(s.endpoint)}</b>（来源：${esc(s.endpoint_source_label)}）`,
     `Key：${s.has_api_key ? '已配置' : '未配置'}（来源：${esc(s.api_key_source_label)}）`,
@@ -8254,7 +8991,7 @@ function renderEnvTools() {
   if (list) {
     const missing = (t && t.dsh && Array.isArray(t.dsh.missing_dependencies)) ? t.dsh.missing_dependencies : [];
     const banner = missing.length
-      ? `<div class="env-missing-banner">⚠ 有 ${missing.length} 项依赖缺失：${missing.map((m) => esc(m.name)).join('、')}
+      ? `<div class="env-missing-banner"> 有 ${missing.length} 项依赖缺失：${missing.map((m) => esc(m.name)).join('、')}
            <button class="btn small" data-action="show-missing-deps">查看并处理</button></div>`
       : '';
     list.innerHTML = (!t || t.error)
@@ -8273,7 +9010,7 @@ function renderEnvTools() {
     input.value = d.override || '';
     input.placeholder = `留空则用自动探测结果：${d.dir || '（没找到）'}`;
   }
-  const checked = (d.checked || []).map((c) => `<div class="muted">${c.ok ? '✅' : '—'} ${esc(c.label)}：<code>${esc(c.dir)}</code></div>`).join('');
+  const checked = (d.checked || []).map((c) => `<div class="muted">${c.ok ? '' : '—'} ${esc(c.label)}：<code>${esc(c.dir)}</code></div>`).join('');
   const home = d.task_home || {};
   box.innerHTML = [
     statusChip(Boolean(d.found && d.looks_like_dsh !== false), d.found
@@ -8329,7 +9066,7 @@ function renderStaleBanner() {
   if (!box) return;
   const stale = [state.ovStatus, state.envTools].some((s) => s && s.error === STALE_SERVER_HINT);
   box.hidden = !stale;
-  box.innerHTML = stale ? `⚠ ${esc(STALE_SERVER_HINT)}` : '';
+  box.innerHTML = stale ? ` ${esc(STALE_SERVER_HINT)}` : '';
 }
 
 async function renderAI(content) {
@@ -8452,17 +9189,17 @@ async function renderAICreate(content) {
   content.innerHTML = `
     <div class="page-head">
       <div>
-        <h1 class="page-title">✨ AI 创作</h1>
-        <div class="page-sub">输入一段描述，AI 自动完善设定并创建一本新小说；也可以进入工作台分阶段深度创作</div>
+        <h1 class="page-title">AI 创作</h1>
+        <div class="page-sub">输入一段描述，AI 自动完善设定并创建一本新小说；也可以进入工作台分阶段深度创作。</div>
       </div>
       <div class="page-actions">
-        <button class="btn secondary" data-action="go-view" data-view="ai">🤖 AI 设置</button>
+        <button class="btn secondary" data-action="go-view" data-view="ai">AI 设置</button>
       </div>
     </div>
     <div class="board-tabs">
-      <button class="board-tab ${tab === 'auto' ? 'active' : ''}" data-action="ai-create-tab" data-tab="auto">✨ 自动创建小说</button>
-      <button class="board-tab ${tab === 'pipeline' ? 'active' : ''}" data-action="ai-create-tab" data-tab="pipeline">🚀 创作工作台</button>
-      <button class="board-tab ${tab === 'history' ? 'active' : ''}" data-action="ai-create-tab" data-tab="history">📜 任务历史</button>
+      <button class="board-tab ${tab === 'auto' ? 'active' : ''}" data-action="ai-create-tab" data-tab="auto">自动创建小说</button>
+      <button class="board-tab ${tab === 'pipeline' ? 'active' : ''}" data-action="ai-create-tab" data-tab="pipeline">创作工作台</button>
+      <button class="board-tab ${tab === 'history' ? 'active' : ''}" data-action="ai-create-tab" data-tab="history">任务历史</button>
     </div>
     <div class="ai-create-section" data-section="auto" ${sectionHidden('auto')}>
       <div class="card mb-12">
@@ -8471,7 +9208,7 @@ async function renderAICreate(content) {
         <div class="row mt-8">
           <span class="muted">当前 AI 配置：${config ? esc(config.name) : '未配置'}</span>
           <div class="grow"></div>
-          <button class="btn" data-action="ai-create-submit" id="ai-create-submit">✨ AI 自动创建小说</button>
+          <button class="btn" data-action="ai-create-submit" id="ai-create-submit">AI 自动创建小说</button>
         </div>
       </div>
       <div class="card">
@@ -8482,11 +9219,11 @@ async function renderAICreate(content) {
     <div class="ai-create-section" data-section="pipeline" ${sectionHidden('pipeline')}>
       <div class="card">
         <div class="card-head">
-          <span class="card-title">🚀 AI 创作工作台</span>
+          <span class="card-title">AI 创作工作台</span>
           <div class="row">
-            <button class="btn secondary" data-action="pipeline-save">💾 保存为作品</button>
-            <button class="btn secondary" data-action="pipeline-pause-toggle">⏸ 暂停</button>
-            <button class="btn danger small" data-action="pipeline-stop">⏹ 停止</button>
+            <button class="btn secondary" data-action="pipeline-save">保存为作品</button>
+            <button class="btn secondary" data-action="pipeline-pause-toggle"> 暂停</button>
+            <button class="btn danger small" data-action="pipeline-stop"> 停止</button>
             <button class="btn" data-action="harness-pipeline-start">开始深度创作</button>
           </div>
         </div>
@@ -8494,18 +9231,18 @@ async function renderAICreate(content) {
         <div class="row mb-8">
           <label class="muted">创作策略</label>
           <select id="pipeline-mode">
-            <option value="fast">⚡ 快速</option>
-            <option value="balanced" selected>⚖️ 均衡</option>
-            <option value="deep">🔥 深度精修</option>
+            <option value="fast"> 快速</option>
+            <option value="balanced" selected> 均衡</option>
+            <option value="deep"> 深度精修</option>
           </select>
         </div>
         <div id="pipeline-stages" class="pipeline-stages">
           ${[
-            ['worldview', '🌍 世界观'],
-            ['characters', '👥 角色卡'],
-            ['outline', '📋 分卷/章节大纲'],
-            ['chapters', '📄 正文草稿'],
-            ['review', '🔍 一致性审查']
+            ['worldview', ' 世界观'],
+            ['characters', ' 角色卡'],
+            ['outline', ' 分卷/章节大纲'],
+            ['chapters', ' 正文草稿'],
+            ['review', ' 一致性审查']
           ].map(([key, label], i) => `
             <div class="pipeline-stage" data-stage="${key}">
               <div class="row">
@@ -8523,7 +9260,7 @@ async function renderAICreate(content) {
     </div>
     <div class="ai-create-section" data-section="history" ${sectionHidden('history')}>
       <div class="card">
-        <div class="card-head"><span class="card-title">📜 创作任务历史</span><button class="btn small secondary" data-action="refresh-creation-tasks">刷新</button></div>
+        <div class="card-head"><span class="card-title">创作任务历史</span><button class="btn small secondary" data-action="refresh-creation-tasks">刷新</button></div>
         <div id="creation-task-list" class="muted">加载中...</div>
       </div>
     </div>`;
@@ -8691,13 +9428,13 @@ async function runHarnessJob(body, stageLabel, endpoint = '/harness/run') {
     err.busy = true;
     throw err;
   }
-  // ⚠️ 检查之后立即置位：旧实现把置位放在 pollHarnessJob 里（它在 POST /harness/run 的
+  //  检查之后立即置位：旧实现把置位放在 pollHarnessJob 里（它在 POST /harness/run 的
   // await 之后才执行），两次快速点击可以同时穿过检查 —— 互斥锁在那个窗口里形同虚设。
   state.aiTaskRunning = true;
-  // 🐞 运行追踪：AI 长任务归属到一条独立的长流程操作（含它触发的上下文装配与多次 API）。
+  // 运行追踪：AI 长任务归属到一条独立的长流程操作（含它触发的上下文装配与多次 API）。
   if (typeof traceLongOp === 'function') traceLongOp(stageLabel || 'AI 任务（慢通道）');
   const progress = showAITaskProgress(stageLabel);
-  // ⏱ 客户端观测耗时（入队 + 轮询 + 服务端执行）。服务端另记 dsh 的 duration_ms，
+  //  客户端观测耗时（入队 + 轮询 + 服务端执行）。服务端另记 dsh 的 duration_ms，
   // 两者相减就是「轮询与入队的净开销」—— 这段与模型能力无关，是可以直接省掉的时间。
   const clientStartedAt = Date.now();
   try {
@@ -8746,7 +9483,7 @@ async function pollHarnessJob(jobId, progress, { timeoutMs = 720000 } = {}) {
   });
   // F-10：轮询总超时 = 任务 timeout + 固定余量（120s）；轮询间隔做简单退避（1.5s 起）。
   //
-  // ⏱ 上限 3s（2026-09-25 从 10s 收紧）。为什么是"收紧一个常量"而不是"新增 SSE 推送端点"：
+  //  上限 3s（2026-09-25 从 10s 收紧）。为什么是"收紧一个常量"而不是"新增 SSE 推送端点"：
   //   发现延迟 ≈ 下一个轮询时刻 − 任务真正完成的时刻 —— **上界就是轮询间隔上限**，与任务时长无关。
   //   按本文件这段退避推算：中位 65s 的任务在 10s 上限下平均晚 **4.5–5s** 才被发现，
   //   3s 上限下平均晚约 **1.5s**；p90 169s、max 567s 的长任务同样是这个绝对差（间隔早已触顶）。
@@ -8788,7 +9525,7 @@ async function pollHarnessJob(jobId, progress, { timeoutMs = 720000 } = {}) {
     // 判定用服务端的结构化字段 model_slot，不去正则匹配中文文案。
     const ahead = Number(job.model_waiters) > 1 ? Number(job.model_waiters) - 1 : 0;
     const waiting = job.model_slot === 'waiting'
-      ? `⏳ 等待模型槽位${ahead > 0 ? `（前面还有 ${ahead} 个任务）` : ''}…模型切换是串行的，前面的任务跑完会自动开始`
+      ? ` 等待模型槽位${ahead > 0 ? `（前面还有 ${ahead} 个任务）` : ''}…模型切换是串行的，前面的任务跑完会自动开始`
       : '';
     progress.update([job.tail, waiting].filter(Boolean).join('\n'));
     if (job.status === 'done') {
@@ -8872,7 +9609,7 @@ async function getActiveAIConfig() {
   return state.apiConfigs?.find((c) => c.id === state.activeConfigId) || state.apiConfigs?.[0] || null;
 }
 
-// 🧠 思考余量（2026-09-25 修，真实事故驱动）：
+// 思考余量（2026-09-25 修，真实事故驱动）：
 // 思考型模型的 max_tokens 是「思考 + 正文」的**总**预算，不是正文额度。只按正文需要给额度，
 // 思考就会把整份预算吃光、content 返回空（finish_reason=length）。
 // 真实链路（2026-09-21，同一天两条完整失败链）：一次小缺口补足只给了 1500 ——
@@ -8882,7 +9619,7 @@ async function getActiveAIConfig() {
 // 取 8192 不是拍脑袋：它就是上面那次实测里被思考吃光的量（此前只出现在 largerMax 里）。
 // 这**不是**降思考强度、也不是抬模型能力 —— 上限抬高不会凭空产生 token，只是别把预算卡在思考下面。
 //
-// ⚠️ 只给"按正文长度定额度"的非流式调用（补足 / 质检 / 提问轮）；**成文流式路径不动**：
+//  只给"按正文长度定额度"的非流式调用（补足 / 质检 / 提问轮）；**成文流式路径不动**：
 // 真实库里 7 次空回复**全部**来自非流式路径，成文流式（ai_write_stream_empty_retry）0 次，
 // 且成文轮的额度本来就已有约 2 倍余量。没有证据的地方不改。
 const THINKING_HEADROOM_TOKENS = 8192;
@@ -8893,7 +9630,7 @@ function withThinkingHeadroom(outputTokens, cap = 16384) {
 
 // 非流式直连单次调用（flash 质检/小缺口补足/蓝图 用）；失败或无配置返回 null，调用方回退 harness。
 //
-// ⚠️ 2026-09-18 实测（真实调用，用户授权）：**长提示词下 flash 的思考 token 会把 max_tokens 吃光**，
+//  2026-09-18 实测（真实调用，用户授权）：**长提示词下 flash 的思考 token 会把 max_tokens 吃光**，
 // 返回 content 为空（`out` 正好等于 max_tokens、`finish_reason=length`）。9k 输入 + max_tokens=4096
 // 与 8192 两次都空手而归。所以这里不是"重试碰运气"，而是**放宽输出上限**再试一次；只有仍为空时
 // 才降思考预算兜底，优先保住生成质量。仍为空才交给调用方回退慢通道。
@@ -8939,7 +9676,7 @@ async function directAIWrite(messages, opts = {}) {
     prompt_tokens: meta.promptTokens,
     cached_tokens: meta.cachedTokens
   });
-  // 🧾 整条阶梯的留痕：此前每次空回复只留一句各自为政的日志（2026-09-14 那两条连 context 都是空的），
+  // 整条阶梯的留痕：此前每次空回复只留一句各自为政的日志（2026-09-14 那两条连 context 都是空的），
   // 事后根本回答不了"到底试了几次、每次给了多少额度、思考吃掉了多少"。现在统一收在一条 ai_empty_ladder 里。
   const ladder = [];
   try {
@@ -9003,12 +9740,12 @@ async function streamAIDirectWrite(body, stageLabel) {
     err.busy = true;
     throw err;
   }
-  // 🐞 运行追踪：直连成文是分钟级长任务，必须开长流程操作——否则 150ms 的点击收尾定时器
+  // 运行追踪：直连成文是分钟级长任务，必须开长流程操作——否则 150ms 的点击收尾定时器
   // 会把它过早标记成「已完成」，操作耗时与 Token 汇总全部失真（慢通道 runHarnessJob 有同款处理）。
   if (typeof traceLongOp === 'function') traceLongOp(stageLabel || 'AI 写作（直连流式）');
   state.aiTaskRunning = true;
   const progress = showAITaskProgress(stageLabel);
-  // ⏱ 本轮墙钟起点与首字延迟（TTFT）。TTFT 把「模型想多久」和「吐字多久」分成两段 ——
+  //  本轮墙钟起点与首字延迟（TTFT）。TTFT 把「模型想多久」和「吐字多久」分成两段 ——
   // 这两段的优化手段完全不同（前者靠上下文/前缀缓存，后者靠输出长度），混成一个总时长就分不清该改哪。
   const startedAt = Date.now();
   let ttftMs = null;
@@ -9016,7 +9753,7 @@ async function streamAIDirectWrite(body, stageLabel) {
   // 服务端每次心跳都自带 elapsed_ms，所以它只是本地兜底。
   let thinkingStartedAt = 0;
   let cancelled = false;
-  // 🔁 已经收到的正文（逐字追加）。取消 / 超时 / 断流时，界面此前把这部分**连同进度卡一起丢掉**——
+  // 已经收到的正文（逐字追加）。取消 / 超时 / 断流时，界面此前把这部分**连同进度卡一起丢掉**——
   // 错误文案自己都写着"白等"，而这是口径 B（点击 → 拿到能用的稿子）上最贵的一种损失。
   // 现在把它绑在抛出的错误上，由调用方落草稿兜底。只搬运，不参与任何生成决策。
   let partial = '';
@@ -9030,7 +9767,7 @@ async function streamAIDirectWrite(body, stageLabel) {
     return err;
   };
   const controller = new AbortController();
-  // ⚠️ 登记句柄必须在 try 之外声明：finally 里要调它，而 try 块内声明的 const 在 finally 里
+  //  登记句柄必须在 try 之外声明：finally 里要调它，而 try 块内声明的 const 在 finally 里
   // 是不可见的（旧写法曾把它写在 try 内，于是 finally 抛 ReferenceError，把"取消"整条路带崩）。
   let untrackStream = () => {};
   try {
@@ -9166,14 +9903,14 @@ async function streamAIDirectWrite(body, stageLabel) {
     // 半截流（收到了正文但没等到 done）**保持原语义**：抛错，绝不把残缺正文当成品交付。
     // 「不当作成品交付」与「就地销毁」是两件事：前者是质量纪律，后者只是白白扔掉作者的等待。
     if (!result.complete) throw withPartial(new Error('流式连接中断，未收到完成信号（可重试或改用精写内核）'));
-    // ⏱ ms 是本轮流式直连的墙钟总耗时（含重试），ttftMs 是首字延迟，usage 是服务端随 done 下发的用量。
+    //  ms 是本轮流式直连的墙钟总耗时（含重试），ttftMs 是首字延迟，usage 是服务端随 done 下发的用量。
     // 三者都只是测量值，调用方不拿它们做任何判断。
     return { text: result.text, scan: result.scan, proposals: null, via: 'direct', ms: Date.now() - startedAt, ttftMs, usage: result.usage || null, generation: result.generation || null };
   } catch (e) {
     if (e.name === 'AbortError') throw cancelled ? cancelledErr() : withPartial(new Error('流式生成连接中断'));
     // 其余异常（网络层 TypeError、读取中断等）同样带上已收到的正文 ——
     // 「断流」和「超时」与「点停止」是同一种损失，没有理由只保住其中一种。
-    // ⚠️ 这不放松任何质量纪律：函数仍然抛错、仍然不把残缺正文当成品返回，只是不再把它销毁。
+    //  这不放松任何质量纪律：函数仍然抛错、仍然不把残缺正文当成品返回，只是不再把它销毁。
     throw withPartial(e);
   } finally {
     untrackStream();
@@ -9274,31 +10011,32 @@ async function verifyAIDraft(blueprint, article, targetWords) {
     ? arr.map((x) => (typeof x === 'string' ? x : String(x?.text || ''))).filter(Boolean)
     : []);
   const judge = (parsed) => {
-    const issues = textsOf(parsed.issues);
-    // deferred = 待后续核验通道（疑似伏笔 / 未知设定 / 暂未解释的异常）。它**不**计入 verdict：
-    // 放进 deferred 就是明确表示“现在不判它”，不能因为 deferred 非空把它算成 issues。
-    const deferred = Array.isArray(parsed.deferred)
-      ? parsed.deferred.map((x) => (x && typeof x === 'object'
-        ? { text: String(x.text || ''), type: String(x.type || ''), recheck_within_chapters: Number(x.recheck_within_chapters) || 0 }
-        : { text: String(x || ''), type: '', recheck_within_chapters: 0 })).filter((d) => d.text)
+    // 严格判据住在 public/quality-strict.js（独立可加载、可单测的服务端同源副本）。
+    // 为什么不再内联：旧内联判据把"pass + 非空 issues""coverage 缺项""issues 为空"
+    // 都放行了——质量门看起来在跑，实际可以静默通过。判据只留一份，避免两份文本漂移。
+    const QS = (typeof NovelQualityStrict !== 'undefined' && NovelQualityStrict) ? NovelQualityStrict : null;
+    if (!QS || typeof QS.judgeLegacyQualityReport !== 'function') {
+      // 判据模块没加载成功时必须显式 unknown：不能因为"缺一个脚本"就当成质检通过。
+      return {
+        pass: false, verdict: 'unknown', issues: [], deferred: [], beats: [], skipped: false,
+        blocked: false, reason: 'STRICT_JUDGE_MODULE_MISSING',
+      };
+    }
+    const strict = QS.judgeLegacyQualityReport(parsed, {
+      requiredChecks: REQUIRED_COVERAGE, text, issueTextOf: textsOf,
+    });
+    const issues = strict.issues || [];
+    const deferred = strict.deferred || [];
+    const beats = Array.isArray(strict.beats)
+      ? strict.beats.map((b) => ({ id: String(b.id || ''), status: String(b.status || ''), evidence: String(b.evidence || '') }))
       : [];
-    const raw = String(parsed.verdict || '').trim().toLowerCase();
-    let verdict = ['pass', 'issues', 'unknown'].includes(raw) ? raw : 'unknown';
-    // issues 结论却没有证据 → 视为未完成判断
-    if (verdict === 'issues' && issues.length === 0) verdict = 'unknown';
-    // 覆盖声明里明确为 false 的必需项 → 视为未完成判断
-    const cov = parsed.coverage;
-    if (verdict !== 'issues' && cov && typeof cov === 'object'
-        && REQUIRED_COVERAGE.some((k) => cov[k] === false)) verdict = 'unknown';
+    // 与正文相关的阻断词仍按原口径标注（供调用侧决定是否停止写入），但**不**改变三态结论。
     const blocked = issues.some((x) => /未来章|禁止写入|未登记|具名角色|具名地点|妖兽/.test(x));
-    const beats = Array.isArray(parsed.beats)
-      ? parsed.beats.map((b) => ({
-        id: String(b && b.id || ''),
-        status: String(b && b.status || ''),
-        evidence: String(b && b.evidence || ''),
-      })).filter((b) => b.id)
-      : [];
-    return { pass: verdict === 'pass', verdict, issues, deferred, beats, skipped: false, blocked };
+    const verdict = strict.status === 'pass' ? 'pass' : (strict.status === 'fail' ? 'issues' : 'unknown');
+    return {
+      pass: strict.status === 'pass', verdict, issues, deferred, beats, skipped: false, blocked,
+      reason: strict.reason || '',
+    };
   };
   // 质检通道不可用：不阻塞成文交付（但**必须带 reason**，否则调用侧的告警分支不会触发）。
   if (!reply) return { pass: false, verdict: 'unknown', skipped: true, reason: 'channel_unavailable' };
@@ -9530,7 +10268,7 @@ function pipelineWaitIfPaused() {
 function togglePipelinePause() {
   state.pipelinePaused = !state.pipelinePaused;
   const btn = $('[data-action="pipeline-pause-toggle"]');
-  if (btn) btn.textContent = state.pipelinePaused ? '▶ 继续' : '⏸ 暂停';
+  if (btn) btn.textContent = state.pipelinePaused ? '▶ 继续' : ' 暂停';
   if (!state.pipelinePaused && state.pipelineResume) {
     const resolve = state.pipelineResume;
     state.pipelineResume = null;
@@ -9547,7 +10285,7 @@ function stopPipeline() {
     resolve();
   }
   const btn = $('[data-action="pipeline-pause-toggle"]');
-  if (btn) btn.textContent = '⏸ 暂停';
+  if (btn) btn.textContent = ' 暂停';
 }
 
 async function runHarnessPipeline(startIndex = 0) {
@@ -9631,7 +10369,7 @@ async function runHarnessPipeline(startIndex = 0) {
     state.pipelineResume = null;
     if (btn) btn.disabled = false;
     const pauseBtn = $('[data-action="pipeline-pause-toggle"]');
-    if (pauseBtn) pauseBtn.textContent = '⏸ 暂停';
+    if (pauseBtn) pauseBtn.textContent = ' 暂停';
   }
 }
 
@@ -10225,7 +10963,7 @@ function showLongTextIncomplete(label, run, retry, alt) {
 }
 
 // 应用润色/扩写结果：先备份当前版本，再替换原文。
-// ⚠️ 空产出必须在这里就被拦住（2026-10-02 事故复盘补的一道）：一次"模型返回空串/只有标签"
+//  空产出必须在这里就被拦住（2026-10-02 事故复盘补的一道）：一次"模型返回空串/只有标签"
 // 的结果如果被照直替换进编辑器，编辑器随即变空 —— 而 800ms 后就是自动保存。
 // 现在：空产出直接报错、编辑器一个字都不动，绝不把"空"当成一次可应用的 AI 结果。
 async function applyAIReply(editor, reply, range) {
@@ -10686,7 +11424,7 @@ function protectionRuleBlock() {
 
 function buildAIPolishMessages(text, instruction = '', opts = {}) {
   const chapter = state.chapters.find((c) => c.id === state.currentChapterId) || {};
-  // ⚠️ 2026-10-08：system 里补上编辑保护规则（此前只有一句"不改变原意和剧情"，
+  //  2026-10-08：system 里补上编辑保护规则（此前只有一句"不改变原意和剧情"，
   // 而规则文件里那些**可执行的**约束——数字锁、有功能的重复不得删除、转场句不能删——
   // 一条都没进这条通道）。这一段是"润色也会改错事实"这个问题的第一道防线。
   const system = '你是资深中文网络小说润色编辑。请在不改变原意和剧情的前提下，优化语句通顺度、节奏感和表现力。只输出润色后的正文，不要输出解释。\n\n'
@@ -10879,7 +11617,7 @@ const WRITING_DISCIPLINE = [
   // 2026-10-02（作者第三轮逐句意见）：下面四条针对**词表测不到的另一类痕迹**——不是用词问题，
   // 而是"叙述者在场"与"场景自洽"的问题。前三类在旧纪律里**完全没有对应项**（旧纪律只管
   // "仿佛/似乎/淡淡的"这类词面），这正是它们会被稳定反复写出来的直接原因。
-  // ⚠️ 加这些是**给模型避坑**，不是要求把文字写得更"素"：作者明确说过，再往"去 AI 化"方向改
+  //  加这些是**给模型避坑**，不是要求把文字写得更"素"：作者明确说过，再往"去 AI 化"方向改
   // 很容易把已经建立起来的节奏弄平，接下来要做的是编辑意义上的精修（删重复、校逻辑、控信息释放）。
   '6. 叙述者不要越界（两类）：不要写"这句话/这个念头在他心里怎么被磨到能说出口"（如"他在心里把这句话转了很多遍，转顺了，顺到张嘴就能说出来"）——直接给那句话或那个念头本身；也不要让叙述者站到人物外面替他按年龄/常理解释（"这个年纪遇到这种事…""换了谁都会…""正常人都会…"），改成他此刻的动作，或让他自己把那句话说出口。',
   '7. 过渡动作（慢慢点头 / 沉默片刻 / 深吸一口气 / 皱眉 / 苦笑这一级）本身没错，但不能当节拍器用：一需要"停一下"就来一个，节奏会显得是按模板补拍的。同一个动作在本章写到第二遍基本不再提供新信息；要保留两处，第二处换一件与当下目标有关的具体事，而不是换个副词。判断法：删掉它，读者得到的信息没有减少、只是少了一次停顿——那它就是填充。',
@@ -11318,7 +12056,7 @@ function reviewContract() {
 /**
  * 审稿文本解析（唯一入口）→ review.v3。
  *
- * ⚠️ 2026-10-21（P0 身份断链）：旧实现把 `issues` 拍平成**字符串数组**，而 `findings` 保留
+ *  2026-10-21（P0 身份断链）：旧实现把 `issues` 拍平成**字符串数组**，而 `findings` 保留
  *   模型给的 `R-0001`。于是"勾选的问题"只有数组下标身份（1、2、3），与 finding ID 永远对不上；
  *   `revisionFindingsFor()` 查不到就静默退回 legacy 空证据 —— 多位置授权、逐字引用、验收条件
  *   全部丢失，修稿可能只改一处或改错位置，而且事后无法证明修好。
@@ -11421,7 +12159,7 @@ function revisionIssueQuotes(review, selectedIssueIds) {
   const ids = Array.isArray(selectedIssueIds) ? selectedIssueIds.map(String) : [];
   const legacyReport = Boolean(review && RC && (review.schema_version === RC.LEGACY_SCHEMA_VERSION || !review.schema_version));
   const baseStatus = String((review && review.evidence_status) || (legacyReport ? 'legacy_missing' : 'structured'));
-  // ⚠️ 只按**稳定 id** 查 finding。旧实现的 `[id || index+1]` 把"勾选位置"当身份，
+  //  只按**稳定 id** 查 finding。旧实现的 `[id || index+1]` 把"勾选位置"当身份，
   //   一旦问题列表重排或报告缺 findings，引用就会串到别的问题上 —— 那比没有证据更糟。
   return ids.map((id) => {
     const f = RC ? RC.findingById(review, id) : null;
@@ -11526,7 +12264,7 @@ function askAIQuestion(question, title = 'AI · 需要向你确认', placeholder
         <button class="btn secondary" data-close-modal>取消</button>
         <button class="btn secondary" data-action="ai-writing-skip">跳过提问直接生成</button>
         <button class="btn" data-action="ai-writing-answer">提交回答</button>`,
-      // ⚠️ 点遮罩不关（2026-10-04 作者报障）：提问窗口里正等着他回答，鼠标一滑点到窗口外面就会
+      //  点遮罩不关（2026-10-04 作者报障）：提问窗口里正等着他回答，鼠标一滑点到窗口外面就会
       // 被当成"取消"——整次写作随即中断（pending 被 resolve 成 null），而他什么都没表达。
       // 这类框的关闭必须走明确动作：右上角 ✕、或「取消」按钮。
       protectedBackdrop: true
@@ -11540,29 +12278,29 @@ function askAIQuestion(question, title = 'AI · 需要向你确认', placeholder
 function redlineScanSummaryHtml(scan) {
   if (!scan || !scan.enabled) return '';
   if (!scan.total) {
-    return '<div class="redline-scan ok">✅ 红线自检通过：本次成文未命中反 AI 腔词句</div>';
+    return '<div class="redline-scan ok"> 红线自检通过：本次成文未命中反 AI 腔词句</div>';
   }
   const samples = (scan.hits || []).slice(0, 3)
     .map((h) => `<span class="chip warn">${esc(h.pattern)} ×${h.count}</span>`).join(' ');
-  return `<div class="redline-scan warn">⚠️ 红线自检命中 ${scan.total} 处反 AI 腔词句：${samples || '—'}。已提示模型规避，如需改写可在预览中手动调整。</div>`;
+  return `<div class="redline-scan warn"> 红线自检命中 ${scan.total} 处反 AI 腔词句：${samples || '—'}。已提示模型规避，如需改写可在预览中手动调整。</div>`;
 }
 
 // 确定性连续性预检的结果渲染（2026-09-22 报告 · 第 1 步）。
 // 与上面的红线自检并列：两者都是**零 token**算出来的东西——红线管"词句"，
 // 这里管"设定/篇幅/剧情线"。它不替代 AI 审稿，只是先把机器能判定的部分算掉。
-// ⚠️ finding.key 由服务端算好随响应下发，前端**不重复实现键的拼法**：
+//  finding.key 由服务端算好随响应下发，前端**不重复实现键的拼法**：
 //    两处实现必然漂移，而漂移的后果是"豁免点了不管用"（界面上看不出来）。
 function continuityGuardSummaryHtml(guard, chapterId = null) {
   if (!guard) return '';
   const findings = Array.isArray(guard.findings) ? guard.findings : [];
   const exempted = Array.isArray(guard.exempted) ? guard.exempted : [];
-  // ⚠️ 没给章号时只跑作品级的「剧情线推进」——不能写成"四项均未发现问题"，
+  //  没给章号时只跑作品级的「剧情线推进」——不能写成"四项均未发现问题"，
   //    那是"缺判据却假装零命中"（坏预检比不跑更糟）。
   const chapterScoped = !!(guard.checked && guard.checked.chapterLabel);
   if (!findings.length && !exempted.length) {
     return chapterScoped
-      ? '<div class="redline-scan ok">🔎 连续性预检通过：角色卡时点 / 系统出场 / 篇幅 / 剧情线均未发现问题</div>'
-      : '<div class="redline-scan ok">🔎 连续性预检通过（未指定章节：本次只检查了剧情线推进）</div>';
+      ? '<div class="redline-scan ok"> 连续性预检通过：角色卡时点 / 系统出场 / 篇幅 / 剧情线均未发现问题</div>'
+      : '<div class="redline-scan ok"> 连续性预检通过（未指定章节：本次只检查了剧情线推进）</div>';
   }
   const workId = Number(state.workId) || '';
   const chId = Number(chapterId) || '';
@@ -11577,10 +12315,10 @@ function continuityGuardSummaryHtml(guard, chapterId = null) {
     + `<button class="btn small secondary" data-action="continuity-restore" data-work-id="${workId}" data-chapter-id="${chId}"`
     + ` data-key="${esc(String(f.key || ''))}" title="${esc(String(f.key || ''))}">恢复</button></div>`).join('');
   const head = findings.length
-    ? `<div class="redline-scan warn">🔎 连续性预检命中 ${findings.length} 条（零 token 算出，供参考；不必逐条改）：</div>`
+    ? `<div class="redline-scan warn"> 连续性预检命中 ${findings.length} 条（零 token 算出，供参考；不必逐条改）：</div>`
     : (chapterScoped
-      ? '<div class="redline-scan ok">🔎 连续性预检：本次正文没有新问题</div>'
-      : '<div class="redline-scan ok">🔎 连续性预检：本次正文没有新问题（未指定章节：只检查了剧情线推进）</div>');
+      ? '<div class="redline-scan ok"> 连续性预检：本次正文没有新问题</div>'
+      : '<div class="redline-scan ok"> 连续性预检：本次正文没有新问题（未指定章节：只检查了剧情线推进）</div>');
   return head + findings.map(findingRow).join('')
     + (exempted.length ? `<div class="muted mt-4">已忽略 ${exempted.length} 条：</div>${exRows}` : '');
 }
@@ -11644,7 +12382,7 @@ function proposalIdsOfRefs(refs) {
 }
 
 function proposalItemHtml(p) {
-  const icon = p.type === 'memory' ? '🧠' : (p.kind === 'foreshadow' ? '🎯' : '📌');
+  const icon = p.type === 'memory' ? '<svg class="nav-ic" aria-hidden="true"><use href="#ic-lines"></use></svg>' : (p.kind === 'foreshadow' ? '<svg class="nav-ic" aria-hidden="true"><use href="#ic-pulse"></use></svg>' : '<svg class="nav-ic" aria-hidden="true"><use href="#ic-book"></use></svg>');
   const kindLabel = p.type === 'memory' ? '长期记忆' : (p.kind === 'foreshadow' ? '伏笔' : '事件');
   const text = p.type === 'memory' ? (p.summary || p.delta || '') : p.summary || '';
   const source = p.type === 'memory' ? '记忆提案' : '事件提案';
@@ -11661,7 +12399,7 @@ function proposalItemHtml(p) {
 function proposalsSummaryHtml(proposals) {
   if (!Array.isArray(proposals) || !proposals.length) return '';
   return `<div class="proposal-box">
-    <div class="proposal-head">📥 候选提案 · ${proposals.length} 条（尚未写入作品账本，需你逐条确认）：</div>
+    <div class="proposal-head"> 候选提案 · ${proposals.length} 条（尚未写入作品账本，需你逐条确认）：</div>
     ${proposals.map(proposalItemHtml).join('')}
     <div class="muted mt-4">取消勾选可暂时保留，稍后在「小说设定 → 长期记忆」页处理。</div>
   </div>`;
@@ -11672,22 +12410,22 @@ function articleLengthHint(article, targetWords, lengthStatus = null) {
   const n = plainLength(article);
   const target = Number(targetWords) || 2000;
   if (n >= target) {
-    return `<div class="redline-scan ok">📏 成文 ${n} 字，达到目标 ${target} 字${n > target + 1000 ? '（略超，可自行精简）' : ''}</div>`;
+    return `<div class="redline-scan ok"> 成文 ${n} 字，达到目标 ${target} 字${n > target + 1000 ? '（略超，可自行精简）' : ''}</div>`;
   }
   const gap = target - n;
   const status = (lengthStatus && lengthStatus.status) || 'short_but_complete';
   if (status === 'truncated') {
-    return `<div class="redline-scan warn">⚠️ 成文 ${n} 字：模型因输出上限（finish_reason=length）停止，正文可能被截断。请检查蓝图必需情节是否已写完，再决定是否续写/扩写；本次不能视为完整章节。</div>`
+    return `<div class="redline-scan warn"> 成文 ${n} 字：模型因输出上限（finish_reason=length）停止，正文可能被截断。请检查蓝图必需情节是否已写完，再决定是否续写/扩写；本次不能视为完整章节。</div>`
       + `<button class="btn small mt-8" data-action="ai-continue-missing">定向续写缺失情节</button>`;
   }
   if (status === 'unverified') {
-    return `<div class="redline-scan warn">⚠️ 成文 ${n} 字，未达目标 ${target} 字（短 ${gap} 字），且本次质检未得出可靠结论：不能判为“短但完整”。请人工核对蓝图必需情节后再决定是否扩写。</div>`
+    return `<div class="redline-scan warn"> 成文 ${n} 字，未达目标 ${target} 字（短 ${gap} 字），且本次质检未得出可靠结论：不能判为“短但完整”。请人工核对蓝图必需情节后再决定是否扩写。</div>`
       + `<button class="btn small mt-8" data-action="ai-continue-missing">定向续写缺失情节</button>`;
   }
   if (status === 'missing_content') {
-    return `<div class="redline-scan warn">⚠️ 成文 ${n} 字，距目标 ${target} 字还差 ${gap} 字，且质检指出有情节遗漏：建议用「扩写」补齐必要内容（改已有段落），不要靠章尾续写凑字数。</div>`;
+    return `<div class="redline-scan warn"> 成文 ${n} 字，距目标 ${target} 字还差 ${gap} 字，且质检指出有情节遗漏：建议用「扩写」补齐必要内容（改已有段落），不要靠章尾续写凑字数。</div>`;
   }
-  return `<div class="redline-scan warn">📏 成文 ${n} 字，未达目标 ${target} 字（短 ${gap} 字）。已按"剧情完整即收笔"保留短稿，不再自动续写；如需加长，请点「扩写」并指明要展开的场面。</div>`;
+  return `<div class="redline-scan warn"> 成文 ${n} 字，未达目标 ${target} 字（短 ${gap} 字）。已按"剧情完整即收笔"保留短稿，不再自动续写；如需加长，请点「扩写」并指明要展开的场面。</div>`;
 }
 
 // 待后续核验（deferred）：只告知作者"这里留了疑点/疑似伏笔，留给后面章节看"，
@@ -11697,7 +12435,7 @@ function deferredNoteHtml(deferred) {
   const texts = items.map((d) => (typeof d === 'string' ? d : String((d && d.text) || ''))).filter(Boolean);
   if (!texts.length) return '';
   const shown = texts.slice(0, 5);
-  return `<div class="redline-scan"><b>🕒 待后续核验（${texts.length} 条，不算问题、不驱动改写）</b><ul class="muted" style="margin:6px 0 0 18px">`
+  return `<div class="redline-scan"><b> 待后续核验（${texts.length} 条，不算问题、不驱动改写）</b><ul class="muted" style="margin:6px 0 0 18px">`
     + shown.map((x) => `<li>${esc(x)}</li>`).join('')
     + (texts.length > shown.length ? `<li>…等共 ${texts.length} 条</li>` : '')
     + '</ul></div>';
@@ -11710,7 +12448,7 @@ function deferredNoteHtml(deferred) {
 // 为什么需要它：一次成文由「蓝图 → 成文 → 质检 → 补足」多轮模型往返组成，
 // 只记一个总时长回答不了"时间到底花在哪一轮"，而"先测量后优化"要求分轮记账。
 //
-// ★ 两个口径必须分开看（混在一起就会得出错误结论）：
+//  两个口径必须分开看（混在一起就会得出错误结论）：
 //   A 机器时间 = 点「AI 写本章」→ 草稿出现在结果弹窗（本对象的 total_ms）
 //   B 交付时间 = 点「AI 写本章」→ 作者点「应用到正文」采纳
 //                （= ai_eval_events 里同 draft_key 的 adopt.created_at − generate.created_at，
@@ -11762,10 +12500,10 @@ function aiEvalContextSize() {
 
 function showAIWritingResult(article, scan, proposals, targetWords, jobId, meta = {}) {
   return new Promise((resolve) => {
-    // 🗂 先落草稿再开弹窗：这版稿子此前只活在弹窗 state 里，
+    // 先落草稿再开弹窗：这版稿子此前只活在弹窗 state 里，
     // 用户点「先审稿再应用」或「取消」关闭弹窗就等于静默销毁（2026-09-14 真实事故）。
     // 落库后可在章节里「取回上一版生成稿」，关闭弹窗不再是丢失。
-    // ⚠️ 章号优先取 meta.chapterId（任务自带的 chapter_id）：取回"别的章"的结果时，
+    //  章号优先取 meta.chapterId（任务自带的 chapter_id）：取回"别的章"的结果时，
     // 用 state.currentChapterId 会把草稿落到当前打开的那一章 —— 而「取回生成稿」是覆盖式写回，
     // 落错章等于给另一章埋了一颗地雷（2026-09-18 重审发现并修正）。
     const draftChapterId = Number(meta.chapterId) || state.currentChapterId;
@@ -11781,7 +12519,7 @@ function showAIWritingResult(article, scan, proposals, targetWords, jobId, meta 
       channel: meta.channel || '', model: meta.model || '',
       chars_in: aiEvalContextSize(), chars_out: draftLen, ms: Number(meta.ms) || 0
     });
-    // ⏱ 分轮耗时账（口径 A）：只记数字与枚举，不记正文（与埋点表同一条纪律）。
+    //  分轮耗时账（口径 A）：只记数字与枚举，不记正文（与埋点表同一条纪律）。
     // 口径 B（交付时间）不需要新增代码 —— 上面那条埋点的 draft_key 会和随后的
     // adopt 行配上，两个 created_at 相减就是"点了生成到采纳"的真实交付时间。
     if (meta.timing) {
@@ -11847,7 +12585,7 @@ function showAIWritingResult(article, scan, proposals, targetWords, jobId, meta 
         <div class="muted mt-8">请选择如何应用到正文：</div>`,
       footer: `
         <button class="btn secondary" data-close-modal>取消</button>
-        <button class="btn secondary" data-action="ai-writing-review">🔍 先审稿再应用</button>
+        <button class="btn secondary" data-action="ai-writing-review"> 先审稿再应用</button>
         <button class="btn secondary" data-action="ai-writing-regenerate">重新生成</button>
         <button class="btn secondary" data-action="ai-writing-replace">替换当前正文/选中</button>
         <button class="btn secondary" data-action="ai-writing-append">追加到文末</button>
@@ -11888,8 +12626,8 @@ async function applySelectedProposals() {
     else {
       // 零损失护栏拦下的提案必须说明**为什么**，否则作者只看到"提案没入账"，
       // 而提案仍留在待处理里——不知道原因就无从修正（第 2 步新增的拒绝路径）。
-      // ⚠️ 字段可能不存在（旧服务端 / 未被拦）：只在真的有被拦项时才走这条分支。
-      // ⚠️ toast 可见文案在 240 字处截断（完整内容挂在 title 悬停）——而 `reasons` 可能很长，
+      //  字段可能不存在（旧服务端 / 未被拦）：只在真的有被拦项时才走这条分支。
+      //  toast 可见文案在 240 字处截断（完整内容挂在 title 悬停）——而 `reasons` 可能很长，
       //    所以先截原因再拼前缀，避免"缺失名单"被前缀挤到截断线之外，等于没说。
       const blocked = Array.isArray(data.guard_failed) ? data.guard_failed : [];
       if (blocked.length) {
@@ -11911,7 +12649,7 @@ async function applySelectedProposals() {
 //      ——那是它调用 novel_scan 工具得到的确定性结论；直连通道没有工具，所以必须**预先算好喂进去**，
 //      否则一旦改直连就会丢掉这条确定性判据（实测：直连审稿因思考吃光预算两次返回空，本就没跑通）。
 // 把 `POST /api/novel/scan` 的结果渲染成提示词里的一段。
-// ⚠️ 字段名以**服务端契约**为准：server.js 的 scanAgainstRedlines 返回
+//  字段名以**服务端契约**为准：server.js 的 scanAgainstRedlines 返回
 // `hits: [{ kind, pattern, note, count, sample }]` —— 没有 `word`。
 // 2026-09-18 第四轮重审抓到的真实缺陷：这里曾读 `h.word`，于是提示词里出现
 // 「命中 6 处：undefined×3、undefined×2」：模型拿不到任何真实红线词，却同时被要求
@@ -12017,7 +12755,7 @@ function buildAIReviewPrompt(article, redlineScanText = '', continuityGuardText 
   ].join('\n');
 }
 
-// ⚠️ 下面是**整章重写**的提示词：输出≈整章长度，是修稿慢的主因（2026-09-18 实测 8 分 25 秒仍在生成）。
+//  下面是**整章重写**的提示词：输出≈整章长度，是修稿慢的主因（2026-09-18 实测 8 分 25 秒仍在生成）。
 // 现在默认走 buildAIRevisionPatchPrompt（只输出要改的段落）；这个函数保留为**兜底路径**：
 // 补丁解析失败或一条都没命中时回退到它，保证"改不动"和"改坏"之间还有一条熟路。
 function buildAIRevisionPrompt(article, issues, opts = {}) {
@@ -12099,7 +12837,7 @@ function applyReviewFindingsAudit(report, saved) {
 
 // 审稿主流程：审稿报告 → 确认清单 → 修稿 → 差异预览 → 合并。
 async function runArticleReview(info) {
-  // ⚠️ 章号在**入口**就定下来：后面每一步（审稿任务、报告落库、按清单修稿、差异合并）
+  //  章号在**入口**就定下来：后面每一步（审稿任务、报告落库、按清单修稿、差异合并）
   // 都用它，而不是每次现读 state.currentChapterId —— 审稿+修稿合计几分钟，
   // 期间作者切章是完全正常的操作，现读会把后续所有写操作挪到另一章上。
   const reviewChapterId = Number(info && info.chapterId) || Number(state.currentChapterId) || null;
@@ -12251,12 +12989,12 @@ async function runArticleReview(info) {
  *   · `advisories`（不可确证：优点与问题只是字面话题重叠）→ 只说"建议核对"，
  *     **不得**说成"互相矛盾/自相矛盾"（字面重叠不能证明语义矛盾，详见 narrative-review.mjs 的说明）。
  *
- * ⚠️ 2026-10-11 闭环修复：上一轮把 strength↔issue 的重叠从 conflicts 降级成 advisories 时，
+ *  2026-10-11 闭环修复：上一轮把 strength↔issue 的重叠从 conflicts 降级成 advisories 时，
  *    只改了数据层、**没改这里** → 那段信号在界面上彻底消失（作者什么也看不到）。
  *    现在两档都渲染；没有内容时仍完全不出现（不给正常报告加噪音）。
  */
 function reportConsistencyHtml(consistency) {
-  // ⚠️ 2026-10-11 闭环修复（第二条）：自洽结论在两条读路径上**层级不同** ——
+  //  2026-10-11 闭环修复（第二条）：自洽结论在两条读路径上**层级不同** ——
   //   新建路径挂在 `review.consistency`；落库报告里在 `report.consistency`，而回读路径
   //   把 `report` 整个交给 showReviewReport → 这里收到的就是**报告对象本身**。
   //   旧实现只当"一致性对象"读 → 回读时顶层没有 conflicts/advisories → **提示静默消失**
@@ -12265,7 +13003,7 @@ function reportConsistencyHtml(consistency) {
   const conflicts = (c && Array.isArray(c.conflicts)) ? c.conflicts : [];
   const advisories = (c && Array.isArray(c.advisories)) ? c.advisories : [];
   // 2026-03-17（v118 §3/§5 · V118-06～09）：把两个**新判据**也渲染出来。
-  //   ⚠️ 为什么必须在这里补：`structureReviewReport` 早就把 `quote_audit` 与
+  //    为什么必须在这里补：`structureReviewReport` 早就把 `quote_audit` 与
   //   `strength_qualifications` 挂在返回值上，但界面只读 conflicts/advisories ——
   //   与 2026-10-11 那次"只改数据层、没改渲染层导致信号彻底消失"是同一个坑（见上面的长注释）。
   //   引文归属同样有两条读路径：新建时 `report.quote_audit`，旧形状里可能在 `c.quote_audit`。
@@ -12284,7 +13022,7 @@ function reportConsistencyHtml(consistency) {
   const blocks = [];
   if (notFound.length) {
     // 只**指出**引号内容没有逐字出处，不猜模型想引哪一句（猜错比不报更坏），也不删整条优点。
-    const items = notFound.slice(0, 3).map((i) => `<div class="review-item issue">⚠️ 引号内容「${esc(String(i.quote || '').slice(0, 50))}」`
+    const items = notFound.slice(0, 3).map((i) => `<div class="review-item issue"> 引号内容「${esc(String(i.quote || '').slice(0, 50))}」`
       + '在这份正文里**没有逐字出处**（可能是转述、也可能是虚构引用）。'
       + '请删除引号改成概括，或核对后补上真实原话。</div>').join('');
     blocks.push(`<div class="ref-group-title">引文归属（${notFound.length} 处对不上原文）</div>`
@@ -12293,7 +13031,7 @@ function reportConsistencyHtml(consistency) {
   }
   if (contested.length) {
     // §5：绝对局限措辞的**限定建议** —— 只要求核对措辞，**不删整条优点、也不机械删正文句子**。
-    const items = contested.slice(0, 3).map((q) => `<div class="review-item">✏️ 优点「${esc(String(q.strength || '').slice(0, 50))}」`
+    const items = contested.slice(0, 3).map((q) => `<div class="review-item"> 优点「${esc(String(q.strength || '').slice(0, 50))}」`
       + '用了绝对措辞，而正文里有反例：'
       + `<div class="muted">${esc(String(q.evidence || '').slice(0, 80))}</div>`
       + '<div class="muted">建议限定为它真正覆盖的范围（例如"动作有效，另有少量自我解释"）。本条只提示加限定，不删优点评语。</div></div>').join('');
@@ -12303,7 +13041,7 @@ function reportConsistencyHtml(consistency) {
   if (suppressedQuals.length) {
     // 2026-10-23：候选反例与优点不在谈同一件事（irrelevant）或找不到可核对反例（unknown）时，
     // **不得**呈现成"正文反例"。这里如实列出候选与理由，供作者核对工具是不是判错了。
-    const items = suppressedQuals.slice(0, 2).map((q) => `<div class="review-item">🔎 优点「${esc(String(q.strength || '').slice(0, 46))}」`
+    const items = suppressedQuals.slice(0, 2).map((q) => `<div class="review-item"> 优点「${esc(String(q.strength || '').slice(0, 46))}」`
       + `的候选反例「${esc(String(q.candidate_evidence || q.evidence || '（无）').slice(0, 60))}」`
       + `${q.support_relation === 'irrelevant' ? '与这条优点没有共同话题' : '未确认是同类证据'}：`
       + `${esc(String(q.reason || '').slice(0, 60))}</div>`).join('');
@@ -12311,7 +13049,7 @@ function reportConsistencyHtml(consistency) {
       + '<div class="redline-scan">这些候选反例**不计入**"需加限定"；请核对是否真的在同一件事上说话。</div>' + items);
   }
   if (conflicts.length) {
-    const items = conflicts.slice(0, 3).map((c) => `<div class="review-item issue">⚠️ 优点「${esc(String(c.strength || '').slice(0, 60))}」`
+    const items = conflicts.slice(0, 3).map((c) => `<div class="review-item issue"> 优点「${esc(String(c.strength || '').slice(0, 60))}」`
       + `与${c.type === 'strength_vs_issue' ? '问题' : '正文'}「${esc(String(c.issue || c.evidence || '').slice(0, 60))}」互相否认：`
       + `${esc(String(c.reason || '需要校准措辞'))}</div>`).join('');
     blocks.push(`<div class="ref-group-title">报告自洽性（${conflicts.length} 处待校准）</div>`
@@ -12320,7 +13058,7 @@ function reportConsistencyHtml(consistency) {
   }
   if (advisories.length) {
     // 措辞刻意比上面轻：这是"请你核对"，不是"你的报告有矛盾"。
-    const items = advisories.slice(0, 3).map((a) => `<div class="review-item">🔎 优点「${esc(String(a.strength || '').slice(0, 50))}」`
+    const items = advisories.slice(0, 3).map((a) => `<div class="review-item"> 优点「${esc(String(a.strength || '').slice(0, 50))}」`
       + `与问题「${esc(String(a.issue || '').slice(0, 50))}」在文字上有话题重叠，建议核对是否真的抵触。</div>`).join('');
     blocks.push(`<div class="ref-group-title">建议核对（${advisories.length} 处，非结论）</div>`
       + '<div class="redline-scan">以下只是字面上的话题重叠，本工具不据此判定报告矛盾；'
@@ -12353,7 +13091,7 @@ function reviewFindingsAuditHtml(audit) {
   if (chapterEmpty) lines.push('库内本章正文为空：报告是对未落库的正文做的；先保存/取回本章正文，再独立复核');
   else if (differs) lines.push('审稿正文与库里的章节不是同一份：引文按"被审正文"核验；合并前请确认底稿');
   return '<div class="ref-group-title">结构化证据回执</div>'
-    + '<div class="redline-scan warn">' + lines.map((l) => `⚠️ ${esc(l)}`).join('<br>') + '</div>';
+    + '<div class="redline-scan warn">' + lines.map((l) => ` ${esc(l)}`).join('<br>') + '</div>';
 }
 
 function showReviewReport(review) {
@@ -12417,7 +13155,7 @@ function showReviewReport(review) {
     return m;
   })();
   openModal({
-    title: '🔍 AI 审稿报告',
+    title: ' AI 审稿报告',
     body: `
       <div class="review-summary">${esc(review.summary || '（无总评）')}</div>
       ${auditEntryFor(review)}
@@ -12435,7 +13173,7 @@ function showReviewReport(review) {
         const text = String((d && d.text) || d);
         const type = String((d && d.type) || '');
         const recheck = Number(d && d.recheck_within_chapters) || 0;
-        return '<div class="review-item muted">🕒 ' + esc(text)
+        return '<div class="review-item muted"> ' + esc(text)
           + (type ? ' <span class="chip">' + esc(type) + '</span>' : '')
           + (recheck ? ' <span class="muted">建议 ' + recheck + ' 章内核验</span>' : '')
           + '</div>';
@@ -12447,8 +13185,8 @@ function showReviewReport(review) {
         <span><b>把编辑器里选中的文字列为保护</b>：打开后，点「按确认清单修稿」时会把当前编辑器选区（若没有选区则用本作品已有的保护清单）登记为不得改写；修稿器不得命中它们。</span></label>
       ${integrityBanner}
       <div class="ref-group-title">问题（勾选 = 确认修稿；取消勾选 = 忽略）</div>
-      <div style="text-align:right"><button class="btn small secondary" data-action="review-compare" data-chapter="${esc(String((review && review.chapter_id) || state.currentChapterId || ''))}">📊 模型/人工/结构对照</button>
-        <button class="btn small secondary" data-action="quality-audit-review" data-chapter="${esc(String((review && review.chapter_id) || state.currentChapterId || ''))}">🔍 独立复核（盲审→对照）</button></div>
+      <div style="text-align:right"><button class="btn small secondary" data-action="review-compare" data-chapter="${esc(String((review && review.chapter_id) || state.currentChapterId || ''))}"> 模型/人工/结构对照</button>
+        <button class="btn small secondary" data-action="quality-audit-review" data-chapter="${esc(String((review && review.chapter_id) || state.currentChapterId || ''))}"> 独立复核（盲审→对照）</button></div>
       ${lockedCount ? `<div class="muted">其中 ${lockedCount} 条只有文字、没有逐字证据（已置灰）：它们不会进入本次精确修稿，请重新审稿生成逐字证据，或手动修改这一处。</div>` : ''}
       ${issues.length ? issues.map((x, i) => `
         <label class="review-item issue${x.selectable ? '' : ' muted'}"><input type="checkbox" data-review-issue="${i}" data-review-issue-id="${esc(x.id)}" ${x.hasFinding ? '' : 'data-review-issue-unlinked="1"'} ${x.selectable ? 'checked' : 'disabled'}${x.selectable ? '' : ' title="没有结构化逐字证据：不能进入精确修稿"'} >
@@ -12538,7 +13276,7 @@ function openMissingDepsDialog(items) {
   const P = auditPanelModule();
   const list = Array.isArray(items) ? items : [];
   openModal({
-    title: '⚠ 缺少依赖，无法开始独立复核',
+    title: ' 缺少依赖，无法开始独立复核',
     body: P ? P.missingDepsHtml(list) : `<div class="muted">缺少：${esc(list.map((i) => i.name).join('、'))}</div>`,
     footer: `<button class="btn secondary" data-close-modal>知道了</button>
       <button class="btn" data-action="refresh-env-tools">重新检测</button>`,
@@ -12696,7 +13434,7 @@ async function startRevisionQualityAudit(chapterId) {
 }
 
 async function refineByChecklist() {  const { info, review, confirmedOverride, confirmedIdsOverride } = state.pendingReview || {};
-  // ⚠️ 稳定的审稿身份必须在**清空 pendingReview 之前**取出来（E02 / K5）：
+  //  稳定的审稿身份必须在**清空 pendingReview 之前**取出来（E02 / K5）：
   //   旧写法先 `state.pendingReview = null`，后来又从 `state.pendingReview.review_id` 读 review_id ——
   //   那个字段永远读到 undefined（而且 review_id 本来就挂在 `review` 上），
   //   于是选择记录里的 review_id 恒为空，事后无法把"这次勾选"对回"哪一份审稿报告"。
@@ -12730,7 +13468,7 @@ async function refineByChecklist() {  const { info, review, confirmedOverride, c
       confirmedIds.push(stableId || issueStableId(issue, idx));
     });
   }
-  // ⚠️ 一条都没勾选就**不要发起任何调用**：重审发现早先这一检查放在"补丁调用之后"的回退分支里，
+  //  一条都没勾选就**不要发起任何调用**：重审发现早先这一检查放在"补丁调用之后"的回退分支里，
   // 于是作者把勾全取消后，仍然先跑了一次付费的修稿调用，再告诉他"没有勾选任何问题"。
   // 付费动作之前必须先做前置校验（与"AI 写作"先弹确认框同一条纪律）。
   if (!confirmed.length) {
@@ -12738,7 +13476,7 @@ async function refineByChecklist() {  const { info, review, confirmedOverride, c
     toast('没有勾选任何问题，未发起修稿', 'error');
     return;
   }
-  // ⚠️ P0（2026-10-21）付费调用前的**映射完整性检查**，fail-closed：
+  //  P0（2026-10-21）付费调用前的**映射完整性检查**，fail-closed：
   //   结构化报告里选中的 issue_id 在 findings 中找不到时，旧实现会静默退回 legacy 空证据
   //   （多位置授权、逐字引用、验收条件全部丢失），然后照常花钱修稿，事后无法证明修没修好。
   //   现在只要映射不完整就**不发任何付费调用**，并把缺的是哪几个 ID 如实说出来。
@@ -12769,7 +13507,7 @@ async function refineByChecklist() {  const { info, review, confirmedOverride, c
       toast('旧报告：缺少结构化逐字证据，本次修稿结论最多到「待核验」，不会宣称精确修复完成');
     }
   }
-  // ⚠️ 底稿为空同样不能发起调用（第四轮改动引入的新可能：'接回进度/查看上次审稿'这条路上，
+  //  底稿为空同样不能发起调用（第四轮改动引入的新可能：'接回进度/查看上次审稿'这条路上，
   // 取目标章正文失败会让 info.article 为空）。空底稿的修稿是"必花钱、必无用"——
   // 模型拿不到待修正文，anchor 一条也命中不了，只会白等几分钟。
   // 2026-10-18（报障修复）：**先尝试恢复底稿**，只有三处都取不到才拒绝：
@@ -12790,7 +13528,7 @@ async function refineByChecklist() {  const { info, review, confirmedOverride, c
       message: `[修稿] 底稿为空，已改用${articleForRepair.source === 'review_base_text' ? '审稿时的正文快照' : '当前章节正文'}继续`,
     });
   }
-  // ⚠️ 协议模块缺失时**在付费调用之前**就停下（2026-10-09 审查修复）：
+  //  协议模块缺失时**在付费调用之前**就停下（2026-10-09 审查修复）：
   // 新提示词只索取 span 级补丁，而它必须由 public/revision-patch.js 校验与执行。
   // 模块没加载（脚本标签缺失/缓存半新半旧）时，调用会白花钱且拿不到可应用的补丁——
   // 归因还会被写成"模型没输出 JSON"。这里如实拒绝，并说明怎么修。
@@ -12799,7 +13537,7 @@ async function refineByChecklist() {  const { info, review, confirmedOverride, c
     toast('补丁协议模块未加载（public/revision-patch.js）：无法校验 span 级补丁，未发起修稿。请刷新页面；若仍如此，确认 index.html 里有该脚本且早于 app.js。', 'error');
     return;
   }
-  // ⚠️ 计划编译器缺失同样在前置阶段拒绝（E01-A）：没有它就无法把"选中问题"编译成授权跨度，
+  //  计划编译器缺失同样在前置阶段拒绝（E01-A）：没有它就无法把"选中问题"编译成授权跨度，
   // 继续走下去只能退回"整章跨度目录 + 全文"，那正是本轮要删掉的越权面。
   if (!revisionPlanEngine()) {
     closeModal();
@@ -12824,7 +13562,7 @@ async function refineByChecklist() {  const { info, review, confirmedOverride, c
   if (selectionText) rememberProtectedContent(selectionText, revisionChapterId);
   const extraProtected = selectionText ? [selectionText] : [];
   // v1.2.1 质量闭环（P0-1/P0-3）：把结构化 findings 对齐到本次勾选；有真证据才走多热点计划。
-  // ⚠️ 映射断裂时这里会抛错（fail-closed）。必须**捕获并如实告知**：未捕获的 rejection 会
+  //  映射断裂时这里会抛错（fail-closed）。必须**捕获并如实告知**：未捕获的 rejection 会
   //   变成一个没有任何提示的"点了没反应"，作者会以为修稿正在跑。
   let revisionPlanFindings;
   try {
@@ -12850,7 +13588,7 @@ async function refineByChecklist() {  const { info, review, confirmedOverride, c
   // 下方 longTextRunTask 的 opts 与分段回调都要用它，而 `const applyCtx` 的声明在那之后，
   // 在 opts 里直接读它会撞上 TDZ（ReferenceError 被上层 catch 吞掉，表现为"没发任何请求"）。
   const revisionIssueQuotesForRun = revisionIssueQuotes(review, selectedIssueIds);
-  // ⚠️ 没有**任何**被授权的跨度 → 不发起付费修稿。
+  //  没有**任何**被授权的跨度 → 不发起付费修稿。
   //   为什么不是"退回整章目录继续跑"：那等于让模型拿到整章自由修改权（K1/K2 的越权面），
   //   而且"模型改哪一段都不被允许"的请求本身就是必花钱、必无用的调用（旧实现正是在这里回退）。
   if (!revisionPlan || authorization.authorized_span_count === 0) {
@@ -12899,7 +13637,7 @@ async function refineByChecklist() {  const { info, review, confirmedOverride, c
       if (!revisionRun.merged) {
         showLongTextIncomplete('修稿（按段）', revisionRun, retryPatch, {
           label: '改用整片重写（更慢、更贵）',
-          // ⚠️ 必须把作者的**勾选**带下去：不传第三个参数时它会回落到 review.issues（全量清单），
+          //  必须把作者的**勾选**带下去：不传第三个参数时它会回落到 review.issues（全量清单），
           // 于是"我只勾了 2 条"变成"按整章所有问题重写"（2026-10-09 审查修复）。
           handler: () => refineLongTextFull(info, review, confirmed)
         });
@@ -13288,10 +14026,10 @@ function buildAIRevisionPatchPrompt(article, issues, opts = {}) {
   const planBlock = plan && PL ? PL.buildRevisionPatchPromptFromPlan(plan) : '';
   const planHotspots = plan && Array.isArray(plan.hotspots) ? plan.hotspots : [];
   const onlyParagraphs = planHotspots.length ? new Set(planHotspots.map((h) => h.paragraph_index)) : null;
-  // ⚠️ 2026-10-10（E01-A / K1）：调用方**明确给了计划**（含 null）时，"没有可定位热点"不允许再退回整章目录。
+  //  2026-10-10（E01-A / K1）：调用方**明确给了计划**（含 null）时，"没有可定位热点"不允许再退回整章目录。
   //    旧写法在这里给整章跨度 + "引用仍必须逐字相等"，等于把整章交给模型自由发挥——
   //    而协议层只校验 issue_ids 属于已选，于是"改哪一段"完全由模型决定（越权面）。
-  // ⚠️ 2026-10-11（S04-1，补充轮）：默认从"未传 plan 即宽松"改为**默认严格**。
+  //  2026-10-11（S04-1，补充轮）：默认从"未传 plan 即宽松"改为**默认严格**。
   //    原因：旧判据 `opts.plan !== undefined` 把"忘了传 plan"翻译成"整章可编辑"——失败方向朝着放行（fail-open）。
   //    今天所有调用点恰好都传 plan，所以现场没有越权；但任何**将来**新增的调用点只要漏传，
   //    整章目录就会重新出现，而提示词本身不带授权表，越权与否全看执行器。
@@ -13299,7 +14037,7 @@ function buildAIRevisionPatchPrompt(article, issues, opts = {}) {
   //    确实需要旧语义的调用方必须**显式**写 `allowCatalogueWithoutPlan: true`。
   const strictPlan = opts.allowCatalogueWithoutPlan !== true;
   const catalogueAllowed = !strictPlan || planHotspots.length > 0;
-  // ⚠️ 2026-10-10（E01-B 续，现场事故修复）：**有计划热点时不再下发带 span_id 的原生目录**。
+  //  2026-10-10（E01-B 续，现场事故修复）：**有计划热点时不再下发带 span_id 的原生目录**。
   //    同一处文字出现两套 id（计划登记的跨度 vs 原生 `p5s1`）时，模型会照目录写补丁，
   //    而执行器只认授权表登记的那一条 → 第 119 章实测 5/5 条判 out_of_scope、正文零改动。
   //    现在降级为不含 id 的只读上下文块（模型仍看得到前后文，但拿不到第二套身份）。
@@ -13613,7 +14351,7 @@ function revisionPlanFor(article, issues, opts = {}) {
       contextChars: Number(opts.contextChars) || 0,
     });
   } catch (_) {
-    // ⚠️ 2026-10-10（E01-A）：编译失败**不得**再退回整章目录。
+    //  2026-10-10（E01-A）：编译失败**不得**再退回整章目录。
     // 这里如实返回 null，由调用方在**付费之前**停下（`revisionAuthorizationFor(null)` 是空授权）。
     return null;
   }
@@ -13635,7 +14373,7 @@ function revisionFindingsFor(issues, issueIds, review, bodyText) {
   const mapping = RC
     ? RC.assertSelectionMappable(review, ids)
     : { ok: true, code: 'REVIEW_CONTRACT_UNAVAILABLE', missing: [], legacy: false };
-  // ⚠️ P0（2026-10-21）：结构化报告里选中 ID 找不到 finding 时**抛错**，不再静默退回 legacy。
+  //  P0（2026-10-21）：结构化报告里选中 ID 找不到 finding 时**抛错**，不再静默退回 legacy。
   //   静默降级的后果是：修稿照常花钱，但多位置授权/逐字引用/验收条件全空，事后无法证明修好。
   //   只有明确标记 review.legacy 的存量报告才走兼容路径（结论上限 NEED_CONTEXT）。
   if (!isLegacy && !mapping.ok) {
@@ -14062,6 +14800,64 @@ async function postRevisionClosureReceipt(chapterId, closure, semantic, finalize
   }
 }
 
+/**
+ * M9：把"这一版候选已复验"登记到服务端（失败不阻断复验结果，只留一条 warn）。
+ *
+ * 为什么带正文：服务端据此存 sha16(正文)，与合并时它自己算的 hash 同口径——只上报客户端
+ * 指纹的话，服务端无法自证"验的这版就是要合并的那版"。正文用与合并相同的
+ * `textToParagraphsHtml` 转换，保证两处 hash 落在同一份字符串上。
+ * 调用方应当 `await` 它（内部 10s 超时）：回执是合并闸的服务端证据，fire-and-forget 会让
+ * "复验后立刻点合并"与上报竞态。上报失败只留 warn 并返回 false，不丢弃已经算出的复验结论；
+ * 合并时若仍遇到 409 `REVISION_NOT_VERIFIED`，调用方会按**本次要合并的正文**补发一次再重试。
+ */
+async function postRevisionVerifiedReceipt({ workId, chapterId, candidateHash, contentHtml }) {
+  const wid = Number(workId) || 0;
+  const cid = Number(chapterId) || 0;
+  if (!wid || !cid || !candidateHash || !contentHtml) return false;
+  try {
+    // 10s：回执不是主结果，不能因为上报慢把已经算出来的复验结论卡住。
+    await api('/novel/revision/verified', {
+      method: 'POST',
+      timeout: 10000,
+      body: {
+        work_id: wid, chapter_id: cid,
+        candidate_hash: String(candidateHash),
+        verdict: 'VERIFIED_CANDIDATE',
+        content: String(contentHtml),
+      },
+    });
+    return true;
+  } catch (e) {
+    reportClientLog({ level: 'warn', kind: 'revision_verified_receipt_failed', message: `[修稿复验] 回执未写入：${e && e.message ? e.message : e}` });
+    return false;
+  }
+}
+
+async function markRevisionVerified(ctx, patched) {
+  try {
+    const CLM = (typeof globalThis !== 'undefined' && globalThis.NovelRevisionClosure) || null;
+    const candidateText = String((patched && patched.text) || '');
+    if (!CLM || typeof CLM.verifiedReceiptPayloadOf !== 'function' || !candidateText) return false;
+    const payload = CLM.verifiedReceiptPayloadOf({
+      workId: state.workId || (state.work && state.work.id),
+      chapterId: ctx && ctx.chapterId,
+      candidateHash: contentHashOf(candidateText),
+      content: textToParagraphsHtml(candidateText),
+      verdict: 'VERIFIED_CANDIDATE',
+    });
+    if (!payload || !payload.work_id || !payload.chapter_id) return false;
+    return await postRevisionVerifiedReceipt({
+      workId: payload.work_id,
+      chapterId: payload.chapter_id,
+      candidateHash: payload.candidate_hash,
+      contentHtml: payload.content || textToParagraphsHtml(candidateText),
+    });
+  } catch (e) {
+    reportClientLog({ level: 'warn', kind: 'revision_verified_receipt_failed', message: `[修稿复验] 回执未写入：${e && e.message ? e.message : e}` });
+    return false;
+  }
+}
+
 /** 修稿结果 toast：**不再**把"应用了几个补丁"说成"改好了几条问题"。 */
 function revisionResultToast(selectedCount, patched, semantic) {
   const applied = Array.isArray(patched && patched.applied) ? patched.applied.length : 0;
@@ -14093,7 +14889,7 @@ function buildRevisionSemanticPrompt({ article, revised, findings }) {
       + `\n  必须保留：${(acc.preserve || []).join('；') || '（未给出）'}`
       + (conds ? `\n  验收子条件（逐条回答，写进 checks）：\n${conds}` : '')
       + (risks ? `\n  残留风险字面（改完仍出现即说明没解决）：${risks}` : '')
-      + (f.requires_external_context ? '\n  ⚠️ 这条需要外部资料（角色卡/词条/时点）核对：只看正文不得判 pass。' : '');
+      + (f.requires_external_context ? '\n   这条需要外部资料（角色卡/词条/时点）核对：只看正文不得判 pass。' : '');
   }).join('\n');
   return [
     '你是中文小说的独立复核编辑。下面给出**审稿问题清单**、**修前底稿**与**修后候选稿**。',
@@ -14177,7 +14973,7 @@ function salvageLegacyRevisionPatches(text) {
 
 /**
  * 补丁输出解析（唯一入口）：先按协议严格解码，再退回旧格式抢救。
- * ⚠️ 关键区分（2026-10-08）：**坏元素被丢掉后剩下的空数组不是"合法无修改"**。
+ *  关键区分（2026-10-08）：**坏元素被丢掉后剩下的空数组不是"合法无修改"**。
  *    旧实现把 `{"patches":[{}]}` 逐条丢光后返回 `[]`，而 `[]` 是合法 noop ——
  *    于是一次解析事故在界面上显示成"模型判断无需修改"。这里改成 schema_error。
  *
@@ -14240,7 +15036,7 @@ function parseRevisionPatches(raw) {
  *     作者只看到"改好了 1 处"，不知道另一条被吞掉）。
  */
 function applyRevisionPatches(article, patches) {
-  // ⚠️ 定位一律在**原始段落**上做：补丁的 anchor 是对着生成时那一版正文写的，
+  //  定位一律在**原始段落**上做：补丁的 anchor 是对着生成时那一版正文写的，
   // 若在"已被前一条补丁改过的中间态"上继续找，第二条重叠补丁就会得到
   // "找不到原文"这种误导性结论（应为"与前面的补丁指向同一段"）。
   const paras = String(article || '').split(/\n{2,}/);
@@ -14378,7 +15174,7 @@ function editorSelectionPlainText() {
 
 /** 门禁：把不可自动应用的补丁摘出来（不修改调用方传入的任何数据）。
  *
- * ⚠️ 2026-10-12（0731 增补方案 P0-C）：引擎缺失/抛错一律 **fail-closed**。
+ *  2026-10-12（0731 增补方案 P0-C）：引擎缺失/抛错一律 **fail-closed**。
  *   旧行为返回 `allowed: all`——"本次没有任何补丁被拦截"听起来只是"没拦"，
  *   实际后果却是"这些补丁会被自动写进正文"。门禁失灵时保护恰好消失是最坏的默认值。
  *   现在不产出可应用候选，并把每一条连同原因交给差异预览的「安全门禁」分区，
@@ -14442,7 +15238,7 @@ const REVISION_STATUS_LABEL = { patched: '已改（候选里）', partially_reso
  * `verdict` 是**结论**（问题到底解决没有）。本仓的纪律原话是"补丁条数 ≠ 解决的问题数"，
  * 这里再加一条：**旧引文消失 ≠ 问题被解决**。
  *
- * ⚠️ 两条刻意的文案约束（都由断言钉住，别改回去）：
+ *  两条刻意的文案约束（都由断言钉住，别改回去）：
  *   ① 语义层没跑时（`semantic_status: not_run`）**永不出现"已解决"三个字** ——
  *      所以这里是"语义未运行，不得当作解决"而不是"不能算已解决"（后者自带那三个字，
  *      会让"扫描标签里有没有'已解决'"这类断言自造假红）。
@@ -14608,11 +15404,11 @@ function revisionComparisonHtml(data) {
         + row('对白段占比', `${Math.round((Number(s.dialogue_ratio) || 0) * 100)}%`)
         + row('叙事候选（确定性）', `${s.narrative_candidates} 条（另有 ${s.insufficient_data} 类数据不足）`)
       : row('测量', '（本次取不到结构指标）'))
-    + '<div class="muted">⚠️ 结构指标只描述"有几个"，不判"好不好"：界面不得用它单独下结论。</div>'
+    + '<div class="muted"> 结构指标只描述"有几个"，不判"好不好"：界面不得用它单独下结论。</div>'
     + '</div>';
   return `<div class="ref-group-title">模型诊断 vs 人工复判 vs 结构指标</div>`
     + modelCol + humanCol + structCol
-    + `<div class="review-item${guard.enough ? '' : ' issue'}">${guard.enough ? '📊' : '⚠️'} ${esc(guard.note)}</div>`
+    + `<div class="review-item${guard.enough ? '' : ' issue'}">${guard.enough ? '' : ''} ${esc(guard.note)}</div>`
     + '<div class="muted">相对结论必须先看实际差异：只看指标变化不得写成质量结论。</div>';
 }
 
@@ -14623,7 +15419,7 @@ async function showRevisionComparison(chapterId) {
   try {
     const data = await api(`/novel/revision/comparison?chapter_id=${encodeURIComponent(cid)}`);
     // stack:true —— 对照视图叠加在审稿报告上；关闭后回到报告（作者不能因为"看对照"丢掉勾选）。
-    openModal({ title: '📊 对照视图（只读）', body: revisionComparisonHtml(data), stack: true });
+    openModal({ title: ' 对照视图（只读）', body: revisionComparisonHtml(data), stack: true });
   } catch (e) {
     toast('取对照数据失败：' + e.message, 'error');
   }
@@ -14638,16 +15434,16 @@ async function showRevisionComparison(chapterId) {
   // 与后文 1736号王磊 撞号"——把两处并列出来，作者一眼就能决定改哪一处。
   const blockedHtml = bs.map((b) => {
     const conflict = String((b && b.conflict) || '').trim();
-    return `<div class="review-item issue">⛔ 未自动应用：${esc(String((b && b.reason) || ''))}`
+    return `<div class="review-item issue"> 未自动应用：${esc(String((b && b.reason) || ''))}`
       + (conflict ? `<div class="muted">冲突位置：${esc(conflict)}</div>` : '')
       + `<div class="muted">被拦下的原文：${esc(String((b && b.anchor) || '').slice(0, 50))}</div></div>`;
   }).join('');
   const findHtml = fs.map((f) => {
     const conflict = String((f && f.conflict) || '').trim();
-    return `<div class="review-item muted">⚠️ ${esc(String((f && f.reason) || ''))}`
+    return `<div class="review-item muted"> ${esc(String((f && f.reason) || ''))}`
       + (conflict ? `<div class="muted">位置：${esc(conflict)}</div>` : '') + '</div>';
   }).join('');
-  // ⚠️ 2026-10-10（E03）：被拦下的补丁**没有**进正文，而修后核验的 findings 是**已经进入**这一版的
+  //  2026-10-10（E03）：被拦下的补丁**没有**进正文，而修后核验的 findings 是**已经进入**这一版的
   // 提醒（例如"删掉列举后只剩栏目名"）。旧实现把两者塞进同一个标题「这些改动没有进这一版正文」，
   // 于是已生效的改动被写成"没进正文"——作者据此以为正文没变，
   // 而 A01（"职业方向——…"被削成"职业方向。"）恰恰需要被看成"已生效但值得复核"。
@@ -14657,7 +15453,7 @@ async function showRevisionComparison(chapterId) {
 
 /**
  * 修稿产出的统一入口：先按补丁解析，成功就返回改好的正文；否则返回 null 或失败对象。
- * ⚠️ 调用方（refineByChecklist）**不再**据此回退整章重写：失败一律停在原文并给作者显式选择
+ *  调用方（refineByChecklist）**不再**据此回退整章重写：失败一律停在原文并给作者显式选择
  * （见下方"为什么不再用…"与 showRevisionUnresolved）。
  * 抽出来是因为这条路径有**两个**调用点：正常流程 refineByChecklist 与刷新后的"接回进度"。
  *
@@ -14666,7 +15462,7 @@ async function showRevisionComparison(chapterId) {
  *
  * 2026-10-07（Safe Editing）：补丁在写回前先过安全门禁。命中的**那一条**不进差异稿，
  * 其余照旧应用（文档 §17 要求"能压缩李拓多余 A 级光效"与"绝不删除王磊递面包"同时成立）。
- * ⚠️ 全部补丁都被拦时返回 `ok + allBlocked`，**不是** ok=false：ok=false 会让调用方回退
+ *  全部补丁都被拦时返回 `ok + allBlocked`，**不是** ok=false：ok=false 会让调用方回退
  * 整章重写——那是一次付费、且**没有门禁**的整章覆盖，正好会重犯同一处错误。
  */
 /**
@@ -14736,7 +15532,7 @@ function tryApplyRevisionOutput(output, baseArticle, safetyOpts, ctx = {}) {
         // 兼容字段：界面「撤销这一处」与 reasonOf 读的是 issue / anchor / revised。
         issue: Number((a.issue_ids || [])[0]) || 0,
         anchor: a.original, revised: a.replacement,
-        // ⚠️ 协议字段必须**原样保留**（v1.2.4 修复）：逐条验收器与闭环状态是按
+        //  协议字段必须**原样保留**（v1.2.4 修复）：逐条验收器与闭环状态是按
         //   `issue_ids` / `original` / `replacement` 记账的。旧实现只留 `issue`（且用
         //   `Number(issue_ids[0])`，非数字编号如 "B03" 直接变 0），并且把 original/replacement
         //   改名成 anchor/revised —— 于是「候选能否由补丁逐字重建」必然判 BASE_STALE、
@@ -14744,7 +15540,7 @@ function tryApplyRevisionOutput(output, baseArticle, safetyOpts, ctx = {}) {
         issue_ids: Array.isArray(a.issue_ids) ? a.issue_ids.map(String) : [],
         original: a.original, replacement: a.replacement,
         span_id: a.span_id, op: a.op,
-        // ⚠️ 位置必须一起带出来：E06 的「撤销这一处」要按原稿位置重建候选，
+        //  位置必须一起带出来：E06 的「撤销这一处」要按原稿位置重建候选，
         //    没有 start/end 时它只能拒绝（"缺少位置信息"）—— 那等于撤销功能不可用。
         start: a.start, end: a.end,
       })),
@@ -14778,7 +15574,7 @@ function tryApplyRevisionOutput(output, baseArticle, safetyOpts, ctx = {}) {
   return { ...result, ok: false, noop: false, blocked: [], findings: gate.findings };
 }
 
-// ⚠️ 第 3 个参数是**带标签的对象**，不是一个裸数字：
+//  第 3 个参数是**带标签的对象**，不是一个裸数字：
 //    checklist = 作者勾选的问题条数；applied = 实际改好的处数；notes = 没能定位的条目。
 //    blocked = 被安全门禁拦下的补丁（含原因，**没有**进这一版正文）；findings = 修后核验发现的断裂。
 //    两条路径给出的数不同（正常流程知道清单条数；"接回进度"只知道改好几处），
@@ -14863,7 +15659,7 @@ function primePendingReviewDiff(oldText, newText, { chapterId = null, proposalId
     };
   })();
   // R02.3（语义已于 2026-10-06 修订）：绑定**生成这份差异时的原文指纹**。
-  // ⚠️ 它现在只用于**观测/告知**（"这一章正文在预览之后变过吗"），**不再是合并的拦阻条件** ——
+  //  它现在只用于**观测/告知**（"这一章正文在预览之后变过吗"），**不再是合并的拦阻条件** ——
   // 作者点「合并到正文」就必须写进正文（见 mergeReviewDiff 的长注释）。
   state.pendingReviewDiff = {
     newText, chapterId: targetChapterId,
@@ -14897,7 +15693,7 @@ function primePendingReviewDiff(oldText, newText, { chapterId = null, proposalId
 }
 
 function showReviewDiff(oldText, newText, { checklist = null, applied = null, notes = [], notice = '', chapterId = null, proposalIds = null, proposalRefs = null, baseFingerprint = null, blocked = [], findings = [], coverage = [], issueCoverage = [], patches = [], verification = null, targetWords = null, semantic = null, closure = null, finalize = null, verifiedHash = '' } = {}) {
-  // ⚠️ 绑定"这份修稿属于哪一章"。差异预览开着的期间作者可能已经切了章，
+  //  绑定"这份修稿属于哪一章"。差异预览开着的期间作者可能已经切了章，
   // 而旧实现按"当前打开的章"合并 —— 会把 A 章的修稿稿整篇写进 B 章（B 章原文只剩历史版本）。
   const targetChapterId = Number(chapterId) || Number(state.currentChapterId) || null;
   primePendingReviewDiff(oldText, newText, { chapterId: targetChapterId, proposalIds, proposalRefs, baseFingerprint, patches, coverage, verification, closure, finalize, verifiedHash });
@@ -14924,27 +15720,27 @@ function showReviewDiff(oldText, newText, { checklist = null, applied = null, no
     return `<div class="diff-p diff-add">${esc(op.x)}</div>`;
   }).join('');
   const title = checklist != null
-    ? `🆚 修稿差异预览（按 ${checklist} 条清单修改${applied != null ? `，应用 ${applied} 个局部补丁` : ''}）`
-    : `🆚 修稿差异预览（应用 ${applied ?? 0} 个局部补丁）`;
+    ? ` 修稿差异预览（按 ${checklist} 条清单修改${applied != null ? `，应用 ${applied} 个局部补丁` : ''}）`
+    : ` 修稿差异预览（应用 ${applied ?? 0} 个局部补丁）`;
   // E03（§7.1）：先给出"这次改了多少字、离目标还差多少"，避免作者把"改了几处"读成"篇幅已达标"。
   const lengthHintHtml = (() => {
     if (!lengthInfo) return '';
     const L = lengthInfo;
     const delta = L.net === 0 ? '字数无变化' : `本次${L.net > 0 ? '增加' : '减少'} ${Math.abs(L.net)} 字`;
     if (L.remaining_to_target === 0) {
-      return `<div class="redline-scan ok">📏 正文 ${L.before} → ${L.after} 字（${esc(delta)}），已达到本章目标 ${L.target} 字。</div>`;
+      return `<div class="redline-scan ok"> 正文 ${L.before} → ${L.after} 字（${esc(delta)}），已达到本章目标 ${L.target} 字。</div>`;
     }
-    return `<div class="redline-scan warn">📏 正文 ${L.before} → ${L.after} 字（${esc(delta)}）；距本章目标 ${L.target} 字仍差 ${L.remaining_to_target} 字（风格上限约 ${L.style_max} 字）。`
+    return `<div class="redline-scan warn"> 正文 ${L.before} → ${L.after} 字（${esc(delta)}）；距本章目标 ${L.target} 字仍差 ${L.remaining_to_target} 字（风格上限约 ${L.style_max} 字）。`
       + '本次只是局部改动：差额要靠作者继续选择可压热点（或另行授权连续压缩）来补，不会自动扩大修改范围。</div>';
   })();
   openModal({
     title,
     body: `
       <div class="muted mb-8"><span class="diff-add-inline">绿色</span>=修稿新增/改写，<span class="diff-del-inline">红色</span>=旧稿被删改。确认无误后合并到正文。</div>
-      ${viewingOther ? `<div class="redline-scan warn">⚠️ 这份修稿属于《${esc(chapterTitleOf(targetChapterId))}》，你现在打开的是《${esc(chapterTitleOf(state.currentChapterId))}》。点「合并到正文」会写回《${esc(chapterTitleOf(targetChapterId))}》——当前这一章不会被改动。</div>` : ''}
+      ${viewingOther ? `<div class="redline-scan warn"> 这份修稿属于《${esc(chapterTitleOf(targetChapterId))}》，你现在打开的是《${esc(chapterTitleOf(state.currentChapterId))}》。点「合并到正文」会写回《${esc(chapterTitleOf(targetChapterId))}》——当前这一章不会被改动。</div>` : ''}
       ${lengthHintHtml}
-      ${notes.length ? `<div class="redline-scan warn">⚠️ 有 ${notes.length} 条改动没能自动定位，已保持原样、需要你手工处理：${notes.map((n) => esc(String(n).slice(0, 60))).join('；')}</div>` : ''}
-      ${notice ? `<div class="redline-scan">ℹ️ ${esc(String(notice).slice(0, 120))}</div>` : ''}
+      ${notes.length ? `<div class="redline-scan warn"> 有 ${notes.length} 条改动没能自动定位，已保持原样、需要你手工处理：${notes.map((n) => esc(String(n).slice(0, 60))).join('；')}</div>` : ''}
+      ${notice ? `<div class="redline-scan">ℹ ${esc(String(notice).slice(0, 120))}</div>` : ''}
       ${patchSafetyNotesHtml(blocked, findings)}
       ${revisionCoverageHtml(coverage, { issueCoverage, semantic: null, semanticByIssue: semantic && Array.isArray(semantic.issues) ? Object.fromEntries(semantic.issues.map((i) => [String(i.issue_id), i])) : null })}
       ${revisionClosureHtml(closure)}
@@ -14956,7 +15752,7 @@ function showReviewDiff(oldText, newText, { checklist = null, applied = null, no
       ${semantic && semantic.summary && Number(semantic.summary.awaiting_semantic) > 0
         ? '<button class="btn secondary" data-action="diff-semantic-verify">运行独立语义复验（一次付费调用）</button>'
         : ''}
-      <button class="btn secondary" data-action="quality-audit-revision" data-chapter="${esc(String(chapterId || state.currentChapterId || ''))}">🔍 逐项终验（独立审计）</button>
+      <button class="btn secondary" data-action="quality-audit-revision" data-chapter="${esc(String(chapterId || state.currentChapterId || ''))}"> 逐项终验（独立审计）</button>
       <button class="btn" data-action="diff-merge">合并到正文</button>`,
     large: true
   });
@@ -15248,6 +16044,9 @@ async function finalizeRevisionRun(ctx, opts = {}) {
     await archiveReviewVersions(state.pendingRevisionClosure, {
       article: ctx.article, text: patched.text, verified: true,
     });
+    // M9：复验结论必须落服务端的回执，否则修稿合并会被服务端闸门挡回（409 REVISION_NOT_VERIFIED）。
+    // 这里必须 await：回执是 fire-and-forget 时，"复验后立刻点合并"会与上报竞态（P2-06）。
+    await markRevisionVerified(ctx, patched);
   }
   await postRevisionClosureReceipt(ctx.chapterId, (finalized && finalized.closure) || closure, semantic, finalized);
   const s = (semantic && semantic.summary) || { verified: 0, total: 0 };
@@ -15850,7 +16649,7 @@ function reviewEvidenceHtml(RW, model, row) {
       ${e.after.found
         ? `<div class="rw-ev-after">${esc(e.after.body)}</div>`
         : `<div class="muted" style="font-size:12px">${e.editable ? '候选里已不再出现（这是"可编辑锚点已消失"）' : '候选里也没有这条引文（只读证据丢了，需要复核）'}</div>`}
-      ${e.before.ambiguous ? '<div class="muted" style="font-size:12px">⚠️ 这条引文在正文里出现多次：界面不默认第一处</div>' : ''}
+      ${e.before.ambiguous ? '<div class="muted" style="font-size:12px"> 这条引文在正文里出现多次：界面不默认第一处</div>' : ''}
     </div>`).join('')}` : '<div class="muted">这条问题没有逐字证据（旧格式审稿）：不能据此判定"已解决"。</div>'}
   ${checks.length ? `<div class="ref-group-title">检查项（${checks.length}）</div>${checks.slice(0, 12).map((c) => `
     <div class="rw-check ${c && c.passed ? 'ok' : 'bad'}">${c && c.passed ? '✓' : '✗'} ${esc(String((c && c.criterion) || ''))}${c && Array.isArray(c.evidence) && c.evidence.length ? `<span class="muted" style="font-size:12px">（${esc(String(c.evidence[0]).slice(0, 80))}）</span>` : ''}</div>`).join('')}` : ''}`;
@@ -16036,14 +16835,14 @@ function renderReviewWorkspace(content) {
       </section>
       ${ws.drawer ? `<aside class="rw-drawer" role="dialog" aria-modal="true" aria-label="验收详情">
         <div class="rw-drawer-head"><b>验收详情</b><button class="btn small secondary" data-action="review-drawer">关闭</button></div>
-        <div class="muted" style="font-size:12px">摘要：已选 ${formula.total}｜通过 ${formula.pass}｜未通过 ${formula.fail}｜未验证 ${formula.unverified}｜阻塞 ${formula.blocked}${formula.unknown ? `｜未知 ${formula.unknown}` : ''}${formula.balanced ? '' : '（⚠️ 计数不闭合）'}</div>
+        <div class="muted" style="font-size:12px">摘要：已选 ${formula.total}｜通过 ${formula.pass}｜未通过 ${formula.fail}｜未验证 ${formula.unverified}｜阻塞 ${formula.blocked}${formula.unknown ? `｜未知 ${formula.unknown}` : ''}${formula.balanced ? '' : '（ 计数不闭合）'}</div>
         <div class="muted" style="font-size:12px">${esc(runMeta || '当前没有运行标识')}</div>
         ${model.finalize && model.finalize.next_action ? `<div class="muted">下一步：${esc(model.finalize.next_action.label)}</div>` : ''}
         ${model.cost ? `<div class="muted">费用：${esc(RW.costLine(model.cost))}</div>` : ''}
         ${model.archives && model.archives.count ? `<div class="muted">修稿存档：${esc(model.archives.line)}</div>` : ''}
         ${insightText ? `<div class="muted">修复效果：${esc(insightText)}</div>` : ''}
         ${trendText ? `<div class="muted">质量趋势：${esc(trendText)}</div>` : ''}
-        <div class="row mt-8"><button class="btn small secondary" data-action="quality-profile-open">🎛 作品级质量规则档案</button></div>
+        <div class="row mt-8"><button class="btn small secondary" data-action="quality-profile-open"> 作品级质量规则档案</button></div>
         <div class="rw-detail-body">${reviewEvidenceHtml(RW, model, activeRow)}</div>
         ${reviewWidenHtml(model, activeRow)}
         ${model.closure && model.closure.text ? `<pre class="muted rw-closure">${esc(model.closure.text)}</pre>` : ''}
@@ -16393,7 +17192,7 @@ async function mergeReviewDiff(opts = {}) {
   const targetChapterId = Number(chapterId) || Number(state.currentChapterId) || null;
   if (!newText || !targetChapterId) return;
   const elsewhere = Number(state.currentChapterId) !== targetChapterId;
-  // ⚠️ 这份修稿稿是"审稿 + 修稿"几分钟的全部产出，**只有真的写进库之后**才消费它。
+  //  这份修稿稿是"审稿 + 修稿"几分钟的全部产出，**只有真的写进库之后**才消费它。
   // 旧实现在任何校验之前就把它清成 null：一次被拒（原文动过）或一次失败之后，差异预览弹窗还开着、
   // 「合并到正文」按钮还在，可再点它什么都不会发生 —— 作者看到的就是"修稿没法合并进正文"，
   // 于是手工把预览里的文字抄进编辑器（预览是"旧段落 + 新段落"并排的，抄进去正文立刻变成两份叠在一起）。
@@ -16481,26 +17280,50 @@ async function mergeReviewDiff(opts = {}) {
         unresolvedIssueIds: (pending && pending.unresolvedIssueIds) || [],
       })
       : { mode: 'normal', expected: gate.currentHash ? { content_hash: gate.currentHash } : {}, unresolved_issue_ids: [] };
-    const res = await api('/novel/adopt', {
-      method: 'POST',
-      body: {
-        work_id: state.workId || state.work?.id || null,
-        chapter_id: targetChapterId,
-        content: mergedHtml,
-        legacy_proposal_ids: Array.isArray(proposalIds) ? proposalIds : [],
-        legacy_proposal_refs: Array.isArray(proposalRefs) ? proposalRefs : [],
-        operation_key: operationKey || `merge-${targetChapterId}-${Date.now().toString(36)}`,
-        adopt_kind: 'review_merge',
-        mode: payload.mode,
-        expected: payload.expected,
-        unresolved_issue_ids: payload.unresolved_issue_ids,
-      }
-    });
+    // 幂等键必须在重试前定下来：同一次合并补发回执后重试，必须还是同一个 operation_key，
+    // 否则"第一次其实已落库、只是响应丢了"的极端情况下会被当成一次新的采纳。
+    const mergeOperationKey = operationKey || `merge-${targetChapterId}-${Date.now().toString(36)}`;
+    const adoptBody = {
+      work_id: state.workId || state.work?.id || null,
+      chapter_id: targetChapterId,
+      content: mergedHtml,
+      legacy_proposal_ids: Array.isArray(proposalIds) ? proposalIds : [],
+      legacy_proposal_refs: Array.isArray(proposalRefs) ? proposalRefs : [],
+      operation_key: mergeOperationKey,
+      adopt_kind: 'review_merge',
+      mode: payload.mode,
+      expected: payload.expected,
+      unresolved_issue_ids: payload.unresolved_issue_ids,
+    };
+    const adoptOnce = () => api('/novel/adopt', { method: 'POST', body: adoptBody });
+    let res;
+    try {
+      res = await adoptOnce();
+    } catch (e) {
+      // P2-06：复验回执是异步上报的，复验与合并挨得很近时回执可能还没落库。服务端 409
+      // REVISION_NOT_VERIFIED 的语义是"没有回执/回执对不上"，不是"候选不合格"。
+      //
+      //  只有**这一版候选确实拿到过复验结论**才允许补发：`verifiedContentHash` 来自差异预览
+      // 打开时的 `verifiedHash`（finalizeRevisionRun 只在 VERIFIED_CANDIDATE 时写入它）。
+      // 旧审稿/补丁路径没有复验结论（该字段为空）——此时补发等于前端自己给自己发合格证，
+      // 会把服务端复验闸整个绕过去。这种候选必须继续 409，引导作者先复验或走明确覆盖。
+      if (!e || e.code !== 'REVISION_NOT_VERIFIED') throw e;
+      const verifiedCandidateHash = String((pending && pending.verifiedContentHash) || '');
+      if (!verifiedCandidateHash || verifiedCandidateHash !== String(gate.candidateHash || '')) throw e;
+      const repaired = await postRevisionVerifiedReceipt({
+        workId: state.workId || state.work?.id || null,
+        chapterId: targetChapterId,
+        candidateHash: gate.candidateHash,
+        contentHtml: mergedHtml,
+      });
+      if (!repaired) throw e;
+      res = await adoptOnce();
+    }
     const adoptedCount = ((res && res.adopt && res.adopt.legacy && (res.adopt.legacy.events || 0) + (res.adopt.legacy.memories || 0)) || 0);
     consumePendingDiff();   // 采纳真的落地了，这份修稿稿才算消费掉
     // 采纳是"外来写入"：本地那一行（正文 + 版本标记）必须在这里拉回服务端真值，
     // 否则紧接着的第一次编辑器保存必然 409，而"冲突的另一方"就是作者刚点的这次合并。
-    // ⚠️ 收口失败**不等于写入失败**：正文此刻已经在库里。旧实现把它留在同一个 try 里，
+    //  收口失败**不等于写入失败**：正文此刻已经在库里。旧实现把它留在同一个 try 里，
     // 一旦它抛错就会被下面的 catch 报成「合并失败（正文未被改动）」——那是在谎报事实
     //（与 2026-10-05 "把刷新失败报成合并失败" 同一形状，见下面 loadWorkData 那段注释）。
     let settleNote = '';
@@ -16523,8 +17346,8 @@ async function mergeReviewDiff(opts = {}) {
       : ((pending && pending.unresolvedIssueIds) || []);
     const overwriteNote = serverForced
       ? (gate.verdict === 'BASE_UNREADABLE'
-        ? '；⚠️ 合并前没能读到这一章正文，这次按你的明确覆盖写入，被覆盖的那一版可在「历史版本」里找回'
-        : '；⚠️ 这一章正文在差异预览之后被改过，这次按你的明确覆盖替换了它 —— 覆盖前的那一版已存进本章历史版本')
+        ? '； 合并前没能读到这一章正文，这次按你的明确覆盖写入，被覆盖的那一版可在「历史版本」里找回'
+        : '； 这一章正文在差异预览之后被改过，这次按你的明确覆盖替换了它 —— 覆盖前的那一版已存进本章历史版本')
       : '';
     const pendingNote = pendingIssues.length
       ? `；仍有 ${pendingIssues.length} 条未通过（${pendingIssues.slice(0, 6).join('、')}${pendingIssues.length > 6 ? '…' : ''}）——已采用的只是当前候选，这几条没有被修好`
@@ -16774,8 +17597,8 @@ async function renderLibrary(content) {
   content.innerHTML = `
     <div class="page-head">
       <div>
-        <h1 class="page-title">📎 资料库</h1>
-        <div class="page-sub">跨作品共享的写作参考资料（方法 / 素材 / 范例）：先预览再导入；资料只作参考，不是本书事实</div>
+        <h1 class="page-title">共享资料</h1>
+        <div class="page-sub">跨作品共享的写作参考资料（方法 / 素材 / 范例）：先预览再导入；资料只作参考，不是本书事实。</div>
         ${helpDot('library')}
       </div>
       <div class="page-actions"><button class="btn secondary" data-action="library-refresh">刷新</button></div>
@@ -16799,17 +17622,23 @@ async function renderLibrary(content) {
     <div class="card mb-12">
       <div class="card-head"><span class="card-title">资料列表${search && search.q ? '（检索结果）' : ''}</span>
         <span class="muted" style="font-size:12px">共 ${esc(String(summary.total || 0))} 篇（有效 ${esc(String(summary.active || 0))}${summary.marked_missing ? `、标记缺失 ${esc(String(summary.marked_missing))}` : ''}）｜最近索引 ${esc(libraryTimeLabel(summary.last_indexed_at))}</span></div>
-      <div class="row mt-8" style="gap:6px;flex-wrap:wrap">
+      <div class="lib-tool">
         <input id="library-q" value="${esc(search && search.q ? search.q : '')}" placeholder="按关键词检索资料（回车或点「检索」）" style="flex:1;min-width:220px" />
         <button class="btn small" data-action="library-search">检索</button>
         <button class="btn small secondary" data-action="library-search-clear">清空</button>
       </div>
-      <div class="row mt-8" style="gap:6px;flex-wrap:wrap">
-        <button class="btn small ${state.libraryCategory ? 'secondary' : ''}" data-action="library-category" data-category="">全部分类</button>
-        ${categories.map((c) => `<button class="btn small ${state.libraryCategory === c.category ? '' : 'secondary'}" data-action="library-category" data-category="${esc(c.category)}">${esc(c.category)}（${esc(String(c.n))}）</button>`).join('')}
-      </div>
       ${search && search.q ? `<div class="muted mt-8" style="font-size:12px">检索方式：${search.mode === 'semantic' ? '语义（记忆库命中，已按相关度排序）' : '关键词兜底（语义不可用或没有命中）'}${search.total ? `｜资料总数 ${esc(String(search.total))}` : ''}</div>` : ''}
-      <div class="mt-8">${rows}</div>
+      <div class="lib-grid">
+        <div class="lib-cats" role="group" aria-label="资料分类">
+          <button class="lib-cat ${state.libraryCategory ? '' : 'active'}" data-action="library-category" data-category="">
+            <span class="lib-cat-name">全部分类</span><span class="lib-cat-n">${esc(String(summary.total || 0))}</span>
+          </button>
+          ${categories.map((c) => `<button class="lib-cat ${state.libraryCategory === c.category ? 'active' : ''}" data-action="library-category" data-category="${esc(c.category)}">
+            <span class="lib-cat-name">${esc(c.category)}</span><span class="lib-cat-n">${esc(String(c.n))}</span>
+          </button>`).join('')}
+        </div>
+        <div class="lib-docs">${rows}</div>
+      </div>
     </div>` : ''}
     ${renderLibraryDocCard()}
     <div class="card mb-12">
@@ -17029,7 +17858,7 @@ async function afterAdoptApplied(targetChapterId, html, newUpdatedAt = '') {
   clearTimeout(state.editorSaveTimer);
   state.editorSaveTimer = null;
   const id = Number(targetChapterId) || 0;
-  // ⚠️ 只清**这一章**的槽位：单槽里的快照可能属于作者刚切过去的另一章，
+  //  只清**这一章**的槽位：单槽里的快照可能属于作者刚切过去的另一章，
   // 无条件清掉等于把那一章还没落盘的字丢掉（这些槽位是"作者的东西"，不是本次采纳的附属品）。
   const keepOther = (snap) => (snap && Number(snap.id) === id ? null : snap);
   state.editorSaveSnapshot = keepOther(state.editorSaveSnapshot);
@@ -17097,7 +17926,7 @@ function reportLegacyGuardFailures(guardFailed) {
  */
 async function handleAdoptFailure(e, chapterId, contextText) {
   const msg = String((e && e.message) || '未知错误');
-  // ⚠️ 只有**真的并发/基线冲突**才进"以我的当前内容覆盖"那个框。旧判据是"409 + 文案含『采纳失败』"，
+  //  只有**真的并发/基线冲突**才进"以我的当前内容覆盖"那个框。旧判据是"409 + 文案含『采纳失败』"，
   // 于是任何被服务端拒绝的采纳（此前正是零损失护栏那条）都被报成"这一章在别处被改过了"；
   // 作者点「覆盖」再失败一次，看到的仍是同一句「覆盖仍未成功（正文没有被改动）」
   //（2026-10-06 报障的形状：一条护栏错误被包装成并发冲突，把作者引到错误的出口上）。
@@ -17128,7 +17957,7 @@ async function adoptEditorContentImpl(options = {}) {
   const { targetChapterId, html, selectionIds = [], selectionRefs = [], forceContentHash = '', adoptKind = 'ai_result' } = options;
   const opKey = `aw-${targetChapterId || 0}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   // 1) 先落本页待保存的内容（只等待落盘，**不弹任何提示**）。
-  // ⚠️ 这里刻意用 flushEditorSaves 而不是 flushSave（2026-10-02 晚）：采纳/合并这条路的正文
+  //  这里刻意用 flushEditorSaves 而不是 flushSave（2026-10-02 晚）：采纳/合并这条路的正文
   // 来自 `html` 参数（调用方算好的最终稿），**不依赖编辑器**；而 flushSave 会在编辑器为空时
   // 弹出"本章编辑器是空的，已暂停保存"——作者看到的却是"修稿无法合并到正文"（真实报障）。
   // 提示只属于导航，不属于任何"内部等待落盘"的调用点。
@@ -17203,7 +18032,7 @@ async function applyAIWritingArticle(mode, article, chapterId = null) {
   const selectionRefs = (selection && Array.isArray(selection.refs)) ? selection.refs : [];
   // F3（2026-10-06 作者要求）：替换当前正文 = 把这一章正文整段换掉。作者手里若还压着一版
   // **没落盘**的旧内容，先问「旧内容是否保存？」（是/否），而不是静默替作者落盘。
-  // ⚠️ 必须问在 applyAIReply 之前：它会先 manualSaveChapter（把旧内容静默写库）再替换编辑器，
+  //  必须问在 applyAIReply 之前：它会先 manualSaveChapter（把旧内容静默写库）再替换编辑器，
   // 到采纳那一步再问，状态槽里已经是新内容 —— 分不清新旧，也来不及。
   // 两个答案都继续写入：它问的是旧那一版怎么处理，不是"要不要继续"。
   if (mode === 'replace') {
@@ -17265,13 +18094,13 @@ async function applyAIWritingArticle(mode, article, chapterId = null) {
   }
 }
 
-// D5：正文「✍️ AI 写作」先弹需求确认框，用户确认后才发起付费调用；
+// D5：正文「 AI 写作」先弹需求确认框，用户确认后才发起付费调用；
 // 「直接开始」走默认“先提问澄清”流程，与设定类 AI 生成的体验保持一致。
 function askToolbarAIWriteRequirement() {
   return new Promise((resolve) => {
     state.pendingToolbarAIWrite = resolve;
     openModal({
-      title: '✍️ AI 写作 · 写点什么？',
+      title: ' AI 写作 · 写点什么？',
       body: `
         <div class="muted">AI 会结合当前章节与设定先向你提问澄清，确认需求后开始生成（此过程会消耗 AI 调用额度）。</div>
         <div class="field mt-12">
@@ -17281,7 +18110,7 @@ function askToolbarAIWriteRequirement() {
       footer: `
         <button class="btn secondary" data-close-modal>取消</button>
         <button class="btn secondary" data-action="toolbar-ai-write-direct">直接开始</button>
-        <button class="btn" data-action="toolbar-ai-write-confirm">✨ 开始生成</button>`
+        <button class="btn" data-action="toolbar-ai-write-confirm"> 开始生成</button>`
     });
     const input = $('#toolbar-ai-write-req');
     if (input) input.focus();
@@ -17299,7 +18128,7 @@ async function runToolbarAIWrite() {
 // ---------- 已保存蓝图：生成 / 查看 / 删除（历史条上的三个按钮，2026-10-06 作者要求）----------
 // 作者原话：「已保存的蓝图必须全部显示出来，并增加按钮"生成"：按照此蓝图生成正文；
 // 增加按钮"删除"：删除当前蓝图」。三者的行为边界：
-//   · 生成 —— 必**先**进入「📐 章节蓝图 · 请确认或修改」界面（作者明确要求），确认后才成文；
+//   · 生成 —— 必**先**进入「章节蓝图 · 请确认或修改」界面（作者明确要求），确认后才成文；
 //   · 查看 —— 只读，按六字段看全文（历史条那一行只放 46 字摘要）；
 //   · 删除 —— 只删蓝图，**不动正文与历史版本**。
 
@@ -17320,7 +18149,7 @@ async function generateFromSavedBlueprint(id) {
   const row = savedBlueprintById(id);
   if (!row) { toast('这份蓝图已经不在了（可能已被删除）：刷新后再试', 'error'); return; }
   if (!Object.values(row.blueprint || {}).some((v) => String(v || '').trim())) {
-    toast('这份蓝图没有可读内容：换一份，或直接点「✍️ AI 写作」重新规划', 'error');
+    toast('这份蓝图没有可读内容：换一份，或直接点「 AI 写作」重新规划', 'error');
     return;
   }
   if (state.aiWritePipelineRunning) {
@@ -17337,7 +18166,7 @@ function viewSavedBlueprint(id) {
   if (!row) { toast('这份蓝图已经不在了（可能已被删除）：刷新后再试', 'error'); return; }
   const when = String(row.created_at || '').replace('T', ' ').slice(0, 16);
   openModal({
-    title: '📐 已保存蓝图（只读）',
+    title: ' 已保存蓝图（只读）',
     body: `<div class="muted" style="margin-bottom:6px">保存于 ${esc(when)}${Number(row.target_words) ? ` · 目标 ${Number(row.target_words)} 字` : ''}</div>
       <div class="bp-view">${esc(blueprintFullText(row.blueprint)).replace(/\n/g, '<br>')}</div>`,
     footer: `<button class="btn" data-action="bp-generate" data-id="${Number(row.id)}">按此蓝图生成正文</button>
@@ -17377,10 +18206,10 @@ function showBlueprintConfirm(blueprint) {
     state.pendingBlueprint = resolve;
     const b = blueprint || {};
     openModal({
-      title: '📐 章节蓝图 · 请确认或修改',
+      title: ' 章节蓝图 · 请确认或修改',
       body: `
         <div class="muted mb-8">AI 根据本章需求生成了蓝图，写作将严格围绕它展开；可修改后再「按此蓝图成文」，蓝图会保存到章节并参与后续上下文与一致性核对。${helpDot('blueprint')}</div>
-        <div id="bp-empty-hint" class="redline-scan warn" hidden>⬆ 六个字段不能全为空：请至少填写一项，或改用「跳过蓝图直接成文」。</div>
+        <div id="bp-empty-hint" class="redline-scan warn" hidden> 六个字段不能全为空：请至少填写一项，或改用「跳过蓝图直接成文」。</div>
         <div class="form-grid">
           <div class="field full"><label>场景目标</label><input id="bp-scene-goal" value="${esc(b.scene_goal || '')}" placeholder="本场景要达成什么"></div>
           <div class="field full"><label>情节点（每行一条，3-8 条）</label><textarea id="bp-plot-points" rows="5">${esc(b.plot_points || '')}</textarea></div>
@@ -17498,7 +18327,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
   // 本次写作的章节标题（`buildWritingDirectionFromBlueprint` 的兜底文案要用它）：
   // 在**入口**读一次，之后切章也不影响这一轮（与 writeChapterId 同一个理由）。
   const currentChapterTitle = (state.chapters || []).find((c) => Number(c.id) === Number(state.currentChapterId))?.title || '';
-  // 🧭 入口装配：**每次点「AI 写作」都先出蓝图**（作者 2026-10-04 要求）。
+  // 入口装配：**每次点「AI 写作」都先出蓝图**（作者 2026-10-04 要求）。
   //
   // 旧实现在"本章已有 blueprint_json"时静默沿用旧蓝图、跳过蓝图轮：作者因为前文改动、
   // 或对上一版蓝图不满意而再点一次（包括结果弹窗里的「重新生成」）时，AI 仍按那份旧蓝图
@@ -17514,9 +18343,9 @@ async function performToolbarAIWrite(requirement, opts = {}) {
     'AI 写作（0/3 准备）· 正在装配上下文（资料召回 + 分层装配，通常 10–30 秒）…');
   const btn = $('[data-action="toolbar-ai-write"]');
   if (btn) btn.disabled = true;
-  // 🐞 运行追踪：记录本次写作是被取消还是正常结束，用于收尾时的操作状态。
+  // 运行追踪：记录本次写作是被取消还是正常结束，用于收尾时的操作状态。
   let traceWriteCancelled = false;
-  // ⚠️ 章号在**入口**定下来，并一路传给结果弹窗与"应用"动作。
+  //  章号在**入口**定下来，并一路传给结果弹窗与"应用"动作。
   // 一次 AI 写作 2–6 分钟（蓝图→成文→质检→补足多轮），期间切章是正常操作；
   // 而结果弹窗打开时若现读 state.currentChapterId，就会把"这一章写出来的稿子"记成另一章的，
   // 后面的「先审稿再应用 → 按清单修稿 → 合并到正文」会把 A 章的稿整篇写进 B 章（旧稿只进历史版本）。
@@ -17533,7 +18362,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
     kind: 'prose',
     stage: 'AI 写作'
   };
-  // 🔁 成文轮流式中断时已经收到的正文。**为什么必须记在这一层**：成文流一出问题就回退慢通道
+  // 成文轮流式中断时已经收到的正文。**为什么必须记在这一层**：成文流一出问题就回退慢通道
   // 从头重新生成（质量优先下的正确选择），于是 streamAIDirectWrite 抛的那个错误会被换成
   // 慢通道自己的错误 —— 不在管线层接住，那段正文就随着被替换掉的错误一起消失了。
   // 只在整条管线最终失败时才落草稿：慢通道成功就不需要它，免得顶掉「取回生成稿」里的好稿。
@@ -17543,7 +18372,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
     const history = [];
     const targetWords = resolveTargetWords();
     let maxTurns = 10;
-    // ⏱ 成文耗时账本（口径 A：点击 → 草稿进结果弹窗）。只测量，不参与任何决策。
+    //  成文耗时账本（口径 A：点击 → 草稿进结果弹窗）。只测量，不参与任何决策。
     const timing = newWriteTiming();
 
     // 阶段 A：澄清 → 章节蓝图
@@ -17551,7 +18380,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
     while (maxTurns-- > 0) {
       let jobMeta = null;
       let parsed;
-      // 🧭 「按已保存蓝图生成正文」：蓝图已经定好了，这一轮**不再向模型要蓝图**
+      // 「按已保存蓝图生成正文」：蓝图已经定好了，这一轮**不再向模型要蓝图**
       // （作者 2026-10-06 要求：点「生成」先进入「章节蓝图 · 请确认或修改」界面）。
       // 只在第一轮生效：弹窗里的「跳过蓝图直接成文 / 取消」与后续任何一轮都照常走规划轮。
       const usePreseeded = !!preseededBlueprint && history.length === 0;
@@ -17568,10 +18397,10 @@ async function performToolbarAIWrite(requirement, opts = {}) {
       // 两道保险：① 上下文被预算截断时不用直连（慢通道能取回被截断的原文）；
       //           ② 直连失败/空回复 → 自动回退慢通道（directAIWrite 内部已对"思考吃光预算"重试过一次）。
       let raw = '';
-      // ⏱ 这一轮蓝图（直连 + 可能的慢通道回退）的墙钟耗时
+      //  这一轮蓝图（直连 + 可能的慢通道回退）的墙钟耗时
       const blueprintStartedAt = Date.now();
       // 慢通道那条路的结果（scan / proposals / job_id）——直连时为 null。
-      // ⚠️ jobMeta 在**循环体顶部**声明：下面两个降级分支要用它，且不能随本 else 块消失。
+      //  jobMeta 在**循环体顶部**声明：下面两个降级分支要用它，且不能随本 else 块消失。
       // 重审抓到过一版把它写成 if 块内的 `const data`，块外引用即 ReferenceError（node --check 查不出来）。
       if (!usePreseeded && !aiContextTruncated()) {
         // 直连也要出进度卡：否则界面会静默十几秒（用户以为是卡死）。
@@ -17587,7 +18416,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
         }
       }
       if (!usePreseeded && !raw.trim()) {
-        // 🧭 规划轮的慢通道任务带上「本次是重新规划」标记（2026-10-04）：
+        // 规划轮的慢通道任务带上「本次是重新规划」标记（2026-10-04）：
         // 慢通道的模型**带着检索工具**（novel_context / novel_lookup），那两条路会各自
         // 去服务端取上下文与搜索结果 —— 不带这个标记，工具就能把上一版蓝图原文端出来，
         // 于是"重新规划"又变成"照着旧计划提问/复述"。环境变量透传到子进程，插件按标记
@@ -17596,7 +18425,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
         jobMeta = await runHarnessJob(
           {
             ...jobBase,
-            // 🏷 蓝图轮**不是**「成文」：kind 单独标出来。恢复条据此把它显示成「📐 蓝图」，
+            // 蓝图轮**不是**「成文」：kind 单独标出来。恢复条据此把它显示成「蓝图」，
             // 并且不再提供「取回结果并应用」—— 把一份【蓝图】JSON 当正文写进章节，
             // 正是 2026-10-01 / 2026-10-04 两次真实事故的形状（作者 2026-10-06 报障同一处）。
             kind: 'blueprint',
@@ -17619,7 +18448,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
         // 字数同样用本次的目标字数（与规划轮确认后的口径一致），不沿用这份蓝图当初存下的值。
         parsed = { blueprint: { ...preseededBlueprint } };
       } else {
-        // ⏱ 记这一轮蓝图：via 是**实际**用到的通道（直连失败回退慢通道时记 harness）
+        //  记这一轮蓝图：via 是**实际**用到的通道（直连失败回退慢通道时记 harness）
         timing.round('blueprint', Date.now() - blueprintStartedAt, { via: jobMeta ? 'harness' : 'direct' });
         // 蓝图走**抢救式**解析：模型在 JSON 值里写裸引号（2026-10-01 事故）时，
         // 严格解析必然失败；旧路径会把整篇蓝图兜底成「成文」，于是蓝图既没进弹窗、也没进
@@ -17693,7 +18522,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
         // 阶段 B（2/3）：按蓝图成文——质量优先模式：直连流式（快，正文逐字可见）+ flash 质检轮（保质量）。
         // 直连不可用或质检发现硬伤时自动回退 harness 精写内核。
         let proseData = null;
-        // ⏱ 成文轮（含可能的慢通道回退）—— 一次成文里最长的一段，单独记账
+        //  成文轮（含可能的慢通道回退）—— 一次成文里最长的一段，单独记账
         const proseStartedAt = Date.now();
         let proseRoute = 'direct';
         const maxTokens = Math.min(16384, Math.ceil(target * 2 + 2000)); // 目标字数×2+余量，防长文截断
@@ -17725,7 +18554,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
           );
         }
         let article = parseAIWritingOutput(proseData.text ?? proseData.output ?? '').finalText || '';
-        // ⏱ 成文轮如实记账：TTFT 只有流式直连测得出来，慢通道记 null（不假装有数）。
+        //  成文轮如实记账：TTFT 只有流式直连测得出来，慢通道记 null（不假装有数）。
         // token 明细（缓存命中 / 思考占比）同样只有流式直连才有 usage；慢通道拿不到就不编。
         const proseUsage = proseData.usage || null;
         const proseTokens = proseUsage ? {
@@ -17740,7 +18569,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
           err.rawOutput = String(proseData.output ?? proseData.text ?? '').slice(-2000) || '（AI 任务输出为空）';
           throw err;
         }
-        // 🚦 交付闸门（2026-10-01 事故）：成文轮回来的东西可能是"写作规划"而不是小说正文。
+        // 交付闸门（2026-10-01 事故）：成文轮回来的东西可能是"写作规划"而不是小说正文。
         // 旧路径对这种输出没有任何检查——只要不是空串，就会弹结果弹窗、一点就写进章节，
         // 于是【蓝图】JSON 成了第一章的正文。这里先判定一次，判定不通过就用纠正提示词重生成一次。
         let proseReject = detectNonProseOutput(article);
@@ -17764,7 +18593,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
           }
         }
         // 直连路径没有代理现场入账 → 交付后后台补提案；harness 路径已按纪律入账。
-        // ⚠️ 「重写本章」**不**在这里强行补入账（写这一行时先想当然加过，随后撤掉）：
+        //  「重写本章」**不**在这里强行补入账（写这一行时先想当然加过，随后撤掉）：
         // 慢通道的精写内核本来就会调 novel_event_add / novel_memory_update 提交入账提案
         //（见下方"修复走 harness → needsLedger=false"那条注释），直连通道才需要前端补一次。
         // 强行在重写模式下置 true，会让走慢通道的那一轮**提交两套提案**，作者得逐条去重。
@@ -17824,7 +18653,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
                 toast('分段修复未通过覆盖清单，已保留原稿（未写入半套结果）', 'error');
               }
             } else {
-            // ⏱ 质检不合格 → 精写内核返工：这是「一次成文没写对」的真实代价，必须单独记一笔
+            //  质检不合格 → 精写内核返工：这是「一次成文没写对」的真实代价，必须单独记一笔
             proseData = await runHarnessJob(
               { ...jobBase, prompt: buildAIWriteRepairPrompt(article, verdict.issues, blueprintForProse, target) },
               'AI 写作（2/3 成文）· 精写内核修复硬伤中…'
@@ -17908,7 +18737,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
           });
           proseData.scan = { enabled: true, total: fullScan.total || 0, hits: fullScan.hits || [] };
         } catch (_) { /* 扫描失败不阻塞交付 */ }
-        // ⏱ 收口：把这一轮的真实通道/模型/耗时交给埋点（口径 A 的终点就在这里）。
+        //  收口：把这一轮的真实通道/模型/耗时交给埋点（口径 A 的终点就在这里）。
         // 此前这三项从来没被传进来过，于是 ai_eval_events 里 ms 恒为 0、channel/model 恒为空串 ——
         // 测量口径失效，"提速有没有生效"就永远无法被证明。
         const writeTiming = timing.summary();
@@ -17947,7 +18776,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
 
       if (parsed.finalText) {
         // 模型跳过蓝图直接给了正文（降级路径，兼容旧行为）
-        // 🚦 但"跳过蓝图"不等于"跳过校验"：这条路径同样可能收到规划/蓝图（2026-10-01 事故
+        // 但"跳过蓝图"不等于"跳过校验"：这条路径同样可能收到规划/蓝图（2026-10-01 事故
         // 就是从这里进了章节正文）。此处只拦不重试——蓝图轮还没走过确认，重生成一次更划算的是
         // 让作者直接用「重试」；这里先保证绝不把规划当正文弹窗并写回。
         const skippedReject = detectNonProseOutput(parsed.finalText);
@@ -17971,7 +18800,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
       }
 
       if (parsed.question) {
-        // ⚠️ 提问轮的**产出是一句问句，不是稿子**：问句已经被下面这个弹窗展示给作者了，
+        //  提问轮的**产出是一句问句，不是稿子**：问句已经被下面这个弹窗展示给作者了，
         // 这一轮任务就算交付完毕 —— 必须立刻标记已应用，否则它会一直挂在恢复条上显示
         // 「AI 写作：已完成，结果待应用 · 产出 144 字符」+「取回结果并应用」，
         // 点下去取回的是一句问句（2026-10-04 作者截图报障："任务完成但是没显示？"）。
@@ -18020,7 +18849,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
     } else {
       // N-02：失败必须可见。弹窗说明原因并回显 AI 原始输出尾部，替代此前一闪而过的 toast。
       const detail = e.rawOutput || e.tail || e.message || '未知错误';
-      // 📝 失败也要进日志（2026-10-04 作者报障："这种报错弹窗为什么日志不记录，要去记录"）：
+      // 失败也要进日志（2026-10-04 作者报障："这种报错弹窗为什么日志不记录，要去记录"）：
       // 那次 19:41 的空产出在日志里只留下"任务完成"，事后完全查不出失败发生在哪一环。
       // 这条日志把「哪一章 / 哪一环 / 什么错误 / 拿到了多少字 / 原始输出开头」一次记全。
       reportClientLogSafe({
@@ -18035,7 +18864,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
       });
       // 断流/超时同理：已经写出来的部分不销毁，只说清它在哪里（弹窗仍然照旧弹出、原因仍照旧展示）。
       //
-      // ⚠️ 顺序与兜底（2026-10-04「静默失败」排查）：**落草稿是一次网络写入，它自己会失败** ——
+      //  顺序与兜底（2026-10-04「静默失败」排查）：**落草稿是一次网络写入，它自己会失败** ——
       // 旧写法是 `const kept = await saveInterruptedDraft(...)` 直接接 `openModal(...)`，
       // 于是这次写入一旦抛错，**弹窗永远不会打开**：作者看到的是"任务结束但什么都没显示"，
       // 日志里也只有"任务完成"。现在把副作用包起来：失败也要照样弹窗，并在弹窗里如实说明。
@@ -18057,7 +18886,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
       // 失败**原因**必须原文进弹窗，不能被"常见原因"那种泛化清单盖掉：交付闸门拦下"返回的是规划
       // 而不是正文"时（2026-10-01 事故），作者唯一能看懂的就是这句话本身；只给通用清单等于没说。
       openModal({
-        title: '⚠️ AI 写作未完成',
+        title: ' AI 写作未完成',
         body: `
           <div class="mb-8"><b>${esc(String(e.message || '未知错误'))}</b></div>
           <div class="muted mb-8">常见原因：AI 拒绝执行、创作内核通道异常（如中文需求在传输中被损坏）、或返回内容无法解析。下方是原始输出尾部，可复制反馈排查：</div>
@@ -18069,7 +18898,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
   } finally {
     if (btn) btn.disabled = false;
     state.aiWritePipelineRunning = false; // 入口互斥的释放点（只由本函数置位，见 state 里的说明）
-    // 🐞 运行追踪：整条「AI 写本章」管线（蓝图→成文→质检→补足）收尾时，
+    // 运行追踪：整条「AI 写本章」管线（蓝图→成文→质检→补足）收尾时，
     // 才把长流程操作关闭——阶段函数内不 flush，否则多阶段管线会被切碎成多条操作。
     if (typeof traceFlushLong === 'function') traceFlushLong(traceWriteCancelled ? 'cancelled' : 'done');
   }
@@ -18082,7 +18911,7 @@ function askBatchGenerate() {
   return new Promise((resolve) => {
     state.pendingBatchCount = resolve;
     openModal({
-      title: '⚡ 批量生成章节',
+      title: ' 批量生成章节',
       body: `
         <div class="muted mb-8">从第一个还没有正文的章节开始，依次自动生成（每章先出蓝图再成文；目标字数只是范围参考，不会为凑字数在章尾续写）。已有正文的章节会跳过；随时可点进度卡上的「停止」。</div>
         <div class="field"><label>生成章节数（1-10）</label><input id="batch-count" type="number" min="1" max="10" value="3"></div>`,
@@ -18097,7 +18926,7 @@ async function batchGenerateChapters(count) {
   count = Math.min(10, Math.max(1, Number(count) || 3));
   if (!state.workId) return toast('请先进入一部作品', 'error');
   // F-01：批量生成前先落盘当前编辑器，避免长时间任务结束时丢失未保存内容。
-  // ⚠️ 必须 await：紧接着要查"哪些章节还是空的"（server 侧判据是 content IS NULL OR content=''），
+  //  必须 await：紧接着要查"哪些章节还是空的"（server 侧判据是 content IS NULL OR content=''），
   // 正在写、还没落盘的新章会被判成空章 → 被选成生成目标，然后你的未保存内容被覆盖。
   if (!(await ensureSavedBeforeNavigation())) return;
   let empty;
@@ -18130,7 +18959,7 @@ async function batchGenerateChapters(count) {
   const chapterMs = [];
   // 批量生成的通道策略（与交互路径 performToolbarAIWrite 同一条纪律）：
   //   **中间产物走直连，成文轮保留精写内核**。
-  // ⚠️ 成文轮**刻意不改直连**，即使那样每章还能再省 ≈17 秒：它同时承担事件/记忆入账与一致性核对
+  //  成文轮**刻意不改直连**，即使那样每章还能再省 ≈17 秒：它同时承担事件/记忆入账与一致性核对
   //   （精写内核的 novel_* 工具），批量时没有人在旁边盯着；改直连就必须另造一条入账链路，
   //   而那条链路会与下一章的作业抢服务端的 2 个并发槽（抢不到就是 429，提案静默丢失）。
   //   在"不影响质量"的前提下，这里的取舍是只把中间产物搬出慢通道，质量链路一个字节不动。
@@ -18175,7 +19004,7 @@ async function batchGenerateChapters(count) {
       const proseData = await runHarnessJob({ ...jobBase, chapter_id: ch.id, prompt: buildAIWritingProsePrompt(initial, bp, target) }, `${label} · 成文`);
       let article = parseAIWritingOutput(proseData.output || '').finalText || '';
       if (!article.trim()) throw new Error('AI 没有返回正文内容');
-      // 🚦 与交互路径同一条交付闸门：规划/蓝图不是正文，宁可不写回也不污染章节。
+      // 与交互路径同一条交付闸门：规划/蓝图不是正文，宁可不写回也不污染章节。
       // 批量生成没有人在旁边看着，这道闸门尤其重要（一次跑 N 章，污染会跟着写回 N 章）。
       const batchReject = detectNonProseOutput(article);
       if (batchReject) throw new Error(`AI 返回的不是章节正文（${batchReject}），本章未写回`);
@@ -18189,7 +19018,7 @@ async function batchGenerateChapters(count) {
         context: { chapter_id: ch.id, status: lengthStatus.status, chars: lengthStatus.chars, target: lengthStatus.target }
       });
       // 4) 全文确定性红线扫描（本地正则、零成本）：结果只做**告知**，不改变写回内容。
-      // ⚠️ 失败不阻塞写回（与交互路径同一条纪律）。
+      //  失败不阻塞写回（与交互路径同一条纪律）。
       try {
         const fullScan = await api('/novel/scan', {
           method: 'POST',
@@ -18741,7 +19570,7 @@ function genDialoguePrompt(system, context, initial, history, forceQuestion = fa
 // 首轮强制一问（forceQuestion）优先走直连通道秒级出题，直连失败/空回复回退 Harness；
 // 成文轮（用户回答后）仍走 Harness 创作内核保证设定质量与上下文一致。
 // 模型分工：提问轮 = 快档（直连，澄清问题只需一个问句）；成文轮 = 质量档。
-// ⚠️ 2026-09-18 起两档**模型名相同**（都是 V4.1 Flash = `deepseek-flash`），
+//  2026-09-18 起两档**模型名相同**（都是 V4.1 Flash = `deepseek-flash`），
 //    「质量优先」由 reasoning_effort 表达（policyEffortForTier('quality') = 'high'）。
 //    这里的历史注释写的是 `deepseek-v4-pro`——那已是上一代模型，**不要再照它改回去**：
 //    详见 ai/policy.mjs 文件头的决策记录。
@@ -18856,7 +19685,7 @@ function showGenResultModal(title, text, items) {
       : `<div class="ai-apply-preview">${esc(text).replace(/\n/g, '<br>')}</div>
          ${items && items.length === 1 ? `<div class="muted mt-8">将按上面的字段回填（可稍后再编辑）。</div>` : ''}`;
     openModal({
-      title: `✨ AI 生成结果 · ${title}`,
+      title: ` AI 生成结果 · ${title}`,
       body,
       footer: `
         <button class="btn secondary" data-close-modal>取消</button>
@@ -18943,14 +19772,14 @@ async function genTextDialog(cfg) {
 function openGenRequester(opts) {
   state.genSubmit = opts.onSubmit;
   openModal({
-    title: `✨ ${opts.title}`,
+    title: ` ${opts.title}`,
     body: `
       <div class="field">
         <label>你想生成什么？一句话即可，AI 会先提问澄清</label>
         <textarea id="gen-req-input" rows="4" placeholder="${esc(opts.placeholder || '例如：…')}"></textarea>
       </div>
       <div class="muted">${opts.hint ? opts.hint : ''} 生成过程会先向你提问（可跳过），结果出来后确认/勾选再入库。</div>`,
-    footer: `<button class="btn secondary" data-close-modal>取消</button><button class="btn" data-action="gen-run">✨ 开始生成</button>`
+    footer: `<button class="btn secondary" data-close-modal>取消</button><button class="btn" data-action="gen-run"> 开始生成</button>`
   });
 }
 
@@ -19482,7 +20311,7 @@ document.addEventListener('click', async (e) => {
   if (!actionEl) return;
   const action = actionEl.dataset.action;
 
-  // 🐞 运行追踪：录制中时把整条处理链包起来，记录「点了什么 → 跑了哪些代码 → 多久 → 结果」。
+  // 运行追踪：录制中时把整条处理链包起来，记录「点了什么 → 跑了哪些代码 → 多久 → 结果」。
   if (typeof trace !== 'undefined' && trace.on && typeof traceWrapHandler === 'function') {
     await traceWrapHandler(action, actionEl, () => handleAction(action, actionEl, e));
     return;
@@ -19570,6 +20399,104 @@ async function handleAction(action, actionEl, e) {
           state.aiTab = tab;
           state.view = 'ai-board';
         }
+        await render();
+        break;
+      }
+
+      // ---------- 故事设计：大纲基石 / 细纲 ----------
+      case 'bible-jump': {
+        const target = document.getElementById(actionEl.dataset.target);
+        if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        $$('.bible-nav-link').forEach((b) => b.classList.toggle('is-active', b === actionEl));
+        break;
+      }
+
+      case 'edit-bible':
+        openBibleEditor(actionEl.dataset.section);
+        break;
+
+      case 'save-bible': {
+        try {
+          await saveBibleSection(actionEl.dataset.section);
+          closeModal();
+          toast('已保存', 'success');
+          await render();
+        } catch (e) {
+          toast(`保存失败：${e.message}`, 'error');
+        }
+        break;
+      }
+
+      case 'select-detail-chapter': {
+        if (!(await ensureSavedBeforeNavigation())) break;
+        state.detailChapterId = Number(actionEl.dataset.id);
+        state.detailDraft = null;
+        state.detailDraftChapterId = null;
+        await render();
+        break;
+      }
+
+      case 'save-chapter-detail': {
+        const id = Number(actionEl.dataset.id);
+        try {
+          const d = readDetailForm();
+          state.detailDraft = d;
+          state.detailDraftChapterId = id;
+          await saveChapterDetail(id);
+          toast('细纲已保存', 'success');
+          await render();
+        } catch (e) {
+          toast(`保存失败：${e.message}`, 'error');
+        }
+        break;
+      }
+
+      case 'add-detail-scene': {
+        const d = readDetailForm();
+        d.scenes = [...(d.scenes || []), { goal: '', pov: '', obstacle: '', result: '' }];
+        state.detailDraft = d;
+        state.detailDraftChapterId = Number(state.detailChapterId);
+        await renderDetail($('#board-content'));
+        break;
+      }
+
+      case 'remove-detail-scene': {
+        const idx = Number(actionEl.dataset.idx);
+        const d = readDetailForm();
+        d.scenes = (d.scenes || []).filter((_, i) => i !== idx);
+        state.detailDraft = d;
+        state.detailDraftChapterId = Number(state.detailChapterId);
+        await renderDetail($('#board-content'));
+        break;
+      }
+
+      case 'add-detail-tl': {
+        const d = readDetailForm();
+        d.timeline = [...(d.timeline || []), { time: '', text: '' }];
+        state.detailDraft = d;
+        state.detailDraftChapterId = Number(state.detailChapterId);
+        await renderDetail($('#board-content'));
+        break;
+      }
+
+      case 'remove-detail-tl': {
+        const idx = Number(actionEl.dataset.idx);
+        const d = readDetailForm();
+        d.timeline = (d.timeline || []).filter((_, i) => i !== idx);
+        state.detailDraft = d;
+        state.detailDraftChapterId = Number(state.detailChapterId);
+        await renderDetail($('#board-content'));
+        break;
+      }
+
+      case 'ai-fill-detail':
+        await aiFillChapterDetail(Number(actionEl.dataset.id));
+        break;
+
+      case 'go-writing-from-detail': {
+        if (!(await ensureSavedBeforeNavigation())) break;
+        state.currentChapterId = Number(actionEl.dataset.id);
+        state.view = 'writing';
         await render();
         break;
       }
@@ -19786,6 +20713,34 @@ async function handleAction(action, actionEl, e) {
 
       case 'new-plotline':
         openPlotlineModal();
+        break;
+
+      case 'plotline-health':
+        await openPlotlineHealth();
+        break;
+
+      case 'plotline-backfill-preview':
+        await plotlineBackfillPreview();
+        break;
+
+      case 'plotline-backfill-execute':
+        await plotlineBackfillExecute();
+        break;
+
+      case 'open-plotline-link':
+        await openPlotlineLinkPanel(Number(actionEl.dataset.plotline), actionEl.dataset.title || '');
+        break;
+
+      case 'close-plotline-link':
+        closePlotlineLinkPanel();
+        break;
+
+      case 'save-plotline-link':
+        await savePlotlineLink(actionEl);
+        break;
+
+      case 'delete-plotline-link':
+        await deletePlotlineLink(actionEl);
         break;
 
       case 'edit-plotline':
@@ -20279,10 +21234,11 @@ async function handleAction(action, actionEl, e) {
         }
         break;
 
-      // E06：单独撤销一处（按问题 ID）。用原稿 + 其余补丁重建候选，并在同一个预览里刷新；      // 任何一条缺位置信息或与原稿不一致时**拒绝重建**（不部分应用，避免"撤销一处、改坏另一处"）。
+      // E06：单独撤销一处（按问题 ID）。用原稿 + 其余补丁重建候选，并在同一个预览里刷新；
+      // 任何一条缺位置信息或与原稿不一致时**拒绝重建**（不部分应用，避免"撤销一处、改坏另一处"）。
       case 'diff-drop-issue': {
         const pending = state.pendingReviewDiff;
-        // ⚠️ 形参是 actionEl（不是 target）：写错变量名会让 issue 恒为空 → 撤销静默失效（本站曾被 E06 用例抓到）。
+        //  形参是 actionEl（不是 target）：写错变量名会让 issue 恒为空 → 撤销静默失效（本站曾被 E06 用例抓到）。
         const issue = String((actionEl && actionEl.dataset && actionEl.dataset.issue) || '');
         const PL = revisionPlanEngine();
         if (!pending || !PL || !issue) { toast('这一处无法单独撤销（缺少预览状态）', 'error'); break; }
@@ -20318,7 +21274,7 @@ async function handleAction(action, actionEl, e) {
           references: $('#bp-references')?.value?.trim() || '',
           target_words: Number($('#bp-target-words')?.value) || resolveTargetWords()
         };
-        // ⚠️ 只校验六个文本字段：target_words 有默认值（2000），永远为真，
+        //  只校验六个文本字段：target_words 有默认值（2000），永远为真，
         // 把它算进 `Object.values(bp).some(...)` 会让这道校验被永久短路 ——
         // 六个字段全空也能通过（2026-09-14 事故后此校验曾被这样写废）。
         const textFields = [bp.scene_goal, bp.plot_points, bp.conflicts, bp.character_changes, bp.hook, bp.references];
@@ -20366,7 +21322,7 @@ async function handleAction(action, actionEl, e) {
         break;
       }
 
-      // 空内容暂停的两条出路（见 recoveryBarHtml 的 🛡 条）：都必须是**一次点击**能走完的动作，
+      // 空内容暂停的两条出路（见 recoveryBarHtml 的 条）：都必须是**一次点击**能走完的动作，
       // 否则作者只会看到"暂停了"而没有出口（2026-10-02 事故复盘）。
       case 'editor-empty-restore':
         await restoreLastSavedVersion();
@@ -20690,6 +21646,18 @@ async function handleAction(action, actionEl, e) {
 
       case 'add-relation':
         openRelationModal(Number(actionEl.dataset.id || state.currentCharacterId));
+        break;
+
+      case 'open-character-arcs':
+        await openCharacterArcsModal();
+        break;
+
+      case 'save-character-arc':
+        await saveCharacterArc();
+        break;
+
+      case 'delete-character-arc':
+        await deleteCharacterArc(Number(actionEl.dataset.id));
         break;
 
       case 'save-relation': {
@@ -21359,7 +22327,7 @@ async function handleAction(action, actionEl, e) {
         // 然后一次 runHarnessFromMessages）——没有蓝图、没有目标字数补足、没有质检轮、也没有采纳率埋点；
         // 同一个「AI 写作」在工具栏与参考面板行为完全不同，且走这条路的成文在后续一致性核对里缺蓝图锚点。
         // 现在统一到工具栏那条管线：需求确认 → 蓝图（直连优先）→ 成文 → 质检 → 补足。
-        toast('已改用与工具栏「✍️ AI 写作」相同的流程（需求 → 蓝图 → 成文）', 'success');
+        toast('已改用与工具栏「 AI 写作」相同的流程（需求 → 蓝图 → 成文）', 'success');
         await performToolbarAIWrite($('#ai-prompt')?.value?.trim() || '');
         break;
 
@@ -21527,7 +22495,7 @@ async function handleAction(action, actionEl, e) {
         break;
       }
 
-      // ---------- 🐞 运行追踪 ----------
+      // ---------- 运行追踪 ----------
       case 'trace-toggle':
         await traceToggle();
         break;
@@ -21583,16 +22551,16 @@ function highlightTerms(text, q) {
 // 命令面板只复用现有 goView()/search API，不引入新的业务入口或后端接口。
 // 搜索结果始终是候选导航；AI、正文和 Story State 都不会因打开面板而自动执行。
 const PALETTE_COMMANDS = [
-  { kind: 'command', id: 'works', icon: '📚', title: '我的作品', hint: '返回作品库', run: () => { state.workId = null; state.loadedWorkId = null; state.work = null; state.view = 'works'; return render(); } },
-  { kind: 'command', id: 'writing', icon: '✍', title: '写作台', hint: '打开当前作品的正文编辑器', run: () => { if (!state.workId) { toast('请先打开一部作品', 'error'); return; } state.view = 'writing'; return render(); } },
+  { kind: 'command', id: 'works', icon: '', title: '我的作品', hint: '返回作品库', run: () => { state.workId = null; state.loadedWorkId = null; state.work = null; state.view = 'works'; return render(); } },
+  { kind: 'command', id: 'writing', icon: '', title: '写作台', hint: '打开当前作品的正文编辑器', run: () => { if (!state.workId) { toast('请先打开一部作品', 'error'); return; } state.view = 'writing'; return render(); } },
   { kind: 'command', id: 'overview', icon: '▦', title: '作品总览', hint: '查看统计与最近更新', run: () => { if (!state.workId) { toast('请先打开一部作品', 'error'); return; } state.view = 'overview'; return render(); } },
-  { kind: 'command', id: 'outline', icon: '☷', title: '大纲', hint: '卷、章节与剧情结构', run: () => { if (!state.workId) { toast('请先打开一部作品', 'error'); return; } goView('outline'); return render(); } },
+  { kind: 'command', id: 'outline', icon: '', title: '大纲', hint: '卷、章节与剧情结构', run: () => { if (!state.workId) { toast('请先打开一部作品', 'error'); return; } goView('outline'); return render(); } },
   { kind: 'command', id: 'terms', icon: '◇', title: '设定词条', hint: '管理世界设定与资料', run: () => { if (!state.workId) { toast('请先打开一部作品', 'error'); return; } goView('terms'); return render(); } },
-  { kind: 'command', id: 'characters', icon: '♙', title: '角色档案', hint: '人物、关系与状态', run: () => { if (!state.workId) { toast('请先打开一部作品', 'error'); return; } goView('characters'); return render(); } },
+  { kind: 'command', id: 'characters', icon: '', title: '角色档案', hint: '人物、关系与状态', run: () => { if (!state.workId) { toast('请先打开一部作品', 'error'); return; } goView('characters'); return render(); } },
   { kind: 'command', id: 'story-state', icon: '◈', title: '故事状态', hint: '查看经过确认的故事事实', run: () => { if (!state.workId) { toast('请先打开一部作品', 'error'); return; } goView('story-state'); return render(); } },
-  { kind: 'command', id: 'ai', icon: '✦', title: '提案与 AI 工具', hint: '打开长期记忆与待确认提案', run: async () => { if (!state.workId) { state.view = 'ai'; return render(); } if (!(await ensureSavedBeforeNavigation())) return; goView('memory'); return render(); } },
-  { kind: 'command', id: 'theme', icon: '☾', title: '切换主题', hint: '在浅色与深色之间切换', run: () => toggleTheme() },
-  { kind: 'command', id: 'global-search', icon: '⌕', title: '全局搜索', hint: '搜索章节、人物、设定与世界观', run: () => { const input = $('#global-search'); if (input) { input.focus(); input.select(); } } }
+  { kind: 'command', id: 'ai', icon: '', title: '提案与 AI 工具', hint: '打开长期记忆与待确认提案', run: async () => { if (!state.workId) { state.view = 'ai'; return render(); } if (!(await ensureSavedBeforeNavigation())) return; goView('memory'); return render(); } },
+  { kind: 'command', id: 'theme', icon: '', title: '切换主题', hint: '在浅色与深色之间切换', run: () => toggleTheme() },
+  { kind: 'command', id: 'global-search', icon: '', title: '全局搜索', hint: '搜索章节、人物、设定与世界观', run: () => { const input = $('#global-search'); if (input) { input.focus(); input.select(); } } }
 ];
 
 function paletteQuery() {
@@ -21612,9 +22580,9 @@ function paletteResultItems(data, q) {
     title: titleOf(x), hint: hintOf(x), snippet: x.snippet || x.summary || x.content || x.identity || ''
   }));
   add('chapter', '§', data?.chapters, (x) => x.title, (x) => x.snippet || stripHtml(x.summary || x.content || '').slice(0, 80));
-  add('character', '♙', data?.characters, (x) => x.name, (x) => x.identity || '角色档案');
+  add('character', '', data?.characters, (x) => x.name, (x) => x.identity || '角色档案');
   add('term', '◇', data?.terms, (x) => x.title, (x) => x.snippet || stripHtml(x.content || '').slice(0, 80));
-  add('world_entry', '⌂', data?.world_entries, (x) => x.title, (x) => x.snippet || stripHtml(x.content || '').slice(0, 80));
+  add('world_entry', '', data?.world_entries, (x) => x.title, (x) => x.snippet || stripHtml(x.content || '').slice(0, 80));
   add('plotline', '↝', data?.plotlines, (x) => plotlineDisplayTitle(x), (x) => x.snippet || x.summary || '剧情线');
   return rows.filter((x) => !q || paletteMatches(x, q)).slice(0, 24);
 }
@@ -21636,7 +22604,7 @@ function renderCommandPalette() {
   if (!list) {
     root.innerHTML = `<div class="command-palette-backdrop" data-palette-backdrop>
       <section class="command-palette" role="dialog" aria-modal="true" aria-label="命令面板">
-        <div class="command-palette-head"><span class="command-palette-mark">⌘</span><input id="command-palette-input" type="search" autocomplete="off" placeholder="搜索命令、章节、人物、设定…" aria-controls="command-palette-list"><kbd>Esc</kbd></div>
+        <div class="command-palette-head"><span class="command-palette-mark"></span><input id="command-palette-input" type="search" autocomplete="off" placeholder="搜索命令、章节、人物、设定…" aria-controls="command-palette-list"><kbd>Esc</kbd></div>
         <div class="command-palette-status muted" id="command-palette-status" aria-live="polite"></div>
         <div class="command-palette-list" id="command-palette-list" role="listbox"></div>
         <div class="command-palette-foot"><span><kbd>↑</kbd><kbd>↓</kbd>选择</span><span><kbd>Enter</kbd>打开</span><span><kbd>Esc</kbd>关闭</span></div>
@@ -21649,7 +22617,7 @@ function renderCommandPalette() {
       input.setSelectionRange(input.value.length, input.value.length);
     }
   }
-  if (list) list.innerHTML = items.length ? items.map((item, i) => `<button class="command-item ${i === state.commandPalette.active ? 'active' : ''}" data-palette-index="${i}" role="option" aria-selected="${i === state.commandPalette.active}"><span class="command-item-icon">${esc(item.icon || '⌕')}</span><span class="command-item-copy"><b>${highlightTerms(item.title, q)}</b><small>${highlightTerms(item.hint || '', q)}</small></span><span class="command-item-key">${item.kind === 'result' ? '结果' : ''}</span></button>`).join('') : '<div class="command-empty">没有匹配内容</div>';
+  if (list) list.innerHTML = items.length ? items.map((item, i) => `<button class="command-item ${i === state.commandPalette.active ? 'active' : ''}" data-palette-index="${i}" role="option" aria-selected="${i === state.commandPalette.active}"><span class="command-item-icon">${esc(item.icon || '')}</span><span class="command-item-copy"><b>${highlightTerms(item.title, q)}</b><small>${highlightTerms(item.hint || '', q)}</small></span><span class="command-item-key">${item.kind === 'result' ? '结果' : ''}</span></button>`).join('') : '<div class="command-empty">没有匹配内容</div>';
   const status = $('#command-palette-status');
   if (status) status.textContent = state.commandPalette.status === 'loading'
     ? '正在搜索…'
@@ -21731,7 +22699,7 @@ async function navigateSearchResult(type, id, workId) {
   if (type === 'term') { goView('terms'); state.currentTermId = numericId; }
   else if (type === 'chapter') { state.currentChapterId = numericId; state.view = 'writing'; }
   else if (type === 'character') { goView('characters'); state.currentCharacterId = numericId; }
-  else if (type === 'plotline') { goView('plot'); state.currentPlotlineId = numericId; }
+  else if (type === 'plotline') { goView('outline'); state.currentPlotlineId = numericId; }
   else if (type === 'world_entry') goView('st');
   await render();
   if (crossing) toast('已进入对应作品并定位到搜索结果', 'success');
@@ -21756,7 +22724,7 @@ const debouncedSearch = debounce(async () => {
       + group('角色', data.characters, (c) => `<div class="search-item" data-action="search-go" data-type="character" data-id="${c.id}" data-work-id="${c.work_id || ''}"><div class="title">${highlightTerms(c.name, q)}</div><div class="snippet">${highlightTerms(c.identity || '', q)}</div></div>`)
       + group('剧情线', data.plotlines, (p) => `<div class="search-item" data-action="search-go" data-type="plotline" data-id="${p.id}" data-work-id="${p.work_id || ''}"><div class="title">${highlightTerms(plotlineDisplayTitle(p), q)}</div><div class="snippet">${highlightTerms(p.snippet || p.summary || '', q)}</div></div>`)
       + group('世界观', data.world_entries, (w) => `<div class="search-item" data-action="search-go" data-type="world_entry" data-id="${w.id}" data-work-id="${w.work_id || ''}"><div class="title">${highlightTerms(w.title, q)}</div><div class="snippet">${highlightTerms(w.snippet || stripHtml(w.content || '').slice(0, 60), q)}</div></div>`)
-      + group('🧠 语义相关（共享记忆库）', data.semantic?.hits || [], (s) => `<div class="search-item"><div class="title">${highlightTerms(s.label || '记忆条目', q)} <span class="muted" style="font-size:11px">${esc(s.kind || '')} · 相关度 ${recallPercent(s.score)}%</span></div><div class="snippet">${highlightTerms(s.text || '', q)}</div></div>`);
+      + group(' 语义相关（共享记忆库）', data.semantic?.hits || [], (s) => `<div class="search-item"><div class="title">${highlightTerms(s.label || '记忆条目', q)} <span class="muted" style="font-size:11px">${esc(s.kind || '')} · 相关度 ${recallPercent(s.score)}%</span></div><div class="snippet">${highlightTerms(s.text || '', q)}</div></div>`);
     if (!box.innerHTML) box.innerHTML = '<div class="muted search-empty">未找到与「' + esc(q) + '」相关的内容</div>';
     box.hidden = false;
   } catch (_) {
@@ -21828,7 +22796,7 @@ document.addEventListener('change', async (e) => {
     logsState.layer = e.target.value;
     refreshLogs(true);
   }
-  // 🐞 运行追踪筛选
+  // 运行追踪筛选
   if (e.target.id === 'trace-only-error') {
     trace.filters.onlyError = e.target.checked;
     renderTraceList();
@@ -22141,7 +23109,7 @@ document.addEventListener('keydown', (e) => {
 });
 
 // ---------- init ----------
-// D11：侧栏折叠按钮图标随状态切换（◀=可收起 / ▶=可展开），不再用误导性的 ☰
+// D11：侧栏折叠按钮图标随状态切换（◀=可收起 / ▶=可展开），不再用误导性的
 function updateSidebarToggleIcon() {
   const icon = $('#sidebar-toggle');
   if (!icon) return;
@@ -22208,14 +23176,14 @@ async function init() {
   });
   const topbarRight = $('#topbar-right');
   if (topbarRight) {
-    topbarRight.innerHTML = `<button class="btn small secondary" data-action="open-command-palette" title="打开命令面板（Ctrl/Cmd+K）">⌘ K</button>
+    topbarRight.innerHTML = `<button class="btn small secondary" data-action="open-command-palette" title="打开命令面板（Ctrl/Cmd+K）">Ctrl K</button>
       <button class="btn small secondary" id="theme-toggle" data-action="toggle-theme" aria-label="切换主题"></button>
-      <button class="btn small trace-btn" id="trace-toggle" data-action="trace-toggle" title="开始记录：你接下来的每一次操作跑了哪些代码、花了多久、调了什么 AI">⌁ 追踪</button>
+      <button class="btn small trace-btn" id="trace-toggle" data-action="trace-toggle" title="开始记录：你接下来的每一次操作跑了哪些代码、花了多久、调了什么 AI">运行追踪</button>
       <button class="btn small danger" data-action="shutdown-server" title="关闭 Novel Studio 服务（关闭后本页面将失效）">关闭服务</button>`;
     applyTheme(document.documentElement.dataset.theme || 'light', { persist: false });
   }
   updateSidebarToggleIcon();
-  // 🐞 运行追踪：刷新后若后端仍在录制则自动接上；否则只更新按钮显示。
+  // 运行追踪：刷新后若后端仍在录制则自动接上；否则只更新按钮显示。
   traceRestore();
   // D13：恢复上次会话位置；作品已被删除时安全回退到初始页
   restoreSession();

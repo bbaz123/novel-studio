@@ -79,6 +79,7 @@
 .ocbv-check { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text, #e7ece9); margin: 6px 12px 6px 0; cursor: pointer; }
 
 .ocbv-actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 18px; padding-top: 14px; border-top: 1px dashed var(--border, #2c2f31); }
+.ocbv-actions-top { margin: 0 0 16px; padding: 0 0 12px; border-top: 0; border-bottom: 1px dashed var(--border, #2c2f31); }
 
 .ocbv-choice {
   border: 1px solid var(--border, #2c2f31);

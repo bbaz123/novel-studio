@@ -1,4 +1,4 @@
-# Host Contract 1.22.0（宿主契约 · 冻结）
+# Host Contract 1.23.0（宿主契约 · 冻结）
 
 > **这份文档是 novel-writing 插件阶段的稳定地面。**
 > 冻结的是**已经验收过的行为与接口**，不是"理论完美"；任何新增宿主行为都必须以后再走主体变更流程（质量门 → 行为门 → 兼容门），
@@ -6,7 +6,7 @@
 >
 > - 机读契约面（由真实代码导出，不是手抄）：`docs/host-contract.v1.json`
 > - 契约测试（离线、零计费）：`node .p1-baseline/test-host-contract.mjs`
-> - 版本：**host-contract 1.22.0**（`HOST_CONTRACT_VERSION` 在 `server.js`；`GET /api/novel/ping` 会回报它）
+> - 版本：**host-contract 1.23.0**（`HOST_CONTRACT_VERSION` 在 `server.js`；`GET /api/novel/ping` 会回报它）
 > - 1.0.0 冻结于 **2026-09-25**（依据：`docs/main-v2-acceptance-2026-09-25.md` 的 A PASS 验收结论）
 > - 1.1.0 冻结于 **2026-09-26**（**附加式**扩展：确定性故事状态内核；预算常量、层顺序、默认生成路径均未变，逐字节基线 50/50 复验。见 §13）
 > - 1.2.0 冻结于 **2026-09-26**（**附加式**：只读事实端点 `GET /api/novel/state/facts`；并修正派生视图的章序展示——内部 0 基下标，展示一律 +1。见 §13）
@@ -35,6 +35,8 @@
 
 
 ---
+
+> - 1.23.0 冻结于 **2026-12-06**（**附加式 · 剧情线关联与人物弧里程碑**：新增表 `plotline_events`（事件↔剧情线多对多，role = start/beat/turn/resolve，`UNIQUE(work_id, plotline_id, event_id, role)`）与 `character_arcs`（人物弧里程碑：`phase` planned/achieved，挂 `chapter_index` + `evidence_event_id`）；`story_events` 追加 `prerequisite_event_ids`（默认 `[]`，事件的因果前置）。同一版本并入 M1 预算账校正：4 个门控层 `kind: cond → flex` 并声明 floor，`TOTAL_BUDGET.settings` 19000 → 22000。既有表结构、端点语义、默认生成路径不变；未开门控的作品 `assembled`/`manifest` 逐字节不变。同一版本还并入**必达条目层** `mandatory`（失败时 409 `MANDATORY_CONTEXT_INCOMPLETE`）、信封字段 `perspective_mode` 与状态码 409 的登记，详见 §1）
 
 ## 0. 冻结范围与变更流程
 
@@ -65,22 +67,34 @@
 | **输入** | `GET /api/novel/context?work_id=&chapter_id=&mode=`（`mode ∈ {full, continuation, fragment, settings}`）；`GET /api/ai_context?chapter_id=`（主成文路径入口，与前者**同源同缓存**）。可选时态参数（1.17.0，仅启用 `temporal_enabled` 的作品生效）：`boundary=before|after`、`commit_id`、`worldline_id`、`perspective=author|character`、`pov_character_id`；默认参数下缓存键与响应逐字节同旧版 |
 | **输出** | `assembled`（**唯一**进模型的提示词正文）、`context_manifest`（逐层）、`context_envelope`、`context_id`、`context_request_id`、`context_integrity`、`context_overflow`、`context_stats`；外加结构化字段（角色的卡、事件、伏笔、世界观…）供界面预览 |
 | **状态** | 无长驻状态；进程内缓存（写操作 `touchWork` 与外部状态变化即失效） |
-| **错误码** | `400` 缺 `work_id`（`chapter_id` 可空）；`404` 作品不存在 |
-| **retryable** | `400/404` 否；网络/5xx 由调用方决定（宿主无副作用） |
+| **错误码** | `400` 缺 `work_id`（`chapter_id` 可空）；`404` 作品不存在；`409` 必达约束装不下（`MANDATORY_CONTEXT_INCOMPLETE`，含 `BLOCK_OVERFLOW` / `ITEM_TOO_LONG` / `ITEM_EMPTY` / `ITEM_COUNT_OVERFLOW` / `CONTRACT_JSON_CORRUPT`） |
+| **retryable** | `400/404/409` 否（409 要作者先拆分/修复契约）；网络/5xx 由调用方决定（宿主无副作用） |
 | **兼容策略** | 附加式：新增字段允许；**既有字段名与语义不得变**（`assembled` 永远是服务端装配结果） |
-| **版本** | 1.1.0（附加式：新增门控层 `story_state`；信封字段仍是 fixture `context.envelope_fields` 的 13 个，未增未删） |
+| **版本** | 1.23.0（附加式：信封字段 **14** 个 —— 1.1.0 时的 13 个 + 1.17.0 起的 `perspective_mode`；服务端两个装配端点恒传该值，直接调 `assemble()` 不传时该键不出现） |
 | **不变条件** | ① 清单与真正发送的文本**逐字节自洽**（C1）+ 内容哈希（C6）；② 层裁剪必须留查回路径（I4，C5）；③ 不允许静默超预算（C4 必须带溢出标记）；④ 完整性**只记录不拦截**生成 |
-| **可观测字段** | 清单逐层：`id/label/kind/bodyLength/emitted/dropped/declaredCap/truncated/empty/estimatedTokens/source/sourceId/temporalScope/knowledgeScope/selection/trimPriority/reason/knownGap/scores/note/recoveryPath/outcomeReason/shrunk`（24 个，见 fixture） |
-| **不可绕过** | `assembled` 是**唯一**上下文来源：插件不得自行拼接、追加或扩大上下文；`TOTAL_BUDGET`(settings 19000 / default 26000) 与各层 cap 不得被绕开；门控层只有作品显式打开开关时才存在，插件不得自行注入、伪造或强制开启 |
+| **可观测字段** | 清单逐层：`id/label/kind/bodyLength/emitted/dropped/declaredCap/truncated/empty/estimatedTokens/source/sourceId/temporalScope/knowledgeScope/selection/trimPriority/reason/knownGap/scores/note/recoveryPath/outcomeReason/shrunk`（24 个，见 fixture）。**另**：必达条目层额外带 `mandatory: {items, dropped, oversized}`（仅该层出现，属条件字段，不进上面那 24 个的基线） |
+| **不可绕过** | `assembled` 是**唯一**上下文来源：插件不得自行拼接、追加或扩大上下文；`TOTAL_BUDGET`(settings 22000 / default 26000) 与各层 cap 不得被绕开；门控层只有作品显式打开开关时才存在，插件不得自行注入、伪造或强制开启 |
 
-17 个层（`context.layers`）：`work / outline / memory / recall / events / foreshadows / scene / blueprint / story_tail / characters / relations / world / terms / story_state / edit_rules / author_intent / redlines`。
+18 个层（`context.layers`）：`work / outline / memory / recall / library / events / foreshadows / scene / blueprint / story_tail / characters / relations / world / terms / story_state / edit_rules / author_intent / redlines`。
 
-其中 `story_state` 是**门控层**（`gated: true`，`kind: cond`，cap 2400，排在 `redlines` 之前）：只有作品显式打开「确定性故事状态」开关时才会出现在清单里；未打开时**不出现、不进 `excluded`、不计入可执行下限**（它不是"被裁掉"，而是"不属于这套层"）。
+其中 `story_state` 是**门控层**（`gated: true`，`kind: flex`，cap 2400 / floor 800，排在 `redlines` 之前）：只有作品显式打开「确定性故事状态」开关时才会出现在清单里；未打开时**不出现、不进 `excluded`、不计入可执行下限**（它不是"被裁掉"，而是"不属于这套层"）。
 
-`edit_rules`（1.6.0）是同款**门控层**（`gated: true`，`kind: cond`，cap 2400，排在 `story_state` 之后、`redlines` 之前）：作者在「创作上下文 → 编辑规则」里显式打开 `edit_rules_enabled` 后才进入清单；未打开时同样**不出现**，`assembled` / `manifest` 与接入前逐字节一致（逐字节基线 50/50 的保持方式与 `story_state` 相同）。规则块内容与版本/hash 由 `GET /api/novel/editing` 给出，并在 R05 贡献记录里以 `layer:edit_rules` + 内容 hash 留痕。
+`edit_rules`（1.6.0）是同款**门控层**（`gated: true`，`kind: flex`，cap 2400 / floor 800，排在 `story_state` 之后、`redlines` 之前）：作者在「创作上下文 → 编辑规则」里显式打开 `edit_rules_enabled` 后才进入清单；未打开时同样**不出现**，`assembled` / `manifest` 与接入前逐字节一致（逐字节基线 50/50 的保持方式与 `story_state` 相同）。规则块内容与版本/hash 由 `GET /api/novel/editing` 给出，并在 R05 贡献记录里以 `layer:edit_rules` + 内容 hash 留痕。
 
-`author_intent`（1.7.0）也是**门控层**（`gated: true`，`kind: cond`，cap 2400，排在 `edit_rules` 之后、`redlines` 之前）：作品里**没有**任何作者意图、也没有**启用**的样文时，这一层根本不存在——`assembled` / `manifest` / `excluded` 与接入前逐字节一致（作者确实写了意图或启用了样文，才算显式打开这一层，不需要额外开关）。层内容 = 三级意图块（长期方向 / 当前阶段重点 / 本章意图，硬约束显式标注）+ 按预算选择的文风证据（统计口径与样文原文）；本章具体偏好可覆盖较泛偏好，但遇到带否定语义、可能静默取消长期硬约束的写法时**不做自动取舍**，冲突随层与 `author_intent.conflicts` 一起交给作者裁决。样文**只作风格证据**：不进正典事实、事件账本与角色知识（负向测试见 `.p1-baseline/test-author-style.mjs`）。
-弹性层顺序 `FLEX_ORDER = [story_tail, outline, world]`，档位 cap `FLEX_CAPS = [2400, 1600, 800, 400]`；`floor(settings) = 18173 ≤ 19000`（未开门控），`floor(full, {includeGated:true}) = 21364`。
+`author_intent`（1.7.0）也是**门控层**（`gated: true`，`kind: flex`，cap 2400 / floor 800，排在 `edit_rules` 之后、`redlines` 之前）：作品里**没有**任何作者意图、也没有**启用**的样文时，这一层根本不存在——`assembled` / `manifest` / `excluded` 与接入前逐字节一致（作者确实写了意图或启用了样文，才算显式打开这一层，不需要额外开关）。层内容 = 三级意图块（长期方向 / 当前阶段重点 / 本章意图，硬约束显式标注）+ 按预算选择的文风证据（统计口径与样文原文）；本章具体偏好可覆盖较泛偏好，但遇到带否定语义、可能静默取消长期硬约束的写法时**不做自动取舍**，冲突随层与 `author_intent.conflicts` 一起交给作者裁决。样文**只作风格证据**：不进正典事实、事件账本与角色知识（负向测试见 `.p1-baseline/test-author-style.mjs`）。
+弹性层顺序 `FLEX_ORDER = [library, story_state, edit_rules, author_intent, story_tail, outline, world]`（门控层在前：预算不足时先压可选层），档位 cap `FLEX_CAPS = [2400, 1600, 800, 400]`；声明了 `floor` 的层不会被压穿 floor。`floor(settings) = 18173`、`floor(full) = 21364`（**未开门控**，逐值不变）；开满 4 个门控层时 `floor(settings) = 21508 ≤ 22000`、`floor(full) = 24699 ≤ 26000`。
+
+> **2026-12-06 M1 校正（并入契约 1.23.0）**：4 个门控层由 `kind: cond` 改为 `kind: flex` 并声明 floor；`FLEX_ORDER` 扩为上述 7 层；`TOTAL_BUDGET.settings` 19000 → 22000（开满门控的下限 21,508 越过旧常量，按"先算下限再定值"处置）。未开门控的作品层数/顺序/`assembled`/`manifest` 与 1.22.0 逐字节一致（`.p1-baseline/test-assembler.mjs` 的冻结 sha256 断言）。
+
+**必达条目层 `mandatory`（1.23.0；**不是** `LAYERS` 里的固定层）**：本章 active 契约（`required_beats` / `forbidden_beats` / `required_events` / `continuity_constraints`）与作者 `is_pinned` 的世界观条目，由 `ai/context/mandatory.mjs` 合成一层（`kind: fixed`，cap 12,000，正文逐条带 `[id] ` 前缀，排在 `redlines` 之前）。**既无 active 契约也无置顶条目时这一层不存在**——层数、顺序、预算与 1.22.0 逐字节一致。装不下时 fail-closed：`GET /api/novel/context` 与 `GET /api/ai_context` 返回 **409** `MANDATORY_CONTEXT_INCOMPLETE`（`BLOCK_OVERFLOW` / `ITEM_TOO_LONG` / `ITEM_EMPTY` / `ITEM_COUNT_OVERFLOW`），不允许"截半条"继续生成；一键成书引擎用同一判据（`mandatoryDeliveryProblems` + `preflightMandatory`）在**每次付费调用前**阻断。
+
+> ⚠️ 预算核算（2026-12-09 · P2-02 已收口）：`mandatory` **不计入** `computeFloor` 的静态下限（它不在 `LAYERS` 里），
+> 但它会以 `countsInBudget: true` 把自身 cap（12,000）加进**本次装配**的总预算，因此"已排满的其它层 + 必达层"
+> 不会突破预算，C4 也不再对正常装配报 warn。代价与边界：带契约/置顶条目的作品，其总预算是 `TOTAL_BUDGET + 12,000`；
+> 静态"下限 ≤ 预算"断言覆盖不到这一层，由 `test-context-manifest.mjs` 的两条预算断言单独钉住。
+>
+> ⚠️ 去重（2026-12-09 · P2-04）：已被必达层逐条送达的置顶世界观条目会从 `world` 层摘掉（只摘真送出去的），
+> 同一段硬约束不再在请求里出现两遍、也不各占一份预算。
 
 ---
 
@@ -165,7 +179,7 @@
 | **错误码** | 无（DB 层错误由 API 层转成 4xx/5xx） |
 | **retryable** | 写冲突由 `busy_timeout` 吸收；业务层不重试 |
 | **兼容策略** | **只增不减**：`CREATE TABLE IF NOT EXISTS` + `try ALTER TABLE ... ADD COLUMN`（列已存在即忽略）；**绝不** `DROP TABLE` / `DROP COLUMN` / `RENAME` / 删除用户数据 |
-| **版本** | 1.22.0（累计 74 张表；1.0.0 冻结的 25 张旧表零结构改动，新增表全部是新表） |
+| **版本** | 1.23.0（累计 85 张表；1.0.0 冻结的 25 张旧表零结构改动，新增表全部是新表） |
 | **不变条件** | ① 旧作品/旧章节/旧记忆继续可打开；② 对旧库零 schema 写入、零数据删除（验收实测：`sqlite_master` 指纹 `3cb7e5d9ac4f67b9` 前后一致）；③ 新增表全部是**新表**，不改旧表结构；`story_state_config.enabled` 对既有作品默认 `0`（未开启 = 行为与 1.0.0 完全一致） |
 | **可观测字段** | `sqlite_master`（表/索引/视图/触发器）、关键表行数 |
 | **不可绕过** | 插件不得直接读写 `novel.db`（含 `-wal` / `-shm`）；不得要求宿主"顺手"改字段 |

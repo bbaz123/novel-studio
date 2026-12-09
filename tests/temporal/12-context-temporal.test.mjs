@@ -198,6 +198,14 @@ try {
   a.ok('C6 未启用作品：工具端点不加 temporal_filter 字段', evB.status === 200 && !('temporal_filter' in (evB.json || {})) && evB.json.work_id === B);
   const searchB = await client.api('GET', `/api/search?q=${encodeURIComponent('对照')}&work_id=${B}&chapter_id=${cb2}`);
   a.ok('C6 未启用作品：search 旧形状不变', searchB.status === 200 && !searchB.json.temporal_filter);
+  // P3-06：时态未启用时 character 视角没有过滤能力，必须如实降级为 author（而不是只写信封）。
+  const ctxPersp = await client.api('GET', `/api/novel/context?work_id=${B}&chapter_id=${cb2}&mode=full&perspective=character`);
+  const jP = ctxPersp.json || {};
+  a.ok('C6 未启用作品：character 视角如实降级为 author（P3-06）',
+    ctxPersp.status === 200 && jP.context_envelope && jP.context_envelope.perspective_mode === 'author',
+    JSON.stringify(jP.context_envelope && { perspective_mode: jP.context_envelope.perspective_mode }));
+  a.ok('C6 未启用作品：降级后仍带作者视角硬规则',
+    String(jP.assembled || '').includes('【视角硬约束】'));
 
   // ── C7：provider 纯函数（同一隔离库，生产模块直调）──────────────────────
   process.env.NOVELSTUDIO_DATA_DIR = server.dataDir;
@@ -259,6 +267,42 @@ try {
     const asmC = String((ctxAfterContract.json || {}).assembled || '');
     a.ok('C1b 时态引擎开启时 assembled 仍包含本章契约（P1-06）', asmC.includes(C_MARK) && asmC.includes('本章契约'),
       asmC.includes(C_MARK) ? 'ok' : `缺失：assembled 长度 ${asmC.length}｜PUT=${putContract.status}｜${asmC.replace(/\s+/g, ' ').slice(0, 500)}`);
+
+    // ── C1c（P1-05）：story_state 超过 cap 时，契约与人物弧仍必须在层头存活 ──────
+    // 12 条长剧情线（每条 158 字）足以把 story_state 推过 2400；若契约/弧仍挂在层尾，
+    // 装配器从头部截断会把它们整块切掉——这正是 P1-05 要钉住的故障。
+    const LONG_STATE = '状'.repeat(158);
+    const longLines = [
+      ...Array.from({ length: 12 }, (_, i) => ({
+        kind: 'plotline', entity_id: `长状态线${i + 1}`, predicate: 'summary', value: `${LONG_STATE}${i}`,
+      })),
+      // 披露视图每条上限 120 字；再加 8 条，确保 story_state 稳定越过 2400（不依赖某一种视图的估算）。
+      ...Array.from({ length: 8 }, (_, i) => ({
+        kind: 'disclosure', entity_id: `披露线${i + 1}`, predicate: 'disclosed', value: `${'披'.repeat(118)}${i}`,
+      })),
+    ];
+    const seedLong = await client.correct(W, c1, longLines, { note: 'P1-05 长状态夹具' });
+    a.ok('C1c 长剧情线状态写入成功（让 story_state 超过 cap 2400）', seedLong.status === 200 && seedLong.json.ok === true,
+      `status=${seedLong.status} ${JSON.stringify(seedLong.json || {}).slice(0, 200)}`);
+    const ARC_MARK = '人物弧标记' + Math.random().toString(36).slice(2, 8);
+    const arcPut = await client.api('POST', '/api/novel/character_arc', {
+      work_id: W, character_id: Number(ch1row.json.id), milestone: ARC_MARK, phase: 'achieved', chapter_id: c1,
+    });
+    a.ok('C1c 人物弧写入成功（achieved 落在有正文的第 1 章）', arcPut.status === 201,
+      `status=${arcPut.status} ${JSON.stringify(arcPut.json || {}).slice(0, 200)}`);
+    const ctxLong = await client.api('GET', `/api/novel/context?work_id=${W}&chapter_id=${c5}&mode=full&boundary=after`);
+    const asmL = String((ctxLong.json || {}).assembled || '');
+    const ssEntry = ((ctxLong.json || {}).context_manifest || []).find((m) => m && m.id === 'story_state');
+    a.ok('C1c 阴性对照：story_state 确实被 cap 截断（不是空跑）', !!ssEntry && ssEntry.truncated === true,
+      JSON.stringify(ssEntry && { body: ssEntry.bodyLength, emitted: ssEntry.emitted, truncated: ssEntry.truncated }));
+    a.ok('C1c 契约仍在 assembled（P1-05：层头优先）', asmL.includes(C_MARK) && asmL.includes('本章契约'),
+      `assembled=${asmL.length}`);
+    a.ok('C1c 人物弧仍在 assembled（P1-05：层头优先）', asmL.includes(ARC_MARK), `assembled=${asmL.length}`);
+    const contractIdx = asmL.indexOf('本章契约');
+    // 用"剧情线"作锚点：它在契约之后且本用例刚写入 12 条，必定存在（角色状态在章后游标下可能为空）。
+    const laterIdx = asmL.indexOf('【剧情线】');
+    a.ok('C1c 契约先于后续状态段（顺序断言）', contractIdx >= 0 && laterIdx >= 0 && contractIdx < laterIdx,
+      `contract@${contractIdx} plotline@${laterIdx}`);
   }
 
   await client.deleteWork(W);

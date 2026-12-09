@@ -165,6 +165,32 @@ export const AUTOPILOT_TABLES = [
     created_at TEXT NOT NULL
   )`,
 
+  // 章节提交回执（anti-drift P0-3）：正文 + 获授权状态 + 章节游标 + 回执**同事务**落地的证据。
+  //   · key 是逻辑提交键（run:chapter），唯一键保证重试幂等：同 key 同 digest → 回放，不重写；
+  //     同 key 不同 digest → 明确冲突（绝不能"用旧回执掩盖新内容"）。
+  //   · text_sha256 是**审核用正文**的哈希，stored_html_sha256 是**实际存入编辑器**的 HTML 哈希：
+  //     两者分开，才能回答"检查的稿子和保存下来的东西是不是同一份"。
+  //   · applied_proposals 记录本次事务里真正被应用的状态引用（不含 pending/rejected）。
+  `CREATE TABLE IF NOT EXISTS ocb_commits (
+    key TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    chapter_id INTEGER NOT NULL DEFAULT 0,
+    digest TEXT NOT NULL,
+    chapter_number INTEGER NOT NULL DEFAULT 0,
+    text_sha256 TEXT NOT NULL DEFAULT '',
+    stored_html_sha256 TEXT NOT NULL DEFAULT '',
+    request_sha256 TEXT NOT NULL DEFAULT '',
+    context_sha256 TEXT NOT NULL DEFAULT '',
+    context_id TEXT NOT NULL DEFAULT '',
+    contract_revision TEXT NOT NULL DEFAULT '',
+    consent_hash TEXT NOT NULL DEFAULT '',
+    gate_status TEXT NOT NULL DEFAULT '',
+    required_checks TEXT NOT NULL DEFAULT '[]',
+    applied_proposals TEXT NOT NULL DEFAULT '[]',
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+  )`,
+
   `CREATE UNIQUE INDEX IF NOT EXISTS ux_ocb_runs_active_work
      ON ocb_runs(active_work_id) WHERE active_work_id IS NOT NULL`,
   `CREATE INDEX IF NOT EXISTS ix_ocb_runs_work ON ocb_runs(work_id, created_at DESC)`,
@@ -172,6 +198,7 @@ export const AUTOPILOT_TABLES = [
   `CREATE INDEX IF NOT EXISTS ix_ocb_usage_run ON ocb_usage(run_id, started_at)`,
   `CREATE INDEX IF NOT EXISTS ix_ocb_decisions_run ON ocb_decisions(run_id, chapter_id)`,
   `CREATE INDEX IF NOT EXISTS ix_ocb_exports_run ON ocb_exports(run_id)`,
+  `CREATE INDEX IF NOT EXISTS ix_ocb_commits_run ON ocb_commits(run_id, chapter_id)`,
 ];
 
 /** 曾用名/早期草案的列（老库上表已存在时补齐）。当前没有，保留接线以便后续演进。 */
@@ -213,5 +240,5 @@ export function ensureAutopilotSchema(db, opts = {}) {
 /** 表名清单（测试/诊断用，避免测试里手抄表名）。 */
 export const AUTOPILOT_TABLE_NAMES = [
   'ocb_wizard_sessions', 'ocb_runs', 'ocb_steps', 'ocb_events',
-  'ocb_usage', 'ocb_decisions', 'ocb_pricing', 'ocb_exports',
+  'ocb_usage', 'ocb_decisions', 'ocb_pricing', 'ocb_exports', 'ocb_commits',
 ];

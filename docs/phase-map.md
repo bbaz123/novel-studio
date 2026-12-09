@@ -72,6 +72,9 @@
 | **QA2** | 质量审计契约与 API（dsh-novel-quality-auditor 阶段 2） | ⚠️ 与其它阶段共享文件或被生产代码 import，只能整体回滚 |
 | **QA3** | 独立审计插件与前端入口（dsh-novel-quality-auditor 阶段 3/4/6） | ✅ 可独立回滚 |
 | **OCB** | 一键成书（核心流水线 + 增强层，离线确定性） | ⚠️ 与其它阶段共享文件或被生产代码 import，只能整体回滚 |
+| **AD** | 2026-11-26 anti-drift：必达约束送达 + unknown 不通行 + 原子提交 + 严格质检 | ⚠️ 与其它阶段共享文件或被生产代码 import，只能整体回滚 |
+| **R12** | 2026-12-06 剧情线/人物弧端点拆分试点（M13）+ 2026-12-09 离线行为套件 | ⚠️ 与其它阶段共享文件或被生产代码 import，只能整体回滚 |
+| **UI2** | 2026-12-08 UI 重做第一层：纸白书房皮肤与外壳（图标栏 / 顶栏不折行） | ⚠️ 与其它阶段共享文件或被生产代码 import，只能整体回滚 |
 
 **可独立回滚的阶段：U、V、Z4、V1、SE7、SE8、V20、V21、P0M、P0Q2、QA3。**其余阶段要么与别的阶段改在同一批代码里，要么被生产代码 import——**要回滚就一起回滚**，或用 `.p6-cutover/snapshot.mjs` 的整体快照。
 
@@ -172,28 +175,26 @@
   - 文件 docs/ai-core.md 同时属于 P2/Z1/Z2——改动改在同一批代码里，撤不干净
   - 文件 server.js 同时属于 P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19——改动改在同一批代码里，撤不干净
 - **说明**：改动集中在 server.js 的 buildNovelContext 与路由；与 P3/P4/P5 同处一个大文件，**无法只撤 P2**。
-- **验收证据**：`docs/p2-assembler-verification.md`、`docs/ai-core.md`、`.p1-baseline/verify-invariants.mjs`、`.p1-baseline/test-assembler.mjs`
-- **本阶段认领的文件**（7 个）：
+- **验收证据**：`docs/ai-core.md`、`.p1-baseline/verify-invariants.mjs`、`.p1-baseline/test-assembler.mjs`
+- **本阶段认领的文件**（6 个）：
   - `.p1-baseline/test-assembler.mjs`
   - `.p1-baseline/verify-invariants.mjs`
   - `.p1-baseline/verify-p3-unified.mjs`
   - `ai/context/assembler.mjs`
   - `docs/ai-core.md`
-  - `docs/p2-assembler-verification.md`
   - `server.js`
 
 ### P3 · 检索覆盖面 + 凡裁剪必可查回（I4）
 
 - **回滚方式**：只能整体回滚
 - **阻断原因（推导得出）**：
-  - 文件 public/app.js 同时属于 P3/P4/P5/Z5/PI/Z6/TT/SE/SE4/SE5/SE6/V13/V14/V15/V16/V17/V18/V19——改动改在同一批代码里，撤不干净
+  - 文件 public/app.js 同时属于 P3/P4/P5/Z5/PI/Z6/TT/SE/SE4/SE5/SE6/V13/V14/V15/V16/V17/V18/V19/UI2——改动改在同一批代码里，撤不干净
   - 文件 server.js 同时属于 P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19——改动改在同一批代码里，撤不干净
 - **说明**：检索桶加在 server.js 的 search()、查回路径在 layers.mjs 的 RETRIEVAL；分别与 P2/P5 共享文件。
-- **验收证据**：`docs/p3-retrieval-verification.md`、`.p1-baseline/verify-retrieval.mjs`、`.p1-baseline/verify-plugin-tools.mjs`
-- **本阶段认领的文件**（5 个）：
+- **验收证据**：`.p1-baseline/verify-retrieval.mjs`、`.p1-baseline/verify-plugin-tools.mjs`
+- **本阶段认领的文件**（4 个）：
   - `.p1-baseline/verify-plugin-tools.mjs`
   - `.p1-baseline/verify-retrieval.mjs`
-  - `docs/p3-retrieval-verification.md`
   - `public/app.js`
   - `server.js`
 
@@ -205,15 +206,14 @@
   - ai/policy.mjs 被**生产代码** db.js（P5/Z3/L/Z6/TT/SE6/V12/V13/V14）import——撤掉会打断线上路径
   - ai/policy.mjs 被**生产代码** harness.js（P0/Z1）import——撤掉会打断线上路径
   - ai/policy.mjs 被**生产代码** server.js（P2/P3/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19）import——撤掉会打断线上路径
-  - 文件 docs/p4-policy-verification.md 同时属于 P4/S——改动改在同一批代码里，撤不干净
-  - 文件 public/app.js 同时属于 P3/P4/P5/Z5/PI/Z6/TT/SE/SE4/SE5/SE6/V13/V14/V15/V16/V17/V18/V19——改动改在同一批代码里，撤不干净
+  - 文件 public/app.js 同时属于 P3/P4/P5/Z5/PI/Z6/TT/SE/SE4/SE5/SE6/V13/V14/V15/V16/V17/V18/V19/UI2——改动改在同一批代码里，撤不干净
+  - 文件 server.js 同时属于 P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19——改动改在同一批代码里，撤不干净
 - **说明**：策略单点化本身可撤（恢复各处字面量），但 ai/policy.mjs 被 harness.js 与 server.js import，前端与 server.js 又被 P3/P5 共同修改 → 无法只撤 P4。
-- **验收证据**：`docs/p4-policy-verification.md`、`ai/policy.mjs`、`.p1-baseline/verify-ai-branches.mjs`、`.p1-baseline/test-model-switch-gate.mjs`
-- **本阶段认领的文件**（6 个）：
+- **验收证据**：`ai/policy.mjs`、`.p1-baseline/verify-ai-branches.mjs`、`.p1-baseline/test-model-switch-gate.mjs`
+- **本阶段认领的文件**（5 个）：
   - `.p1-baseline/test-model-switch-gate.mjs`
   - `.p1-baseline/verify-ai-branches.mjs`
   - `ai/policy.mjs`
-  - `docs/p4-policy-verification.md`
   - `public/app.js`
   - `server.js`
 
@@ -226,15 +226,14 @@
   - db.js 被 .p1-baseline/bench-library-index.mjs（验收工具，Z6）import——撤掉会让该工具失效
   - db.js 被 .p1-baseline/probe-recall-direct.mjs（验收工具，P1）import——撤掉会让该工具失效
   - db.js 被 .p1-baseline/test-1018-analysis-fencing.mjs（验收工具，V12）import——撤掉会让该工具失效
-  - db.js 被 .p1-baseline/test-library-index.mjs（验收工具，Z6）import——撤掉会让该工具失效
+  - db.js 被 .p1-baseline/test-assembler.mjs（验收工具，P2）import——撤掉会让该工具失效
 - **说明**：建表是增量迁移（向后兼容），但埋点挂钩落在 server.js 与 public/app.js（与 P3/P4 共享），ai/edit-distance.mjs 还被 server.js import → 无法只撤 P5。
-- **验收证据**：`docs/p5-memory-eval-verification.md`、`ai/edit-distance.mjs`、`.p1-baseline/test-edit-distance.mjs`、`.p1-baseline/verify-eval-metric.mjs`
-- **本阶段认领的文件**（7 个）：
+- **验收证据**：`ai/edit-distance.mjs`、`.p1-baseline/test-edit-distance.mjs`、`.p1-baseline/verify-eval-metric.mjs`
+- **本阶段认领的文件**（6 个）：
   - `.p1-baseline/test-edit-distance.mjs`
   - `.p1-baseline/verify-eval-metric.mjs`
   - `ai/edit-distance.mjs`
   - `db.js`
-  - `docs/p5-memory-eval-verification.md`
   - `public/app.js`
   - `server.js`
 
@@ -249,8 +248,8 @@
   - ai/harness-env.mjs 被 .p1-baseline/test-harness-env.mjs（验收工具，X）import——撤掉会让该工具失效
   - ai/harness-env.mjs 被**生产代码** harness.js（P0/Z1）import——撤掉会打断线上路径
 - **说明**：切换器与快照工具本身是自足的、可单独移除；但 P6 还含 ai/harness-env.mjs，而它被 harness.js 与 .p1-baseline/test-harness-env.mjs import → 整段仍无法单独撤回。 harness.js 的默认 profile 仍是 headless（未切换）。
-- **验收证据**：`.p6-cutover/cutover.mjs`、`.p6-cutover/snapshot.mjs`、`.p6-cutover/smoke.mjs`、`.p6-cutover/README.md`、`docs/p6-cutover-runbook.md`
-- **本阶段认领的文件**（10 个）：
+- **验收证据**：`.p6-cutover/cutover.mjs`、`.p6-cutover/snapshot.mjs`、`.p6-cutover/smoke.mjs`、`.p6-cutover/README.md`
+- **本阶段认领的文件**（8 个）：
   - `.p6-cutover/.gitignore`
   - `.p6-cutover/README.md`
   - `.p6-cutover/cutover.mjs`
@@ -259,8 +258,6 @@
   - `.p6-cutover/test-cutover.mjs`
   - `.p6-cutover/test-snapshot.mjs`
   - `ai/harness-env.mjs`
-  - `docs/p6-cutover-runbook.md`
-  - `docs/self-review-p0-p6.md`
 
 ### D8 · 不足清单修复（D8-#1…#8）
 
@@ -273,7 +270,7 @@
   - ai/context/cache.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19）import——撤掉会打断线上路径
   - ai/memory-compress-guard.mjs 被 .p1-baseline/probe-guard-verdict-20261006.mjs（验收工具，SE9）import——撤掉会让该工具失效
 - **说明**：D8 是对"不足清单"的逐条修复，与 P0–P6 同处一批文件：server.js 已被 P2–P5 认领，ai/context/layers.mjs 属 P1，所以 D8 的代码同样**不能单独撤回**。 它独有认领的只有 openviking-sync.js（此前无人认领）与两个新内核模块。
-- **验收证据**：`.p1-baseline/test-recall-gap.mjs`、`.p1-baseline/test-sync-gate.mjs`、`.p1-baseline/test-context-cache.mjs`、`.p1-baseline/exp-per-task-settings.mjs`、`.p1-baseline/revert-matrix.mjs`
+- **验收证据**：`.p1-baseline/test-recall-gap.mjs`、`.p1-baseline/test-sync-gate.mjs`、`.p1-baseline/test-openviking-sync.mjs`、`.p1-baseline/test-context-cache.mjs`、`.p1-baseline/exp-per-task-settings.mjs`、`.p1-baseline/revert-matrix.mjs`
 - **本阶段认领的文件**（32 个）：
   - `.p1-baseline/b-novel-home-20260916131653.json`
   - `.p1-baseline/blind-ab.mjs`
@@ -295,6 +292,7 @@
   - `.p1-baseline/test-agent-memory-guard.mjs`
   - `.p1-baseline/test-context-cache.mjs`
   - `.p1-baseline/test-memory-compress-guard.mjs`
+  - `.p1-baseline/test-openviking-sync.mjs`
   - `.p1-baseline/test-recall-gap.mjs`
   - `.p1-baseline/test-sync-gate.mjs`
   - `.p1-baseline/test-task-settings.mjs`
@@ -305,7 +303,6 @@
   - `ai/memory-compress-guard.mjs`
   - `ai/sync-gate.mjs`
   - `ai/task-settings.mjs`
-  - `docs/self-review-2026-09-16.md`
   - `openviking-sync.js`
 
 ### X · 跨阶段：总纲与工具入口
@@ -320,7 +317,7 @@
   - .p1-baseline/blackhole.mjs 被 .p0-recon/capture-dsh-request.mjs（验收工具，P0/Z1）import——撤掉会让该工具失效
 - **说明**：验收工具与总纲；单独撤回只会让验收能力变弱，不影响线上行为——但注意 X 内部彼此 import（verify-all ↔ 各工具），且被 .p0-recon 的线路层工具引用。
 - **验收证据**：`.p1-baseline/verify-all.mjs`、`.p1-baseline/README.md`、`docs/README.md`
-- **本阶段认领的文件**（34 个）：
+- **本阶段认领的文件**（33 个）：
   - `.p1-baseline/.gitignore`
   - `.p1-baseline/README.md`
   - `.p1-baseline/audit-llm-calls.mjs`
@@ -349,7 +346,6 @@
   - `ai/context/README.md`
   - `assets/screenshot-writing.png`
   - `docs/README.md`
-  - `docs/final-acceptance-p0-p6.md`
   - `docs/pending-decisions.md`
   - `docs/phase-map.md`
   - `docs/新手入门.md`
@@ -367,8 +363,8 @@
   - api-test-suite.mjs 被**生产代码** .narrative-repair-116/run-api-suite-isolated.mjs（SE7）import——撤掉会打断线上路径
   - 文件 debug-trace.js 同时属于 S/V12——改动改在同一批代码里，撤不干净
 - **说明**：本会话改动落在已被 P0–P6/D8 认领的共享文件里（server.js / public/app.js / harness.js / ai/policy.mjs / db.js），所以**不能单独回滚**：撤掉 openviking.js 会打断 server.js 的启动路径，撤掉 logger.js/debug-trace.js 会打断全仓日志与追踪。完整回滚用改动前的快照（data/backup-model-flash-*、data/backup-novice-guide-*、data/backup-batchD-*）。
-- **验收证据**：`.p1-baseline/test-policy-tiers.mjs`、`env-tools-test.mjs`、`.p1-baseline/test-harness-pool.mjs`、`.p1-baseline/mutation-check-harness-pool.mjs`、`docs/self-review-2026-09-18.md`
-- **本阶段认领的文件**（24 个）：
+- **验收证据**：`.p1-baseline/test-policy-tiers.mjs`、`env-tools-test.mjs`、`.p1-baseline/test-harness-pool.mjs`、`.p1-baseline/mutation-check-harness-pool.mjs`
+- **本阶段认领的文件**（22 个）：
   - `.p1-baseline/fake-llm.mjs`
   - `.p1-baseline/mutation-check-harness-pool.mjs`
   - `.p1-baseline/probe-cold-start.mjs`
@@ -385,8 +381,6 @@
   - `docs/agent-change-review-2026-09-13.md`
   - `docs/context-memory-analysis-report.md`
   - `docs/context-optimization-review-report.md`
-  - `docs/p4-policy-verification.md`
-  - `docs/self-review-2026-09-18.md`
   - `env-tools-test.mjs`
   - `frontend-test.mjs`
   - `logger.js`
@@ -401,19 +395,16 @@
   - zip-reader.mjs 被 .p1-baseline/test-import-guard.mjs（验收工具，R）import——撤掉会让该工具失效
   - zip-reader.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19）import——撤掉会打断线上路径
 - **说明**：本轮改动的主体落在**已被 P2–P5 认领的共享文件**里（server.js 的 compressStoryMemory / agentMemoryGuardOf / getPath，public/app.js 的 directAIWrite / streamAIDirectWrite / loadAIContext / aiContextBlock）与**已被 S 认领的** frontend-test.mjs，所以主体**不能单独回滚**：撤掉 Q1/Q2 会退回"出场判定只读章节头部"，压缩摘要可以静默丢实体、并喂给之后每一章；撤掉 Q4 会让前端重新拿无预算的旧拼装喂进约 7.4 万字。本阶段唯一可单独撤的是 zip-reader.mjs 的两个上限常量（撤掉=回到无上限解压，不影响其它阶段）。完整回滚用改动前的快照 `data/backup-review-v096-*`（12 个受影响文件，逐文件同构还原；该目录在 .gitignore 内，不进仓库）。
-- **验收证据**：`docs/code-review-2026-09-19-summary.md`
-- **本阶段认领的文件**（3 个）：
-  - `docs/code-review-2026-09-19-summary.md`
-  - `docs/code-review-2026-09-19.md`
+- **验收证据**：（原验收文档已随 2026-12 文档收口删除；明细见 git 历史）
+- **本阶段认领的文件**（1 个）：
   - `zip-reader.mjs`
 
 ### U · 2026-09-20 轮：接管被中断的第二轮审查（护栏作用范围 + 下限自适应 + 兼容性检查）
 
 - **回滚方式**：可独立回滚
 - **说明**：⚠️ **本轮含一处真正的产品行为变更，不能单独回滚**：AI 自压缩的长期记忆摘要，字数下限不再固定 100 字，改为按作品规模自适应（`minCharsForStory`：篇幅分档 100→640，与"必须保留实体数 × 16 字"取 max，封顶 640 以不超过下游"≤800 字"产出目标）。撤掉它 = 长篇可以"名字全写上、剧情/伏笔/角色状态全丢光"照样过闸——那正是用户 2026-09-20 判定不成立的旧行为。另两处同属本轮的改动也在这条线上：`settleProposals` 只对带 `guard='agent'` 的提案设闸（此前对所有提案设闸，把普通短提案一并拒掉），以及 `db.js` 给 `story_memory_proposals` 增加 `guard` 列（来源标记必须跨落库存活）。完整回滚用改动后快照 `data/backup-round2-final-*`（5 个文件逐字节副本）；只回到"第 2 步已验证版本"用 `data/backup-step3-preopt-*`。两个目录都在 .gitignore 内。
-- **验收证据**：`docs/code-review-2026-09-19-round2-summary.md`
-- **本阶段认领的文件**（1 个）：
-  - `docs/code-review-2026-09-19-round2-summary.md`
+- **验收证据**：（原验收文档已随 2026-12 文档收口删除；明细见 git 历史）
+- **本阶段认领的文件**（0 个）：
 
 ### V · 2026-09-21 轮：双稿对照诊断 + 写作机制补齐（terms 层/未来章标记/场景预算/质检扩面） + 第 6 章定稿
 
@@ -461,19 +452,18 @@
   - ai/continuity-guard.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19）import——撤掉会打断线上路径
 - **说明**：本轮的**行为改动**落在已被 P2–P5 认领的 `server.js`（两条端点 + `app_settings` 读写）、已被 S 认领的 `public/app.js`（预检块 + 内联进审稿提示词）与 `api-test-suite.mjs`（F11–F16）里，所以整轮**不能单独回滚**：撤掉 `ai/continuity-guard*.mjs` 会让 server.js 的 import 当场失败（启动即崩）。可单独撤的只有那份说明书本身。 另外这轮**刻意不改任何作品数据**：`chapters.target_words`、角色卡状态、风格文本一律原样——判据里报出来的「口径冲突」正是要交回作者决定的事（报告 C6），工具只负责把冲突摆到台面上。
 - **验收证据**：`docs/continuity-guard.md`、`.p1-baseline/test-continuity-guard.mjs`、`.p1-baseline/verify-continuity-guard-on-real-data.mjs`
-- **本阶段认领的文件**（6 个）：
+- **本阶段认领的文件**（5 个）：
   - `.p1-baseline/test-continuity-guard.mjs`
   - `.p1-baseline/verify-continuity-guard-on-real-data.mjs`
   - `ai/continuity-guard-source.mjs`
   - `ai/continuity-guard.mjs`
-  - `docs/confirmation-resolution-2026-09-22.md`
   - `docs/continuity-guard.md`
 
 ### Z0 · 2026-09-24 轮：OpenViking 本地向量模型随源码分发（vendor）
 
 - **回滚方式**：只能整体回滚
 - **阻断原因（推导得出）**：
-  - 文件 .gitignore 同时属于 Z0/NS0/V19——改动改在同一批代码里，撤不干净
+  - 文件 .gitignore 同时属于 Z0/NS0/V19/UI2——改动改在同一批代码里，撤不干净
   - 文件 README.md 同时属于 X/W2/Z0/Z2/L/Z6/G1/G2/SE4/SE5/V14/V15/V16/V17——改动改在同一批代码里，撤不干净
   - 文件 docs/README.md 同时属于 X/Z0/Z2/Z5/Z6/G1/TT/G2/NS0——改动改在同一批代码里，撤不干净
   - 文件 vendor/README.md 同时属于 W2/Z0/Z2——改动改在同一批代码里，撤不干净
@@ -530,8 +520,8 @@
   - .p1-baseline/audit-llm-calls.mjs 被 .p1-baseline/verify-all.mjs（验收工具，X/Z3/TT）import——撤掉会让该工具失效
   - .p1-baseline/audit-llm-calls.mjs 被 .p1-baseline/verify-guard-on-real-output.mjs（验收工具，D8）import——撤掉会让该工具失效
 - **说明**：**不能单独回滚**：integrity.mjs / tokens.mjs 被装配器与 server.js import，装配器与 server.js 又被 P2–P5 改过（同一批函数）。撤掉会让启动路径当场失败。 本轮的**意图**是「同样的上下文内容，但可被追问、可被核对」：① 每层有溯源与查回路径；② 清单与真正发出去的文字逐字节对齐（C1）+ 内容哈希（C6）；③ 身份（内容哈希 / 请求 id）随两条端点下发；④ 顺带修掉一个真实缺陷——压缩提示词引用了已被删除的 SQL 别名（content_head/content_tail），导致「最近章节正文」**恒为空**，无摘要章节只剩标题。 质量红线：这轮**没有**改模型、prompt 语义、reasoning effort、token 预算，也没有减少任何上下文；逐字节基线 50/50 相同（对照副本是改动前的整树快照，核对完即删；可复现的那份是 .p1-baseline/baselines-before-v2/ 与 baselines-v2b/）。详见 docs/main-v2-upgrade-2026-09-24.md。
-- **验收证据**：`docs/context-contract.md`、`.p1-baseline/test-context-manifest.mjs`、`.p1-baseline/test-memory-compress-prompt.mjs`、`.github/workflows/ci.yml`、`scripts/ci-offline-checks.mjs`、`docs/main-v2-upgrade-2026-09-24.md`
-- **本阶段认领的文件**（35 个）：
+- **验收证据**：`docs/context-contract.md`、`.p1-baseline/test-context-manifest.mjs`、`.p1-baseline/test-memory-compress-prompt.mjs`、`.github/workflows/ci.yml`、`scripts/ci-offline-checks.mjs`
+- **本阶段认领的文件**（33 个）：
   - `.github/workflows/ci.yml`
   - `.p1-baseline/audit-llm-calls.mjs`
   - `.p1-baseline/bench-context-build.mjs`
@@ -559,8 +549,6 @@
   - `docs/context-contract.md`
   - `docs/host-contract.md`
   - `docs/host-contract.v1.json`
-  - `docs/main-v2-acceptance-2026-09-25.md`
-  - `docs/main-v2-upgrade-2026-09-24.md`
   - `harness-plugins/novel-writing/test/smoke.mjs`
   - `scripts/ci-isolated-run.mjs`
   - `scripts/ci-offline-checks.mjs`
@@ -579,8 +567,8 @@
   - 文件 ai/context/assembler.mjs 同时属于 P2/Z2/Z3——改动改在同一批代码里，撤不干净
   - ai/context/assembler.mjs 被 .p1-baseline/test-assembler.mjs（验收工具，P2）import——撤掉会让该工具失效
 - **说明**：**不能单独回滚**：内核被 server.js、层规格与插件工具面同时引用，而那三处又是 P1–P6 / Z2 改过的同一批函数。 本轮的**设计前提**是「机制生效 ≠ 强制接入」：作品开关 story_state_config.enabled 默认 0，未开启时该层不进 manifest、不进 excluded、不计入可执行下限（floor(settings) 仍 = 18173）。 质量红线：本轮**没有**改模型、prompt 语义、reasoning effort、token 预算、层顺序与默认 AI route；逐字节上下文基线 **50/50 相同**；活实例断言「开启后只多一层且其余各层 emitted 逐层相同」。 详见 docs/story-state-kernel-2026-09-26.md。 第五步 Golden Novel 联合回归（19 类难 case）另抓到并修掉两处真实缺陷：① character_knowledge 的 upsert 少了部分唯一索引的 WHERE 谓词 → 角色知识边界整条路不可用（S14 回归 + 变异对照）；② knowledgeOf 的 unknown/suspected/false_belief 可见窗口方向反了 → 最需要提醒的章节反而看不见（S15 回归 + 变异对照）。 另补 GET /api/novel/state/facts（契约 1.1.0 → 1.2.0，附加式）。详见 docs/golden-novel-regression-2026-09-26.md。
-- **验收证据**：`docs/story-state-kernel-2026-09-26.md`、`docs/host-contract-1.1-2026-09-26.md`、`.p1-baseline/test-story-state-api.mjs`、`.p1-baseline/golden-novel.mjs`、`.p1-baseline/golden-out.json`、`docs/golden-novel-regression-2026-09-26.md`、`docs/host-contract.v1.json`
-- **本阶段认领的文件**（65 个）：
+- **验收证据**：`.p1-baseline/test-story-state-api.mjs`、`.p1-baseline/golden-novel.mjs`、`.p1-baseline/golden-out.json`、`docs/host-contract.v1.json`
+- **本阶段认领的文件**（62 个）：
   - `.p1-baseline/golden-novel.mjs`
   - `.p1-baseline/golden-out.json`
   - `.p1-baseline/test-context-manifest.mjs`
@@ -635,12 +623,9 @@
   - `ai/story-state/temporal/worldline-store.mjs`
   - `ai/story-state/timeline.mjs`
   - `db.js`
-  - `docs/golden-novel-regression-2026-09-26.md`
-  - `docs/host-contract-1.1-2026-09-26.md`
   - `docs/host-contract.md`
   - `docs/host-contract.v1.json`
   - `docs/phase-map.md`
-  - `docs/story-state-kernel-2026-09-26.md`
   - `harness-plugins/novel-writing/ENGINE.md`
   - `harness-plugins/novel-writing/novel-tools.mjs`
   - `harness-plugins/novel-writing/package.json`
@@ -651,16 +636,10 @@
 
 - **回滚方式**：可独立回滚
 - **说明**：纯文档 + 只读探针，**不碰产品代码**：整批删除后工坊行为逐字节不变，故可独立回滚。 内容是把 dsh 0.1.7-rc.1 → rc.2 的能力差异、插件面、novel_* 工具面与工作坊兼容性实测逐条落到文档，供后续升级引用。 ⚠️ 其中一条结论的前提**不是 stock RC.2**：全局 RC.2 的 cordis.patch.yml 被本地追加了 npm 上 404 的私有包 （@deepseek-ai/dsh-operation-security），引用这批结论时必须单列这一条。 同轮的产品侧修复（超长 prompt 走 stdin）另记在 docs/HARNESS_ARGV_LIMIT_FIX.md 与 Z5 相邻的条目里。
-- **验收证据**：`docs/DSH_0.1.7_RC1_RC2_NOVEL_COMPATIBILITY_REPORT.md`、`.p1-baseline/.realtest/probe-config.mjs`
-- **本阶段认领的文件**（8 个）：
+- **验收证据**：`.p1-baseline/.realtest/probe-config.mjs`
+- **本阶段认领的文件**（2 个）：
   - `.p1-baseline/.realtest/probe-config.mjs`
   - `.p1-baseline/.realtest/probe-schema.mjs`
-  - `docs/DSH_0.1.7_RC1_RC2_API_DIFF.md`
-  - `docs/DSH_0.1.7_RC1_RC2_COMPATIBILITY_MATRIX.md`
-  - `docs/DSH_0.1.7_RC1_RC2_NOVEL_COMPATIBILITY_REPORT.md`
-  - `docs/DSH_0.1.7_RC1_RC2_NOVEL_PLUGIN_TEST_REPORT.md`
-  - `docs/DSH_RC1_COMPATIBILITY_BASELINE.md`
-  - `docs/RC1_vs_RC2_CAPABILITY_MATRIX.md`
 
 ### Z5 · 2026-09-25 轮：成文耗时测量层（口径 A 机器时间 / 口径 B 交付时间 的埋点补真）
 
@@ -668,11 +647,10 @@
 - **阻断原因（推导得出）**：
   - 文件 docs/README.md 同时属于 X/Z0/Z2/Z5/Z6/G1/TT/G2/NS0——改动改在同一批代码里，撤不干净
   - 文件 frontend-test.mjs 同时属于 S/Z5/PI/Z6/TT/SE/SE4/SE5/SE6/V13/V14/V15/V16/V19——改动改在同一批代码里，撤不干净
-  - 文件 public/app.js 同时属于 P3/P4/P5/Z5/PI/Z6/TT/SE/SE4/SE5/SE6/V13/V14/V15/V16/V17/V18/V19——改动改在同一批代码里，撤不干净
+  - 文件 public/app.js 同时属于 P3/P4/P5/Z5/PI/Z6/TT/SE/SE4/SE5/SE6/V13/V14/V15/V16/V17/V18/V19/UI2——改动改在同一批代码里，撤不干净
 - **说明**：**不能单独回滚**：public/app.js 是 P2–P5 / Z2 / Z3 反复改过的同一个文件。 本轮两件事，都是附加式：① 成文耗时测量层——新增 newWriteTiming() 分轮耗时账本；streamAIDirectWrite 多返回 ms/ttftMs； runHarnessJob 多返回客户端观测 ms；三处 showAIWritingResult 传入真实 channel/model/ms/timing （此前从未传过，导致 ai_eval_events 的 ms 恒为 0、channel/model 恒为空串）， 并附加一条 app_logs kind=ai_write_timing（含分轮明细与 draft_key）；② 超长 prompt 走 argv 触发 spawn ENAMETOOLONG 的修复（仅 Windows、仅超长时改走 dsh --profile novel - + stdin）——短/中文本与非 Windows 路径逐字不变，回滚只需把 useStdinPrompt 置 false。 质量红线：**没有**改模型、prompt 语义、上下文、reasoning effort、token 预算，也没有改任何生成分支的判断条件—— 测量值不参与决策，全部是附加字段。之所以走 app_logs 而不给 ai_eval_events 加列：避免 schema 迁移 与已冻结的 Host Contract 表清单变更（零迁移、零契约变更、零回滚风险）。 证据：frontend-test.mjs 新增 108h / 112a / 112b / 112c 四条断言（**既有期望值一字未改**）钉住 "埋点落库请求里就是真值"；任务设置离线 49/49、离线清单 32/32、API 186/190（0 失败）、插件冒烟 39/39 全绿。 详见 docs/ai-write-latency-plan.md 与 docs/HARNESS_ARGV_LIMIT_FIX.md。
-- **验收证据**：`docs/ai-write-latency-plan.md`、`docs/HARNESS_ARGV_LIMIT_FIX.md`、`frontend-test.mjs`
-- **本阶段认领的文件**（5 个）：
-  - `docs/HARNESS_ARGV_LIMIT_FIX.md`
+- **验收证据**：`docs/ai-write-latency-plan.md`、`frontend-test.mjs`
+- **本阶段认领的文件**（4 个）：
   - `docs/README.md`
   - `docs/ai-write-latency-plan.md`
   - `frontend-test.mjs`
@@ -688,9 +666,9 @@
   - ai/branch/sandbox.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19）import——撤掉会打断线上路径
   - ai/branch/store.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19）import——撤掉会打断线上路径
   - ai/context/contributions.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19）import——撤掉会打断线上路径
-- **说明**：**不能单独回滚**：本阶段只新增文件，但这些新模块被**生产代码**import（server.js / public/app.js / ai/context/* 等）， 撤掉它们必须先撤掉那些挂钩点，而挂钩点与 P2–P5 / Z2 / Z3 / T 改在同一批文件里。 交付内容是**附加式**的：新能力全部门控或按需触发（导入安全校验只作用于导入；重建流程只有作者显式规划才建表； 分支沙盘 / 样文 / 编辑规则 / 披露视图都默认不参与既有作品的装配），既有作品在功能关闭时装配与默认生成路径逐字节不变。 证据链：scripts/ci-offline-checks.mjs（45 条，含导入安全、导入重建与迁移幂等三条离线检查）、frontend-test.mjs、docs/enhancement-acceptance.md； 另有用户授权预算内的实机验收（能力探针 7/0 + 整链写作冒烟 7/0，8 次调用 ≈¥0.035，见验收报告 §6.2）。
-- **验收证据**：`docs/enhancement-acceptance.md`、`docs/enhancement-progress.json`、`docs/plugin-runtime-map.md`、`docs/openviking-call-map.md`、`.verify-enh/live-capabilities-2026-09-27.json`、`.verify-enh/smoke-chain-2026-09-27.usage.json`、`.p1-baseline/test-import-guard.mjs`、`.p1-baseline/test-import-rebuild.mjs`、`.p1-baseline/test-branch-sandbox.mjs`
-- **本阶段认领的文件**（31 个）：
+- **说明**：**不能单独回滚**：本阶段只新增文件，但这些新模块被**生产代码**import（server.js / public/app.js / ai/context/* 等）， 撤掉它们必须先撤掉那些挂钩点，而挂钩点与 P2–P5 / Z2 / Z3 / T 改在同一批文件里。 交付内容是**附加式**的：新能力全部门控或按需触发（导入安全校验只作用于导入；重建流程只有作者显式规划才建表； 分支沙盘 / 样文 / 编辑规则 / 披露视图都默认不参与既有作品的装配），既有作品在功能关闭时装配与默认生成路径逐字节不变。 证据链：scripts/ci-offline-checks.mjs（45 条，含导入安全、导入重建与迁移幂等三条离线检查）、frontend-test.mjs、docs/enhancement-acceptance.md； 另有用户授权预算内的实机验收（能力探针 7/0 + 整链写作冒烟 7/0，8 次调用 ≈¥0.035，见验收报告 §6.2）； 其机读证据只存本机 `.verify-enh/`（已 gitignore），**不随仓库分发、不参与 evidence 存在性门禁**。
+- **验收证据**：`docs/plugin-runtime-map.md`、`docs/openviking-call-map.md`、`.p1-baseline/test-import-guard.mjs`、`.p1-baseline/test-import-rebuild.mjs`、`.p1-baseline/test-branch-sandbox.mjs`
+- **本阶段认领的文件**（28 个）：
   - `.p1-baseline/probe-live-capabilities.mjs`
   - `.p1-baseline/test-adopt-atomic.mjs`
   - `.p1-baseline/test-agent-write-boundary.mjs`
@@ -716,9 +694,6 @@
   - `ai/openviking/recall-meta.mjs`
   - `ai/style/author-profile.mjs`
   - `ai/style/store.mjs`
-  - `docs/enhancement-acceptance.md`
-  - `docs/enhancement-audit.md`
-  - `docs/enhancement-progress.json`
   - `docs/openviking-call-map.md`
   - `docs/plugin-runtime-map.md`
   - `public/long-text.js`
@@ -728,15 +703,11 @@
 - **回滚方式**：只能整体回滚
 - **阻断原因（推导得出）**：
   - 文件 frontend-test.mjs 同时属于 S/Z5/PI/Z6/TT/SE/SE4/SE5/SE6/V13/V14/V15/V16/V19——改动改在同一批代码里，撤不干净
-  - 文件 public/app.js 同时属于 P3/P4/P5/Z5/PI/Z6/TT/SE/SE4/SE5/SE6/V13/V14/V15/V16/V17/V18/V19——改动改在同一批代码里，撤不干净
+  - 文件 public/app.js 同时属于 P3/P4/P5/Z5/PI/Z6/TT/SE/SE4/SE5/SE6/V13/V14/V15/V16/V17/V18/V19/UI2——改动改在同一批代码里，撤不干净
   - 文件 server.js 同时属于 P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19——改动改在同一批代码里，撤不干净
 - **说明**：独立重审（不继承上一轮 PASS）发现并修复的缺陷：① ISSUE-02：server.js 漏 import sampleSetHash，作品尚无文风档案时 GET /api/novel/style/profile 必 500 → 前端作者样文/档案/意图整卡降级；② ISSUE-03：R08 长文本单请求路径三处缺陷——revision_patch 的 parse 依赖 segment（单请求必抛 TypeError，「先审稿再应用→按清单修稿」永远出不了差异预览）；review / 按清单修稿 / 写作精修三类调用在单请求路径会先把模型跑一遍再让老路径跑第二遍（同一次任务双倍计费、双倍等待）；AI 写作草稿链的差异合并指纹以草稿为基准比对正文，永远拒绝合并。 修复全是最小改动（补齐 import / 单请求路径 singleRunByCaller 交回调用方 / 合并以审稿启动时的正文指纹为基准）， 未改 prompt 语义、模型路由、预算与任何注入字节。frontend-test.mjs 新增 58ad/58ae/58af 三条断言（先复现红，再转绿）。 证据：.verify-post/（本轮全部脚本与日志，可整体删除）。
-- **验收证据**：`docs/post-implementation-audit.md`、`docs/post-implementation-acceptance.md`、`docs/post-implementation-issues.md`、`docs/post-implementation-results.json`
-- **本阶段认领的文件**（7 个）：
-  - `docs/post-implementation-acceptance.md`
-  - `docs/post-implementation-audit.md`
-  - `docs/post-implementation-issues.md`
-  - `docs/post-implementation-results.json`
+- **验收证据**：（原验收文档已随 2026-12 文档收口删除；明细见 git 历史）
+- **本阶段认领的文件**（3 个）：
   - `frontend-test.mjs`
   - `public/app.js`
   - `server.js`
@@ -882,8 +853,8 @@
   - ai/repair/runner.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/SE5/SE6/V12/V13/V14/V16/V19）import——撤掉会打断线上路径
   - 文件 ai/story-state/approval.mjs 同时属于 Z3/TT——改动改在同一批代码里，撤不干净
 - **说明**：T0–T8 的时态状态重构：新增 11 张表与三个作品级开关（默认 0，未启用作品零影响），唯一权威来源 = 不可变正文修订 + 已认可事件 + 提交清单 + 章序版本；旧字段降级为兼容投影。db.js / server.js / public/app.js 与 P2–P5、R、Z 系列共享同一文件，且新模块被生产代码 import，按文件粒度只能整体回滚；回滚前必须先关闭 temporal_enabled（关闭即回到旧路径，不删历史）。
-- **验收证据**：`docs/temporal-refactor-audit.md`、`docs/temporal-refactor-progress.md`、`scripts/test-temporal-refactor.mjs`、`tests/temporal/01-pure.test.mjs`
-- **本阶段认领的文件**（66 个）：
+- **验收证据**：`scripts/test-temporal-refactor.mjs`、`tests/temporal/01-pure.test.mjs`
+- **本阶段认领的文件**（62 个）：
   - `.p1-baseline/test-host-contract.mjs`
   - `.p1-baseline/verify-all.mjs`
   - `.p1-baseline/verify-phase-map.mjs`
@@ -920,10 +891,6 @@
   - `docs/host-contract.md`
   - `docs/host-contract.v1.json`
   - `docs/plugin-runtime-map.md`
-  - `docs/temporal-refactor-acceptance.md`
-  - `docs/temporal-refactor-audit.md`
-  - `docs/temporal-refactor-progress.json`
-  - `docs/temporal-refactor-progress.md`
   - `docs/temporal-state-contract.md`
   - `frontend-test.mjs`
   - `public/app.js`
@@ -955,12 +922,8 @@
 
 - **回滚方式**：可独立回滚
 - **说明**：这一组是**取证材料 + 新增离线门禁**，本身不含产品代码，整批删掉后工坊行为逐字节不变，故可独立回滚。 ⚠️ 但它**记录的那些被修缺陷不在这组文件里**：P1-01/03/04/06/07/08 改的是 server.js / public/app.js / ai/ 与 9 个既有门禁脚本，那些文件由 P2–P6 / R / TT / Z 系列共同拥有，按文件粒度只能整体回滚。 也就是说，回滚这一组只回滚「证据与新增检查」，**不会**回滚报告里描述的那些修复。 四个新增门禁都是自托管隔离实例（临时数据目录 + 本机假模型端点），零计费； `.audit-2026/api-run.txt` 是修复前的原始输出（190 PASS / 1 FAIL，那条 FAIL 就是报告里的 B4 请求体上限漂移）， 保留原样作为对照证据。 **2026-10-21 更新**：三份根目录报告已移出公开仓库（仍在 git 历史里），本组证据只剩 `.audit-2026/` 与四个门禁脚本；报告描述的修复本身不受影响。
-- **验收证据**：`.audit-2026/A1-ai-pipeline.md`、`.p1-baseline/test-api-key-mask.mjs`、`.p1-baseline/test-host-guard.mjs`
-- **本阶段认领的文件**（8 个）：
-  - `.audit-2026/A1-ai-pipeline.md`
-  - `.audit-2026/A2-state-data.md`
-  - `.audit-2026/A3-frontend-security.md`
-  - `.audit-2026/api-run.txt`
+- **验收证据**：`.p1-baseline/test-api-key-mask.mjs`、`.p1-baseline/test-host-guard.mjs`
+- **本阶段认领的文件**（4 个）：
   - `.p1-baseline/test-api-key-mask.mjs`
   - `.p1-baseline/test-context-shrink-cap.mjs`
   - `.p1-baseline/test-host-guard.mjs`
@@ -990,14 +953,13 @@
 - **阻断原因（推导得出）**：
   - 文件 .p1-baseline/verify-phase-map.mjs 同时属于 X/Z3/TT/G2/SE/SE4/SE5/SE6/NS0/V12/V13/V14/V15/V16/V17/V18/V19——改动改在同一批代码里，撤不干净
   - 文件 frontend-test.mjs 同时属于 S/Z5/PI/Z6/TT/SE/SE4/SE5/SE6/V13/V14/V15/V16/V19——改动改在同一批代码里，撤不干净
-  - 文件 public/app.js 同时属于 P3/P4/P5/Z5/PI/Z6/TT/SE/SE4/SE5/SE6/V13/V14/V15/V16/V17/V18/V19——改动改在同一批代码里，撤不干净
-  - 文件 public/index.html 同时属于 S/SE/SE6/V13/V15/V16/V17/V19——改动改在同一批代码里，撤不干净
+  - 文件 public/app.js 同时属于 P3/P4/P5/Z5/PI/Z6/TT/SE/SE4/SE5/SE6/V13/V14/V15/V16/V17/V18/V19/UI2——改动改在同一批代码里，撤不干净
+  - 文件 public/index.html 同时属于 S/SE/SE6/V13/V15/V16/V17/V19/UI2——改动改在同一批代码里，撤不干净
   - 文件 public/patch-safety.js 同时属于 SE/SE4——改动改在同一批代码里，撤不干净
 - **说明**：**只加一层确定性门禁，不改任何模型契约**：补丁 JSON 仍是 `{"patches":[{issue,anchor,revised}]}`， 提示词字段一字未动（文档 §15 里需要改模型输出契约的 `fact_delta` 自报属未选中的批次）。 门禁做的事：对每条补丁判定 `protected_content / story_fact / object_provenance / reference_anchor / scene_anchor`（外加只报告的 `causal_bridge_break`），命中的那一条**不进差异稿**，同批其余补丁照旧应用。 失败姿态是**放行**并在差异预览里写明 `safety_unavailable`——门禁不能阻塞作者修稿。 证据：`node frontend-test.mjs` 的 `94a`–`94r`（含文档 §14 五条用例与两组阴性对照）全绿， 旧的 `87/88/89/90/90a/90b/90c/58ad` 一并保持通过。 `public/app.js`、`public/index.html`、`frontend-test.mjs` 与其它阶段共用，故 `rollback = shared`； `public/patch-safety.js` 与交付文档本身可以单独撤回（删文件即回到旧行为）。
-- **验收证据**：`public/patch-safety.js`、`docs/safe-editing-gate-20261007.md`
-- **本阶段认领的文件**（6 个）：
+- **验收证据**：`public/patch-safety.js`
+- **本阶段认领的文件**（5 个）：
   - `.p1-baseline/verify-phase-map.mjs`
-  - `docs/safe-editing-gate-20261007.md`
   - `frontend-test.mjs`
   - `public/app.js`
   - `public/index.html`
@@ -1014,8 +976,8 @@
   - 文件 ai/editing/rules.mjs 同时属于 R/SE4/SE5/SE6——改动改在同一批代码里，撤不干净
   - ai/editing/rules.mjs 被 .p1-baseline/probe-rules-catalog.mjs（验收工具，SE9）import——撤掉会让该工具失效
 - **说明**：**只加判据与规则，不改任何模型契约**：补丁 JSON 仍是 `{"patches":[{issue,anchor,revised}]}`， 审稿 JSON 形状与提示词字段一字未动。本批做的事： ① `public/patch-safety.js` 升 v1.1.0，新增 `fact_lock_conflict`（**进 HARD_CODES**：同一实体两个编号 / 同一编号两个主人 / 补丁让有主人的编号整体消失）、`scene_bridge`、`cross_paragraph_duplicate`、 `percent_sum_mismatch`； ② `ai/editing/scan.mjs` 新增四条判据（其中 `duplicate-sentence` **与能力开关无关**） 与 `scanned.promise` 测量值；`ai/editing/rules.mjs` 升 v1.3.0，新增 `number-lock / scene-bridge / promise-identity` 三项**默认关闭、只报告**的能力， `PROTECTION_RULES` 增第 8 条（数字锁）与第 9 条（转场桥）； ③ **接线**：保护规则此前只被 `task:"write"` 的上下文层使用，润色与两条修稿提示词从没收到过它 —— 现在注入 `buildAIPolishMessages / buildAIRevisionPatchPrompt / buildAIRevisionPrompt`， 与 `edit_rules_enabled` 无关（保真底线不是创作偏好）； ④ `ai/writing/policy.mjs` 增 `allow_human_slack`（成文/扩写）与 `protect_human_slack`（修稿） 一对偏好，**不加配额**（配额化即 AI 味的结构性来源）；`public/app.js` 的兜底常量同文同步。 证据：`node .p1-baseline/probe-fact-lock-20261008.mjs`（25/25）、 `node .p1-baseline/probe-scan-round4-20261008.mjs`（20/20，语料是作者真实的两版正文）、 `node frontend-test.mjs` ALL PASS（含新增 118a–118n）。 本轮抓出并修掉七个自身缺陷（两遍 `labelFromWindow` 覆盖、编号前置式不认、后缀取错位置、 百分比正则在小数上错配、稀有度词重叠计数、外景词含单字"下"、百分比容差过松），逐条留痕在交付文档里。 `public/app.js`、`frontend-test.mjs`、`ai/editing/*`、`ai/writing/policy.mjs` 与其它阶段共用， 故 `rollback = shared`；两个探针脚本与交付文档本身可以单独撤回。
-- **验收证据**：`docs/deai-source-fix-round4-20261008.md`、`.p1-baseline/probe-fact-lock-20261008.mjs`、`.p1-baseline/probe-scan-round4-20261008.mjs`
-- **本阶段认领的文件**（15 个）：
+- **验收证据**：`.p1-baseline/probe-fact-lock-20261008.mjs`、`.p1-baseline/probe-scan-round4-20261008.mjs`
+- **本阶段认领的文件**（14 个）：
   - `.p1-baseline/probe-fact-lock-20261008.mjs`
   - `.p1-baseline/probe-scan-round4-20261008.mjs`
   - `.p1-baseline/test-editing-rules.mjs`
@@ -1026,7 +988,6 @@
   - `ai/editing/scan.mjs`
   - `ai/writing/policy.mjs`
   - `docs/CHANGELOG.md`
-  - `docs/deai-source-fix-round4-20261008.md`
   - `frontend-test.mjs`
   - `package.json`
   - `public/app.js`
@@ -1043,8 +1004,8 @@
   - 文件 ai/editing/rules.mjs 同时属于 R/SE4/SE5/SE6——改动改在同一批代码里，撤不干净
   - ai/editing/rules.mjs 被 .p1-baseline/probe-rules-catalog.mjs（验收工具，SE9）import——撤掉会让该工具失效
 - **说明**：**只加判据与字段、不改任何模型契约**：修稿补丁 JSON 仍是 `{"patches":[{issue,anchor,revised}]}`， `novel_consistency` 的返回是**追加** `checklist.style_diagnosis`（现有字段一字未动）。本批做的事： ① **P0 根因**：`buildAIWritingProsePrompt` 里"每个场面必须有明确地点/人物/动作/冲突，再补环境、动作、心理、对话与节奏" 与写作策略源 `avoid_repeated_full_mechanism`（同一机制不要完整复现第二遍）**直接冲突** —— 模型只能选后者，这就是"觉醒检测流程完整演示 4 次"的来源；改为**功能驱动**（关键场面展开／过渡场面可略写／ 同类流程第二次只写结果差异与反应／第一次要写足）。 ② `ai/editing/scan.mjs` 新增 `scanStoryShape` 与常驻测量值 `scanned.style_shape`（**与能力开关无关**）： 时间锚点（含"绑定钟点才算推进""时长不算""纯参照不算"三条筛）、同形流程簇、匿名群众反应段、 非转播上下文的镜头词、主视角看/听与主动动作比值； `ai/editing/rules.mjs` 升 v1.4.0，新增 `story-shape`（默认关闭、只报告），`PROTECTION_RULES` 增第 10 条（同类机制只完整演示一次，**第一次必须保留**）； ③ `ai/writing/policy.mjs` 升 2026-10-08.2，只补**真正缺的**三条（`first_showing_stays_complete`、 `prefer_progressive_revelation`、`prefer_result_over_repeated_process`）与 `diag_timeline_density`； 方案原列的其余 6 条诊断与 3 条偏好**已存在**（`diag_repeated_mechanism`／`diag_functional_redundancy`／ `diag_negative_explanation`／`diag_over_explanation`／`allow_human_slack`／`protect_human_slack`／ `avoid_repeated_full_mechanism`），故不新建 —— 同一判据两份文本必然漂移； ④ `server.js` 的 `/api/novel/consistency` 追加 `checklist.style_diagnosis`（自己显式打开 story-shape 跑一次， 不依赖作者是否启用了该能力），`novel-tools.mjs` 渲染为第 ⑨ 项自检 + 结构诊断区块， `agent.cordis.yml` 只追加**一条总原则**（控制规则数量，不加几十条）。 证据：`node .p1-baseline/probe-story-shape-20261008.mjs`（41/41，语料是作者真实的两版正文， 含正例/负例/静默姿态三类断言）、`node .p1-baseline/calibrate-story-shape-20261008.mjs`（阈值实测来源）、 `node .p1-baseline/test-editing-rules.mjs`（含新增派生护栏 C0c）。 本轮在**真实语料上**抓出并修掉六处判据缺陷（时长守卫误删真锚点、`vagueOnlyRe` 被定义却从未使用、 同段两时间词误判过密、镜头上下文只看前一段、`MEDIA_CONTEXT_RE` 自我实现、 群众反应按动词分簇导致正例漏报），逐条留痕在交付文档里。 `public/app.js`、`server.js`、`frontend-test.mjs`、`ai/editing/*`、`ai/writing/policy.mjs`、 两个 harness 插件文件与其它阶段共用，故 `rollback = shared`；探针、语料与交付文档可单独撤回。 ⚠️ 已知边界：本章可复算的"同形流程再现"只有 2 组（不是审稿人目测的 4 次完整复现）， 时间锚点 4–5 个、匿名群众反应 1 段、镜头越界 0 段 —— 即 S1/S3/S5 在本章是**倾向**而非硬性缺陷， 判据据此保持静默（零误报纪律），这是刻意的能力边界而非漏检。
-- **验收证据**：`docs/deai-source-fix-round5-20261008.md`、`.p1-baseline/probe-story-shape-20261008.mjs`、`.p1-baseline/calibrate-story-shape-20261008.mjs`
-- **本阶段认领的文件**（19 个）：
+- **验收证据**：`.p1-baseline/probe-story-shape-20261008.mjs`、`.p1-baseline/calibrate-story-shape-20261008.mjs`
+- **本阶段认领的文件**（18 个）：
   - `.p1-baseline/calibrate-story-shape-20261008.mjs`
   - `.p1-baseline/fixtures/ch1-juexingri-v1.txt`
   - `.p1-baseline/fixtures/ch1-juexingri-v2.txt`
@@ -1057,7 +1018,6 @@
   - `ai/editing/scan.mjs`
   - `ai/writing/policy.mjs`
   - `docs/CHANGELOG.md`
-  - `docs/deai-source-fix-round5-20261008.md`
   - `frontend-test.mjs`
   - `harness-plugins/novel-writing/agent.cordis.yml`
   - `harness-plugins/novel-writing/novel-tools.mjs`
@@ -1158,8 +1118,8 @@
 
 - **回滚方式**：可独立回滚
 - **说明**：**只收紧授权、不改模型契约**：新增 `planAuthorization`（计划 → Host 授权表）、`planPatchApplication(opts.authorization)`（授权跨度白名单 + protected 拒绝）、`locateFragment` 的定位歧义拒绝（`ambiguous_anchor`）、`decodePatchOutput(raw,{expectedSchemaVersion,allowLegacy})` 的"新任务不吃 legacy"、以及 `deletionRisks` 的 `information_truncation`（soft 码，只提醒不硬拦）。 ⚠️ 回滚口径：本批**自身的**新增物（`docs/narrative-repair-116/`、`.narrative-repair-116/`、 `scripts/run-narrative-repair-116.mjs`）可独立撤回；而上面的代码改动落在 `public/app.js`、`public/revision-patch.js`、`public/revision-plan.js`、`public/patch-safety.js`、 `frontend-test.mjs`、`scripts/test-narrative-repair.mjs` —— 这些文件由 SE/SE4/SE5/SE6 等更早阶段共同认领， 撤回时必须与那些阶段一起处理（见 `docs/narrative-repair-116/rollback.md` §2 的按责任单元回滚）。 ⚠️ 已知边界：真实模型语义审稿与文学效果 A/B 未执行（`SKIPPED: paid_evaluation_not_authorized`）； 分段修稿的授权表按"逐字原文"匹配（分片与整章的 span 命名空间不同），已由 08/09 套件取证。
-- **验收证据**：`docs/narrative-repair-116/source-map.md`、`docs/narrative-repair-116/baseline.json`、`docs/narrative-repair-116/implementation-report.md`、`docs/narrative-repair-116/test-report.md`、`docs/narrative-repair-116/rollback.md`、`scripts/run-narrative-repair-116.mjs`
-- **本阶段认领的文件**（35 个）：
+- **验收证据**：`scripts/run-narrative-repair-116.mjs`
+- **本阶段认领的文件**（26 个）：
   - `.narrative-repair-116/after-console.txt`
   - `.narrative-repair-116/after-run.json`
   - `.narrative-repair-116/baseline-console.txt`
@@ -1185,23 +1145,14 @@
   - `.narrative-repair-116/probe-t16-merge.mjs`
   - `.narrative-repair-116/revision-patch.js.mutation-backup`
   - `.narrative-repair-116/run-api-suite-isolated.mjs`
-  - `docs/narrative-repair-116/baseline.json`
-  - `docs/narrative-repair-116/comparison-report.md`
-  - `docs/narrative-repair-116/execution-state.json`
-  - `docs/narrative-repair-116/final-summary.md`
-  - `docs/narrative-repair-116/implementation-report.md`
-  - `docs/narrative-repair-116/issue-patch-coverage.json`
-  - `docs/narrative-repair-116/rollback.md`
-  - `docs/narrative-repair-116/source-map.md`
-  - `docs/narrative-repair-116/test-report.md`
   - `scripts/run-narrative-repair-116.mjs`
 
 ### SE8 · 2026-03-17 第八批：《Novel Studio v1.1.8｜3月17日觉醒日》审稿与修稿新样本专项（V118-01～V118-15：未批准制度/时间机制候选、报告引文归属、修后结论闸）
 
 - **回滚方式**：可独立回滚
 - **说明**：**只加窄候选与"不许提前宣布解决"的闸，不改模型契约、不改故事**： `patch-safety.js` 新增 `new_workflow_rule`（新制度/流程事实）与 `temporal_causal_bridge`（底稿已收束、改后只靠"天色已暗"交代时间）两条 story_fact 候选，外加 `propStateCandidates`（同物件状态跨句重叠）与 `anchorStatus`（伏笔编号锚可见性）； `narrative-review.mjs` 新增 `auditReviewQuotes`（只核验用引号表示的逐字原文，找不到即 `quote_not_found`， 不删整条优点）与绝对局限措辞的 `strength_qualifications`（只给限定建议，不删句）； `revision-patch.js` 的 `issueCoverageCandidates` 补 `unaccounted`（未选中项不得被算作"已改"或"失败"）， 新增 `coverageVerdict`：**旧引文消失 ≠ 问题解决**，语义未跑时最多 `partially_resolved`/`needs_review`； `narrative-scan.mjs` 的反应因果判据补现场地点词与 `gradeRarity` 通道（常见等级结果引发全体中止）。 ⚠️ 回滚口径：本批**自身的**新增物（`docs/review-closure-118/`）可独立撤回；上面五处代码改动落在 更早阶段共同认领的文件里（SE/SE4/SE5/SE6），撤回时必须与那些阶段一起处理（见 `docs/review-closure-118/rollback.md` §2 的逐文件配方与 §4 的细粒度撤除表）。 ⚠️ 已知边界：真实模型语义审稿与"修改后问题是否仍成立"的语义判定未执行（`semantic_status:not_run`，`SKIPPED: paid_evaluation_not_authorized`）， 故 R01/R02/R07 的最终结论只写到 `partially_resolved`。
-- **验收证据**：`docs/v118专项-执行与交付报告.md`、`docs/review-closure-118/source-map.md`、`docs/review-closure-118/implementation-report.md`、`docs/review-closure-118/diff-audit.md`、`docs/review-closure-118/review-quality-report.md`、`docs/review-closure-118/test-report.md`、`docs/review-closure-118/issue-coverage.json`、`docs/review-closure-118/rollback.md`
-- **本阶段认领的文件**（10 个）：
+- **验收证据**：`docs/review-closure-118/source-map.md`、`docs/review-closure-118/implementation-report.md`、`docs/review-closure-118/diff-audit.md`、`docs/review-closure-118/review-quality-report.md`、`docs/review-closure-118/test-report.md`、`docs/review-closure-118/issue-coverage.json`、`docs/review-closure-118/rollback.md`
+- **本阶段认领的文件**（9 个）：
   - `docs/review-closure-118/author-approved-wait-event.md`
   - `docs/review-closure-118/diff-audit.md`
   - `docs/review-closure-118/implementation-report.md`
@@ -1210,7 +1161,6 @@
   - `docs/review-closure-118/rollback.md`
   - `docs/review-closure-118/source-map.md`
   - `docs/review-closure-118/test-report.md`
-  - `docs/v118专项-执行与交付报告.md`
   - `scripts/rollback-v118.mjs`
 
 ### SE9 · 历史遗留物追认（C3）：为 SE1–SE8 之前/之外、从未被任何阶段认领的文件补归属
@@ -1221,7 +1171,7 @@
   - ai/writing/scopes.mjs 被**生产代码** ai/writing/policy.mjs（SE4/SE5）import——撤掉会打断线上路径
 - **说明**：**只补归属、不碰文件**：这些是 SE1–SE8 各批留下的一次性探针/实验脚本、语料转储、验收报告与方案稿，从未被任何阶段条目认领，于是阶段映射的【完整性】一项长期报红灯。 本条目把真实改动集里剩余的每一项都逐条列明归属与性质，使「每个改动都可回滚」覆盖全仓。 复算方式：`node .p1-baseline/verify-phase-map.mjs`（其【1. 完整性】应由红灯转绿）。 ⚠️ 这些文件本身未被改动，撤回本条目不会影响它们；反过来撤掉它们也不影响任何阶段。 ⚠️ 刻意用逐条清单而不是目录通配：通配会把将来新增的文件也一并认领，而「谁改了它、怎么回滚」必须逐项说得清。
 - **验收证据**：`docs/review-closure-118/test-report.md`
-- **本阶段认领的文件**（135 个）：
+- **本阶段认领的文件**（96 个）：
   - `.p1-baseline/_split-own-diff-20261006.mjs`
   - `.p1-baseline/ch121-current.txt`
   - `.p1-baseline/ch121-v48-manual.txt`
@@ -1300,69 +1250,30 @@
   - `.p1-baseline/verify-ch121-untouched.mjs`
   - `.p1-baseline/verify-ch121-untouched2.mjs`
   - `.p1-baseline/verify-thinking-heartbeat-20261002.mjs`
-  - `01.md`
   - `AGENTS.md`
-  - `DSH Verification Gate 插件.md`
-  - `Novel-Studio_AI味与设定漂移优化方案.md`
-  - `Novel-Studio_修稿前后问题整合与Safe-Editing修改方案.md`
-  - `Novel-Studio_第二轮生成质量验收与优化方案.md`
-  - `Novel_Studio_0731审稿修稿增补方案.md`
-  - `Novel_Studio_AI写作截断与质检闭环_修复方案.md`
-  - `Novel_Studio_v118_0317专项修改方案.md`
   - `ai/writing/compile.mjs`
   - `ai/writing/scopes.mjs`
-  - `docs/0731增补方案-执行与交付报告.md`
-  - `docs/adopt-guard-20261006.md`
-  - `docs/blueprint-regenerate-20261004.md`
-  - `docs/ch121-cast-fix-20261002.md`
-  - `docs/ch121-ledger-proposals-fix-20261002.md`
-  - `docs/character-timing-checklist.md`
-  - `docs/deai-round2-diagnostics-20261006.md`
-  - `docs/deai-source-fix-round3-20261002.md`
-  - `docs/deai-trace-baseline-20261002.md`
-  - `docs/draft-dismiss-20261004.md`
-  - `docs/empty-guard-no-exit-20261004.md`
-  - `docs/review-closure-116/baseline.json`
-  - `docs/review-closure-116/diff-audit.md`
-  - `docs/review-closure-116/execution-state.json`
-  - `docs/review-closure-116/final-summary.md`
-  - `docs/review-closure-116/implementation-report.md`
-  - `docs/review-closure-116/issue-coverage.json`
-  - `docs/review-closure-116/paid-eval-20261011.md`
-  - `docs/review-closure-116/recon-S04-S08.md`
-  - `docs/review-closure-116/review-quality-report.md`
-  - `docs/review-closure-116/rollback.md`
-  - `docs/review-closure-116/source-map.md`
-  - `docs/review-closure-116/supplement-round-20261011.md`
-  - `docs/review-closure-116/t-matrix.md`
-  - `docs/review-closure-116/test-report.md`
-  - `docs/review-closure-116/verify-round-20261011.md`
-  - `docs/review-merge-empty-body-20261006.md`
-  - `docs/review-merge-force-20261006.md`
-  - `docs/save-incident-20261002.md`
-  - `docs/spawn-eperm-20261002.md`
-  - `docs/wiring-fix-20261008.md`
-  - `novel-studio 深度审计与缺陷修复报告生成提示词.md`
-  - `novel_studio_architecture_gap_audit.md`
-  - `novel_studio_codex_full_delivery_prompt_v2.md`
+  - `docs/change-review-2026-09-14-round2.md`
+  - `docs/change-review-2026-09-14-round3.md`
+  - `docs/code-review-report.md`
+  - `docs/context-optimization-implementation-report.md`
+  - `docs/context-optimization-plan.md`
+  - `docs/fix-summary-2026-09-06-novice.md`
+  - `docs/fix-summary-2026-09-06.md`
+  - `docs/novice-experience-report.md`
+  - `docs/ov-append-section-round2.md`
+  - `docs/ov-append-section.md`
+  - `docs/professional-experience-report.md`
+  - `docs/run-trace-review-2026-09-14.md`
+  - `docs/run-trace-review-round2-2026-09-14.md`
+  - `docs/run-trace-review-round3-2026-09-14.md`
   - `scripts/cleanup-stale-blueprints-20261006.mjs`
-  - `ui方案.md`
-  - `ui方案提示词.md`
-  - `待办事项-文件整理.md`
-  - `待办事项-知识库.md`
-  - `待办事项，为工作台加入待办.md`
-  - `插件制作方案_完整实现版.md`
-  - `方案.md`
-  - `架构重构.md`
-  - `缺点及修复报告.codex版本-20261001-1623.md`
-  - `缺陷修复.md`
-  - `缺陷问题及对应解决办法.md`
 
 ### NS0 · NSDSH S00–S02：冻结真实基线、建立阶段门禁与行为表征（2026-10-15 起）
 
 - **回滚方式**：只能整体回滚
 - **阻断原因（推导得出）**：
-  - 文件 .gitignore 同时属于 Z0/NS0/V19——改动改在同一批代码里，撤不干净
+  - 文件 .gitignore 同时属于 Z0/NS0/V19/UI2——改动改在同一批代码里，撤不干净
   - 文件 .p1-baseline/verify-phase-map.mjs 同时属于 X/Z3/TT/G2/SE/SE4/SE5/SE6/NS0/V12/V13/V14/V15/V16/V17/V18/V19——改动改在同一批代码里，撤不干净
   - 文件 .p6-cutover/snapshot.mjs 同时属于 P6/NS0——改动改在同一批代码里，撤不干净
   - .p6-cutover/snapshot.mjs 被 .p1-baseline/verify-phase-map.mjs（验收工具，X/Z3/TT/G2/SE/SE4/SE5/SE6/V12/V13/V14/V15/V16/V17/V18/V19）import——撤掉会让该工具失效
@@ -1370,12 +1281,11 @@
   - ai/extraction/coverage.mjs 被**生产代码** ai/story-state/temporal/extraction.mjs（Z3/TT）import——撤掉会打断线上路径
 - **说明**：**目的**：让后续每一批改造都对着真实工作区，并且每一步都有可执行的阶段门禁。 本阶段只新增文档/脚本/测试与四处配套改动，**不改任何业务行为**。 产物：`docs/nsdsh/baseline.md`（版本与来源清单、F01–F12 逐条核对、新增确认的 D1–D6、 既有能力清单、S00–S18 真实状态、改动前门禁基线与执行环境事实）、`docs/nsdsh/adr-001-boundaries.md`（允许/禁止改动的范围、上游固定提交取哪条线、 与本地规则冲突时的处置）、`docs/nsdsh/PLAN.md`（仓库内执行版计划）。 ⚠️ 阶段台账类门禁（本文件）内部要起 git 子进程（execFileSync），在 DSH 文件沙箱里会以 `spawnSync git EPERM` 失败——必须在普通终端执行；沙箱内跑不了就标 BLOCKED，不得标 PASS。 ⚠️ 本条目自身在改动集里：改完必须跑 `node .p1-baseline/verify-phase-map.mjs --write` 重新生成 `docs/phase-map.md`，否则第 4 项对账会报"已过期"。
 - **验收证据**：`docs/nsdsh/PLAN.md`、`docs/nsdsh/baseline.md`、`docs/nsdsh/adr-001-boundaries.md`
-- **本阶段认领的文件**（128 个）：
+- **本阶段认领的文件**（126 个）：
   - `.github/workflows/nsdsh-runtime-matrix.yml`
   - `.gitignore`
   - `.p1-baseline/verify-phase-map.mjs`
   - `.p6-cutover/snapshot.mjs`
-  - `DSH_Auto_Plan_Executor_完整开发与双插件联调方案.md`
   - `ai/extraction/coverage.mjs`
   - `ai/extraction/digest.mjs`
   - `ai/extraction/prompt-schema.mjs`
@@ -1498,7 +1408,6 @@
   - `vendor/dsh/PROVENANCE.md`
   - `vendor/dsh/runtime-manifest.json`
   - `vendor/dsh/verify-vendor.mjs`
-  - `修改方案10.15.md`
 
 ### V12 · v1.2.0 修复（P01–P16）：授权边界 / 写入原子性 / 入口安全 / 启动就绪 / 异步一致性
 
@@ -1511,8 +1420,8 @@
   - ai/provider-url.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V13/V14/V16/V19）import——撤掉会打断线上路径
   - 文件 ai/story-state/temporal/analysis.mjs 同时属于 Z3/TT/V12——改动改在同一批代码里，撤不干净
 - **说明**：**目的**：按方案 §8 的顺序消除 P01–P16 的授权、原子性、启动与异步缺陷，并为每项修复建立可离线复现的断言（不依赖真实 LLM / 作者私有数据）。P14 只测量不改（结论见 docs/v1.2.0-p16-p14-decisions.md）；P17 按方案为 P3 非阻塞，本轮不做。**费用**：全部检查零计费。
-- **验收证据**：`docs/v1.2.0-1018-fix-report.md`、`docs/v1.2.0-p16-p14-decisions.md`、`.p1-baseline/test-1018-hardening.mjs`
-- **本阶段认领的文件**（27 个）：
+- **验收证据**：`.p1-baseline/test-1018-hardening.mjs`
+- **本阶段认领的文件**（24 个）：
   - `.p1-baseline/test-1018-ai-privacy-limits.mjs`
   - `.p1-baseline/test-1018-ai-provider-boundary.mjs`
   - `.p1-baseline/test-1018-analysis-fencing.mjs`
@@ -1524,7 +1433,6 @@
   - `.p1-baseline/test-1018-projection-outbox.mjs`
   - `.p1-baseline/test-1018-startup-readiness.mjs`
   - `.p1-baseline/verify-phase-map.mjs`
-  - `10.18修复.md`
   - `ai/db-migration-failfast.mjs`
   - `ai/http/origin.mjs`
   - `ai/http/validation.mjs`
@@ -1534,8 +1442,6 @@
   - `db.js`
   - `debug-trace.js`
   - `docs/phase-map.md`
-  - `docs/v1.2.0-1018-fix-report.md`
-  - `docs/v1.2.0-p16-p14-decisions.md`
   - `scripts/ci-offline-checks.mjs`
   - `server.js`
   - `server/services/projection-outbox.mjs`
@@ -1550,10 +1456,10 @@
   - db.js 被 .p1-baseline/bench-library-index.mjs（验收工具，Z6）import——撤掉会让该工具失效
   - db.js 被 .p1-baseline/probe-recall-direct.mjs（验收工具，P1）import——撤掉会让该工具失效
   - db.js 被 .p1-baseline/test-1018-analysis-fencing.mjs（验收工具，V12）import——撤掉会让该工具失效
-  - db.js 被 .p1-baseline/test-library-index.mjs（验收工具，Z6）import——撤掉会让该工具失效
+  - db.js 被 .p1-baseline/test-assembler.mjs（验收工具，P2）import——撤掉会让该工具失效
 - **说明**：**目的**：把"审稿发现问题 → 精确授权 → 局部修稿 → 逐条验收 → 定向复修 → 候选确认 → 作者写回"闭成可复核的事实链，并明确三种"完成"（补丁已应用 / 问题经语义验收解决 / 作者批准入库）。**边界**：自动二次复修与自动写回仍默认关闭（NOVELSTUDIO_REVISION_CLOSURE=diagnostics）；分段修稿仍走 v1 单热点计划（R-30 显式 SKIP）；DSH 自动方案插件侧的触发/双插件联调不在本仓库（R-24/25/26 SKIP）。**费用**：全部离线检查零计费；语义复验只在作者点按钮时发生一次付费调用。
-- **验收证据**：`docs/v1.2.1-revision-closure.md`、`.p1-baseline/test-1019-revision-closure.mjs`、`.p1-baseline/test-1019-receipt-http.mjs`
-- **本阶段认领的文件**（24 个）：
+- **验收证据**：`.p1-baseline/test-1019-revision-closure.mjs`、`.p1-baseline/test-1019-receipt-http.mjs`
+- **本阶段认领的文件**（22 个）：
   - `.p1-baseline/test-1019-closure.mjs`
   - `.p1-baseline/test-1019-findings.mjs`
   - `.p1-baseline/test-1019-plan-multi.mjs`
@@ -1561,10 +1467,8 @@
   - `.p1-baseline/test-1019-revision-closure.mjs`
   - `.p1-baseline/test-1019-semantic.mjs`
   - `.p1-baseline/verify-phase-map.mjs`
-  - `Novel_Studio_v1.2.1_审稿修稿质量闭环与DSH联动改造方案 (1).md`
   - `db.js`
   - `docs/phase-map.md`
-  - `docs/v1.2.1-revision-closure.md`
   - `frontend-test.mjs`
   - `harness-plugins/novel-writing/capabilities.mjs`
   - `harness-plugins/novel-writing/novel-tools.mjs`
@@ -1590,8 +1494,8 @@
   - ai/story-state/entry-versioning.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V16/V19）import——撤掉会打断线上路径
   - 文件 ai/story-state/foreshadow-autoregister.mjs 同时属于 Z3/V14——改动改在同一批代码里，撤不干净
 - **说明**：**目的**：把"修不动就再自动修一次、但最终仍由作者批准写回"闭环落地，并补上 P1 三项质量增强。**边界**：自动复修最多 2 轮、只修原勾选集合内的失败条目、每轮先算成本上界（超预算/无法核价→跳过并说明）；不自动写正文（写回仍需作者一次性审批）；词条/道具/伏笔自动登记都是追加式或待确认候选，不静默改正典。**费用**：全部离线检查零计费；R-24/25/26 验证实际花费 ¥0。
-- **验收证据**：`docs/v1.2.2-quality-closure.md`、`.p1-baseline/test-1020-dsh-real-integration.mjs`、`.p1-baseline/test-1021-entry-versioning.mjs`、`.p1-baseline/test-1022-prop-chain.mjs`、`.p1-baseline/test-1023-foreshadow-autoregister.mjs`
-- **本阶段认领的文件**（20 个）：
+- **验收证据**：`.p1-baseline/test-1020-dsh-real-integration.mjs`、`.p1-baseline/test-1021-entry-versioning.mjs`、`.p1-baseline/test-1022-prop-chain.mjs`、`.p1-baseline/test-1023-foreshadow-autoregister.mjs`
+- **本阶段认领的文件**（19 个）：
   - `.p1-baseline/test-1020-dsh-real-integration.mjs`
   - `.p1-baseline/test-1021-entry-versioning.mjs`
   - `.p1-baseline/test-1022-prop-chain.mjs`
@@ -1604,7 +1508,6 @@
   - `db.js`
   - `docs/CHANGELOG.md`
   - `docs/phase-map.md`
-  - `docs/v1.2.2-quality-closure.md`
   - `frontend-test.mjs`
   - `package.json`
   - `public/app.js`
@@ -1622,20 +1525,18 @@
   - 文件 README.md 同时属于 X/W2/Z0/Z2/L/Z6/G1/G2/SE4/SE5/V14/V15/V16/V17——改动改在同一批代码里，撤不干净
   - 文件 docs/CHANGELOG.md 同时属于 S/SE4/SE5/V14/V15/V16/V17——改动改在同一批代码里，撤不干净
   - 文件 docs/phase-map.md 同时属于 X/Z1/Z3/NS0/V12/V13/V14/V15/V16/V17/V18/V19——改动改在同一批代码里，撤不干净
-  - 文件 docs/v1.2.4-review-workspace.md 同时属于 V15/V16——改动改在同一批代码里，撤不干净
+  - 文件 frontend-test.mjs 同时属于 S/Z5/PI/Z6/TT/SE/SE4/SE5/SE6/V13/V14/V15/V16/V19——改动改在同一批代码里，撤不干净
 - **说明**：**目的**：把"8 项全选 → 每项有可定位的编辑任务 → 精确安全修稿 → 逐项复验 → 失败项定向复修 → 明确阻塞原因 → 在不挤压写作台的独立空间展示"落成可复核的事实链。**边界**：不改变作者一次性写回审批、保护区、蓝图/伏笔、预算门禁；语义复验仍是作者显式触发的付费动作；P0E/P0F 只是视图层级拆分，不动数据库与时态语义。**费用**：全部离线检查零计费（模型输出在测试里是注入的）。
-- **验收证据**：`artifacts/v124/env-report.md`、`docs/v1.2.4-review-workspace.md`、`.p1-baseline/test-1024-chapter-fixtures.mjs`、`.p1-baseline/test-1025-finalize.mjs`
-- **本阶段认领的文件**（21 个）：
+- **验收证据**：`artifacts/v124/env-report.md`、`.p1-baseline/test-1024-chapter-fixtures.mjs`、`.p1-baseline/test-1025-finalize.mjs`
+- **本阶段认领的文件**（19 个）：
   - `.p1-baseline/browser-acceptance-v124.mjs`
   - `.p1-baseline/test-1024-chapter-fixtures.mjs`
   - `.p1-baseline/test-1025-finalize.mjs`
   - `.p1-baseline/verify-phase-map.mjs`
-  - `Novel_Studio_v1.2.4_完整优化升级实施方案.md`
   - `README.md`
   - `artifacts/v124/env-report.md`
   - `docs/CHANGELOG.md`
   - `docs/phase-map.md`
-  - `docs/v1.2.4-review-workspace.md`
   - `frontend-test.mjs`
   - `package.json`
   - `public/app.js`
@@ -1659,8 +1560,8 @@
   - 文件 docs/host-contract.md 同时属于 Z2/Z3/L/Z6/TT/SE6/V16——改动改在同一批代码里，撤不干净
   - 文件 docs/host-contract.v1.json 同时属于 Z2/Z3/L/Z6/TT/SE6/V16——改动改在同一批代码里，撤不干净
 - **说明**：**目的**：把 v1.2.4 方案里剩余的 P1（时间线、词条强弱、运行记录可恢复、跨边界证据、DSH 外层接入）与 P2 四项（质量趋势与章节级回归、作品级规则档案、修复效果统计、跨作品模板）全部落地，并补上 UI-08（深色/200% 缩放）、V-03（备份恢复演练）、Q-14（真实写回回读）三项真实验收。**边界**：时间线与词条强弱只做**可确定性判定**的那一半（其余交语义层/作者）；运行记录恢复 fail-closed（底稿变了作废、不复活权限、不赠送复验额度）；外层协调器只读，不创建 Goal、不代作者合并。**费用**：全部离线/隔离实例检查零计费。
-- **验收证据**：`.p1-baseline/test-1026-timeline-canon-store.mjs`、`.p1-baseline/test-1027-quality-insights.mjs`、`.p1-baseline/test-1028-integration-drills.mjs`、`docs/v1.2.4-review-workspace.md`
-- **本阶段认领的文件**（26 个）：
+- **验收证据**：`.p1-baseline/test-1026-timeline-canon-store.mjs`、`.p1-baseline/test-1027-quality-insights.mjs`、`.p1-baseline/test-1028-integration-drills.mjs`
+- **本阶段认领的文件**（25 个）：
   - `.p1-baseline/browser-acceptance-v124.mjs`
   - `.p1-baseline/test-1026-timeline-canon-store.mjs`
   - `.p1-baseline/test-1027-quality-insights.mjs`
@@ -1671,7 +1572,6 @@
   - `docs/host-contract.md`
   - `docs/host-contract.v1.json`
   - `docs/phase-map.md`
-  - `docs/v1.2.4-review-workspace.md`
   - `frontend-test.mjs`
   - `package.json`
   - `public/app.js`
@@ -1697,10 +1597,10 @@
   - 文件 docs/CHANGELOG.md 同时属于 S/SE4/SE5/V14/V15/V16/V17——改动改在同一批代码里，撤不干净
   - 文件 docs/phase-map.md 同时属于 X/Z1/Z3/NS0/V12/V13/V14/V15/V16/V17/V18/V19——改动改在同一批代码里，撤不干净
   - 文件 package.json 同时属于 X/SE4/SE5/V14/V15/V16/V17——改动改在同一批代码里，撤不干净
-  - 文件 public/app.js 同时属于 P3/P4/P5/Z5/PI/Z6/TT/SE/SE4/SE5/SE6/V13/V14/V15/V16/V17/V18/V19——改动改在同一批代码里，撤不干净
+  - 文件 public/app.js 同时属于 P3/P4/P5/Z5/PI/Z6/TT/SE/SE4/SE5/SE6/V13/V14/V15/V16/V17/V18/V19/UI2——改动改在同一批代码里，撤不干净
 - **说明**：**目的**：在 v1.2.4 既有闭环上补齐会让"部分修复消失"的缺口——语义层 `partial` 曾落成`AWAITING_SEMANTIC`、复修队列不接纳 PARTIAL、没有结构化追踪、终审行没有 `actual_change`；并用作者这次的 I01–I08 样本把"6 修复 / 1 部分 / 1 未修"钉成离线回归。**边界**：不改变作者一次性写回审批、保护区、蓝图/伏笔与预算门禁；语义复验仍是作者显式触发的付费动作，复修后复验受剩余预算门禁（无法核价/超预算则明确跳过）；追踪只写 ID/hash/原因码，不写正文与提示词。**费用**：全部离线断言零计费（模型输出为注入 fixture）。
-- **验收证据**：`.p1-baseline/test-1029-i03-i04-closure.mjs`、`.p1-baseline/probe-v125-gaps.mjs`、`artifacts/v125/baseline-report.md`、`artifacts/v125/ci-offline-full.txt`、`docs/v1.2.5-review-quality-loop.md`
-- **本阶段认领的文件**（20 个）：
+- **验收证据**：`.p1-baseline/test-1029-i03-i04-closure.mjs`、`.p1-baseline/probe-v125-gaps.mjs`、`artifacts/v125/baseline-report.md`、`artifacts/v125/ci-offline-full.txt`
+- **本阶段认领的文件**（19 个）：
   - `.p1-baseline/probe-v125-gaps.mjs`
   - `.p1-baseline/test-1029-i03-i04-closure.mjs`
   - `.p1-baseline/verify-phase-map.mjs`
@@ -1711,7 +1611,6 @@
   - `artifacts/v125/sha256-before.txt`
   - `docs/CHANGELOG.md`
   - `docs/phase-map.md`
-  - `docs/v1.2.5-review-quality-loop.md`
   - `package.json`
   - `public/app.js`
   - `public/index.html`
@@ -1728,13 +1627,13 @@
 - **阻断原因（推导得出）**：
   - 文件 .p1-baseline/verify-phase-map.mjs 同时属于 X/Z3/TT/G2/SE/SE4/SE5/SE6/NS0/V12/V13/V14/V15/V16/V17/V18/V19——改动改在同一批代码里，撤不干净
   - 文件 docs/phase-map.md 同时属于 X/Z1/Z3/NS0/V12/V13/V14/V15/V16/V17/V18/V19——改动改在同一批代码里，撤不干净
-  - 文件 public/app.js 同时属于 P3/P4/P5/Z5/PI/Z6/TT/SE/SE4/SE5/SE6/V13/V14/V15/V16/V17/V18/V19——改动改在同一批代码里，撤不干净
+  - 文件 public/app.js 同时属于 P3/P4/P5/Z5/PI/Z6/TT/SE/SE4/SE5/SE6/V13/V14/V15/V16/V17/V18/V19/UI2——改动改在同一批代码里，撤不干净
   - 文件 public/review-workspace.js 同时属于 V15/V16/V18——改动改在同一批代码里，撤不干净
-  - 文件 public/styles.css 同时属于 S/TT/V15/V18——改动改在同一批代码里，撤不干净
+  - 文件 public/styles.css 同时属于 S/TT/V15/V18/UI2——改动改在同一批代码里，撤不干净
   - 文件 scripts/ci-offline-checks.mjs 同时属于 Z2/L/Z6/TT/SE6/NS0/V12/V13/V14/V15/V16/V17/V18——改动改在同一批代码里，撤不干净
 - **说明**：**目的**：按 `ui方案.md` 补齐 UI 层缺口——本章状态四态单行入口、四阶段导航、问题三维状态、覆盖式详情（删除常驻内联详情）、摘要恒等式 N=P+F+U+B、角色可搜索/筛选/分页紧凑列表、深链接与返回恢复。**边界**：不改版本号、不升级、不推送 GitHub、不迁移数据库、不写正式正文；审稿工作区的修稿质量真相仍来自 `revision-finalize`/`revision-closure`。**费用**：离线断言与浏览器验收零计费（模型输出为注入 fixture，未调用真实模型）。
-- **验收证据**：`.p1-baseline/test-1030-ui-closure.mjs`、`.p1-baseline/browser-acceptance-v130.mjs`、`artifacts/v130/baseline-report.md`、`artifacts/v130/screenshots/`、`docs/v1.3.0-ui-plan.md`
-- **本阶段认领的文件**（35 个）：
+- **验收证据**：`.p1-baseline/test-1030-ui-closure.mjs`、`.p1-baseline/browser-acceptance-v130.mjs`、`artifacts/v130/baseline-report.md`、`artifacts/v130/screenshots/`
+- **本阶段认领的文件**（34 个）：
   - `.p1-baseline/browser-acceptance-v130.mjs`
   - `.p1-baseline/test-1030-ui-closure.mjs`
   - `.p1-baseline/verify-phase-map.mjs`
@@ -1765,7 +1664,6 @@
   - `artifacts/v130/sha256-before.txt`
   - `artifacts/v130/worktree-status.txt`
   - `docs/phase-map.md`
-  - `docs/v1.3.0-ui-plan.md`
   - `public/app.js`
   - `public/review-workspace.js`
   - `public/styles.css`
@@ -1775,21 +1673,20 @@
 
 - **回滚方式**：只能整体回滚
 - **阻断原因（推导得出）**：
-  - 文件 .gitignore 同时属于 Z0/NS0/V19——改动改在同一批代码里，撤不干净
+  - 文件 .gitignore 同时属于 Z0/NS0/V19/UI2——改动改在同一批代码里，撤不干净
   - 文件 .p1-baseline/test-1020-dsh-real-integration.mjs 同时属于 V14/V19——改动改在同一批代码里，撤不干净
   - 文件 .p1-baseline/verify-phase-map.mjs 同时属于 X/Z3/TT/G2/SE/SE4/SE5/SE6/NS0/V12/V13/V14/V15/V16/V17/V18/V19——改动改在同一批代码里，撤不干净
   - 文件 docs/phase-map.md 同时属于 X/Z1/Z3/NS0/V12/V13/V14/V15/V16/V17/V18/V19——改动改在同一批代码里，撤不干净
   - 文件 frontend-test.mjs 同时属于 S/Z5/PI/Z6/TT/SE/SE4/SE5/SE6/V13/V14/V15/V16/V19——改动改在同一批代码里，撤不干净
-  - 文件 public/app.js 同时属于 P3/P4/P5/Z5/PI/Z6/TT/SE/SE4/SE5/SE6/V13/V14/V15/V16/V17/V18/V19——改动改在同一批代码里，撤不干净
+  - 文件 public/app.js 同时属于 P3/P4/P5/Z5/PI/Z6/TT/SE/SE4/SE5/SE6/V13/V14/V15/V16/V17/V18/V19/UI2——改动改在同一批代码里，撤不干净
 - **说明**：**目的**：把"连接正常结束"与"模型写完"拆开——上游 `finish_reason`、`[DONE]` 是否出现、请求上限一起随 done 下发，据此判定 PROVIDER_STOP / OUTPUT_LIMIT_REACHED / EMPTY_OUTPUT 等真实状态；质检 skipped/unparsed/unknown 与输出截断一律不得判"短但完整"，并给出蓝图门禁最小落点（verified / unverified / missing_required_beats）。**边界**：不改版本号、不迁移数据库、不写正式正文；未批准的制度/时间机制与配对计划不入本阶段；定向续写只做授权判定与缺口清单，不自动发起付费调用。**费用**：全部离线断言零计费（模型输出为注入 fixture）。
-- **验收证据**：`.p1-baseline/test-1031-writing-quality.mjs`、`docs/v1.3.1-writing-truncation.md`、`artifacts/v130/ci-run-1.txt`、`artifacts/v130/real-model/write-stream-finish.json`
-- **本阶段认领的文件**（11 个）：
+- **验收证据**：`.p1-baseline/test-1031-writing-quality.mjs`、`artifacts/v130/ci-run-1.txt`、`artifacts/v130/real-model/write-stream-finish.json`
+- **本阶段认领的文件**（10 个）：
   - `.gitignore`
   - `.p1-baseline/test-1020-dsh-real-integration.mjs`
   - `.p1-baseline/test-1031-writing-quality.mjs`
   - `.p1-baseline/verify-phase-map.mjs`
   - `docs/phase-map.md`
-  - `docs/v1.3.1-writing-truncation.md`
   - `frontend-test.mjs`
   - `public/app.js`
   - `public/index.html`
@@ -1800,27 +1697,24 @@
 
 - **回滚方式**：可独立回滚
 - **说明**：**目的**：把"六项审稿意见修完仍有 3 条 FAIL、1 条改错位置、1 条跨资料没核验"拆成可复核的判据，而不是再写一版修稿提示词。根因两条（本机真实数据可证）：①落库时拿"当前章节"核验引文，而被审正文在 `base_text` 里，于是 review#29 六条 finding 全被拒收（`accepted=0`）；②审稿提示词要 `type/explanation/acceptance`，结构层白名单要 `kind/suggested_action/rationale`，对不上就整条丢。修法：核验被审正文 + 形状缺陷降级（保留逐字证据）+ 勾选编号按位置连接 finding + 验收层按补丁对证据的覆盖分档、补 `UNRELATED_CHANGE` 与 `acceptance.conditions` 求值 + 外部资料项走 `EXTERNAL_CONTEXT_REQUIRED` 且不进复修队列。**边界**：不新增 `AUTHOR_CONFIRMED` 状态枚举（不动 `N=P+F+U+B` 与回执契约）；不自动改角色卡/词条/世界设定；不改选区保护、压缩授权与费用门禁；不写正式正文。**费用**：全部离线断言零计费（六项夹具 + 固定语义回包），未调用任何真实模型。
-- **验收证据**：`docs/v1.2.6-six-issue-closure.md`、`docs/CHANGELOG.md`、`tests/narrative-repair/18-six-issue-closure.test.mjs`
-- **本阶段认领的文件**（1 个）：
-  - `docs/v1.2.6-six-issue-closure.md`
+- **验收证据**：`docs/CHANGELOG.md`、`tests/narrative-repair/18-six-issue-closure.test.mjs`
+- **本阶段认领的文件**（0 个）：
 
 ### V21 · 逐项验收卡死诊断与出口（PARTIAL_CANDIDATE 不再无路可走）
 
 - **回滚方式**：可独立回滚
 - **说明**：**目的**：把"局部未通过却没有再修入口"拆成五条可核对的根因（next_action 承诺无按钮、自动复修只在两条路径且额度一次性、一个 finding 一个跨度、condense 的 merged_span_approved 从无写入方、改正文即 BASE_STALE），并落地方案 A/B1/C1：复修入口（轮次/预算守卫）、按剩余证据扩范围（同一批 issue，不新增编号）、接受遗留台账；复验额度改为按候选 hash 计。**归属**：代码改动落在既有共享文件（public/app.js、review-workspace.js、revision-closure.js），按 V20 的既有做法不重复认领，以免污染回滚判定；新套件由 SE6 的 tests/narrative-repair/ 前缀覆盖。**边界**：不放开跨段删除/压缩授权（B2 未做）；不改正文写入路径；不新增数据库表。**费用**：全部离线断言零计费（模型输出为夹具，未调用真实模型）。
-- **验收证据**：`docs/review-partial-deadlock-plan-20261022.md`、`tests/narrative-repair/19-partial-repair-entry.test.mjs`
-- **本阶段认领的文件**（1 个）：
-  - `docs/review-partial-deadlock-plan-20261022.md`
+- **验收证据**：`tests/narrative-repair/19-partial-repair-entry.test.mjs`
+- **本阶段认领的文件**（0 个）：
 
 ### P0M · P0 合并保护：现场冻结 + 基线闸门（普通合并不再静默覆盖）
 
 - **回滚方式**：可独立回滚
 - **说明**：**目的**：把"修稿候选整篇覆盖预览之后的新编辑"从"只写一条警告"改成"事务内拒绝"，并把作者意图拆成 normal / explicit_force 两个请求（后者要二次确认声明 + 事务内审计）。**归属**：新增脚本负责阶段 0 取证（整库快照 + 正文/历史版本/采纳记录/审计日志导出），代码改动在共享文件里（与 V21 同一批函数），回滚按共享处理。**边界**：不改历史版本表结构；不新增数据库表；不带 expected 的老客户端保持原语义。**费用**：全部离线断言零计费（隔离实例 + 假模型输出）。
-- **验收证据**：`.p1-baseline/p0-freeze-scene.mjs`、`.p1-baseline/p0-rollback-drill.mjs`、`docs/quality-audit-p0-merge-protection-plan-20261022.md`
-- **本阶段认领的文件**（3 个）：
+- **验收证据**：`.p1-baseline/p0-freeze-scene.mjs`、`.p1-baseline/p0-rollback-drill.mjs`
+- **本阶段认领的文件**（2 个）：
   - `.p1-baseline/p0-freeze-scene.mjs`
   - `.p1-baseline/p0-rollback-drill.mjs`
-  - `docs/quality-audit-p0-merge-protection-plan-20261022.md`
 
 ### P0Q2 · 复核反例相关性 + 缺字段台账 + 逐项验收子条件
 
@@ -1933,15 +1827,15 @@
 
 - **回滚方式**：只能整体回滚
 - **阻断原因（推导得出）**：
+  - 文件 ai/one-click-book/autopilot/commit.mjs 同时属于 OCB/AD——改动改在同一批代码里，撤不干净
+  - ai/one-click-book/autopilot/commit.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19）import——撤掉会打断线上路径
   - ai/one-click-book/autopilot/schema.mjs 被**生产代码** db.js（P5/Z3/L/Z6/TT/SE6/V12/V13/V14）import——撤掉会打断线上路径
   - ai/one-click-book/autopilot/service.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19）import——撤掉会打断线上路径
   - ai/one-click-book/autopilot/store.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19）import——撤掉会打断线上路径
   - ai/one-click-book/core.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19）import——撤掉会打断线上路径
-  - ai/one-click-book/export/docx.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19）import——撤掉会打断线上路径
-  - ai/one-click-book/export/epub.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19）import——撤掉会打断线上路径
 - **说明**：**目的**：一次触发、可恢复、带门禁的成书流水线；增强层增加来源回指、章节契约、一致性账本、独立复审与证据链。**生成方式**：抽取式确定性组装（零模型调用、零计费），所以可离线复现；不新增事实。**AI 模式（autopilot）**：新增 `ai/one-click-book/autopilot/`、`public/one-click-book-view.js|css` 与两条离线套件；复用既有 `buildNovelContext` / `callAIStream` / 提案与章节版本原语，正文写入正式 SQLite 作品库；旧离线状态机、端点与审批 hash 不变。**回滚**：删 `ai/one-click-book/`、`book-project/`、`fixtures/ocb/`、`docs/one-click-book/` 与本组报告，再撤 `server.js` 的路由块与 `index.html` 的一行 script。**边界**：docx/epub 必出；pdf 视 Edge 能力（缺则 UNSUPPORTED，不伪造成功）；不自动发布。
 - **验收证据**：`docs/one-click-book/task-contract.json`、`docs/one-click-book/book-requirements.json`、`reports/quality-gates.json`、`reports/recovery-test.json`、`book-project/.job/evidence.json`、`book-project/manifest/deliverable-manifest.json`
-- **本阶段认领的文件**（168 个）：
+- **本阶段认领的文件**（165 个）：
   - `.dsh/baseline.json`
   - `.dsh/capability-smoke.json`
   - `.dsh/checkpoints/T-P2/baseline.json`
@@ -1995,6 +1889,7 @@
   - `.dsh/one-click-book-capability-report.md`
   - `.dsh/plugin-inventory.json`
   - `ai/one-click-book/attest.mjs`
+  - `ai/one-click-book/autopilot/commit.mjs`
   - `ai/one-click-book/autopilot/engine.mjs`
   - `ai/one-click-book/autopilot/preflight.mjs`
   - `ai/one-click-book/autopilot/pricing.mjs`
@@ -2086,7 +1981,7 @@
   - `book-project/sources/normalized/source.txt`
   - `book-project/过程记录.md`
   - `docs/one-click-book/ai-mode.md`
-  - `docs/one-click-book/audit-fixes-20261025.md`
+  - `docs/one-click-book/anti-drift.md`
   - `docs/one-click-book/book-requirements.json`
   - `docs/one-click-book/egress-host-layer.md`
   - `docs/one-click-book/export-publish-multibook.md`
@@ -2106,14 +2001,71 @@
   - `scripts/test-one-click-book-ai-http.mjs`
   - `scripts/test-one-click-book-ai.mjs`
   - `scripts/test-one-click-book.mjs`
-  - `方案执行完整流程图.md`
-  - `方案执行完整流程图.png`
-  - `方案执行插件改造完整方案.md`
-  - `方案执行插件调用时序.png`
+
+### AD · 2026-11-26 anti-drift：必达约束送达 + unknown 不通行 + 原子提交 + 严格质检
+
+- **回滚方式**：只能整体回滚
+- **阻断原因（推导得出）**：
+  - ai/context/mandatory.mjs 被 .p1-baseline/test-assembler.mjs（验收工具，P2）import——撤掉会让该工具失效
+  - ai/context/mandatory.mjs 被**生产代码** ai/one-click-book/autopilot/engine.mjs（OCB）import——撤掉会打断线上路径
+  - ai/context/mandatory.mjs 被**生产代码** scripts/test-one-click-book-ai.mjs（OCB）import——撤掉会打断线上路径
+  - ai/context/mandatory.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19）import——撤掉会打断线上路径
+  - 文件 ai/one-click-book/autopilot/commit.mjs 同时属于 OCB/AD——改动改在同一批代码里，撤不干净
+  - ai/one-click-book/autopilot/commit.mjs 被**生产代码** scripts/test-one-click-book-ai.mjs（OCB）import——撤掉会打断线上路径
+- **说明**：**目的**：约束遗漏、核验缺失、记忆错误覆盖、版本错配与状态半提交不能静默发生。**新增模块**：`ai/context/mandatory.mjs`（必达条目 + 逐条送达校验）、`ai/quality/strict-report.mjs` 与 `public/quality-strict.js`（三态严格判据，两份同源）、`ai/one-click-book/autopilot/commit.mjs`（正文/状态/游标/回执同事务编排）。**参考实现**：`.anti-drift-reference/examples/` 是从提示词 Markdown 提取的可执行规格（10 个模块），由 `extract_examples.mjs` 提取、`node --test` 跑，不参与生产运行。**回滚**：删除本组新增文件，撤 `server.js` 的四个 ocb 适配改动、`engine.mjs` 的必达/三态/提交命令、`public/app.js` 的 judge 接线与 `index.html` 的一行 script；数据库只多一张 `ocb_commits` 表（纯追加，可保留）。
+- **验收证据**：`ai/context/mandatory.mjs`、`ai/quality/strict-report.mjs`、`ai/one-click-book/autopilot/commit.mjs`、`public/quality-strict.js`、`.anti-drift-reference/examples/integrity.test.mjs`、`docs/anti-drift-implementation.md`、`docs/anti-drift-test-report.md`
+- **本阶段认领的文件**（19 个）：
+  - `.anti-drift-reference/examples/atomic-commit.mjs`
+  - `.anti-drift-reference/examples/atomic-commit.test.mjs`
+  - `.anti-drift-reference/examples/demo.mjs`
+  - `.anti-drift-reference/examples/integrity.mjs`
+  - `.anti-drift-reference/examples/integrity.test.mjs`
+  - `.anti-drift-reference/examples/request-budget.mjs`
+  - `.anti-drift-reference/examples/request-budget.test.mjs`
+  - `.anti-drift-reference/examples/source-probe.mjs`
+  - `.anti-drift-reference/examples/strict-report.mjs`
+  - `.anti-drift-reference/examples/strict-report.test.mjs`
+  - `ai/context/mandatory.mjs`
+  - `ai/one-click-book/autopilot/commit.mjs`
+  - `ai/quality/strict-report.mjs`
+  - `docs/anti-drift-implementation.md`
+  - `docs/anti-drift-test-report.md`
+  - `docs/context-contract.md`
+  - `docs/one-click-book/anti-drift.md`
+  - `extract_examples.mjs`
+  - `public/quality-strict.js`
+
+### R12 · 2026-12-06 剧情线/人物弧端点拆分试点（M13）+ 2026-12-09 离线行为套件
+
+- **回滚方式**：只能整体回滚
+- **阻断原因（推导得出）**：
+  - server/routes/plotline-routes.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19）import——撤掉会打断线上路径
+- **说明**：**目的**：把本轮新增的 7 个剧情线/人物弧端点从 `server.js` 抽成独立模块，验证"依赖注入 + handle(ctx)"的拆分模式；**旧端点一行未动**，因此本试点可单独回滚。**新增**：`server/routes/plotline-routes.mjs`（只导出 `createPlotlineRoutes(deps)`，不 import 其它文件、无全局状态，SQL 全经注入的 `prepare`）。**回滚**：删 `server/routes/`，并把 `server.js` 的 `:119` import、`:6101` deps 组装、`:9729` 委派点恢复为内联实现；`server.js` 快照在 `C:\Users\a1941\Desktop\DeepSeek\_backup-novel-fix-20261206-142511\novel-studio\server.js`。
+- **验收证据**：`server/routes/plotline-routes.mjs`、`docs/CHANGELOG.md`
+- **本阶段认领的文件**（2 个）：
+  - `.p1-baseline/test-plotline-routes.mjs`
+  - `server/routes/plotline-routes.mjs`
+
+### UI2 · 2026-12-08 UI 重做第一层：纸白书房皮肤与外壳（图标栏 / 顶栏不折行）
+
+- **回滚方式**：只能整体回滚
+- **阻断原因（推导得出）**：
+  - 文件 .gitignore 同时属于 Z0/NS0/V19/UI2——改动改在同一批代码里，撤不干净
+  - 文件 public/app.js 同时属于 P3/P4/P5/Z5/PI/Z6/TT/SE/SE4/SE5/SE6/V13/V14/V15/V16/V17/V18/V19/UI2——改动改在同一批代码里，撤不干净
+  - 文件 public/index.html 同时属于 S/SE/SE6/V13/V15/V16/V17/V19/UI2——改动改在同一批代码里，撤不干净
+  - 文件 public/styles.css 同时属于 S/TT/V15/V18/UI2——改动改在同一批代码里，撤不干净
+- **说明**：**目的**：把 design/ 里定稿的「纸白书房」方向接入真实界面，先只做两层——① 令牌与字体（颜色 / 圆角 / 阴影 / 宋体标题与正文）；② 外壳（收起即 64px 图标栏、顶栏按钮一行不折）。**新增**：`public/paper-theme.css` 是**纯覆盖层**，只重定义 CSS 变量与少量结构选择器，不改 `styles.css` 本体。**回滚**：删掉 `public/index.html` 里那一行 `paper-theme.css` 的 `<link>` 即恢复原配色与外壳（无需删文件）；要连图标一起回退，则用 `design/backup-2026-12-08/` 的 `index.html` / `app.js` / `styles.css` 覆盖回去。**未做**：各视图的卡片/信息结构仍是旧的，按屏分批另起阶段。
+- **验收证据**：`public/paper-theme.css`、`docs/CHANGELOG.md`
+- **本阶段认领的文件**（5 个）：
+  - `.gitignore`
+  - `public/app.js`
+  - `public/index.html`
+  - `public/paper-theme.css`
+  - `public/styles.css`
 
 ## 三、归属核对
 
-- 真实改动集：**1079** 个文件
+- 真实改动集：**988** 个文件
 - 未被任何阶段认领：**0** 个
 
 ✓ 全部改动都有归属。
