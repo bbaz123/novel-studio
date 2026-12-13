@@ -212,6 +212,83 @@ console.log('\n== C. 写入全局 ovcli.conf（含备份与拒绝策略） ==');
   check('C14 写出的文件可被 JSON.parse 读回（自描述往返）', (() => { try { return JSON.parse(bytes.toString('utf8')).url === 'http://bom:1'; } catch { return false; } })());
 }
 
+// ---------- D. 写作任务用的 DeepSeek Key（专用 home 的 .credentials.yaml）----------
+// 2026-12-13 真实故障：作者在「API 配置」里配过 Key，写作任务却报
+// `AUTH: Authentication Fails, Your api key: ****3bce is invalid` —— 任务读的是专用 home
+// 的凭据文件，跟工坊设置里那把是两份东西。这组断言钉住"写成什么样、绝不改坏别的行"。
+console.log('\n== D. 写作任务 Key（凭据文件）==');
+{
+  const H = await import('./harness.js');
+  const KEY_OLD = 'sk-b3304fd5fa8a455a895b1cd426703bce';
+  const KEY_NEW = 'sk-0123456789abcdef0123456789abcdef';
+  // 与作者机器上真实文件同结构（refs + records 两段都有）。
+  const REAL_DOC = `version: 1\nrefs:\n  DEEPSEEK_API_KEY: ${KEY_OLD}\nrecords:\n  client-connection/browser-session:\n    kind: grant\n    payload:\n      version: 1\n      secret: abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG\n`;
+
+  // D1 只换那一行：其它行逐字不动（这是"不弄坏 dsh 其它凭据"的硬要求）。
+  const d1 = H.patchDeepSeekKeyInCredentials(REAL_DOC, KEY_NEW);
+  const onlyKeyChanged = d1.split('\n').filter((l) => !l.includes('DEEPSEEK_API_KEY')).join('\n')
+    === REAL_DOC.split('\n').filter((l) => !l.includes('DEEPSEEK_API_KEY')).join('\n');
+  check('D1 换 Key 时其它行逐字保留（records / secret 不动）', onlyKeyChanged, d1.split('\n').length + ' 行');
+  check('D2 换完能被解析回新 Key（自描述往返）',
+    H.parseDeepSeekKeyFromCredentials(d1) === KEY_NEW, H.parseDeepSeekKeyFromCredentials(d1));
+  check('D3 换完仍带 version: 1（dsh 会整份拒绝无版本文件）', /^version: 1$/m.test(d1));
+
+  // D4 有 refs 段但没有这个键 → 插在 refs 下面，不另起一段。
+  const docNoKey = 'version: 1\nrefs:\n  OTHER_KEY: xyz\nrecords: {}\n';
+  const d4 = H.patchDeepSeekKeyInCredentials(docNoKey, KEY_NEW);
+  check('D4 缺该键时插进既有 refs 段（不新增第二个 refs）',
+    (d4.match(/^refs:$/gm) || []).length === 1 && H.parseDeepSeekKeyFromCredentials(d4) === KEY_NEW, d4.replace(/\n/g, '⏎'));
+
+  // D5 空文件 → 生成最小的 version-1 文档（records 可缺省，dsh 的解析器允许）。
+  const d5 = H.patchDeepSeekKeyInCredentials('', KEY_NEW);
+  check('D5 空文件写入后是合法的最小文档',
+    /^version: 1$/m.test(d5) && H.parseDeepSeekKeyFromCredentials(d5) === KEY_NEW, d5.replace(/\n/g, '⏎'));
+
+  // D6 非法 Key 必须拒（含冒号/空格/换行会破坏 YAML，dsh 会整份拒绝）。
+  const bad = ['', 'short', 'sk-abc def', 'sk-abc:def', 'sk-abc\ndef', 'sk-' + 'a'.repeat(300)]
+    .map((v) => H.validateDeepSeekKey(v).ok);
+  check('D6 非法 Key 一律被拒（空/过短/空格/冒号/换行/过长）', bad.every((ok) => ok === false), JSON.stringify(bad));
+  check('D7 合法 Key 通过（sk- + 32 位十六进制）', H.validateDeepSeekKey(KEY_NEW).ok === true);
+
+  // D8 真写一次：备份 + 原子替换 + 掩码只露末 4 位。
+  const home = caseDir('d-cred');
+  fs.writeFileSync(path.join(home, '.credentials.yaml'), REAL_DOC, 'utf8');
+  const before = H.readDshCredential(home);
+  check('D8 读现状：已配置且只回掩码', before.configured === true && before.mask === `****${KEY_OLD.slice(-4)}` && !JSON.stringify(before).includes(KEY_OLD), before.mask);
+  const w = H.writeDshCredential(home, KEY_NEW);
+  const after = H.readDshCredential(home);
+  const backupText = fs.readFileSync(path.join(home, '.credentials.yaml.bak'), 'utf8');
+  check('D9 写入成功：文件换新 Key、备份保留旧内容',
+    w.ok === true && after.mask === `****${KEY_NEW.slice(-4)}` && backupText === REAL_DOC, `${w.path} / ${after.mask}`);
+  check('D10 写入用的 Key 长度合法时不该被截断', fs.readFileSync(path.join(home, '.credentials.yaml'), 'utf8').includes(KEY_NEW));
+
+  // D11 阴性对照：非法 Key 被拒且**一个字都没写**（避免半写坏文件）。
+  const fileNow = path.join(home, '.credentials.yaml');
+  const snapshot = fs.readFileSync(fileNow, 'utf8');
+  const w2 = H.writeDshCredential(home, 'sk-bad key:with-colon');
+  check('D11 非法 Key 不落盘（文件逐字未变）', w2.ok === false && fs.readFileSync(fileNow, 'utf8') === snapshot, w2.error || '');
+
+  // D12 没有 home 目录时如实拒绝（不代 dsh 建 home）。
+  const ghost = path.join(SANDBOX, 'no-such-home');
+  const w3 = H.writeDshCredential(ghost, KEY_NEW);
+  check('D12 home 不存在时拒绝且不创建目录', w3.ok === false && !fs.existsSync(ghost), w3.error || '');
+
+  // D13 旧版扁布局（无 version）不得被改写：dsh 会整份拒绝，界面要报原因。
+  const legacyHome = caseDir('d-legacy');
+  fs.writeFileSync(path.join(legacyHome, '.credentials.yaml'), 'DEEPSEEK_API_KEY: sk-legacy\n', 'utf8');
+  const legacy = H.readDshCredential(legacyHome);
+  const w4 = H.writeDshCredential(legacyHome, KEY_NEW);
+  check('D13 旧版无 version 的文件：读要报原因、写要拒绝',
+    /version/.test(legacy.error) && w4.ok === false && fs.readFileSync(path.join(legacyHome, '.credentials.yaml'), 'utf8') === 'DEEPSEEK_API_KEY: sk-legacy\n',
+    `${legacy.error} / ${w4.error}`);
+
+  // D14 文件不存在（但 home 在）时读取不报错，只报未配置。
+  const freshHome = caseDir('d-fresh');
+  const fresh = H.readDshCredential(freshHome);
+  check('D14 凭据文件不存在 = 未配置（不是错误）',
+    fresh.exists === false && fresh.configured === false && fresh.error === '' && fresh.file === H.dshCredentialFilePath(freshHome));
+}
+
 // ---------- 收尾 ----------
 try {
   fs.rmSync(SANDBOX, { recursive: true, force: true });

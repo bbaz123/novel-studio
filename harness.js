@@ -156,6 +156,145 @@ function readImportedSettings() {
   }
 }
 
+// ---------- 写作任务用的 DeepSeek Key（专用 home 的凭据文件） ----------
+//
+// 为什么单独有这么一块：2026-12-13 作者在「AI 设置」里明明配过 Key，写作任务却报
+// `dsh: AUTH: Authentication Fails, Your api key: ****3bce is invalid` —— 因为写作任务
+// 跑在**专用 home**（~/.dsh-novel），模型 Key 读的是该 home 自己的凭据文件
+// `.credentials.yaml` 的 `refs.DEEPSEEK_API_KEY`，跟工坊「API 配置」里那把是两份东西。
+// 原先只能手改 YAML 或另外开 dsh 的 web 界面写，作者无从得知改哪儿；这里把它变成
+// 界面上的一个输入框，同时把"到底读哪份文件"如实报出来。
+//
+// 文件格式（dsh credentials-local 的 version-1 文档，见其 parseCredentialsDocument）：
+//   version: 1
+//   refs:
+//     DEEPSEEK_API_KEY: sk-...
+//   records: {...}          ← 可缺省
+// 未带 version 的文件会被 dsh **整体拒绝**，所以补键时必须保留原结构，不重排、不加字段。
+
+/** 该 home 里 dsh 存凭据的文件路径。 */
+export function dshCredentialFilePath(home) {
+  return path.join(String(home || ''), '.credentials.yaml');
+}
+
+/** `****` + 末 4 位；空值返回空串。界面与日志只用这个，绝不回显明文。 */
+export function maskApiKey(value) {
+  const v = String(value || '').trim();
+  if (!v) return '';
+  return v.length <= 4 ? '****' : `****${v.slice(-4)}`;
+}
+
+/**
+ * Key 的**可写入**判据：只允许 YAML 里无需转义的字符。
+ * 为什么必须校验：写进 `refs:` 的是裸标量，含引号/冒号/换行会破坏整份文档，
+ * 而 dsh 遇到坏文档是**整体拒绝**（不是跳过），等于把作者的其它凭据一起弄坏。
+ * @returns {{ok: boolean, reason?: string}}
+ */
+export function validateDeepSeekKey(value) {
+  const v = String(value || '').trim();
+  if (!v) return { ok: false, reason: 'Key 不能为空' };
+  if (v.length < 10) return { ok: false, reason: 'Key 太短，请检查是否复制完整' };
+  if (v.length > 200) return { ok: false, reason: 'Key 过长（超过 200 字符）' };
+  if (!/^[A-Za-z0-9_-]+$/.test(v)) return { ok: false, reason: 'Key 只能包含字母、数字、- 和 _（不能有空格、冒号、引号或换行）' };
+  return { ok: true };
+}
+
+/** 从凭据文档里读出 `refs.DEEPSEEK_API_KEY`；读不到返回空串。纯函数。 */
+export function parseDeepSeekKeyFromCredentials(text) {
+  const m = /^[ \t]*DEEPSEEK_API_KEY[ \t]*:[ \t]*(\S+)[ \t]*$/m.exec(String(text || ''));
+  return m ? m[1] : '';
+}
+
+/**
+ * 把 `refs.DEEPSEEK_API_KEY` 改成新值，**其它行逐字保留**。纯函数（可离线断言）。
+ *
+ * 三种情形：已有该行 → 只换值；有 `refs:` 段但没有该行 → 插在 `refs:` 之后；
+ * 整份为空/没有 `refs:` → 补出最小的 version-1 文档。
+ * @param {string} text 原文件内容
+ * @param {string} key 新 Key（调用方负责先过 validateDeepSeekKey）
+ */
+export function patchDeepSeekKeyInCredentials(text, key) {
+  const src = String(text ?? '');
+  const value = String(key || '').trim();
+  const line = `  DEEPSEEK_API_KEY: ${value}`;
+  const existing = /^([ \t]*)DEEPSEEK_API_KEY[ \t]*:[ \t]*\S*[ \t]*$/m;
+  if (existing.test(src)) {
+    return src.replace(existing, (_m, indent) => `${indent || '  '}DEEPSEEK_API_KEY: ${value}`);
+  }
+  const refsLine = /^refs:[ \t]*$/m;
+  if (refsLine.test(src)) {
+    return src.replace(refsLine, (m) => `${m}\n${line}`);
+  }
+  if (!src.trim()) return `version: 1\nrefs:\n${line}\n`;
+  // 没有 refs 段：插在 version 行之后；连 version 都没有就在开头补一节——
+  // 但那种文件 dsh 本来就会整份拒绝，界面会先把原因说清楚（见 readDshCredential）。
+  if (/^version:[ \t]*1[ \t]*$/m.test(src)) {
+    return src.replace(/^version:[ \t]*1[ \t]*$/m, (m) => `${m}\nrefs:\n${line}`);
+  }
+  return `version: 1\nrefs:\n${line}\n${src}`;
+}
+
+/** 读该 home 的凭据现状（只回掩码，不回明文）。 */
+export function readDshCredential(home) {
+  const file = dshCredentialFilePath(home);
+  const out = { home: String(home || ''), file, exists: false, configured: false, mask: '', error: '' };
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+    out.exists = true;
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return out;
+    out.error = `读取失败：${e.message}`;
+    return out;
+  }
+  if (text.trim() && !/^version:[ \t]*1[ \t]*$/m.test(text)) {
+    out.error = '该文件缺少 `version: 1`（旧版布局），dsh 会整份拒绝；请先用 dsh 启动一次让它在原处完成迁移';
+    return out;
+  }
+  const key = parseDeepSeekKeyFromCredentials(text);
+  out.configured = Boolean(key);
+  out.mask = maskApiKey(key);
+  return out;
+}
+
+/**
+ * 把 Key 写进该 home 的凭据文件：先备份原文件，再原子替换（临时文件 + rename）。
+ * 目录不存在时**不新建**（那是 dsh 的 home，不是工坊的东西），直接如实报错。
+ */
+export function writeDshCredential(home, key) {
+  const checked = validateDeepSeekKey(key);
+  if (!checked.ok) return { ok: false, error: checked.reason };
+  const dir = String(home || '');
+  if (!dir || !fs.existsSync(dir)) return { ok: false, error: `DSH home 不存在：${dir || '(空)'}` };
+  const file = dshCredentialFilePath(dir);
+  let original = '';
+  let existed = false;
+  try {
+    original = fs.readFileSync(file, 'utf8');
+    existed = true;
+  } catch (e) {
+    if (!e || e.code !== 'ENOENT') return { ok: false, error: `读取原文件失败：${e.message}` };
+  }
+  if (existed && original.trim() && !/^version:[ \t]*1[ \t]*$/m.test(original)) {
+    return { ok: false, error: '该文件缺少 `version: 1`（旧版布局），dsh 会整份拒绝；请先用 dsh 启动一次让它完成迁移' };
+  }
+  const patched = patchDeepSeekKeyInCredentials(original, String(key).trim());
+  if (patched === original) return { ok: true, path: file, backup: '', changed: false, mask: maskApiKey(key) };
+  let backup = '';
+  try {
+    if (existed) {
+      backup = `${file}.bak`;
+      fs.writeFileSync(backup, original, 'utf8');
+    }
+    const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+    fs.writeFileSync(tmp, patched, 'utf8');
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    return { ok: false, error: `写入失败：${e.message}` };
+  }
+  return { ok: true, path: file, backup, changed: true, mask: maskApiKey(key) };
+}
+
 // 一次性迁移还悬着（settings.yaml 还在）却又要带补丁启动 = 上游"丢写"缺陷的触发条件。
 // 这里**只告警、不擅自迁移**：改用户的持久配置是 dsh 的职责，工坊只保证"不静默"。
 // 进程内只报一次，避免每个任务都刷同一条。
@@ -1046,7 +1185,7 @@ export async function runHarnessTaskWithProgress(prompt, options = {}, onChunk) 
             recordHarnessTrace('harness 任务（慢通道）', { t0: traceT0, model: options.model || '', status: 'ok', result: stdout.trim() });
             resolve(stdout.trim());
           } else {
-            const err = new Error(readableErrorMessage(stderr, `Harness 退出码：${code}`));
+            const err = new Error(harnessFailureMessage(stderr, code, spawnCwd, resolveTaskDshHome() || ''));
             err.code = 'HARNESS_EXIT';
             err.stderr = stderr;
             log({
@@ -1080,6 +1219,42 @@ export async function runHarnessTaskWithProgress(prompt, options = {}, onChunk) 
   // 决策 D8-#2：只有**回退路径**（没能建起每任务 settings）才需要串行化。
   // 走 `--patch` 的任务不碰任何全局状态，可以真并行——这正是吞吐从 1 回到 2 的原因。
   return willSerialize ? withModelSwitch(runTask) : runTask();
+}
+
+/**
+ * dsh 子进程**非零退出**时给作者看的消息（纯函数，便于零成本离线断言）。
+ *
+ * 2026-12-13 真实故障：dsh 仓库根 `node_modules` 被清空后，每个 AI 任务都以
+ * `Cannot find package '@deepseek-ai/dsh-app-boot'` 崩溃退出；`readableErrorMessage`
+ * 当时只取到崩溃报告的源码定位行，作者在「AI 报错历史」里看到的是
+ * `node:internal/modules/package_json_reader:301` —— 一条既看不懂、也不指向任何动作的信息。
+ *
+ * 判据只认**观测到的 stderr 文本**：只有真的出现 `Cannot find package` 才给安装指引，
+ * 其它失败（模型报错、超时、插件抛错）原样回显，不硬套一句"去装依赖"。
+ *
+ * 2026-12-13 同一天的第二起：dsh 侧存的 DeepSeek Key 被平台判为无效
+ * （`dsh: AUTH: Authentication Fails, Your api key: ****3bce is invalid`）。
+ * 错误本身够清楚，但作者不知道写作任务用的是**专用 home**（`~/.dsh-novel`），
+ * 跟他以为的 `~/.dsh` 不是同一份 key —— 于是"我明明在设置里改过 key"却毫无作用。
+ *
+ * @param {string} stderr 子进程 stderr 原文
+ * @param {number|string} code 退出码
+ * @param {string} [cwd] 子进程工作目录（dsh 仓库根），用于给出可直接照抄的命令
+ * @param {string} [home] 本任务实际使用的 DSH home（key 真正存放的位置）
+ */
+export function harnessFailureMessage(stderr, code, cwd = '', home = '') {
+  const text = String(stderr || '');
+  const first = readableErrorMessage(text, `Harness 退出码：${code}`);
+  const missing = /Cannot find package '([^'\r\n]+)'/.exec(text);
+  if (missing) {
+    const where = cwd ? `在 ${cwd} 执行` : '在 dsh 仓库根目录执行';
+    return `本地创作内核（DSH）依赖缺失：找不到包 ${missing[1]}。请${where} pnpm install 后重试`;
+  }
+  if (/AUTH: Authentication Fails|api key[^:\r\n]*\bis invalid/i.test(text)) {
+    const where = home ? `${home}\\.credentials.yaml 里的 DEEPSEEK_API_KEY` : '本地内核实际使用的 DEEPSEEK_API_KEY';
+    return `${first}。请把 ${where} 换成有效 Key（或用 dsh web 的 Models 页写入）后重启工坊`;
+  }
+  return first;
 }
 
 /**

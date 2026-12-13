@@ -670,6 +670,12 @@ const HELP_TEXT = {
     title: '为什么要填 dsh 仓库路径？',
     body: '工坊要调用 dsh 来完成深度创作，就得知道它装在哪。按顺序自动找：环境变量 NOVELSTUDIO_DSH_REPO → 这里填的路径 → 环境变量 DSH_HOME → 工坊仓库隔壁的 deepseek-harness。找不到时填一次即可，下次启动仍然有效。'
   },
+  dsh_task_key: {
+    title: '为什么还要单独填一把 Key？',
+    body: 'AI 写作任务跑在一个**专用**的 dsh home（默认 ~/.dsh-novel）里，它读的模型凭据是该 home 自己文件里的 refs.DEEPSEEK_API_KEY，跟本页「API 配置」那把 Key 是两份东西——'
+      + '两把不一致时的表现就是任务报 AUTH: Authentication Fails 而工坊其它 AI 功能正常。'
+      + '这里填的会写进上一行显示的凭据文件（写入前自动备份成 .credentials.yaml.bak），保存后立刻生效，不用重启。'
+  },
   tool_list: {
     title: '这张清单是什么？',
     body: '本工坊的完整能力由几个互相独立的本机工具拼成。这张表逐项告诉你：它是干什么的、你现在装没装（真的去磁盘看了）、不装会少什么功能、去哪儿装。只有 Node.js 是必需的。'
@@ -8938,6 +8944,15 @@ function dshCardHtml() {
         <button class="btn small secondary" data-action="open-folder" data-target="plugin"> 插件源码</button>
         <button class="btn small secondary" data-action="open-folder" data-target="data"> 数据目录</button>
       </div>
+      <div class="field mt-12">
+        <label>写作任务用的 DeepSeek Key ${helpDot('dsh_task_key')}</label>
+        <input id="dsh-key-input" type="password" autocomplete="new-password" placeholder="加载中…">
+        <div class="field-help">写作任务跑在专用 dsh home 里，读的是它自己的凭据文件（不是上面「API 配置」里那把 Key）。留空 = 不改动。</div>
+      </div>
+      <div id="dsh-key-status" class="field-help">加载中…</div>
+      <div class="row mt-8">
+        <button class="btn small" data-action="save-dsh-key">保存 Key</button>
+      </div>
     </div>`;
 }
 
@@ -9027,6 +9042,26 @@ function renderEnvTools() {
     `<div class="muted">settings.yaml：<code>${esc(d.settings_file || '')}</code></div>`,
     checked ? `<details class="env-details"><summary>它按顺序找过这些位置（共 ${(d.checked || []).length} 处）</summary>${checked}</details>` : ''
   ].join(' ');
+  // 写作任务的 Key：只显示掩码与文件路径（明文既不回显、也不进日志）。
+  const cred = d.credential || {};
+  const keyBox = $('#dsh-key-status');
+  if (keyBox) {
+    const keyInput = $('#dsh-key-input');
+    if (keyInput) {
+      // 已经有内容时不覆盖（作者可能正在输入）：只更新占位说明。
+      if (!keyInput.value) {
+        keyInput.placeholder = cred.configured
+          ? `已配置 ${cred.mask || '****'}；留空 = 不改动`
+          : '未配置：填入 DeepSeek 平台的 Key（sk-…）';
+      }
+    }
+    keyBox.innerHTML = [
+      `写作任务 Key：${cred.configured ? `已配置 <b>${esc(cred.mask || '****')}</b>` : '<b>未配置</b>'}`,
+      `文件：<code>${esc(cred.file || '')}</code>`,
+      cred.error ? `<span style="color:var(--red,#ef4444)">${esc(cred.error)}</span>` : '',
+      cred.note ? `<span class="muted">${esc(cred.note)}</span>` : ''
+    ].filter(Boolean).join(' · ');
+  }
 }
 
 async function loadOpenVikingStatus() {
@@ -21851,6 +21886,31 @@ async function handleAction(action, actionEl, e) {
           await loadEnvTools();
         } catch (e) {
           // 填了一个不是 dsh 仓库的目录时后端会明确拒绝，这里原样把原因显示出来。
+          toast('保存失败：' + e.message, 'error');
+        } finally {
+          btn.disabled = false;
+          btn.textContent = oldText;
+        }
+        break;
+      }
+
+      case 'save-dsh-key': {
+        const input = $('#dsh-key-input');
+        if (!input) break;
+        const key = String(input.value || '').trim();
+        // 空输入 = 不改动（与 OpenViking 卡一致）：要"清除"没有意义——清掉就没法写作了。
+        if (!key) { toast('请先填入 Key（留空 = 不改动）', 'error'); break; }
+        const btn = actionEl;
+        btn.disabled = true;
+        const oldText = btn.textContent;
+        btn.textContent = '保存中…';
+        try {
+          const out = await api('/env/dsh_credential', { method: 'PUT', body: { api_key: key } });
+          input.value = '';
+          const c = out.credential || {};
+          toast(out.changed ? `已写入写作任务的 Key（${c.mask || ''}）` : '与现有内容相同，未改动', 'success');
+          await loadEnvTools();
+        } catch (e) {
           toast('保存失败：' + e.message, 'error');
         } finally {
           btn.disabled = false;

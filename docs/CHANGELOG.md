@@ -5,6 +5,34 @@
 
 ---
 
+### 🛠 v1.3.1（2026-12-13）
+
+> 承接 `v1.3.0`。本版只做一件事：把「AI 写作任务失败」从一句看不懂的源码定位，变成能照着做的指引，
+> 并在界面里补上**写作任务专用 Key** 的填写入口。不改任何创作逻辑、判据阈值、数据库结构与计费路径。
+
+- **报错可读性**：`readableErrorMessage()` 此前取的是 Node 崩溃报告的**首行（源码定位）**，于是 `Cannot find package '…'`
+  这种真因被丢掉、界面只剩 `node:internal/modules/package_json_reader:301`。现在优先取 `XxxError [CODE]: 原因` 那一行，
+  普通一句人话仍原样返回，仅在"首个非栈帧行"是源码定位时才改道。
+- **两条可执行指引**（`harnessFailureMessage()`，纯函数）：子进程 stderr 出现 `Cannot find package` → 指出 dsh 仓库目录与
+  `pnpm install`；出现 `AUTH: Authentication Fails` / `api key … is invalid` → 指出**真正存 key 的那份文件**
+  （写作任务专用 home 的 `.credentials.yaml`，默认 `~/.dsh-novel/`）。其它失败原样回显，不硬套指引（有阴性对照断言）。
+- **新增填写入口**：`⚙️ AI 设置 → 🛠 本地创作内核（dsh）` 卡新增「写作任务用的 DeepSeek Key」输入框与状态行。
+  为什么要单独一把：写作任务跑在专用 home，模型凭据读该 home 的 `refs.DEEPSEEK_API_KEY`，与「API 配置」里那把是**两份**；
+  两把不一致时的表现正是任务报 AUTH 而其它 AI 功能正常（本次实况）。
+  - 端点：`GET /api/env/dsh_credential`（只回掩码 + 文件路径）、`PUT /api/env/dsh_credential`（写入）。
+  - 写入语义：先校验字符集（含空格/冒号/引号/换行一律拒绝，避免破坏 YAML 让 dsh 整份拒绝文档）→ 备份成 `.credentials.yaml.bak`
+    → 临时文件 + rename 原子替换；只改 `DEEPSEEK_API_KEY` 那一行，`records` 段与其它内容逐字保留。旧版无 `version: 1` 的文件拒绝并说明原因。
+  - home 一律取自 `harnessRuntimeInfo().task_home`（与界面显示同一份），不另算一套。
+- **文档**：`docs/新手入门.md` 补该输入框说明与两条排错行（`Cannot find package` / `AUTH … is invalid`）。
+- **验证（全部零计费）**：`ci-offline-checks` **82/82 通过**；`frontend-test` ALL PASS；`test-dsh-launch` 23/23（新增 3a–3i）；
+  `env-tools-test` ALL PASS（新增 D1–D14，含"非法 Key 不落盘""其它行一字不动""旧版布局拒绝"等阴性对照）；
+  另用隔离实例对 `GET/PUT /api/env/dsh_credential` 做端到端核对（E1–E8：只回掩码、写后 records 段保留、备份含旧 Key、非法 Key 400 且文件未变）。
+- **未验证**：真实付费出稿（需作者点击）；Windows 以外平台；`~/.dsh`（桌面版 home）里同一把失效 Key 的替换（本次未改）。
+- **回滚**：删两个接口块与 `harness.js` 的凭据函数、撤 `public/app.js` 的输入框与动作、撤 `logger.js` 的取值判据；
+  已写入的凭据文件可用同名 `.bak` 覆盖回去。数据库无 schema 变更。
+
+---
+
 ### 🚀 v1.3.0 正式版（2026-12-09）
 
 > 承接 `v1.2.7`。本版把 2026-11-26 起的一整批工作合并为正式版：界面重做、故事设计改版、门禁与提交契约硬化、文档收口。

@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { db, withTransaction, inTransaction, migrationDiagnostics } from './db.js';
-import { isHarnessAvailable, isHarnessBuilt, runHarnessTaskWithProgress, modelSwitchLoad, harnessRuntimeInfo, setHarnessRepoOverride, looksLikeDshRepo, bootstrapHarnessSettings, dshSettingsPath } from './harness.js';
+import { isHarnessAvailable, isHarnessBuilt, runHarnessTaskWithProgress, modelSwitchLoad, harnessRuntimeInfo, setHarnessRepoOverride, looksLikeDshRepo, bootstrapHarnessSettings, dshSettingsPath, readDshCredential, writeDshCredential } from './harness.js';
 import { readZip } from './zip-reader.mjs';
 import * as ImportGuard from './ai/import/guard.mjs';
 import { htmlToPlain, plainText, plainTextHead, plainTextTail } from './text-utils.js';
@@ -9589,6 +9589,8 @@ async function handleStoryStateRoute({ segments, method, query, req, res }) {
         looks_like_dsh: dsh.looks_like_dsh,
         checked: dsh.checked, override: dsh.override,
         profile: dsh.profile, settings_file: dsh.settings_file, task_home: dsh.task_home,
+        // 写作任务的模型 Key 现状（只有掩码）：界面据此显示"已配置 ****abcd / 未配置"。
+        credential: dshTaskCredentialStatus(),
         plugin,
         version: launcher.version,
         launcher,
@@ -9659,8 +9661,55 @@ async function handleStoryStateRoute({ segments, method, query, req, res }) {
     });
   }
 
-  // 填 dsh 仓库路径（AI 设置页「本地创作内核」卡）。与 OpenViking 卡同构：存设置 → 立即注入 → 复检。
-  if (resource === 'env' && segments[2] === 'dsh_repo' && method === 'PUT') {
+  // 写作任务用的 DeepSeek Key：它住在**写作任务实际使用的 DSH home** 的 `.credentials.yaml` 里，
+// 跟本页「API 配置」那把是两份东西（2026-12-13 作者就被这一点坑过一次：改了一把、任务读另一把）。
+// 这里只做三件事：算清"到底读哪份文件"、把现状报出去（只报掩码）、写进去（先备份再原子替换）。
+// ⚠️ home 一律取自 harnessRuntimeInfo().task_home（与界面显示同一份），不在这里另算一套。
+function dshTaskCredentialStatus() {
+  const info = harnessRuntimeInfo();
+  const th = info.task_home || {};
+  const dedicated = String(th.home || '');
+  // 专用 home 不可用时，子进程继承启动器的 DSH_HOME（都不可用才落到 ~/.dsh）——
+  // 与 harnessChildEnv() 的决策一致，否则界面会指错文件。
+  const fallback = String(process.env.DSH_HOME || '').trim() || path.join(os.homedir(), '.dsh');
+  const home = dedicated || fallback;
+  const cred = readDshCredential(home);
+  return {
+    ...cred,
+    home,
+    dedicated_home: Boolean(dedicated),
+    note: dedicated ? '' : `专用 home 不可用，写作任务会退回共享 home：${home}`
+  };
+}
+
+// 写作任务的 DeepSeek Key：读现状（只回掩码）/ 写入（先备份再原子替换）。
+// 与「API 配置」那把 Key 是两份东西——这条端点存在的理由就是让作者不必再手改 YAML。
+if (resource === 'env' && segments[2] === 'dsh_credential' && method === 'GET') {
+  const cred = dshTaskCredentialStatus();
+  return sendJSON(res, 200, { ok: true, credential: cred });
+}
+if (resource === 'env' && segments[2] === 'dsh_credential' && method === 'PUT') {
+  const author = requireAuthorChannel(req, '写作任务 Key 配置');
+  if (!author.ok) return sendError(res, author.status, author.message);
+  const parsed = await readBodyOrError(req, res);
+  if (!parsed.ok) return;
+  const body = parsed.body || {};
+  if (typeof body.api_key !== 'string') return sendError(res, 400, '缺少 api_key 字段');
+  const home = dshTaskCredentialStatus().home;
+  const out = writeDshCredential(home, body.api_key);
+  if (!out.ok) return sendError(res, 400, out.error || '写入失败');
+  const cred = dshTaskCredentialStatus();
+  // 只记路径与掩码：Key 明文既不进日志、也不回给前端（前端只需知道"已配置 + 尾号"）。
+  log({
+    level: 'info', layer: 'harness', kind: 'dsh_credential_saved',
+    message: `写作任务的 DeepSeek Key 已更新（${out.changed ? '已写入' : '内容相同，未改动'}）：${out.path}`,
+    context: { path: out.path, backup: out.backup || '', mask: out.mask, home, dedicated_home: cred.dedicated_home }
+  });
+  return sendJSON(res, 200, { ok: true, changed: out.changed, backup: out.backup || '', credential: cred });
+}
+
+// 填 dsh 仓库路径（AI 设置页「本地创作内核」卡）。与 OpenViking 卡同构：存设置 → 立即注入 → 复检。
+if (resource === 'env' && segments[2] === 'dsh_repo' && method === 'PUT') {
     const author = requireAuthorChannel(req, 'dsh 仓库配置');
     if (!author.ok) return sendError(res, author.status, author.message);
     const parsed = await readBodyOrError(req, res);

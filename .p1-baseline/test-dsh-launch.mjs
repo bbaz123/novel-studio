@@ -11,7 +11,8 @@
  * 用法：node .p1-baseline/test-dsh-launch.mjs
  */
 import path from 'node:path';
-import { builtCounterpartOf, shouldUseBuiltEntry } from '../harness.js';
+import { builtCounterpartOf, shouldUseBuiltEntry, harnessFailureMessage } from '../harness.js';
+import { readableErrorMessage } from '../logger.js';
 
 let passed = 0;
 const failures = [];
@@ -95,9 +96,67 @@ const check = (name, cond, detail = '') => {
     shouldUseBuiltEntry({ builtExists: false, builtMtime: NaN, srcNewestMtime: T, forced: 'built' }).use === false);
 }
 
+// ---------- 3) 启动失败的可读消息（2026-12-13 真实崩溃报告） ----------
+// 事故原文：dsh 仓库根 node_modules 被清空 → 每个任务都以 ERR_MODULE_NOT_FOUND 崩溃。
+// 作者在「AI 报错历史」里只看到 `node:internal/modules/package_json_reader:301`
+// —— 崩溃报告的**首行是源码定位**，不是原因；真正的原因在 `Error [CODE]: …` 那一行。
+{
+  const stderr = `node:internal/modules/package_json_reader:301
+  throw new ERR_MODULE_NOT_FOUND(packageName, fileURLToPath(base), null);
+  ^
+
+Error [ERR_MODULE_NOT_FOUND]: Cannot find package '@deepseek-ai/dsh-app-boot' imported from C:\\r\\apps\\cli\\lib\\bin.js
+    at Object.getPackageJSONURL (node:internal/modules/package_json_reader:301:9)
+    at packageResolve (node:internal/modules/esm/resolve:768:81)
+`;
+  const repoDir = path.join('C:', 'r');
+  const msg = harnessFailureMessage(stderr, 1, repoDir);
+
+  check('3a 崩溃报告的源码定位行不得被当成错误消息（事故原文）',
+    msg !== 'node:internal/modules/package_json_reader:301' && !/^node:internal\//.test(msg), msg);
+  check('3b 消息必须包含真实原因：找不到哪个包',
+    /@deepseek-ai\/dsh-app-boot/.test(msg), msg);
+  check('3c 依赖缺失必须给出可照抄的修复动作（pnpm install + 仓库目录）',
+    /pnpm install/.test(msg) && msg.includes(repoDir), msg);
+
+  // ★ 阴性对照：不是"依赖缺失"的失败，绝不能硬套一句"去装依赖"，
+  //   否则真正的模型/插件故障会被一句误导性的安装指引掩盖。
+  const plainStderr = 'TypeError: Cannot read properties of undefined (reading \'id\')\n    at run (C:\\r\\harness.js:12:9)\n';
+  const plainMsg = harnessFailureMessage(plainStderr, 3, repoDir);
+  check('3d [阴性对照] 非依赖缺失的失败原样回显，不出现 pnpm install',
+    plainMsg === 'TypeError: Cannot read properties of undefined (reading \'id\')' && !/pnpm install/.test(plainMsg),
+    plainMsg);
+
+  // 普通一句人话（无 "Error:" 前缀）行为不变——这条钉住"不要把正常错误也改道"。
+  check('3e 普通人话消息原样返回（不回显栈帧、不截断）',
+    readableErrorMessage('Cannot connect to the provider: 401 unauthorized', 'fallback')
+      === 'Cannot connect to the provider: 401 unauthorized');
+  // 只有一行源码定位时退回旧行为（宁可给一句粗糙定位，也不能返回 fallback 把线索清零）。
+  check('3f 只剩源码定位行时退回它，不退化成 fallback',
+    readableErrorMessage('node:internal/modules/package_json_reader:301', 'fallback')
+      === 'node:internal/modules/package_json_reader:301');
+
+  // 2026-12-13 第二起真实故障：dsh 侧存的 DeepSeek Key 被判无效。
+  // 写作任务用的是**专用 home**（~/.dsh-novel），与作者以为的 ~/.dsh 不是同一份 key，
+  // 所以消息必须点出"哪一份文件"，否则他会去改错地方。
+  const authStderr = 'dsh: AUTH: Authentication Fails, Your api key: ****3bce is invalid (request_id: 955db32f)\n';
+  const novelHome = path.join('C:', 'Users', 'someone', '.dsh-novel');
+  const authMsg = harnessFailureMessage(authStderr, 1, repoDir, novelHome);
+  check('3g Key 失效时指出真正存 key 的那份文件（专用 home 的 .credentials.yaml）',
+    /AUTH: Authentication Fails/.test(authMsg) && authMsg.includes(path.join(novelHome, '.credentials.yaml'))
+      && /DEEPSEEK_API_KEY/.test(authMsg), authMsg);
+  check('3h [阴性对照] 非 AUTH 的模型报错不得套用 key 指引',
+    !/credentials\.yaml/.test(harnessFailureMessage('Rate limit reached for model\n', 1, repoDir, novelHome)));
+  check('3i 依赖缺失与 key 失效是两条不同的指引（互不串味）',
+    /pnpm install/.test(harnessFailureMessage(stderr, 1, repoDir, novelHome))
+      && !/credentials\.yaml/.test(harnessFailureMessage(stderr, 1, repoDir, novelHome)));
+}
+
 console.log(`\n=== ${failures.length ? failures.length + ' FAILURES' : 'ALL PASS'} ===  （通过 ${passed} 条）`);
 console.log(`
 变异锚点（改坏实现应让对应断言变红）：
   · shouldUseBuiltEntry 去掉 "srcNewestMtime > builtMtime" 这条 → 2c 变红（陈旧构建会被静默使用）
-  · builtCounterpartOf 把正则放宽成任意 .ts                          → 1d 变红（会去猜一个不存在的路径）`);
+  · builtCounterpartOf 把正则放宽成任意 .ts                          → 1d 变红（会去猜一个不存在的路径）
+  · readableErrorMessage 退回"取第一个非栈帧行"                        → 3a/3b 变红（崩溃报告又只剩源码定位）
+  · harnessFailureMessage 无条件加"去装依赖"                           → 3d 变红（真实故障被误导性指引掩盖）`);
 if (failures.length) process.exit(1);

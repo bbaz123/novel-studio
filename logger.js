@@ -59,12 +59,33 @@ let dbInitFailed = false;
 let dedupMap = new Map(); // key -> last logged timestamp
 const stmtCache = new Map();
 
-// 可读错误消息：取第一行非栈帧文本，截断到 400 字符。server.js 与 harness.js 共用（避免重复实现）。
+// 可读错误消息：取第一行**真正说明原因**的文本，截断到 400 字符。server.js 与 harness.js 共用（避免重复实现）。
+//
+// ⚠️ 2026-12-13 真实故障（作者在「AI 报错历史」里看到的就这一句）：
+// dsh 子进程因依赖缺失崩溃，stderr 是 Node 的**崩溃报告**，形状是
+//     node:internal/modules/package_json_reader:301     ← 首行只是源码定位，不是原因
+//       throw new ERR_MODULE_NOT_FOUND(...)
+//       ^
+//     Error [ERR_MODULE_NOT_FOUND]: Cannot find package '@deepseek-ai/dsh-app-boot' …
+// 旧实现"取第一个非栈帧行"于是把首行的源码定位当成了消息，界面上只剩
+// `node:internal/modules/package_json_reader:301`——真正的原因（找不到哪个包）被彻底丢掉。
+// 现在的顺序：① 真正的错误行（`XxxError [CODE]: 原因`）→ ② 第一个既非栈帧、也非源码定位、也非噪声的行
+// → ③ 退回旧行为（首行）。这样普通错误（无 "Error:" 前缀的人话）行为不变，崩溃报告才被纠正。
+const SOURCE_LOCATION_RE = /^(?:[A-Za-z]:[\\/][^\s:]+|node:internal[\\/][^\s:]+|file:\/\/\S+|[^\s:\\/]+\.(?:c|m)?js):\d+(?::\d+)?$/;
+const ERROR_SUMMARY_RE = /(?:^|\s)[A-Za-z_$][\w$.]*Error(?:\s*\[[A-Za-z0-9_]+\])?\s*:\s*\S/;
+
 export function readableErrorMessage(err, fallback = '未知错误') {
   const text = String(err?.message || err || '').trim();
   if (!text) return fallback;
-  const lines = text.split(/\r?\n/).map((l) => l.trim());
-  const first = lines.find((l) => l && !/^\s*at\s+/.test(l)) || lines[0] || '';
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const isStackFrame = (l) => /^at\s+/.test(l);
+  // 崩溃报告里的噪声：插入符、Node 版本行、源代码回显行。
+  const isNoise = (l) => /^\^+$/.test(l) || /^Node\.js v\d/.test(l) || /^throw new /.test(l);
+  const summary = lines.find((l) => !isStackFrame(l) && ERROR_SUMMARY_RE.test(l));
+  const first = summary
+    || lines.find((l) => !isStackFrame(l) && !SOURCE_LOCATION_RE.test(l) && !isNoise(l))
+    || lines[0]
+    || '';
   return (first.length > 400 ? first.slice(0, 400) + '…' : first) || fallback;
 }
 
