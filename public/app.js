@@ -82,6 +82,7 @@ const state = {
   apiTestResults: {}, // N-07：连接测试结果驻留显示（config_id → {ok, at, msg}）
   ovStatus: null, // AI 设置页「OpenViking 记忆库」卡的状态（GET /novel/openviking）
   envTools: null, // AI 设置页「工具与环境清单」卡的检测结果（GET /env/tools）
+  ocbBudget: null, // AI 设置页「一键成书 · 单次费用上限」卡的状态（GET /novel/ocb-budget）
   // 专项 A：默认两栏（编辑器更宽、参考面板收起，需要时再切三栏）
   editorLayout: localStorage.getItem('ns_editor_layout') || 'two',
   // 参考面板：当前页签 + 词条预览默认折叠为标题（专项 A）
@@ -675,6 +676,13 @@ const HELP_TEXT = {
     body: 'AI 写作任务跑在一个**专用**的 dsh home（默认 ~/.dsh-novel）里，它读的模型凭据是该 home 自己文件里的 refs.DEEPSEEK_API_KEY，跟本页「API 配置」那把 Key 是两份东西——'
       + '两把不一致时的表现就是任务报 AUTH: Authentication Fails 而工坊其它 AI 功能正常。'
       + '这里填的会写进上一行显示的凭据文件（写入前自动备份成 .credentials.yaml.bak），保存后立刻生效，不用重启。'
+  },
+  ocb_budget_cap: {
+    title: '单次费用上限是怎么算的？',
+    body: '一键成书每开一次运行，最多花到这个金额就自动暂停（按 provider 返回的真实 usage 记账；没有 usage 时按保守估算占位）。'
+      + '默认 2 元防手滑，最多可调到 100 元——100 是程序里的硬上限，不随设置变化。'
+      + '来源有三层，越靠前越优先：① 本页保存的值 ② 启动服务时的环境变量 NOVELSTUDIO_OCB_BUDGET_CAP_CNY ③ 默认 2 元。'
+      + '本页保存立即生效，不需要重启服务；向导里"费用上限"能填的最大值跟着这里走。'
   },
   tool_list: {
     title: '这张清单是什么？',
@@ -8925,6 +8933,29 @@ function openVikingCardHtml() {
     </div>`;
 }
 
+// 一键成书 · 单次费用上限卡。
+// 为什么放在 AI 设置页：这个上限是"花多少钱"的策略，跟模型/Key 同属一处；作者不该为了改一个
+// 数字去翻环境变量、更不该被要求重启服务。改动立即生效（服务端注入，见 server.js 的 applyOcbBudgetCap）。
+function ocbBudgetCardHtml() {
+  return `
+    <div class="card mt-12" id="ocb-budget-card">
+      <div class="card-head">
+        <span class="card-title"> 一键成书 · 单次费用上限 ${helpDot('ocb_budget_cap')}</span>
+        <button class="btn small secondary" data-action="refresh-ocb-budget">刷新</button>
+      </div>
+      <div class="field">
+        <label>单次运行最多花多少（元）</label>
+        <input id="ocb-budget-input" type="number" min="0.01" max="100" step="0.01" autocomplete="off" placeholder="加载中…">
+        <div class="field-help">默认 2 元；最多 100 元（代码里的硬上限）。保存立即生效，不需要重启服务。</div>
+      </div>
+      <div id="ocb-budget-status" class="field-help">加载中…</div>
+      <div class="row mt-8">
+        <button class="btn small" data-action="save-ocb-budget">保存并生效</button>
+        <button class="btn small secondary" data-action="reset-ocb-budget">恢复默认 2 元</button>
+      </div>
+    </div>`;
+}
+
 function dshCardHtml() {
   return `
     <div class="card mt-12" id="dsh-card">
@@ -9076,6 +9107,47 @@ async function loadOpenVikingStatus() {
   if (state.envTools) renderEnvTools();
 }
 
+// 一键成书 · 单次费用上限卡的状态渲染。
+// 三条信息缺一不可：**生效值**（不是"我猜的值"）、**来源**（设置页/环境变量/默认）、**硬上限**。
+// 只显示数值的话，作者看到 2 元也分不清"这是默认值"还是"我上次存的值被丢了"。
+function renderOcbBudgetStatus() {
+  const s = state.ocbBudget;
+  const box = $('#ocb-budget-status');
+  if (!box) return;
+  if (!s || s.error) {
+    box.textContent = `读取失败：${(s && s.error) || '未知错误'}`;
+    return;
+  }
+  const cap = Number(s.budget_cap_cny) > 0 ? Number(s.budget_cap_cny) : 2;
+  const hard = Number(s.hard_cap_cny) > 0 ? Number(s.hard_cap_cny) : 100;
+  const input = $('#ocb-budget-input');
+  if (input) {
+    input.max = String(hard);
+    input.placeholder = `当前生效：${cap} 元`;
+    // 不覆盖作者正在输入的内容（保存失败时他还要接着改这一格）。
+    if (!input.value) input.value = String(cap);
+  }
+  // 环境变量存在但没生效时必须说出来：否则作者会以为"环境变量还在管着上限"。
+  const envNote = (Number(s.env_cap_cny) > 0 && s.budget_cap_source !== 'env')
+    ? ` · 环境变量 ${s.env_cap_cny} 元当前不生效（设置页优先）`
+    : '';
+  box.innerHTML = [
+    `生效上限：<b>${esc(cap)} 元</b>`,
+    `来源：${esc(s.budget_cap_source_label || s.budget_cap_source || '默认值')}`,
+    `硬上限：${esc(hard)} 元（不可超过）`,
+    envNote ? `<span class="muted">${esc(envNote.replace(/^ · /, ''))}</span>` : ''
+  ].filter(Boolean).join(' · ');
+}
+
+async function loadOcbBudget() {
+  try {
+    state.ocbBudget = await api('/novel/ocb-budget');
+  } catch (e) {
+    state.ocbBudget = { error: isStaleServerError(e) ? STALE_SERVER_HINT : (e.message || '读取失败') };
+  }
+  renderOcbBudgetStatus();
+}
+
 async function loadEnvTools() {
   try {
     state.envTools = await api('/env/tools');
@@ -9149,6 +9221,7 @@ async function renderAI(content) {
       }).join('') || '<div class="empty">还没有 API 配置</div>'}
     </div>
     ${openVikingCardHtml()}
+    ${ocbBudgetCardHtml()}
     ${dshCardHtml()}
     ${toolListCardHtml()}
     <div class="card mt-12">
@@ -9166,6 +9239,8 @@ async function renderAI(content) {
   // 两张新卡各自异步加载：慢/失败都不阻塞页面渲染（失败也只在自己卡里显示原因）。
   loadOpenVikingStatus();
   loadEnvTools();
+  // 费用上限卡同样异步：它读的是服务端真值（来源也要显示），慢一点也不该卡住页面。
+  loadOcbBudget();
 }
 
 const AI_ACTION_LABELS = {
@@ -21817,6 +21892,56 @@ async function handleAction(action, actionEl, e) {
           btn.disabled = false;
           btn.textContent = oldText;
         }
+        break;
+      }
+
+      // ---------- AI 设置页：一键成书 · 单次费用上限卡 ----------
+      case 'save-ocb-budget': {
+        const input = $('#ocb-budget-input');
+        if (!input) break;
+        const raw = String(input.value || '').trim();
+        if (!raw) { toast('请先填一个金额（0.01–100 元）', 'error'); break; }
+        const num = Number(raw);
+        // 前端先挡一次明显的错值，免得拿一个必然 400 的请求去打服务端；
+        // 真正的裁决仍在服务端（硬上限是代码常量，前端只是提前说出来）。
+        const hard = Number(state.ocbBudget && state.ocbBudget.hard_cap_cny) > 0 ? Number(state.ocbBudget.hard_cap_cny) : 100;
+        if (!Number.isFinite(num) || num < 0.01) { toast('金额至少 0.01 元', 'error'); break; }
+        if (num > hard) { toast(`单次费用上限最多 ${hard} 元（代码里的硬上限）`, 'error'); break; }
+        const btn = actionEl;
+        btn.disabled = true;
+        const oldText = btn.textContent;
+        btn.textContent = '保存中…';
+        try {
+          state.ocbBudget = await api('/novel/ocb-budget', { method: 'PUT', body: { cap_cny: num } });
+          if (input) input.value = String(state.ocbBudget.budget_cap_cny ?? num);
+          renderOcbBudgetStatus();
+          toast(`已保存：单次上限 ${state.ocbBudget.budget_cap_cny} 元（立即生效）`, 'success');
+        } catch (e) {
+          toast('保存失败：' + e.message, 'error');
+        } finally {
+          btn.disabled = false;
+          btn.textContent = oldText;
+        }
+        break;
+      }
+
+      case 'reset-ocb-budget': {
+        if (!confirm('把一键成书的单次费用上限恢复成默认 2 元？\n\n恢复后向导里能填的「费用上限」最多还是 2 元（除非有环境变量）。')) break;
+        try {
+          state.ocbBudget = await api('/novel/ocb-budget', { method: 'PUT', body: { clear: true } });
+          const input = $('#ocb-budget-input');
+          if (input) input.value = String(state.ocbBudget.budget_cap_cny ?? 2);
+          renderOcbBudgetStatus();
+          toast(`已恢复默认：单次上限 ${state.ocbBudget.budget_cap_cny} 元`, 'success');
+        } catch (e) {
+          toast('恢复失败：' + e.message, 'error');
+        }
+        break;
+      }
+
+      case 'refresh-ocb-budget': {
+        await loadOcbBudget();
+        toast('已刷新费用上限状态', 'success');
         break;
       }
 

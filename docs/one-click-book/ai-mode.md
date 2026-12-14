@@ -124,11 +124,41 @@ CONTEXT（复用装配器）
   `settleProposals(..., action='apply')`，并把这次自动决定写入 `ocb_decisions`（含 `automation_scope`
   与 evidence refs）。快照/校验/版本历史仍然在这些原语内部生效。
 
+### 每章情节（`plan.chapters[].goal`）
+
+- 章条可带 `goal`（≤240 字）/ `must_include`（≤600）/ `hook`（≤200）/ `plotline_id`。**没有值就不建键**，
+  所以旧 plan 的形状、提示词与大纲层输出都不受影响。
+- 来源两条：向导 `plot` 步手填；或 `POST /api/one-click-book/wizard/:id/plan-chapters` 按剧情线分块生成。
+  分块规则（纯函数 `allocateChapterPlan`）：章上真有 `plotline_id` 就用真值，否则按章序把 `kind='sub'`
+  的剧情线连续分块（240 章 / 12 支线 = 每线 20 章），余数给主线（没有主线给最后一条），无支线时按全部线分；
+  再按每块 ≤12 章打包。生成结果只写**向导草稿**，不写正典；`force=false` 只补缺，续跑不重复付费。
+- `buildRunPlan` 把 `goal / must_include / hook / plotline_id` 原样透传进 `run.plan.chapters`——
+  引擎读情节只认这一处，不额外写 `chapters` 表。
+- **没有本章目标不许静默开跑**：可运行章里存在无 `goal` 的章、且请求没带 `accept_placeholder_chapters:true`
+  → `409 PLACEHOLDER_CHAPTERS_NOT_ACKED`（`detail` 带缺失数与示例章号）。该确认位进 `consent`
+  但**不进 `consent_hash`**——它和 `accepted_unpriced` 同类：确认页追加的风险接受，不是范围扩张。
+  估算警告里会写「N 章没有本章目标，会按占位章节浓缩」。
+
+### 有 goal 时的两条边界（提示词 + 大纲层）
+
+- **提示词**：`buildBlueprintPrompt` / `buildProsePrompt` 在该章 `goal` 非空时插入
+  「【本章边界（必须遵守）】」（本章目标、不得提前实现后续章目标、剧情线摘要只用于避免矛盾、
+  单章 1 主场景 / 1 转折 / 1 钩子；正文另加"后续章目标禁止写入"），并把 beats 提示收紧到 3–4 条。
+  **无 goal 时与改动前逐字节相同**（有 sha256 冻结基线守着）。
+- **大纲层**：`buildNovelContext` 只在收到 `opts.chapterPlan` 时改走 `renderPlanScopedOutline`——
+  本章所属剧情线给完整摘要，其它线只给标题，章节只列前后各 1 章并带各自 `goal`，末尾注明
+  「其余 N 章仅用于避免矛盾」；**未传计划时输出与改动前逐字节相同**（非 OCB 路径不受影响）。
+- **越界拦截**：蓝图节拍 > 4 → `BEATS_OVER_BUDGET`；提前实现了后续（≤3 章内）某章的目标
+  （CJK 二元组 + ASCII 词覆盖，覆盖率 ≥0.6）→ `OUT_OF_SCOPE`。违反 → 决策 `BLUEPRINT_SCOPE_RETRY`
+  + 带「【越界纠正】」块重生 **1 次**（防叠加费用）；二次仍违反 → `BLOCKED` + `failure_code=BLUEPRINT_OUT_OF_SCOPE`
+  （可修复/重试，这是方案里"暂停"的等价表达，不新增状态机步骤）。
+  **复用已有蓝图（断点续跑）不重判，零额外调用**——这是已知边界：重试路径不会替作者复查旧蓝图。
+
 ### 失败与阻塞口径
 
 `BLOCKED` 的 `failure_code` 至少覆盖：
 
-`CONTEXT_EMPTY`、`BLUEPRINT_INVALID`/`BLUEPRINT_EMPTY`、`BLUEPRINT_AS_PROSE`、`EMPTY_PROSE`、
+`CONTEXT_EMPTY`、`BLUEPRINT_INVALID`/`BLUEPRINT_EMPTY`、`BLUEPRINT_AS_PROSE`、`BLUEPRINT_OUT_OF_SCOPE`、`EMPTY_PROSE`、
 `QUALITY_GATE_FAILED`、`MODEL_CALL_FAILED`、`API_CALL_LIMIT_REACHED`、`BUDGET_REACHED`、
 `BUDGET_EXCEEDED`、`COST_UNVERIFIABLE`、`PROPOSAL_COMMIT_FAILED`、`FINAL_REVIEW_FAILED`、
 `EXPORT_FAILED`、`CROSS_WORK_CHAPTER`。
@@ -168,10 +198,34 @@ CONTEXT（复用装配器）
   可以在设置页/接口覆盖。前端只展示，不计算账单。
 - **没有 usage → 实际费用 unknown**；**没有该模型价格 → 费用 unknown**；unknown 绝不当 0。
   预算占用 = 已知实际费用 + 未知调用的保守估算；达到上限先暂停/阻止下一次付费调用。
-- 预算上限（元）在向导里选择，服务端硬上限**默认 2 元/次运行**；要放大须在启动前设置环境变量
-  `NOVELSTUDIO_OCB_BUDGET_CAP_CNY`（非法值回落 2，不能变成无上限）。填超过上限的值时按上限保存，
-  并在向导里明确提示"已按 X 元截断"（`validateStep('automation')` 的 `warnings`），不静默改写；
-  调用次数上限单独生效；失败重试计入调用次数与账本。
+- **单次费用上限（元）有两层规则**：默认 **2 元/次运行**（防手滑），硬上限 **100 元**（代码常量，
+  不随配置变化）。任何来源的值都会被夹到 `[0.01, 100]` 两位小数；非法值不作为上限（回落下一层）。
+- **上限有三个来源，越靠前越优先**（接口 `budget_cap_source` 字段如实回传，界面直接显示来源）：
+
+  | 来源值 | 出自哪里 | 怎么改 |
+  | --- | --- | --- |
+  | `setting` | AI 设置页「一键成书 · 单次费用上限」（落 `app_settings.ocb_budget_cap_cny`） | 本机浏览器里改，保存即生效 |
+  | `env` | 启动服务时的环境变量 `NOVELSTUDIO_OCB_BUDGET_CAP_CNY` | 改环境变量必须重启进程 |
+  | `default` | 内置默认 2 元 | — |
+
+- **保存即生效**：`PUT /api/novel/ocb-budget` 把值写进 `app_settings` 后立刻注入向导模块
+  （`setBudgetCapCny`），下一次向导校验与 `wizardView` 读到的就是新上限——**不需要重启服务、不改环境变量**。
+  启动时也会重新注入一次（`applyOcbBudgetCap`），所以重启后设置仍然有效。
+  接口：`GET /api/novel/ocb-budget` 读（返回 `budget_cap_cny / budget_cap_source / budget_cap_source_label /
+  hard_cap_cny / default_cap_cny / env_cap_cny`），`PUT` 写（body `{cap_cny: 10}`；`{clear: true}` 恢复默认
+  2 元；缺字段/非数字/超 100/低于 0.01/超两位小数一律 400，并带机器可判错误码）。
+- **把上限"当场放大"必须带金额级确认**（`validateStep('automation')`，安全线 C = 当前生效上限：
+  - 向导里的费用上限 `X <= C`：直接通过，并**清空**旧的确认记录；
+  - `C < X <= 100`：请求必须带 `budget_ack_cny`，且其数值必须**正好等于 X**，否则 400
+    `BUDGET_ACK_REQUIRED`（`errors[0].field = 'budget_ack_cny'`）。只有这一种确认方式会让"这次运行"的
+    预算变成 X；确认只对这一个金额有效，改数字要重新确认（界面上是勾选框 `ocbv-budget-ack`）；
+  - `X > 100`：400 `BUDGET_HARD_CAP`（**不截断**——"按 100 保存"会让人以为 500 生效了）。
+  - 确认写进授权：`consent.budget_ack = {cny, at}`，**并且参与 `consent_hash`**（这是范围扩张，与
+    确认页追加的 `accepted_unpriced` 相反）。`at` 由**保存这一步**的服务端时钟生成，不在
+    `buildConsent` 里取当前时间——否则 `estimate → confirm` 的 hash 必然漂移。
+  - `buildConsent` 会再判一次：没有与金额完全一致的确认时，预算按 C 记入（fail-closed），
+    `run.budget_limit_micros` 直接取授权里的那份，不再单独乘一次。
+- 调用次数上限单独生效；失败重试计入调用次数与账本。
 - 向导阶段的 AI 候选生成也是付费调用：记在 `ocb_usage(run_id='wizard:<id>')`，
   估算响应与界面会单独显示"预运行调用/费用"，**不混进**运行预算的估算里。
 - 确定性本地扫描（红线/连续性/质检/结构检查）**不计** API 调用。
@@ -210,6 +264,7 @@ FINAL_REVIEW / EXPORT_READY / EXPORTING / COMPLETED / PAUSED / BLOCKED / FAILED 
 | POST | `/api/one-click-book/wizard/:id/step` | 保存一步 | 否 | 是 |
 | POST | `/api/one-click-book/wizard/:id/preflight` | 确定性完整性检测 | 否 | 是（缓存结果） |
 | POST | `/api/one-click-book/wizard/:id/suggest` | AI 候选（不写正典） | **是**（计入账本，≤8 次/向导） | 是（账本） |
+| POST | `/api/one-click-book/wizard/:id/plan-chapters` | 按剧情线生成章节计划（只写向导草稿） | **是**（计入账本；单次 ≤24 块、单会话 ≤24 次） | 是（账本 + 草稿） |
 | POST | `/api/one-click-book/wizard/:id/apply-candidates` | 作者确认后写正式表 | 否 | 是 |
 | POST | `/api/one-click-book/wizard/:id/fill` | 确定性补齐 | 否 | 是 |
 | POST | `/api/one-click-book/wizard/:id/estimate` | 估算 + `consent_hash` | 否 | 是（缓存） |
@@ -222,6 +277,7 @@ FINAL_REVIEW / EXPORT_READY / EXPORTING / COMPLETED / PAUSED / BLOCKED / FAILED 
 | POST | `/api/one-click-book/runs/:id/pause|resume|cancel|retry` | 生命周期 | 否 | 是 |
 | POST | `/api/one-click-book/runs/:id/export` | 作者选择格式导出 | 否 | 是 |
 | GET/POST | `/api/one-click-book/pricing` | 读/写价格表（写需 `confirmed=true`） | 否 | 是 |
+| GET/PUT | `/api/novel/ocb-budget` | 读/写单次费用上限（写需作者通道；`{clear:true}` 回默认） | 否 | 是（`app_settings`） |
 
 旧端点 `status/artifacts/jobs/start/approve/pause/resume/cancel/retry/publish` 保持兼容。
 

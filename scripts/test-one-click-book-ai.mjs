@@ -56,9 +56,11 @@ const { ensureAutopilotSchema } = await import('../ai/one-click-book/autopilot/s
 const { AutopilotStore, canTransition } = await import('../ai/one-click-book/autopilot/store.mjs')
 const {
   normalizeWizardData, validateStep, buildConsent, estimateRun, selectExistingChapters, progressPercent, stepsForMode, stableStringify,
-  budgetCapCny,
+  budgetCapCny, budgetCapSource, budgetCapInfo, setBudgetCapCny, clampBudgetCapCny, BUDGET_CAP_SOURCE_LABEL, HARD_CAP_CNY,
+  mergeChapterPlan, allocateChapterPlan, buildRunPlan, PLAN_BLOCK_SIZE, PLAN_MAX_BLOCKS_PER_REQUEST,
 } = await import('../ai/one-click-book/autopilot/wizard.mjs')
-const { AutopilotEngine, evaluateChapterQuality, extractJson, resolveTargetWords, stripLeadingChapterTitle, duplicationOverlap, evaluateTemplateTics, buildBlueprintPrompt, buildReviewPrompt, styleOnlyBlocking, parseProposalOutput, normalizeContinuityGate } = await import('../ai/one-click-book/autopilot/engine.mjs')
+const { AutopilotEngine, evaluateChapterQuality, extractJson, resolveTargetWords, stripLeadingChapterTitle, duplicationOverlap, evaluateTemplateTics, buildBlueprintPrompt, buildProsePrompt, buildReviewPrompt, styleOnlyBlocking, parseProposalOutput, normalizeContinuityGate, validateBlueprintScope, BLUEPRINT_BEATS_MAX } = await import('../ai/one-click-book/autopilot/engine.mjs')
+const { renderPlanScopedOutline } = await import('../ai/context/assembler.mjs')
 const { runPreflight } = await import('../ai/one-click-book/autopilot/preflight.mjs')
 // anti-drift：必达条目 / 原子提交 / 严格判据 / 契约发生性。全部是纯函数，这里按真实调用契约测。
 const { buildMandatoryItems, buildMandatoryBlock, verifyMandatoryDelivery, preflightMandatory } = await import('../ai/context/mandatory.mjs')
@@ -122,63 +124,370 @@ check('A4 作品名为空不能进入下一步（不创建作品、不调用 AI�
 check('A5 自动化授权互斥：跳过已有正文 vs 允许覆盖', () => {
   const r = validateStep('automation', { skip_existing_content: true, overwrite_existing_content: true })
   assertEqual(r.ok, false, '必须拒绝同时打开')
-  const good = validateStep('automation', { skip_existing_content: true, overwrite_existing_content: false, budget_cny: 99 })
+  const good = validateStep('automation', { skip_existing_content: true, overwrite_existing_content: false, budget_cny: 2 })
   assertEqual(good.ok, true, '正常通过')
-  assertEqual(good.data.automation.budget_cny, 2, '预算被安全上限截断到 2 元')
-  return '互斥被拒绝；budget 上限 2 CNY'
+  assertEqual(good.data.automation.budget_cny, 2, '上限内的预算原样保存')
+  return '互斥被拒绝；上限内预算不被改写'
 })
 
 check('A5b 预算上限可由环境变量放大（默认仍是 2 元；非法值回落）', () => {  const prev = process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
   try {
     delete process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
-    assertEqual(validateStep('automation', { budget_cny: 20 }).data.automation.budget_cny, 2, '无环境变量时仍截断到 2 元')
+    // 无环境变量时上限 2 元：填 20 元属于"要在当场放大"，没有金额级确认就不接受（P2 契约）。
+    assertEqual(validateStep('automation', { budget_cny: 20 }).code, 'BUDGET_ACK_REQUIRED', '无环境变量时 20 元要求金额级确认')
     process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY = '20'
     assertEqual(validateStep('automation', { budget_cny: 20 }).data.automation.budget_cny, 20, '环境变量可放大到 20 元')
-    assertEqual(validateStep('automation', { budget_cny: 99 }).data.automation.budget_cny, 20, '放大后仍按上限截断')
+    const capped = validateStep('automation', { budget_cny: 99 })
+    assertEqual(capped.ok, false, '放大到 20 后填 99 仍要金额级确认')
+    assertEqual(capped.code, 'BUDGET_ACK_REQUIRED', '错误码')
+    assertEqual(validateStep('automation', { budget_cny: 99, budget_ack_cny: 99 }).data.automation.budget_cny, 99, '带等额确认才放行')
     process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY = 'abc'
-    assertEqual(validateStep('automation', { budget_cny: 20 }).data.automation.budget_cny, 2, '非法值回落 2 元，不能变成无上限')
+    assertEqual(validateStep('automation', { budget_cny: 20 }).code, 'BUDGET_ACK_REQUIRED', '非法值回落 2 元：20 元又需要确认')
+    assertEqual(validateStep('automation', { budget_cny: 2 }).data.automation.budget_cny, 2, '非法值回落 2 元后仍可存 2 元')
   } finally {
     if (prev === undefined) delete process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
     else process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY = prev
   }
-  return '默认 2 元 / 环境变量放大 / 非法值回落'
+  return '默认 2 元 / 环境变量放大 / 非法值回落；超上限一律要求等额确认'
 })
 
-check('A5b2 预算被截断必须回传 warnings（不能静默改成上限值）', () => {
+check('A5b2 超上限不再静默截断：必须要求金额级确认（旧版会悄悄存成上限值）', () => {
   // 2026-12-13 实测：作者把费用上限填成 10，向导保存成 2，界面上没有任何提示，
-  // 看起来就像"改了没生效"。截断行为本身不变（保护不可绕过），但必须说出来。
+  // 看起来就像"改了没生效"。P2 起改为**明确要求确认**：要么带等额确认放行，要么 400 说清原因。
   const prev = process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
   try {
     delete process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
     assertEqual(budgetCapCny(), 2, '未配置环境变量时上限是 2 元')
     const over = validateStep('automation', { budget_cny: 10 })
-    assertEqual(over.ok, true, '超上限不是校验失败，而是保存时截断')
-    assertEqual(over.data.automation.budget_cny, 2, '实际按上限保存')
-    assert(Array.isArray(over.warnings) && over.warnings.length === 1, `超上限必须回传一条提示，实际 ${JSON.stringify(over.warnings)}`)
-    const w = over.warnings[0]
-    assertEqual(w.field, 'budget_cny', '提示指向 budget_cny')
-    assertEqual(w.requested, 10, '提示带上作者填的值')
-    assertEqual(w.applied, 2, '提示带上实际生效值')
-    assertEqual(w.cap, 2, '提示带上服务端上限')
-    assert(String(w.message).includes('10') && String(w.message).includes('2'), `提示文案要说清 10 → 2：${w.message}`)
-    assert(String(w.message).includes('NOVELSTUDIO_OCB_BUDGET_CAP_CNY'), '提示要告诉作者怎么放宽上限')
+    assertEqual(over.ok, false, '超上限且无确认：必须拒绝，不能静默截断')
+    assertEqual(over.code, 'BUDGET_ACK_REQUIRED', '错误码')
+    assertEqual(over.data, null, '拒绝时不得返回可保存的数据')
+    assert(Array.isArray(over.errors) && over.errors.length === 1, `必须给一条逐字段说明，实际 ${JSON.stringify(over.errors)}`)
+    const err = over.errors[0]
+    assertEqual(err.field, 'budget_ack_cny', '说明指向 budget_ack_cny')
+    assertEqual(err.requested, 10, '说明带上作者填的值')
+    assertEqual(err.cap, 2, '说明带上当前生效上限')
+    assertEqual(err.required_ack_cny, 10, '说明带上需要确认的金额')
+    assert(String(err.message).includes('10') && String(err.message).includes('2'), `说明文案要说清 2 → 10：${err.message}`)
+    assert(String(err.message).includes('金额级确认'), '说明要告诉作者去勾确认')
 
     const under = validateStep('automation', { budget_cny: 1.5 })
+    assertEqual(under.ok, true, '上限内通过')
     assertEqual(under.data.automation.budget_cny, 1.5, '上限内原样保存')
-    assertEqual((under.warnings || []).length, 0, '未截断时不产生提示')
+    assertEqual((under.warnings || []).length, 0, '上限内不产生提示')
 
     process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY = '20'
     assertEqual(budgetCapCny(), 20, '环境变量放大上限')
-    assertEqual((validateStep('automation', { budget_cny: 10 }).warnings || []).length, 0, '上限放大后填 10 不截断、不提示')
-    const clamped = validateStep('automation', { budget_cny: 99 })
-    assertEqual(clamped.data.automation.budget_cny, 20, '放大后仍按上限截断')
-    assertEqual(clamped.warnings.length, 1, '放大后超上限仍要提示')
+    assertEqual((validateStep('automation', { budget_cny: 10 }).warnings || []).length, 0, '上限放大后填 10 不需要确认、不提示')
+    const needAck = validateStep('automation', { budget_cny: 99 })
+    assertEqual(needAck.code, 'BUDGET_ACK_REQUIRED', '放大后超上限仍要确认')
   } finally {
     if (prev === undefined) delete process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
     else process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY = prev
   }
-  return '超上限 10 → 2 带 warnings；上限内不提示；环境变量放大后按新上限'
+  return '超上限 10 → 400 BUDGET_ACK_REQUIRED（含金额/上限/需确认金额）；上限内不提示'
 })
+
+// ── P1. 单次费用上限可配（AI 设置页 → 注入 → 环境变量 → 默认 2 元）────────────
+// 目标（方案 §P1）：作者不碰文件系统、不重启服务、不改环境变量，在设置页把上限改成 10 元后
+// ——向导显示 10、保存存 10、run 的 budget_limit_micros=10000000；并且"这个上限是哪来的"可见。
+check('P1a 上限三层优先级：设置页注入 > 环境变量 > 默认 2 元（来源如实回传）', () => {
+  const prevEnv = process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+  try {
+    setBudgetCapCny(null)
+    delete process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+    assertEqual(budgetCapCny(), 2, '没有注入也没有环境变量时是默认 2 元')
+    assertEqual(budgetCapSource(), 'default', '来源=默认值')
+    assertEqual(budgetCapInfo().hard_cap_cny, 100, '硬上限 100 元')
+    assertEqual(budgetCapInfo().default_cap_cny, 2, '默认值 2 元')
+
+    process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY = '20'
+    assertEqual(budgetCapCny(), 20, '环境变量可放大')
+    assertEqual(budgetCapSource(), 'env', '来源=环境变量')
+
+    // 设置页注入必须压过环境变量：否则作者在设置页改成 10、却被环境变量的 20 盖住，
+    // 界面上显示来源与生效值就会互相矛盾。
+    assertEqual(setBudgetCapCny('10'), 10, '注入生效')
+    assertEqual(budgetCapCny(), 10, '注入优先于环境变量')
+    assertEqual(budgetCapSource(), 'setting', '来源=设置页')
+    assertEqual(budgetCapInfo().budget_cap_cny, 10, 'budgetCapInfo 与 budgetCapCny 同口径')
+    assertEqual(budgetCapInfo().budget_cap_source, 'setting', 'budgetCapInfo 带回来源')
+    assertEqual(BUDGET_CAP_SOURCE_LABEL.setting, 'AI 设置页', '来源的人话标签')
+  } finally {
+    setBudgetCapCny(null)
+    if (prevEnv === undefined) delete process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+    else process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY = prevEnv
+  }
+  return 'default 2 → env 20 → 注入 10（注入优先）；来源三态'
+})
+
+check('P1b 非法注入值 = 清除注入（回落环境变量/默认），不把保护变成无上限或 0', () => {
+  const prevEnv = process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+  try {
+    delete process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+    for (const bad of ['abc', '', 0, -5, null, undefined, NaN, {}]) {
+      setBudgetCapCny('10')
+      assertEqual(budgetCapCny(), 10, `注入前先抬高一次（bad=${String(bad)}）`)
+      const applied = setBudgetCapCny(bad)
+      assertEqual(applied, null, `非法值 ${String(bad)} 必须清除注入`)
+      assertEqual(budgetCapCny(), 2, `清除注入后回落到默认 2 元（bad=${String(bad)}）`)
+      assertEqual(budgetCapSource(), 'default', '来源回到默认值')
+    }
+    // 环境变量非法同样不生效（既有语义不变）。
+    process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY = 'abc'
+    assertEqual(budgetCapCny(), 2, '环境变量非法值回落 2 元')
+    assertEqual(budgetCapSource(), 'default', '非法环境变量不算 env 来源')
+  } finally {
+    setBudgetCapCny(null)
+    if (prevEnv === undefined) delete process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+    else process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY = prevEnv
+  }
+  return 'abc/空/0/负数/NaN/对象 全部清除注入并回落 2 元'
+})
+
+check('P1c 硬上限 100 元：任何来源都被夹到 [0.01, 100]，不能变成无上限', () => {
+  const prevEnv = process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+  try {
+    setBudgetCapCny(null)
+    delete process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+    assertEqual(setBudgetCapCny('500'), 100, '注入 500 被夹到硬上限 100')
+    assertEqual(budgetCapCny(), 100, '生效值就是 100')
+    assertEqual(setBudgetCapCny('0.001'), 0.01, '过小值被抬到下限 0.01')
+    assertEqual(setBudgetCapCny('7.777'), 7.78, '上限本身也保留两位小数')
+    assertEqual(clampBudgetCapCny(999), 100, 'clampBudgetCapCny 对超硬顶返回 100')
+    assertEqual(clampBudgetCapCny(0), null, 'clampBudgetCapCny 对 0 返回 null（非法）')
+    setBudgetCapCny(null)
+    process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY = '500'
+    assertEqual(budgetCapCny(), 100, '环境变量里写 500 同样被夹到硬上限 100')
+    assertEqual(budgetCapSource(), 'env', '夹取后来源仍是环境变量')
+  } finally {
+    setBudgetCapCny(null)
+    if (prevEnv === undefined) delete process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+    else process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY = prevEnv
+  }
+  return '500→100 / 0.001→0.01 / 7.777→7.78；环境变量同口径夹取'
+})
+
+check('P1d 设置页改成 10 元后：向导存 10 元、授权预算 10000000 微元（不用重启、不截断）', () => {
+  const prevEnv = process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+  try {
+    delete process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+    setBudgetCapCny('10')
+    assertEqual(budgetCapCny(), 10, '生效上限 10 元')
+    const r = validateStep('automation', { skip_existing_content: true, overwrite_existing_content: false, budget_cny: 10 })
+    assertEqual(r.ok, true, '10 元等于当前上限：通过')
+    assertEqual(r.data.automation.budget_cny, 10, '保存的就是 10 元（不再被截成 2）')
+    assertEqual((r.warnings || []).length, 0, '上限内不该有截断提示')
+    // 授权对象里的预算是整数微元：10 元 = 10,000,000 微元（run.budget_limit_micros 的来源）。
+    const data = normalizeWizardData({ automation: { budget_cny: 10 } })
+    const consent = buildConsent({ data, workId: 1, mode: 'new', channel: 'direct', configId: 1, model: 'deepseek-flash', estimate: { chapters: 2 } })
+    assertEqual(consent.consent.budget_micros, 10_000_000, '授权预算 = 10000000 微元')
+    return '存 10 元 / 无截断 / budget_micros=10000000'
+  } finally {
+    setBudgetCapCny(null)
+    if (prevEnv === undefined) delete process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+    else process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY = prevEnv
+  }
+})
+
+check('P1e 超上限的提示带上实际生效上限与来源（P2 起：先拒绝、确认后放行并说明）', () => {
+  const prevEnv = process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+  try {
+    delete process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+    setBudgetCapCny('10')
+    // 没有金额级确认：拒绝，理由里必须带"当前上限 10 元 / 来源 setting"。
+    const denied = validateStep('automation', { budget_cny: 50 })
+    assertEqual(denied.ok, false, '超上限且无确认：拒绝')
+    assertEqual(denied.errors[0].cap, 10, '说明带上实际生效上限')
+    assertEqual(denied.errors[0].cap_source, 'setting', '说明带上上限来源')
+    assert(String(denied.errors[0].message).includes('AI 设置页'), '说明里要指出上限来自设置页')
+    // 带等额确认：放行，并回传一条"已按确认放大"的提示（指向设置页做长期放宽）。
+    const r = validateStep('automation', { budget_cny: 50, budget_ack_cny: 50 })
+    assertEqual(r.ok, true, '带等额确认即放行')
+    assertEqual(r.data.automation.budget_cny, 50, '按确认的金额 50 保存')
+    assertEqual(r.warnings.length, 1, '必须回传一条提示')
+    const w = r.warnings[0]
+    assertEqual(w.cap, 10, '提示带上实际生效上限')
+    assertEqual(w.requested, 50, '提示带上作者填的值')
+    assertEqual(w.applied, 50, '提示带上实际保存值')
+    assertEqual(w.cap_source, 'setting', '提示带上上限来源')
+    assertEqual(w.hard_cap_cny, 100, '提示带上硬上限')
+    assert(String(w.message).includes('AI 设置页'), `提示要告诉作者去哪里长期放宽：${w.message}`)
+    assert(String(w.message).includes('50') && String(w.message).includes('10'), `提示要说清 10 → 50：${w.message}`)
+    // 归一化只夹硬上限：当前上限是"政策"，只能在 validateStep 里生效，不能在归一化里被静默改写。
+    assertEqual(normalizeWizardData({ automation: { budget_cny: 50 } }).automation.budget_cny, 50, '归一化只夹硬上限（不按当前上限改写）')
+    assertEqual(normalizeWizardData({ automation: { budget_cny: 500 } }).automation.budget_cny, 100, '归一化夹到硬上限 100')
+    return '无确认→拒绝（带 cap/source）；带确认→存 50 + 提示指向设置页'
+  } finally {
+    setBudgetCapCny(null)
+    if (prevEnv === undefined) delete process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+    else process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY = prevEnv
+  }
+})
+
+check('P1f 清除设置（恢复默认）= 注入被清空，上限回落到环境变量/默认', () => {
+  const prevEnv = process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+  try {
+    delete process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+    setBudgetCapCny('30')
+    assertEqual(budgetCapCny(), 30, '先注入 30')
+    // 设置页「恢复默认 2 元」= PUT {clear:true} → app_settings 清空 → 服务端注入 null。
+    assertEqual(setBudgetCapCny(null), null, '清除注入返回 null')
+    assertEqual(budgetCapCny(), 2, '清除后回落默认 2 元')
+    assertEqual(budgetCapSource(), 'default', '来源回到默认值')
+    process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY = '20'
+    setBudgetCapCny('30')
+    setBudgetCapCny(null)
+    assertEqual(budgetCapCny(), 20, '清除了设置页的值后，环境变量重新接管')
+    assertEqual(budgetCapSource(), 'env', '来源回到环境变量')
+  } finally {
+    setBudgetCapCny(null)
+    if (prevEnv === undefined) delete process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+    else process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY = prevEnv
+  }
+  return 'clear → 默认 2 元；有环境变量时 clear 回落到 env'
+})
+
+// ── P2. 向导当场放大：金额级确认（budget_ack_cny）+ 进 consent hash ─────────────
+// 安全线 C（当前生效上限，默认 2 元）之上、硬上限 H=100 以内的放大，必须带 budget_ack_cny=X。
+// 防的是"确认 10 元、下次把数字改成 50 元沿用旧 ack"。
+check('P2a C<X<=H 没有金额级确认 → BUDGET_ACK_REQUIRED（不是静默接受、也不是静默截断）', () => {
+  const prevEnv = process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+  try {
+    delete process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+    setBudgetCapCny(null)
+    const r = validateStep('automation', { budget_cny: 10 })
+    assertEqual(r.ok, false, '必须拒绝')
+    assertEqual(r.code, 'BUDGET_ACK_REQUIRED', '错误码')
+    assertEqual(r.data, null, '拒绝时不给数据')
+    assertEqual(r.errors.length, 1, '一条逐字段说明')
+    assertEqual(r.errors[0].field, 'budget_ack_cny', '字段指向 confirmation')
+    assertEqual(r.detail.required_ack_cny, 10, 'detail 里带必须确认的金额')
+    assertEqual(r.detail.cap, 2, 'detail 里带当前生效上限')
+    // 边界：X 正好等于 C 时**不需要**确认。
+    assertEqual(validateStep('automation', { budget_cny: 2 }).ok, true, 'X=C 直接通过')
+  } finally {
+    setBudgetCapCny(null)
+    if (prevEnv === undefined) delete process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+    else process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY = prevEnv
+  }
+  return 'X=10 → 400 BUDGET_ACK_REQUIRED；X=C=2 直接通过'
+})
+
+check('P2b 确认金额必须与请求金额一致（错金额不能放行）', () => {
+  const prevEnv = process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+  try {
+    delete process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+    setBudgetCapCny(null)
+    for (const ack of [5, 9.99, 10.01, 0, -10, 'abc', null, undefined]) {
+      const r = validateStep('automation', { budget_cny: 10, budget_ack_cny: ack })
+      assertEqual(r.ok, false, `确认 ${String(ack)} 不等于 10 → 必须拒绝`)
+      assertEqual(r.code, 'BUDGET_ACK_REQUIRED', `确认 ${String(ack)} 的错误码`)
+    }
+    // 字符串形式（表单/JSON 常把数字传成字符串）只要数值相等就放行。
+    const strAck = validateStep('automation', { budget_cny: 10, budget_ack_cny: '10' })
+    assertEqual(strAck.ok, true, '字符串 "10" 数值相等 → 放行')
+    assertEqual(strAck.data.automation.budget_ack_cny, 10, '确认金额被归一化成数字')
+    return '5/9.99/10.01/0/负数/abc/null 全部拒绝；"10" 放行'
+  } finally {
+    setBudgetCapCny(null)
+    if (prevEnv === undefined) delete process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+    else process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY = prevEnv
+  }
+})
+
+check('P2c 正确的等额确认放行：budget_cny=X 且留下 budget_ack_cny（at 由保存步骤填）', () => {
+  const prevEnv = process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+  try {
+    delete process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+    setBudgetCapCny(null)
+    const r = validateStep('automation', { budget_cny: 50, budget_ack_cny: 50 })
+    assertEqual(r.ok, true, '放行')
+    const a = normalizeWizardData({ automation: r.data.automation }).automation
+    assertEqual(a.budget_cny, 50, '预算就是确认的金额')
+    assertEqual(a.budget_ack_cny, 50, '确认金额落库')
+    // validateStep 不生成时间戳（否则每次重试都会变），由服务端保存步骤写入。
+    assertEqual(a.budget_ack_at, null, 'at 不是校验阶段生成的')
+    assertEqual(r.warnings[0].acked, true, '提示明确这是"已确认的放大"')
+    // X<=C 时**清空**旧确认：patch 里必须带显式 null，浅合并才不会留下上一次的 10。
+    const low = validateStep('automation', { budget_cny: 1.5 })
+    assertEqual(low.data.automation.budget_cny, 1.5, '上限内')
+    assertEqual(low.data.automation.budget_ack_cny, null, '上限内清空旧确认（显式 null）')
+    assertEqual(low.data.automation.budget_ack_at, null, '上限内清空确认时间')
+    return 'X=50 + ack=50 放行；X<=C 清空旧确认'
+  } finally {
+    setBudgetCapCny(null)
+    if (prevEnv === undefined) delete process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+    else process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY = prevEnv
+  }
+})
+
+check('P2d X>H → BUDGET_HARD_CAP（硬上限不可通过确认放大，也不按 100 截断）', () => {
+  const prevEnv = process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+  try {
+    delete process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+    setBudgetCapCny(null)
+    for (const x of [100.01, 101, 500, 100000]) {
+      const r = validateStep('automation', { budget_cny: x, budget_ack_cny: x })
+      assertEqual(r.ok, false, `${x} 超硬上限必须拒绝（即使带确认）`)
+      assertEqual(r.code, 'BUDGET_HARD_CAP', `${x} 的错误码`)
+      assertEqual(r.data, null, '不给数据（不截断成 100）')
+      assertEqual(r.detail.hard_cap_cny, 100, 'detail 带硬上限')
+    }
+    // 恰好 100 是允许的（但需要等额确认）。
+    const at100 = validateStep('automation', { budget_cny: 100, budget_ack_cny: 100 })
+    assertEqual(at100.ok, true, '恰好 100 元可放行')
+    return '100.01/101/500/100000 全部 BUDGET_HARD_CAP；100 可放行'
+  } finally {
+    setBudgetCapCny(null)
+    if (prevEnv === undefined) delete process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+    else process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY = prevEnv
+  }
+})
+
+check('P2e 金额级确认进 consent 且参与 hash；同一份数据 hash 稳定，换金额/换确认就变', () => {
+  const prevEnv = process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+  try {
+    delete process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+    setBudgetCapCny(null) // 安全线 C = 2 元
+    const est = { version: 'e1', price_table_version: 'p1', status: 'known', chapters: 2 }
+    const make = (automation) => buildConsent({
+      data: normalizeWizardData({ automation }), workId: 1, mode: 'new',
+      channel: 'direct', configId: 1, model: 'deepseek-flash', estimate: est,
+    })
+    const acked = make({ budget_cny: 10, budget_ack_cny: 10, budget_ack_at: '2026-12-14T07:00:00.000Z' })
+    assertEqual(acked.consent.budget_micros, 10_000_000, '确认后预算 = 10 元')
+    assertEqual(acked.consent.budget_ack.cny, 10, 'consent 里带确认金额')
+    assertEqual(acked.consent.budget_ack.at, '2026-12-14T07:00:00.000Z', 'consent 里带确认时间')
+    assert(acked.canonical.includes('"budget_ack"'), 'budget_ack 必须进 hashable（范围扩张必须被 hash 覆盖）')
+    // 同一份数据两次 → 同 hash（不能有 Date.now() 这种漂移源）。
+    const again = make({ budget_cny: 10, budget_ack_cny: 10, budget_ack_at: '2026-12-14T07:00:00.000Z' })
+    assertEqual(again.hash, acked.hash, '同数据必须同 hash')
+    // 没有 at（保存步骤还没写）时也不该自己生成：两次仍然同 hash，且 at 为 null。
+    const noAt1 = make({ budget_cny: 10, budget_ack_cny: 10 })
+    const noAt2 = make({ budget_cny: 10, budget_ack_cny: 10 })
+    assertEqual(noAt1.consent.budget_ack.at, null, 'buildConsent 不生成 at')
+    assertEqual(noAt1.hash, noAt2.hash, '没有 at 时 hash 也稳定（说明没有 Date.now() 漂移）')
+    // 换金额 → hash 变；确认金额与请求金额不一致 → 按安全线记入（fail-closed）。
+    const twenty = make({ budget_cny: 20, budget_ack_cny: 20, budget_ack_at: '2026-12-14T07:00:00.000Z' })
+    assert(twenty.hash !== acked.hash, '确认金额变化必须改变 hash')
+    const wrongAck = make({ budget_cny: 20, budget_ack_cny: 10 })
+    assertEqual(wrongAck.consent.budget_micros, 2_000_000, '确认金额对不上 → 按安全线 2 元记入（fail-closed）')
+    assertEqual(wrongAck.consent.budget_ack, null, '对不上的确认不进 consent')
+    const noAck = make({ budget_cny: 50 })
+    assertEqual(noAck.consent.budget_micros, 2_000_000, '没有确认直接改 50 → 授权仍是 2 元')
+    // 上限内不需要确认：不新增 ack 键，hash 与"没有 ack 的旧数据"一致。
+    const plain = make({ budget_cny: 1.5 })
+    assertEqual(plain.consent.budget_ack, null, '上限内 consent 的 budget_ack 为 null')
+    assertEqual(plain.consent.budget_micros, 1_500_000, '上限内预算原样')
+    return 'ack 进 hashable；同数据稳定；换金额变；对不上按安全线记入'
+  } finally {
+    setBudgetCapCny(null)
+    if (prevEnv === undefined) delete process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+    else process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY = prevEnv
+  }
+})
+
 check('A5c 章节标题不入正文；相邻章整段复述要判重（目标字数仍以章节设定为准）', () => {
   // 向导的 words_hint 只服务估算，不能覆盖章节 target_words（已有作品允许逐章设定）。
   assertEqual(resolveTargetWords({ consent: { flags: { words_hint: 1800 } } }, { target_words: 4000 }, { target_words: 4000 }), 4000, '章节字数优先于估算提示')
@@ -441,10 +750,10 @@ const SAFE_PROSE = (() => {
   return paragraphs.join('\n\n')
 })()
 
-function makeFakeDeps({ prose = () => SAFE_PROSE, failProseAt = 0, budget = 2_000_000, callLimit = 100 } = {}) {
+function makeFakeDeps({ prose = () => SAFE_PROSE, failProseAt = 0, budget = 2_000_000, callLimit = 100, blueprint = null } = {}) {
   const state = {
     calls: [], drafts: new Map(), draftSeq: 0, committed: [], savedBlueprints: [], blueprints: new Map(),
-    failProseAt, proseCalls: 0, usage: {
+    failProseAt, proseCalls: 0, blueprintCalls: 0, usage: {
       prompt_tokens: 120, completion_tokens: 60, reasoning_tokens: 20,
       prompt_cache_hit_tokens: 20, prompt_cache_miss_tokens: 100, total_tokens: 180,
     },
@@ -460,7 +769,11 @@ function makeFakeDeps({ prose = () => SAFE_PROSE, failProseAt = 0, budget = 2_00
     callModel: async ({ chapterId, stage, prompt }) => {
       state.calls.push({ chapterId, stage })
       if (prompt.includes('结构编辑')) {
-        return { text: JSON.stringify({ goal: '进入旧站台', beats: ['压票', '听轨', '进门'], must_include: ['车票'], hook: '登记簿', target_words: 900 }), usage: state.usage, finish_reason: 'stop', model: 'deepseek-flash', channel: 'direct', provider: 'fake' }
+        // P4：允许测试注入"第 N 次蓝图返回什么"，用来验证越界拦截与只重生 1 次。
+        state.blueprintCalls += 1
+        const injected = typeof blueprint === 'function' ? blueprint(state.blueprintCalls) : blueprint
+        const body = injected || { goal: '进入旧站台', beats: ['压票', '听轨', '进门'], must_include: ['车票'], hook: '登记簿', target_words: 900 }
+        return { text: JSON.stringify(body), usage: state.usage, finish_reason: 'stop', model: 'deepseek-flash', channel: 'direct', provider: 'fake' }
       }
       if (prompt.includes('状态记录员')) {
         return { text: JSON.stringify({ events: [{ kind: 'event', summary: '林川进入旧站台并拍下登记簿', note: '正文第三段' }], memory: '林川发现旧站台登记簿上有一个新名字。' }), usage: state.usage, finish_reason: 'stop', model: 'deepseek-flash', channel: 'direct', provider: 'fake' }
@@ -534,7 +847,7 @@ function sha256(text) {
 }
 import { createHash } from 'node:crypto'
 
-async function makeRun({ db, store, chapters = 2, budgetMicros = 2_000_000, apiCallLimit = 100, flags = {}, style = {} }) {
+async function makeRun({ db, store, chapters = 2, budgetMicros = 2_000_000, apiCallLimit = 100, flags = {}, style = {}, planGoals = null }) {
   const consent = buildConsent({
     data: normalizeWizardData({
       automation: {
@@ -547,7 +860,11 @@ async function makeRun({ db, store, chapters = 2, budgetMicros = 2_000_000, apiC
     workId: 1, mode: 'new', channel: 'direct', configId: 1, model: 'deepseek-flash',
     estimate: { version: 'e1', price_table_version: 'p1', status: 'known' },
   })
-  const planChapters = Array.from({ length: chapters }, (_, i) => ({ chapter_id: i + 1, title: `第${i + 1}章`, index: i + 1, target_words: 600, skip: false }))
+  // planGoals 可选：T5b 起「每章目标」真的会进 run.plan（buildRunPlan 透传），P3.1/P4 都读它。
+  const planChapters = Array.from({ length: chapters }, (_, i) => ({
+    chapter_id: i + 1, title: `第${i + 1}章`, index: i + 1, target_words: 600, skip: false,
+    ...(planGoals && String(planGoals[i] || '').trim() ? { goal: String(planGoals[i]).trim() } : {}),
+  }))
   const created = store.createRun({
     workId: 1, mode: 'new', channel: 'direct', configId: 1, model: 'deepseek-flash', reasoningEffort: 'high',
     status: 'PLAN_READY', chaptersTotal: chapters, automationScope: 'one_run',
@@ -1607,6 +1924,271 @@ check('C1 预检：空作品把"没有章节/没有配置"列为阻塞，而不�
   assert(pre.blocking_ids.includes('ai.route'), '无路由是阻塞项')
   assert(pre.warning_ids.length > 0, '缺设定必须是警告')
   return `${pre.summary.blocking} 阻塞 / ${pre.summary.warnings} 警告 / ${pre.summary.passed} 通过`
+})
+
+// ── F. 章节计划 / 本章边界 / 越界拦截 / 大纲收窄（T5a + T5b）──────────────
+/**
+ * 「无 goal 时提示词逐字节不变」的冻结指纹。
+ *
+ * 这两个 sha256 是 P3.1 收紧**之前**（`git show HEAD:…engine.mjs`）对下面这组固定入参算出的
+ * 输出指纹：谁动了无 goal 分支的一个字符，这里就红。旧 plan 与非 OCB 路径走的正是这条分支。
+ */
+const NO_GOAL_PROMPT_SHA = Object.freeze({
+  blueprint: '624d5006576c077279ec64ec016a47e9abb82b58e80c901570b605ed502f6b8f',
+  prose: '2c62713f7cdc29441d89725705cc33cd5fdb03c94cdc206b7e0212a42fa6294d',
+})
+const NO_GOAL_BLUEPRINT_ARGS = Object.freeze({
+  contextText: '【作品】测试作品\n【角色】林川',
+  chapter: { index: 5, title: '第五章 旧站台', target_words: 2000 },
+  run: { mode: 'new' },
+  prev: { index: 4, title: '第四章', goal: '压票', beats: ['听轨'], hook: '门开了', tail: '他进去了。' },
+  mandatoryBlock: '【必达约束】\n① 不得让主角开口解释设定',
+})
+const NO_GOAL_PROSE_ARGS = Object.freeze({
+  contextText: '【作品】测试作品\n【角色】林川',
+  blueprint: { goal: '进入旧站台', beats: ['压票', '听轨', '进门'], must_include: ['车票'], hook: '登记簿', target_words: 900 },
+  chapter: { index: 5, title: '第五章 旧站台', target_words: 2000 },
+  run: { mode: 'new' },
+  style: { narrative_style: '冷峻', tic_words: ['看了一眼'] },
+  mandatoryBlock: '【必达约束】\n① 不得让主角开口解释设定',
+})
+
+check('F1 本章边界：无 goal 提示词逐字节不变；有 goal 才收紧 beats 并插入边界段', () => {
+  // 1) 无 goal：sha256 必须等于收紧前的指纹（蓝图与正文各一条）。
+  assertEqual(sha256(buildBlueprintPrompt(NO_GOAL_BLUEPRINT_ARGS)), NO_GOAL_PROMPT_SHA.blueprint, '无 goal 蓝图提示词必须逐字节不变')
+  assertEqual(sha256(buildProsePrompt(NO_GOAL_PROSE_ARGS)), NO_GOAL_PROMPT_SHA.prose, '无 goal 正文提示词必须逐字节不变')
+  const plain = buildBlueprintPrompt(NO_GOAL_BLUEPRINT_ARGS)
+  assert(!plain.includes('【本章边界'), '无 goal 不得出现本章边界段')
+  assert(plain.includes('3-6 个必须发生的节拍') && plain.includes('beats 3–6 条'), '无 goal 的 beats 提示仍是 3–6')
+  // 2) 有 goal：边界段 + 目标原文 + beats 收紧到 3–4（与 P4 的 BLUEPRINT_BEATS_MAX 同一个数字）。
+  const goalArgs = { ...NO_GOAL_BLUEPRINT_ARGS, chapter: { ...NO_GOAL_BLUEPRINT_ARGS.chapter, goal: '在旧站台把车票交出去' } }
+  const bp = buildBlueprintPrompt(goalArgs)
+  assert(bp !== plain, '有 goal 必须改变提示词')
+  assert(bp.includes('【本章边界（必须遵守）】'), '有 goal 缺本章边界段')
+  assert(bp.includes('在旧站台把车票交出去'), '边界段必须带本章目标')
+  assert(bp.includes('不得提前实现后续章节的目标'), '缺「不得提前实现后续章目标」')
+  assert(bp.includes('只用于避免矛盾'), '缺「剧情线摘要只用于避免矛盾」')
+  assert(bp.includes('1 个主场景') && bp.includes('1 次转折') && bp.includes('1 个章末钩子'), '缺单章结构约束')
+  assert(bp.includes('3-4 个必须发生的节拍') && bp.includes('beats 3–4 条'), '有 goal 时 beats 提示必须收紧为 3–4')
+  assertEqual(BLUEPRINT_BEATS_MAX, 4, 'P4 的节拍上限必须是 4（提示词与校验同一个数字）')
+  // 3) 正文提示词：同样有边界段，另外必须写明「后续章目标禁止写入」。
+  const prose = buildProsePrompt({ ...NO_GOAL_PROSE_ARGS, chapter: { ...NO_GOAL_PROSE_ARGS.chapter, goal: '在旧站台把车票交出去' } })
+  assert(prose.includes('【本章边界（必须遵守）】'), '正文缺本章边界段')
+  assert(prose.includes('后续章目标禁止写入'), '正文缺「后续章目标禁止写入」')
+  return '两条 sha256 冻结基线一致；有 goal 插入边界段并收紧到 3–4'
+})
+
+check('F2 validateBlueprintScope：无 goal / beats 超限 / 后续章被提前实现 / 未命中 / 缺字段', () => {
+  const plan = {
+    chapters: [
+      { chapter_id: 11, index: 1, goal: '夜里在修理厂换掉刹车片' },
+      { chapter_id: 12, index: 2, goal: '在图书馆找到旧档案与日记' },
+      { chapter_id: 13, index: 3, goal: '和房东谈崩，搬去城南' },
+      { chapter_id: 14, index: 4, goal: '' },
+    ],
+  }
+  const planned = plan.chapters[0]
+  // 1) 无 goal（旧计划）：skipped，判定整段跳过
+  const old = validateBlueprintScope({ blueprint: { beats: ['a', 'b'] }, plan: { chapters: [{ chapter_id: 1, index: 1, title: '第一章' }] }, planned: { chapter_id: 1, index: 1 } })
+  assertEqual(old.ok, true, '无 goal 必须 ok')
+  assertEqual(old.skipped, true, '无 goal 必须 skipped（零额外调用）')
+  // 2) beats 超限
+  const five = validateBlueprintScope({ blueprint: { goal: '夜里在修理厂换掉刹车片', beats: ['一', '二', '三', '四', '五'], hook: '敲门' }, plan, planned })
+  assertEqual(five.ok, false, '5 拍必须被拒')
+  assert(five.codes.includes('BEATS_OVER_BUDGET'), `应含 BEATS_OVER_BUDGET（实际 ${five.codes}）`)
+  assert(!five.codes.includes('OUT_OF_SCOPE'), '只超节拍时不该报越界')
+  // 3) 提前实现后续章目标
+  const oor = validateBlueprintScope({
+    blueprint: { goal: '夜里在修理厂换掉刹车片', beats: ['在图书馆找到旧档案与日记', '回厂里装回轮胎'], hook: '电话响' },
+    plan, planned,
+  })
+  assertEqual(oor.ok, false, '覆盖后续章目标必须被拒')
+  assert(oor.codes.includes('OUT_OF_SCOPE'), `应含 OUT_OF_SCOPE（实际 ${oor.codes}）`)
+  assertEqual(oor.hits.length, 1, '应命中 1 章')
+  assertEqual(oor.hits[0].index, 2, '命中章号必须是 2')
+  assert(Number(oor.hits[0].coverage) >= 0.6, `命中覆盖率 ≥0.6（实际 ${oor.hits[0].coverage}）`)
+  assert(String(oor.hits[0].goal).includes('图书馆'), '结果必须附命中目标的片段')
+  // 4) 未命中：正常蓝图放行
+  const clean = validateBlueprintScope({ blueprint: { goal: '夜里在修理厂换掉刹车片', beats: ['拆下旧片', '发现卡钳裂纹'], hook: '车主没回来' }, plan, planned })
+  assertEqual(clean.ok, true, '未命中必须放行')
+  assertEqual(clean.skipped, false, '有 goal 时不是 skipped')
+  assertEqual(clean.hits.length, 0, '未命中不得有 hits')
+  // 5) 缺字段：全空 / plan 为空 / 蓝图没有 beats —— 一律不抛错
+  assertEqual(validateBlueprintScope({}).skipped, true, '全空输入按 skipped')
+  assertEqual(validateBlueprintScope({ blueprint: {}, plan: null, planned: { index: 1, goal: '夜里在修理厂换掉刹车片' } }).ok, true, 'plan 为空时按章号兜底且不抛错')
+  assertEqual(validateBlueprintScope({ blueprint: {}, plan, planned }).ok, true, '蓝图无 beats 视为 0 条')
+  // 6) 负样本（C4）：与下一章**共享物件但目标不同**不得被判越界——
+  //    两章都出现「车票」很正常，误报会把好章节拦下（P4 是软约束，宁可漏一点）。
+  const shared = validateBlueprintScope({
+    blueprint: { goal: '夜里在修理厂换掉刹车片', beats: ['找到压在工具箱下的车票', '把车票拍照留底'], hook: '电话响' },
+    plan: { chapters: [{ chapter_id: 21, index: 1, goal: '夜里在修理厂换掉刹车片' }, { chapter_id: 22, index: 2, goal: '把车票退回去' }] },
+    planned: { chapter_id: 21, index: 1 },
+  })
+  assertEqual(shared.ok, true, `共享物件（车票）不得被判越界：${JSON.stringify(shared.codes)}`)
+  assertEqual(shared.hits.length, 0, '负样本不得有命中章')
+  return '五类输入 + 共享物件的负样本：skipped / BEATS_OVER_BUDGET / OUT_OF_SCOPE(章2, ≥0.6) / 放行 / 缺字段不抛错'
+})
+
+await checkAsync('F3 引擎级：无 goal 零额外调用；越界只重生 1 次；两次越界落 BLOCKED + failure_code', async () => {
+  const GOOD_BP = { goal: '夜里在修理厂换掉刹车片', beats: ['拆下旧片', '发现卡钳裂纹', '车主没回来'], must_include: ['刹车片'], hook: '电话响', target_words: 600 }
+  const OOR_BP = { goal: '夜里在修理厂换掉刹车片', beats: ['在图书馆找到旧档案与日记', '回厂里装回轮胎'], must_include: [], hook: '电话响', target_words: 600 }
+  const GOALS = ['夜里在修理厂换掉刹车片', '在图书馆找到旧档案与日记']
+  const runCase = async ({ planGoals, blueprint, chapters = Math.max(1, (planGoals || []).length) }) => {
+    const db = freshDb()
+    const store = new AutopilotStore(db)
+    const { state, deps } = makeFakeDeps({ blueprint })
+    deps.priceTable = () => store.getPriceTable()
+    const prompts = []
+    const base = deps.callModel
+    deps.callModel = async (args) => { prompts.push({ stage: args.stage, prompt: String(args.prompt || '') }); return base(args) }
+    const engine = new AutopilotEngine({ store, deps })
+    const run = await makeRun({ db, store, chapters, planGoals })
+    engine.start(run.run_id)
+    await engine.wait(run.run_id)
+    return { store, state, prompts, run: store.getRun(run.run_id) }
+  }
+  // ① 无 goal：每章只 1 次蓝图调用（P4 整段跳过，零额外调用），提示词不含边界段
+  const a = await runCase({ planGoals: null, chapters: 2, blueprint: () => GOOD_BP })
+  assertEqual(a.state.blueprintCalls, 2, `无 goal 两章应各 1 次蓝图调用（实际 ${a.state.blueprintCalls}）`)
+  assert(['EXPORT_READY', 'COMPLETED'].includes(a.run.status), `无 goal 应正常跑完（实际 ${a.run.status}）`)
+  const aBp = a.prompts.filter((p) => p.stage === 'BLUEPRINT').map((p) => p.prompt)
+  assert(aBp.every((p) => !p.includes('【本章边界')), '无 goal 的蓝图提示词不得含边界段')
+  // ② 连续越界：只重生 1 次 → BLOCKED + failure_code
+  const b = await runCase({ planGoals: GOALS, blueprint: () => OOR_BP })
+  assertEqual(b.state.blueprintCalls, 2, `连续越界应只重生 1 次（共 2 次调用，实际 ${b.state.blueprintCalls}）`)
+  assertEqual(b.run.status, 'BLOCKED', `连续越界必须 BLOCKED（实际 ${b.run.status}）`)
+  assertEqual(b.run.failure_code, 'BLUEPRINT_OUT_OF_SCOPE', 'failure_code 必须是 BLUEPRINT_OUT_OF_SCOPE')
+  const decisions = b.store.listDecisions(b.run.run_id).map((d) => d.decision || d.detail?.decision)
+  assert(decisions.includes('BLUEPRINT_SCOPE_RETRY'), `决策账本必须记 BLUEPRINT_SCOPE_RETRY（实际 ${JSON.stringify(decisions)}）`)
+  // C1：BLOCKED 的文案必须**可执行**。`run.plan` 在 createRun 时冻结、向导确认后 CONSUMED，
+  // 所以"去改章节计划"是假出路；文案必须只给两条真能走的路（重试 / 取消重开向导）。
+  const blockedMessage = String(b.run.failure_message || '')
+  assert(blockedMessage.includes('重试') && blockedMessage.includes('取消本次运行'),
+    `BLOCKED 文案必须给出「重试」与「取消本次运行、重开向导」两条路（实际：${blockedMessage}）`)
+  assert(!/修正章节计划后/.test(blockedMessage), 'BLOCKED 文案不得再承诺"修正章节计划后重试"（run.plan 已冻结，没有端点能改）')
+  const bRetry = b.prompts.filter((p) => p.stage === 'BLUEPRINT')[1]?.prompt || ''
+  assert(bRetry.includes('【越界纠正'), '第二次提示词必须带【越界纠正】块')
+  assert(bRetry.includes('第 2 章目标'), '纠正块必须点名后续章号与目标')
+  // ③ 第一次越界、第二次合规：放行并落库**纠正后**的蓝图
+  const c = await runCase({ planGoals: GOALS, blueprint: (n) => (n === 1 ? OOR_BP : GOOD_BP) })
+  assertEqual(c.state.blueprintCalls, 3, `两章 + 1 次重生 = 3 次蓝图调用（实际 ${c.state.blueprintCalls}）`)
+  assert(['EXPORT_READY', 'COMPLETED'].includes(c.run.status), `重生后应正常跑完（实际 ${c.run.status}）`)
+  const saved = JSON.parse(c.state.blueprints.get(1) || '{}')
+  assertEqual(saved.goal, GOOD_BP.goal, '落库的必须是纠正后的蓝图')
+  assertEqual((saved.beats || []).length, 3, '落库节拍数应来自纠正后版本')
+  const cFirst = c.prompts.filter((p) => p.stage === 'BLUEPRINT')[0]?.prompt || ''
+  assert(cFirst.includes('【本章边界（必须遵守）】') && cFirst.includes('beats 3–4 条'), '有 goal 的首次提示词必须含边界段与 3–4')
+  return '无 goal 2 次零重生；连续越界 2 次→BLOCKED+BLUEPRINT_OUT_OF_SCOPE；一次越界后 3 次并落库纠正版'
+})
+
+check('F4 buildRunPlan 透传章目标；mergeChapterPlan 只补非空字段；allocateChapterPlan 无空洞无重复', () => {
+  // 1) 向导的每章情节必须真的进 run.plan（否则 P3.1/P4 全部 skipped）
+  const data = normalizeWizardData({
+    name: { title: '测试之书' },
+    basis: { total_chapters: 4 },
+    plot: {
+      lines: [{ title: '主线', kind: 'main' }, { title: '支线A', kind: 'sub' }],
+      chapters: [
+        { index: 1, title: '夜班车', goal: '进入旧站台', must_include: '车票', hook: '门开了', plotline_id: 7 },
+        { index: 2, title: '第二班', goal: '听轨' },
+        { index: 4, title: '第四班', goal: '出门' },
+      ],
+    },
+  })
+  const chapters = [1, 2, 3, 4].map((i) => ({ chapter_id: 100 + i, index: i, title: `第${i}章`, target_words: 800, skip: false }))
+  const plan = buildRunPlan({ data, mode: 'new', workId: 1, chapters, channel: 'direct', configId: 1, model: 'deepseek-flash', reasoningEffort: 'high', estimate: { version: 'e' } })
+  assertEqual(plan.chapters[0].goal, '进入旧站台', 'run.plan 必须带第 1 章的本章目标')
+  assertEqual(plan.chapters[0].must_include, '车票', 'run.plan 必须带 must_include')
+  assertEqual(plan.chapters[0].hook, '门开了', 'run.plan 必须带 hook')
+  assertEqual(plan.chapters[0].plotline_id, 7, 'run.plan 必须带 plotline_id')
+  assertEqual(plan.chapters[1].goal, '听轨', '第 2 章目标同样要透传')
+  assertEqual(plan.chapters[3].goal, '出门', '第 4 章目标同样要透传')
+  // 2) 旧 plan：向导里没有章条 → 字段集合逐字节不变（不多 goal/must_include/hook/plotline_id）
+  const oldData = normalizeWizardData({ name: { title: '旧书' }, basis: { total_chapters: 4 } })
+  const oldPlan = buildRunPlan({ data: oldData, mode: 'existing', workId: 2, chapters, channel: 'direct', configId: 1, model: 'm', reasoningEffort: '', estimate: { version: 'e' } })
+  for (const c of oldPlan.chapters) {
+    assertEqual(Object.keys(c).sort().join(','), 'chapter_id,index,skip,skip_reason,target_words,title', `旧 plan 章条字段集合必须不变（实际 ${Object.keys(c).join(',')}）`)
+  }
+  // 3) mergeChapterPlan：只补非空字段，空串不新增键；输入不被修改
+  const merged = mergeChapterPlan({ chapters: [{ chapter_id: 1, index: 1 }], planChapters: [{ index: 1, goal: '   ', must_include: '票', hook: '' }] })
+  assertEqual(Object.keys(merged[0]).sort().join(','), 'chapter_id,index,must_include', '空 goal/hook 不得新增键')
+  const mergedLong = mergeChapterPlan({ chapters: [{ chapter_id: 1, index: 1 }], planChapters: [{ index: 1, goal: '字'.repeat(400), must_include: '句'.repeat(900), hook: '钩'.repeat(400) }] })
+  assertEqual(mergedLong[0].goal.length, 240, 'goal 进 plan 时截到 240 字')
+  assertEqual(mergedLong[0].must_include.length, 600, 'must_include 进 plan 时截到 600 字')
+  assertEqual(mergedLong[0].hook.length, 200, 'hook 进 plan 时截到 200 字')
+  // 4) allocateChapterPlan：240 章 / 12 支线 = 每线 20 章，无空洞、无重复，块 ≤12
+  const many = Array.from({ length: 240 }, (_, i) => ({ index: i + 1 }))
+  const lines = Array.from({ length: 12 }, (_, i) => ({ title: `支线${i + 1}`, kind: 'sub' }))
+  const alloc = allocateChapterPlan({ chapters: many, lines })
+  assertEqual(alloc.per_line, 20, '240/12 支线 → 每线 20 章')
+  assertEqual(alloc.remainder, 0, '整除时没有余数')
+  const indexes = alloc.chapters.map((c) => c.index)
+  assertEqual(new Set(indexes).size, 240, '章号必须无重复')
+  assertEqual(indexes[0], 1, '第一个章号是 1')
+  assertEqual(indexes[indexes.length - 1], 240, '最后一个章号是 240')
+  for (let i = 1; i < indexes.length; i += 1) assertEqual(indexes[i], indexes[i - 1] + 1, `章号必须连续（第 ${i} 位）`)
+  const byLine = new Map()
+  for (const c of alloc.chapters) byLine.set(c.plotline_title, (byLine.get(c.plotline_title) || 0) + 1)
+  assertEqual(byLine.size, 12, '12 条支线都要分到章')
+  assert([...byLine.values()].every((n) => n === 20), `每条支线 20 章（实际 ${[...byLine.values()].join('/')}）`)
+  assertEqual(alloc.blocks.length, Math.ceil(240 / PLAN_BLOCK_SIZE), `块数应为 ceil(240/${PLAN_BLOCK_SIZE})`)
+  assert(alloc.blocks.every((b) => b.chapters.length <= PLAN_BLOCK_SIZE), '每块不得超过 12 章')
+  assert(alloc.blocks.length <= PLAN_MAX_BLOCKS_PER_REQUEST, '240 章不应超过单次 24 块上限')
+  // 5) 有 plotline_id 的章用真值；余数给主线；无支线时按全部线分块
+  const keepOwn = allocateChapterPlan({ chapters: [{ index: 1, plotline_id: 9 }], lines: [{ title: '主线', kind: 'main' }] })
+  assertEqual(keepOwn.chapters[0].plotline_id, 9, '已有 plotline_id 不得被覆盖')
+  const rem = allocateChapterPlan({ chapters: Array.from({ length: 245 }, (_, i) => ({ index: i + 1 })), lines: [...lines, { title: '主线', kind: 'main' }] })
+  assertEqual(rem.per_line, 20, '245 章仍按 12 条支线每线 20 章')
+  assertEqual(rem.remainder, 5, '余数 5 章')
+  const tail = rem.chapters.slice(-5)
+  assert(tail.every((c) => c.plotline_title === '主线'), '余数归属主线')
+  const noSub = allocateChapterPlan({ chapters: Array.from({ length: 30 }, (_, i) => ({ index: i + 1 })), lines: [{ title: '主线', kind: 'main' }, { title: '另一线', kind: 'main' }] })
+  assertEqual(noSub.per_line, 15, '无支线时按全部剧情线分块（30/2=15）')
+  return `run.plan 透传 goal/must_include/hook/plotline_id；旧 plan 字段集合不变；240 章 12×20、块 ${alloc.blocks.length}、余数归主线`
+})
+
+check('F5 renderPlanScopedOutline：当前线摘要 / 其它线只给标题 / ±1 章 / 其余 N 章 / 无 plan 不崩', () => {
+  const volumes = [{ title: '第一卷', summary: '入行' }]
+  const plotlines = [
+    { id: 1, kind: 'main', title: '主线·修车铺', summary: '主线A的详细摘要' },
+    { id: 2, kind: 'side', title: '支线·旧档案', summary: '支线B的详细摘要' },
+    { id: 3, kind: 'main', title: '主线·房东', summary: '主线C的详细摘要' },
+  ]
+  const chapters = [0, 1, 2, 3, 4].map((i) => ({ id: 500 + i, position: i, title: `第${i + 1}节标题`, summary: `旧摘要${i + 1}` }))
+  const chapterPlan = {
+    currentIndex: 2,
+    chapters: [0, 1, 2, 3, 4].map((i) => ({ index: i + 1, goal: `本章目标-${i + 1}`, plotline_id: i === 1 ? 1 : (i === 3 ? 2 : null) })),
+  }
+  const out = renderPlanScopedOutline({ volumes, plotlines, chapters, chapterPlan, currentPlotlineId: 1 })
+  // 1) 当前线给完整摘要，且走的是 renderOutlinePlotline 的无时态分支（同格式）
+  assert(out.includes('【主线】主线·修车铺：主线A的详细摘要'), '当前线必须给完整摘要（同旧模板）')
+  // 2) 其它线只给标题
+  assert(out.includes('【支线】支线·旧档案') && !out.includes('支线B的详细摘要'), '其它支线只给标题')
+  assert(out.includes('【主线】主线·房东') && !out.includes('主线C的详细摘要'), '其它主线同样只给标题')
+  // 3) ±1 章：只列本章与前后各一章，并带 plan 里的 goal
+  assert(out.includes('第2节') && out.includes('第3节') && out.includes('第4节'), '必须列出 ±1 章')
+  assert(!out.includes('第1节') && !out.includes('第5节'), '±1 章之外不得出现')
+  assert(out.includes('本章目标-3') && out.includes('★'), '本章行必须带 plan goal 与 ★')
+  assert(out.includes('【未来章·禁止写入】'), '下一章必须标未来章禁止写入')
+  // 4) 卷行保留 + 末尾「其余 N 章」
+  assert(out.includes('【卷】第一卷：入行'), '卷行必须保留')
+  assert(out.includes('（其余 2 章仅用于避免矛盾'), `末尾必须给出「其余 N 章仅用于避免矛盾」（实际 ${JSON.stringify(out)}）`)
+  // 5) 归属未知的兜底：第一条主线给完整摘要，其余仍只给标题（不许整层连摘要都没有）
+  const fallback = renderPlanScopedOutline({ volumes, plotlines, chapters, currentIndex: 0 })
+  assert(fallback.includes('主线A的详细摘要'), '归属未知时应回落到第一条主线给摘要')
+  // 卷行只能出现一次：按**行**统计（`【卷】【卷】` 这种拼接字符串永远不会出现，用它断言等于什么都没测）。
+  assertEqual((fallback.match(/【卷】/g) || []).length, 1, '卷行只能出现一次')
+  // 6) 占位章（无 goal）回落旧摘要：不出现"只有章号、什么都不剩"的空条目
+  const noGoalPlan = { currentIndex: 1, chapters: [{ index: 2, title: '第二章' }] }
+  const noGoalOut = renderPlanScopedOutline({ volumes, plotlines, chapters, chapterPlan: noGoalPlan, currentPlotlineId: 1 })
+  assert(noGoalOut.includes('旧摘要2'), '没有 goal 的章必须回落到旧摘要（占位章也读得懂）')
+  const bareOut = renderPlanScopedOutline({
+    volumes, plotlines, chapters: [{ id: 1, position: 0, title: '空章', summary: '' }], currentIndex: 0,
+  })
+  const bareLine = bareOut.split('\n').find((l) => l.includes('第1节')) || ''
+  assert(bareLine.includes('空章'), '占位章行至少要有章名')
+  assert(bareLine.replace(/第1节/g, '').replace(/★/g, '').trim().length > 0, `占位章行不得为空条目（实际 ${JSON.stringify(bareLine)}）`)
+  return '当前线摘要/其它线标题/±1 章/卷行/其余 N 章/兜底与占位回落齐备'
 })
 
 // ── 汇总 ────────────────────────────────────────────────────────────────

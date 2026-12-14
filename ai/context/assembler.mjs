@@ -375,6 +375,131 @@ export function renderOutlinePlotline(plotline, { temporal = false, state = null
 }
 
 /**
+ * P3.4：按章收窄的 outline 层正文（纯函数，可离线断言）。
+ *
+ * 为什么需要它：outline 层是「全部卷 + 全部剧情线 + 全部章节」，240 章的作品撞上 2,800 字的
+ * cap 会被从尾部截断——模型看到的是一部被切掉尾巴的大纲，而不是「这一章该写什么」，
+ * 而它同时还在被要求"不要提前实现后续章目标"（P3.1）。收窄口径（方案 §P3.4）：
+ *   · 卷行保留（章节归属/卷名是判断位置的必要信息，且很短）；
+ *   · 本章所属剧情线给完整摘要——复用 `renderOutlinePlotline` 的**无时态**分支，
+ *     与旧输出同源同格式，避免"两套剧情线模板"漂移；
+ *   · 其它剧情线（含其它主线）只给标题：它们是"别处的进展"，本章写不到，占位必须让给正文目标；
+ *   · 章节只列本章 ±1 章，并带上向导 plan 里的 goal（±1 章回答的是"上一章写到哪、下一章接什么"）；
+ *   · 末尾一句「其余 N 章仅用于避免矛盾」，把省略掉的章明确成"不是本章任务"，而不是"不存在"。
+ *
+ * 为什么是纯函数：三条性质（当前线摘要进得去、其它线只剩标题、±1 章之外不出现）只有在
+ * 离线单测里才能逐条核对；写在 server.js 的 SQL 循环里就只能靠肉眼看一次。
+ * 为什么**不改**既有渲染：调用方（T5b 的 server.js）**未传 chapterPlan 时根本不调用本函数**，
+ * 既有 outline 层因此保持逐字节不变——这是接线轮的前置条件，不是本函数的责任。
+ *
+ * @param {object} [o]
+ * @param {Array<{title?:string,summary?:string}>} [o.volumes] 卷行（保留）
+ * @param {Array<{id?:any,kind?:string,title?:string,summary?:string}>} [o.plotlines] 剧情线
+ * @param {Array<{id?:any,position?:number,title?:string,summary?:string}>} [o.chapters] 全章行（与旧 outline 同源）
+ * @param {{chapters?:Array,currentIndex?:number}|Array|null} [o.chapterPlan] 向导 plan 章条（含 goal/plotline_id）
+ * @param {number|null} [o.currentIndex] 本章在 `chapters` 里的下标（0 基）；省略时取 `chapterPlan.currentIndex`
+ * @param {any} [o.currentPlotlineId] 本章所属剧情线 id；省略时从 plan 对应章条取 `plotline_id`
+ * @param {((p:object)=>Array|null)|null} [o.digestOf] 关联事件行（可选，与旧层同源）
+ * @param {number} [o.window] ±N 章（默认 1，与方案一致）
+ * @param {number} [o.maxChapterSummary] 章条没有 goal 时的摘要截断（默认 120，与旧层一致）
+ * @param {number} [o.maxGoalChars] plan goal 的截断（默认 120；goal 本身 ≤240 字）
+ * @returns {string} outline 层正文（不含层标题；层标题由调用方按层包装）
+ */
+export function renderPlanScopedOutline({
+  volumes = [],
+  plotlines = [],
+  chapters = [],
+  chapterPlan = null,
+  currentIndex = null,
+  currentPlotlineId = null,
+  digestOf = null,
+  window = 1,
+  maxChapterSummary = 120,
+  maxGoalChars = 120,
+} = {}) {
+  const planChapters = Array.isArray(chapterPlan)
+    ? chapterPlan
+    : (Array.isArray(chapterPlan?.chapters) ? chapterPlan.chapters : []);
+  const chapterRows = Array.isArray(chapters) ? chapters : [];
+  const rawIndex = currentIndex === null || currentIndex === undefined ? chapterPlan?.currentIndex : currentIndex;
+  const current = (rawIndex === null || rawIndex === undefined || !Number.isFinite(Number(rawIndex)))
+    ? null
+    : Math.max(0, Math.floor(Number(rawIndex)));
+
+  // 章条 ↔ plan 章条：按**数组序**（第 pos+1 章），再按 chapter_id 兜底。
+  // 为什么不用 `chapter.position`：provision 写的是 1 基位置、而 POST /api/chapters 允许 0 基，
+  // 两种混在同一条时间线上；而计划里的 index（buildRunPlan / selectExistingChapters）一律按
+  // "第几条"编号，所以这里必须跟它同口径，否则 240 章作品的 goal 会整体错位一章。
+  const planEntryFor = (chapter, pos) => {
+    const number = pos + 1;
+    const byNumber = planChapters.find((p) => Number(p?.index) === number);
+    if (byNumber) return byNumber;
+    const id = Number(chapter?.id) || 0;
+    return id ? (planChapters.find((p) => Number(p?.chapter_id) === id) || null) : null;
+  };
+
+  const lines = [];
+  for (const v of Array.isArray(volumes) ? volumes : []) {
+    if (!v) continue;
+    lines.push(`【卷】${v.title}${v.summary ? `：${String(v.summary).slice(0, 200)}` : ''}`);
+  }
+
+  // 本章所属剧情线：显式给了就用；否则从 plan 的对应章条取 plotline_id（无则视为没有归属线）。
+  const planCurrent = current === null ? null : planEntryFor(chapterRows[current], current);
+  const explicitId = currentPlotlineId === null || currentPlotlineId === undefined ? null : currentPlotlineId;
+  const planId = planCurrent?.plotline_id ?? null;
+  const plotlineList = (Array.isArray(plotlines) ? plotlines : []).filter(Boolean);
+  let currentId = explicitId ?? planId;
+  // 归属未知时的兜底：**第一条主线**（没有主线就用第一条）。
+  // 为什么不一降到底（全都只给标题）：那一层的摘要就整段消失了——作者会看到"大纲层只剩几个线名"，
+  // 连"这本书在讲什么"都没有了。宁可给一条最可能相关的线完整摘要，其余仍然只给标题。
+  if (currentId === null || currentId === undefined) {
+    const fallback = plotlineList.find((p) => p.kind !== 'side') || plotlineList[0] || null;
+    currentId = fallback ? (fallback.id ?? null) : null;
+  }
+  let markedCurrent = false;
+  for (const p of plotlineList) {
+    // 只给标题的那几行必须与 renderOutlinePlotline 的标签口径一致（【主线】/【支线】）。
+    const kindLabel = p.kind === 'side' ? '支线' : '主线';
+    const isCurrent = !markedCurrent && currentId !== null && currentId !== undefined && String(p.id ?? '') === String(currentId);
+    if (isCurrent) {
+      markedCurrent = true;
+      lines.push(renderOutlinePlotline(p, {
+        temporal: false,
+        digest: typeof digestOf === 'function' ? digestOf(p) : null,
+      }));
+    } else {
+      lines.push(`【${kindLabel}】${p.title || ''}`);
+    }
+  }
+
+  const span = Math.max(0, Number(window) || 0);
+  const listed = [];
+  if (current !== null && chapterRows.length) {
+    const from = Math.max(0, current - span);
+    const to = Math.min(chapterRows.length - 1, current + span);
+    for (let i = from; i <= to; i += 1) listed.push(i);
+  }
+  for (const i of listed) {
+    const c = chapterRows[i] || {};
+    const number = Number(c.position ?? i) + 1;
+    const goal = String(planEntryFor(c, i)?.goal ?? '').trim();
+    const prefix = current !== null && i > current ? '【未来章·禁止写入】' : '';
+    const marker = i === current ? '★' : '';
+    // 有 goal 就只给 goal：这一章"要写什么"比它的旧摘要更权威；占位章（无 goal）回落到摘要，
+    // 免得 ±1 章里出现一行什么都没有的空条目。
+    const body = goal
+      ? `：${goal.slice(0, maxGoalChars)}`
+      : (c.summary ? `：${String(c.summary).slice(0, maxChapterSummary)}` : '');
+    lines.push(`${prefix}第${number}节${marker} ${c.title || ''}${body}`);
+  }
+
+  const rest = chapterRows.length - listed.length;
+  if (rest > 0) lines.push(`（其余 ${rest} 章仅用于避免矛盾，不得提前写入正文）`);
+  return lines.join('\n');
+}
+
+/**
  * M4：人物弧里程碑 → story_state 层追加块（纯函数，可离线断言）。
  *
  * 为什么是纯函数：这一块有四条互斥的准入判据（phase / 章索引 / 出场角色 / 长度预算），

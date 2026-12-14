@@ -51,6 +51,9 @@
     // 服务端归一化产生的截断提示（如费用上限被夹到服务端上限）。
     // 必须比 notice 活得久：估算会把 notice 覆盖成"估算完成"，警告却要跟着进确认页。
     stepWarnings: null,
+    // 服务端 400 时作者刚填的费用金额草稿：保存失败后要把它留在输入框里，
+    // 否则"填 10 元 → 要求金额确认 → 表单被打回 2 元"会让作者连数字都要重新敲。
+    budgetDraft: null,
   }
   let root = null
   let boundRoot = null
@@ -412,15 +415,58 @@
       ${candidatePanel('characters')}`
   }
 
+  // 章节计划超过这个条数就改成**只读紧凑表**：240 章的编辑行（每章 6 个输入框）会把 DOM 撑爆，
+  // 而且这种大表提交回去等于用"屏幕上的值"整体覆盖服务端计划（浅合并下会把刚生成的 goal 清掉）。
+  const PLAN_COMPACT_LIMIT = 40
+  // 与服务端 PLAN_BLOCK_SIZE 同一口径（每块 12 章）；只用于"约几次调用"的显示，不参与扣费判断。
+  const PLAN_BLOCK_SIZE = 12
+
+  function planGapOf() {
+    const plan = (d().plot || {})
+    const chapters = Array.isArray(plan.chapters) ? plan.chapters : []
+    const total = Math.max(
+      Number((d().basis || {}).total_chapters) || 0,
+      chapters.length,
+    )
+    const withGoal = chapters.filter((c) => String(c.goal || '').trim()).length
+    const missing = Math.max(0, total - withGoal)
+    // 块数按"缺口章数 / 每块章数"估算：真实分块由服务端按剧情线位置算，这里只回答"大概几次调用"。
+    const calls = missing > 0 ? Math.ceil(missing / PLAN_BLOCK_SIZE) : 0
+    return { total, withGoal, missing, calls, compact: chapters.length > PLAN_COMPACT_LIMIT, chapters }
+  }
+
+  function compactChapterTable(chapters) {
+    const shown = chapters.slice(0, 20)
+    const rows = shown.map((c) => `<tr>
+      <td>${esc(c.index)}</td><td>${esc(c.title || '')}</td>
+      <td>${esc(String(c.goal || '').slice(0, 60))}</td><td>${esc(c.plotline_title || '')}</td>
+    </tr>`).join('')
+    return `<div class="ocbv-notice info">章节计划共 <strong>${chapters.length}</strong> 章：为免页面卡顿，这里只读展示前 ${shown.length} 章（完整计划由服务端保管，确认运行时按它执行）。</div>
+      <table class="ocbv-readonly-table">
+        <thead><tr><th>章号</th><th>标题</th><th>本章目标（截取）</th><th>所属剧情线</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>`
+  }
+
   function formPlot() {
     const p = d().plot || {}
+    const gap = planGapOf()
+    const gapLine = gap.total > 0
+      ? `已生成 ${gap.withGoal}/${gap.total} 章的「本章目标」${gap.missing > 0 ? `；还有 ${gap.missing} 章没有目标，运行时按占位章节浓缩（本章边界与越界拦截对它们不生效）` : ''}`
+      : '还没有章节数：先在上面「预计总章节数」填好，再生成章节计划。'
+    const planButton = `<button class="btn primary" data-ocbv="plan-chapters" ${(S.busy || !gap.total) ? 'disabled' : ''}>${gap.calls > 0 ? `按剧情线生成章节计划（约 ${gap.calls} 次调用）` : '章节计划已齐（重新生成请点 force 走 API）'}</button>`
+    const chapterBlock = gap.compact
+      ? compactChapterTable(gap.chapters)
+      : `<div id="ocbv-chapter-rows">${rowsToHtml(p.chapters || [], CHAPTER_COLS, 'chapters')}</div>
+         <button class="btn secondary" data-ocbv="add-row" data-kind="chapters">+ 添加章节</button>`
     return `
       <h3>剧情线</h3>
       <div id="ocbv-line-rows">${rowsToHtml(p.lines || [], LINE_COLS, 'lines')}</div>
       <button class="btn secondary" data-ocbv="add-row" data-kind="lines">+ 添加剧情线</button>
       <h3>章节大纲</h3>
-      <div id="ocbv-chapter-rows">${rowsToHtml(p.chapters || [], CHAPTER_COLS, 'chapters')}</div>
-      <button class="btn secondary" data-ocbv="add-row" data-kind="chapters">+ 添加章节</button>
+      <div class="ocbv-notice ${gap.missing > 0 ? 'warn' : 'info'}">${esc(gapLine)}</div>
+      <div class="ocbv-actions">${planButton}</div>
+      ${chapterBlock}
       <button class="btn secondary" data-ocbv="suggest" data-kind="plotlines" ${S.busy ? 'disabled' : ''}>AI 生成剧情线候选</button>
       <button class="btn secondary" data-ocbv="suggest" data-kind="outline" ${S.busy ? 'disabled' : ''}>AI 生成章节大纲候选</button>
       ${candidatePanel('plotlines')}${candidatePanel('outline')}`
@@ -457,9 +503,19 @@
     // 上限必须取服务端真值（wizardView.budget_cap_cny），不能写死：旧版输入框是 max="10000"，
     // 作者填 10 元保存后被服务端静默截成 2 元，界面上看不出任何变化（2026-12-13 实测）。
     const cap = Number(S.wizard && S.wizard.budget_cap_cny) > 0 ? Number(S.wizard.budget_cap_cny) : 2
-    // 历史向导可能存着比当前上限更大的值（上限被调小过）：如实提示会按上限保存。
+    // 硬上限（100 元，代码常量）：输入框的上界必须是它而不是当前上限——
+    // 否则作者根本填不出"大于当前上限"的数字，金额级确认这条路径就永远走不到。
+    const hard = Number(S.wizard && S.wizard.hard_cap_cny) > 0 ? Number(S.wizard.hard_cap_cny) : 100
+    // 上一次保存被打回（400）时用草稿值回显，避免作者重填。
+    const draftCny = S.budgetDraft && Number(S.budgetDraft.cny) > 0 ? Number(S.budgetDraft.cny) : null
+    const signedCny = draftCny !== null ? draftCny : (Number(a.budget_cny) > 0 ? Number(a.budget_cny) : 2)
+    // 超过当前生效上限 → 必须当场展开金额级确认块（勾了才允许放大）。
+    const overCap = signedCny > cap
+    const ackChecked = overCap && S.budgetDraft ? S.budgetDraft.ack === true : false
+    // 已保存的值高于当前生效上限（上限被调小过、或是别的窗口改过）：如实说明它会被怎么对待，
+    // 而不是像旧版那样写死一句"会按上限截断"——现在取决于有没有金额级确认。
     const staleBudget = Number(a.budget_cny) > cap
-      ? `<div class="ocbv-notice warn">当前保存的费用上限 ${esc(a.budget_cny)} 元超过服务端上限 ${esc(cap)} 元：再次保存会按 ${esc(cap)} 元截断。</div>`
+      ? `<div class="ocbv-notice warn">当前保存的费用上限 ${esc(a.budget_cny)} 元高于现在的生效上限 ${esc(cap)} 元${a.budget_ack_cny ? `（已有 ${esc(a.budget_ack_cny)} 元的金额级确认）` : '（没有对应的金额级确认：会被按生效上限执行）'}。</div>`
       : ''
     const saveWarnings = (S.stepWarnings || []).map((w) => `<div class="ocbv-notice warn">${esc(w)}</div>`).join('')
     return `
@@ -481,14 +537,19 @@
         ${fieldText('ocbv-auto-range-to', '到（含）', a.chapter_range ? a.chapter_range.to : '', 'type="number" min="1" max="500"')}
         ${fieldText('ocbv-auto-repairs', '每章最大修复次数', a.max_repairs_per_chapter ?? 2, 'type="number" min="0" max="5"')}
         ${fieldText('ocbv-auto-calls', 'API 调用次数上限', a.api_call_limit ?? 120, 'type="number" min="1" max="10000"')}
-        ${fieldText('ocbv-auto-budget', `费用上限（元；服务端单次上限 ${cap} 元，超出会按上限保存）`, a.budget_cny ?? 2, `type="number" min="0.01" max="${cap}" step="0.01"`)}
+        ${fieldText('ocbv-auto-budget', `费用上限（元；当前上限 ${cap} 元，最大可确认放大到 ${hard} 元）`, signedCny, `type="number" min="0.01" max="${hard}" step="0.01"`)}
         ${fieldText('ocbv-auto-words', '每章目标字数提示', a.words_hint ?? 2000, 'type="number" min="300" max="20000"')}
       </div>
       ${staleBudget}
+      <div id="ocbv-budget-ack-block" class="ocbv-notice warn"${overCap ? '' : ' hidden'}>
+        <label class="ocbv-check"><input type="checkbox" id="ocbv-budget-ack" ${ackChecked ? 'checked' : ''}>
+          我确认：把这次的单次费用上限增大到 <b id="ocbv-budget-ack-amount">${overCap ? esc(signedCny) : ''}</b> 元，花到 ${overCap ? esc(signedCny) : '它'} 元就自动暂停。</label>
+        <div class="ocbv-muted">这次确认只对「这一个金额」有效：改数字要重新确认；长期放宽请到「AI 设置页 → 一键成书 · 单次费用上限」。</div>
+      </div>
       ${saveWarnings}
       ${fieldArea('ocbv-auto-notes', '备注（会写进运行记录）', a.notes, 2)}
       <p class="ocbv-muted">这些选择会形成服务端可验证的 run-scoped 授权（带 hash）；确认后浏览器再改也无效。</p>
-      <p class="ocbv-muted">单次上限由服务端决定（默认 2 元，可用 NOVELSTUDIO_OCB_BUDGET_CAP_CNY 放大），这里填更大的数不会生效。</p>`
+      <p class="ocbv-muted">当前单次上限 ${esc(cap)} 元（来源：${esc(S.wizard && S.wizard.budget_cap_source_label || '默认值')}），硬上限 ${esc(hard)} 元：填超过当前上限的数字会要求「金额级确认」，改上限本身请到 AI 设置页。</p>`
   }
 
   function formWorkSelect() {
@@ -575,6 +636,14 @@
         <div class="ocbv-metric"><span>预算上限</span><strong>${esc((d().automation || {}).budget_cny ?? 2)} 元</strong></div>
       </div>
       ${est.status === 'unknown' ? `<div class="ocbv-notice warn">当前价格表没有该模型价格：实际费用将显示为「未知」。<label class="ocbv-check"><input type="checkbox" id="ocbv-accept-unpriced"> 我接受费用无法核实并继续（仍受调用次数上限约束）</label></div>` : ''}
+      ${(() => {
+        // 占位章确认：没有本章目标的章会按占位浓缩（P3.1 本章边界与 P4 越界拦截对它们不生效）。
+        // 服务端会 409 PLACEHOLDER_CHAPTERS_NOT_ACKED，所以这里必须给出可勾的入口，否则作者无路可走。
+        const ph = est.placeholder_chapters || null
+        if (!ph || Number(ph.missing) <= 0) return ''
+        const sample = (ph.sample || []).slice(0, 10).join('、')
+        return `<div class="ocbv-notice warn">${esc(ph.missing)} 章没有「本章目标」（共 ${esc(ph.total)} 章）：这些章会按占位章节浓缩。<label class="ocbv-check"><input type="checkbox" id="ocbv-accept-placeholder"> 我接受按占位章节浓缩${sample ? `（示例章号：${esc(sample)}）` : ''}</label></div>`
+      })()}
       ${S.preRunUsage && S.preRunUsage.calls > 0 ? `<div class="ocbv-notice info">向导阶段已发生 ${S.preRunUsage.calls} 次 AI 候选生成调用（${S.preRunUsage.actual_cost_cny === null ? '费用未知' : '¥' + S.preRunUsage.actual_cost_cny}），与下面的运行预估分开计。</div>` : ''}
       ${(est.warnings || []).map((w) => `<div class="ocbv-notice warn">${esc(w)}</div>`).join('')}
       ${(S.stepWarnings || []).map((w) => `<div class="ocbv-notice warn">${esc(w)}</div>`).join('')}
@@ -859,9 +928,43 @@
   // ── 事件绑定 ───────────────────────────────────────────────────────────
   function bindAll() {
     if (!root || boundRoot === root) return
-    if (boundRoot) boundRoot.removeEventListener('click', onClick)
+    if (boundRoot) {
+      boundRoot.removeEventListener('click', onClick)
+      boundRoot.removeEventListener('input', onInput)
+    }
     root.addEventListener('click', onClick)
+    root.addEventListener('input', onInput)
     boundRoot = root
+  }
+
+  /**
+   * 费用上限输入时的即时反馈：超过当前生效上限就展开金额级确认块，且**改数字立刻让旧勾选失效**。
+   * 为什么要这么紧：确认确认的是"这一笔金额"，不是"允许随便多大"——
+   * 勾了 10 元之后把数字改成 50 元还能直接保存，等于确认形同虚设。
+   */
+  function onInput(ev) {
+    const el = ev && ev.target
+    if (!el || el.id !== 'ocbv-auto-budget') return
+    syncBudgetAckBlock()
+  }
+
+  function syncBudgetAckBlock() {
+    const input = $('#ocbv-auto-budget')
+    const block = $('#ocbv-budget-ack-block')
+    if (!input || !block) return
+    const cap = Number(S.wizard && S.wizard.budget_cap_cny) > 0 ? Number(S.wizard.budget_cap_cny) : 2
+    const v = Number(input.value)
+    const over = Number.isFinite(v) && v > 0 && v > cap
+    block.hidden = !over
+    const amount = $('#ocbv-budget-ack-amount')
+    if (amount) amount.textContent = over ? String(v) : ''
+    const ack = $('#ocbv-budget-ack')
+    if (ack) {
+      // 金额变了 → 之前那次勾选不再代表这个金额，必须重新勾。
+      if (!over || String(input.dataset.ackFor || '') !== String(v)) ack.checked = false
+    }
+    if (over) input.dataset.ackFor = String(v)
+    else delete input.dataset.ackFor
   }
 
   async function onClick(ev) {
@@ -882,6 +985,7 @@
       if (action === 'add-row') { addRow(el.dataset.kind); return }
       if (action === 'remove-row') { removeRow(el.dataset.kind, Number(el.dataset.index)); return }
       if (action === 'suggest') { await suggestCandidates(el.dataset.kind); return }
+      if (action === 'plan-chapters') { await planChapters(); return }
       if (action === 'apply-candidates') { await applyCandidates(el.dataset.kind); return }
       if (action === 'discard-candidates') { S.candidates = null; renderAll(); return }
       if (action === 'fill') { await fillAction(el.dataset.action); return }
@@ -937,7 +1041,14 @@
     }
     if (step === 'world') return { entries: collectRows('world') }
     if (step === 'cast') return { entries: collectRows('cast') }
-    if (step === 'plot') return { lines: collectRows('lines'), chapters: collectRows('chapters'), volumes: [] }
+    if (step === 'plot') {
+      const out = { lines: collectRows('lines'), chapters: collectRows('chapters'), volumes: [] }
+      // 紧凑只读模式（>40 章）**不发 chapters**：浅合并下 `chapters: []` 会把服务端刚生成的
+      // 两百多条计划一次清空。删掉这个键 = "这一步没有编辑章节计划"。
+      const planChapters = (((S.wizard && S.wizard.data) || {}).plot || {}).chapters
+      if (Array.isArray(planChapters) && planChapters.length > PLAN_COMPACT_LIMIT) delete out.chapters
+      return out
+    }
     if (step === 'style') {
       return {
         narrative_style: val('ocbv-style-narrative'), syntax: val('ocbv-style-syntax'),
@@ -952,7 +1063,8 @@
     if (step === 'automation') {
       const from = num('ocbv-auto-range-from')
       const to = num('ocbv-auto-range-to')
-      return {
+      const budgetCny = Number(val('ocbv-auto-budget') || 2)
+      const out = {
         generate_empty_chapters: checked('ocbv-auto-empty'),
         skip_existing_content: checked('ocbv-auto-skip'),
         overwrite_existing_content: checked('ocbv-auto-overwrite'),
@@ -968,11 +1080,16 @@
         enter_export_ready: checked('ocbv-auto-export'),
         max_repairs_per_chapter: num('ocbv-auto-repairs'),
         api_call_limit: num('ocbv-auto-calls'),
-        budget_cny: Number(val('ocbv-auto-budget') || 2),
+        budget_cny: budgetCny,
         words_hint: num('ocbv-auto-words'),
         notes: val('ocbv-auto-notes'),
         chapter_range: from > 0 && to > 0 ? { from, to } : null,
       }
+      // 金额级确认：**只有勾了确认框才带**，而且带的就是输入框里那个金额。
+      // 没勾却填了更大的数，服务端会 400 BUDGET_ACK_REQUIRED（不静默截断）。
+      const ackEl = $('#ocbv-budget-ack')
+      if (ackEl && ackEl.checked && budgetCny > 0) out.budget_ack_cny = budgetCny
+      return out
     }
     return {}
   }
@@ -983,7 +1100,20 @@
     const step = steps[S.stepIndex]
     if (!step || step === 'confirm' || step === 'preflight' || step === 'work') return
     const data = collectCurrentStep()
-    const r = await api('POST', `/wizard/${S.wizard.wizard_id}/step`, { step, data })
+    let r
+    try {
+      r = await api('POST', `/wizard/${S.wizard.wizard_id}/step`, { step, data })
+    } catch (e) {
+      // 400 的**原因原文**必须留在当前步骤里（stepWarnings 已有渲染位），而不是只在 toast 里闪一下：
+      // 作者要照着这句话决定"勾金额级确认"还是"把金额调回上限内"。
+      S.stepWarnings = [String(e && e.message ? e.message : e)]
+      // 费用上限的草稿一并留住：保存被打回时不能让作者重填金额（否则改完还得再敲一遍数字）。
+      if (step === 'automation') {
+        S.budgetDraft = { cny: Number(data.budget_cny) || 0, ack: data.budget_ack_cny !== undefined }
+      }
+      throw e
+    }
+    S.budgetDraft = null
     S.wizard = r.wizard
     // 服务端会归一化值（费用上限按上限截断等），归一化结果与作者输入不一致时必须说出来：
     // 旧版什么都不提示，作者填 10 元、界面上仍是 2 元，看起来就像"改了没生效"。
@@ -1104,7 +1234,8 @@
   async function estimateCurrent() {
     const data = normalizeLocalData()
     const r = await api('POST', `/wizard/${S.wizard.wizard_id}/estimate`, { data }, { timeout: 60000 })
-    S.estimate = { ...r.estimate, consent_hash: r.consent.hash, warnings: r.warnings || [] }
+    // placeholder_chapters 是引擎侧「缺口」口径：确认页据此显示占位确认勾选。
+    S.estimate = { ...r.estimate, consent_hash: r.consent.hash, warnings: r.warnings || [], placeholder_chapters: r.placeholder_chapters || null }
     S.preRunUsage = r.pre_run_usage || null
     S.wizard = (await api('GET', `/wizard/${S.wizard.wizard_id}`)).wizard
     notice('估算完成：只有点击最终确认才会开始付费生成', 'info')
@@ -1133,6 +1264,8 @@
         // 警告接受在预检步骤勾选；确认页不再重复要求。服务端仍会校验 preflight 的 warning 集合。
         accept_warnings: !!(S.acceptedWarnings || (acceptWarnings && acceptWarnings.checked)),
         accept_unpriced: !!(acceptUnpriced && acceptUnpriced.checked),
+        // 占位章确认：只有勾了才发（服务端 409 的出路）。不勾却带占位章 → 服务端如实拒绝。
+        ...((() => { const el = $('#ocbv-accept-placeholder'); return el && el.checked })() ? { accept_placeholder_chapters: true } : {}),
       }
       const r = await api('POST', `/wizard/${S.wizard.wizard_id}/confirm`, body, { timeout: 120000 })
       S.run = r.run
@@ -1300,6 +1433,33 @@
     } finally { S.busy = false; renderAll() }
   }
 
+  /**
+   * 按剧情线逐块生成章节计划（真实付费调用）。
+   *
+   * 为什么不用 window.confirm：按钮文案已经写明「约 X 次调用」，确认口径与页面其它付费按钮一致；
+   * 在无头 DOM 桩里 confirm 不可依赖（会让点击路径直接断掉）。
+   * 服务端只补缺（force=false），所以"再点一次"不会重复付费。
+   */
+  async function planChapters() {
+    if (!S.wizard) return
+    S.busy = true
+    S.stepWarnings = null
+    notice('正在按剧情线生成章节计划：逐块调用，块多时会需要一会儿…')
+    renderAll()
+    try {
+      const r = await api('POST', `/wizard/${S.wizard.wizard_id}/plan-chapters`, { force: false }, { timeout: 240000 })
+      if (r.wizard) S.wizard = r.wizard
+      const errs = Array.isArray(r.errors) ? r.errors : []
+      const cost = r.usage && r.usage.cost_known ? `¥${r.usage.cost_cny}` : '费用未知'
+      const missing = Array.isArray(r.missing) ? r.missing.length : 0
+      notice(r.calls === 0
+        ? '章节计划已齐：本次没有发起调用（不重复付费）'
+        : `章节计划已生成（${r.calls} 次调用 / ${cost}）；仍有 ${missing} 章缺本章目标`, errs.length || missing ? 'warn' : 'success')
+      // 部分块失败要留在页面上（toast 会消失），否则作者会以为整批都成了。
+      if (errs.length) S.stepWarnings = errs.map((x) => `块 ${x.block} 生成失败：${x.error}`)
+    } finally { S.busy = false; renderAll() }
+  }
+
   async function applyCandidates(kind) {
     if (!S.candidates || S.candidates.kind !== kind) return
     S.busy = true
@@ -1352,7 +1512,12 @@
 
   function destroy() {
     cleanup()
-    if (boundRoot) { boundRoot.removeEventListener('click', onClick); boundRoot = null }
+    // 两个监听都必须摘掉：留着 input 会把上一份 root 的勾选状态带进下一次挂载。
+    if (boundRoot) {
+      boundRoot.removeEventListener('click', onClick)
+      boundRoot.removeEventListener('input', onInput)
+      boundRoot = null
+    }
     root = null
   }
 

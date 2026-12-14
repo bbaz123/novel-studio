@@ -46,7 +46,7 @@ import * as BranchSandbox from './ai/branch/sandbox.mjs';
 import * as BranchStore from './ai/branch/store.mjs';
 import { STYLE_PROFILE_VERSION, METRIC_NOTES, SAMPLE_LIMITS, INTENT_TIERS, INTENT_PRIORITY, mergeIntents, buildIntentBlock, buildStyleEvidence, buildAuthorIntentLayer, isProfileStale, sampleSetHash } from './ai/style/author-profile.mjs';
 import { ovClient, pendingQueueLength, reloadOpenVikingClient, setOpenVikingWorkshopConfig, getOpenVikingWorkshopConfig, openVikingConfigInfo, writeGlobalOpenVikingConfig, resolveOpenVikingConfig, DATA_DIR } from './openviking.js';
-import { assemble as assembleContext, totalBudgetOf, GATED_LAYER_IDS, renderOutlinePlotline, buildCharacterArcBlock } from './ai/context/assembler.mjs';
+import { assemble as assembleContext, totalBudgetOf, GATED_LAYER_IDS, renderOutlinePlotline, renderPlanScopedOutline, buildCharacterArcBlock } from './ai/context/assembler.mjs';
 import { LAYERS as CONTEXT_LAYER_SPEC, capOf as contextCapOf, capOfId, entityCapOfId, recallGapReason } from './ai/context/layers.mjs';
 // 确定性故事状态内核（novel-writing 插件阶段 · PHASE 1–14）。
 // ⚠ 全部为**门控**接入：作品开关（story_state_config.enabled）关闭时，下面用到的
@@ -95,7 +95,13 @@ import { buildDocx as ocbBuildDocx } from './ai/one-click-book/export/docx.mjs';
 import { buildEpub as ocbBuildEpub } from './ai/one-click-book/export/epub.mjs';
 import { buildPrintHtml as ocbBuildPrintHtml, renderPdf as ocbRenderPdf } from './ai/one-click-book/export/pdf.mjs';
 import { AutopilotStore as OcbAutopilotStore } from './ai/one-click-book/autopilot/store.mjs';
-import { createAutopilotService as createOcbAutopilotService } from './ai/one-click-book/autopilot/service.mjs';
+import {
+  createAutopilotService as createOcbAutopilotService,
+  // 一键成书的单次费用上限：三层优先级（设置页注入 → 环境变量 → 默认 2 元）的注入点在本文件，
+  // 因为只有这里能读 app_settings。wizard.mjs 刻意不 import db（保持纯函数、可离线断言）；
+  // 注入函数经 service.mjs 转发，避免新增一条 server.js → wizard.mjs 的生产依赖边。
+  setBudgetCapCny, budgetCapInfo, BUDGET_CAP_SOURCE_LABEL, HARD_CAP_CNY,
+} from './ai/one-click-book/autopilot/service.mjs';
 // anti-drift：把"必须送达的约束"与"正文/状态同事务提交"接进真实调用链。
 // 这些模块都是纯函数，不碰数据库；SQL 与事务仍由本文件里的既有原语提供。
 import { buildMandatoryItems, buildMandatoryBlock, mandatoryDeliveryProblems, MANDATORY_BLOCK_MAX_CHARS } from './ai/context/mandatory.mjs';
@@ -689,6 +695,20 @@ function setAppSettingDb(key, value) {
 const SETTING_OV_ENDPOINT = 'ov_endpoint';
 const SETTING_OV_API_KEY = 'ov_api_key';
 const SETTING_DSH_REPO = 'dsh_repo';
+// 一键成书的单次费用上限（元）。来源优先级：本设置 → 环境变量 NOVELSTUDIO_OCB_BUDGET_CAP_CNY → 默认 2。
+// 为什么也落 app_settings：环境变量只能靠重启进程改变，而设置页改完必须**立即生效**
+// （作者点「保存并生效」后回到向导就该看到新上限），所以只能由进程内的注入点接住。
+const SETTING_OCB_BUDGET_CAP = 'ocb_budget_cap_cny';
+
+/**
+ * 把「AI 设置页」里保存的单次费用上限注入 wizard.mjs。
+ * 空值/非法值 = 清除注入（回落环境变量或默认 2 元），不是报错——设置被清掉时不能让上限卡住。
+ */
+function applyOcbBudgetCap() {
+  const raw = getAppSettingDb(SETTING_OCB_BUDGET_CAP, '');
+  const injected = setBudgetCapCny(raw === '' ? null : raw);
+  return { ...budgetCapInfo(), stored: injected };
+}
 
 function applyWorkshopToolSettings() {
   const ov = setOpenVikingWorkshopConfig({
@@ -3666,10 +3686,36 @@ async function buildNovelContext(workId, chapterId, mode = 'full', contextOpts =
     const prefix = future ? '【未来章·禁止写入】' : '';
     outlineLines.push(`${prefix}第${c.position + 1}节${marker} ${c.title}${c.summary ? `：${c.summary.slice(0, 120)}` : ''}`);
   }
-  const outlineText = outlineLines.join('\n');
+  // P3.4（T5b）：一键成书带章计划时**收窄**大纲层——只给本章所属剧情线摘要 + ±1 章 + 其余章计数。
+  // 判据是"调用方有没有传 chapterPlan"，**且本章必须能定位到章节行**（chapterIndex ≥ 0）：
+  // 定位不到时收窄文本会没有章行、"其余 N 章"退化成全量，而 sourceIds 又只能回落旧 shown——
+  // 文本与溯源就对不上了（C2）。这种情况直接走旧路径。
+  // 不传 chapterPlan（普通写作/其它端点/旧 run）时完全走原路径，大纲层输出与**旧版本逐字节相同**
+  // （由 scripts/test-one-click-book-ai-http.mjs 的冻结 sha256 基线守着；基线常量由 `git show HEAD:`
+  //  的旧实现实际跑出来，不是拿当前实现自证）。
+  const scopedPlan = contextOpts.chapterPlan && typeof contextOpts.chapterPlan === 'object' && chapterIndex >= 0
+    ? contextOpts.chapterPlan
+    : null;
+  const outlineText = scopedPlan
+    ? renderPlanScopedOutline({
+      volumes,
+      plotlines,
+      chapters: allChapters,
+      chapterPlan: scopedPlan,
+      // 章下标由本函数按 chapterId 反查得到（chapterIndex），调用方不需要知道 DB 位置。
+      currentIndex: chapterIndex,
+      // 章→线的归属优先用计划章条带来的 plotline_id；计划没有时回落到章自己的 plotline_id。
+      currentPlotlineId: scopedPlan.currentPlotlineId ?? (chapterIndex >= 0 ? (allChapters[chapterIndex]?.plotline_id ?? null) : null),
+      // 关联事件摘要沿用旧层的同一份数据（同源，不另取一次）。
+      digestOf: (p) => plotlineEventsByPlotline.get(Number(p && p.id)) || null,
+    })
+    : outlineLines.join('\n');
   // 溯源：大纲层实际列出了哪些章（>70 章时中间会被省略，清单要如实反映"列了哪些"，
   // 否则"这层缺了第 40 章"会被误读成数据丢失，而不是既定的省略策略）。
-  const shownChapterIds = shown.map((c) => c.id);
+  // 收窄模式下列的是 ±1 章（window 固定 1，与 renderPlanScopedOutline 的默认值一致）。
+  const shownChapterIds = scopedPlan && chapterIndex >= 0
+    ? allChapters.slice(Math.max(0, chapterIndex - 1), Math.min(allChapters.length, chapterIndex + 2)).map((c) => c.id)
+    : shown.map((c) => c.id);
 
   const memoryRow = getStoryMemoryRow(workId);
   const memorySegments = chapterIndex >= 0 ? listStoryMemorySegments(workId, chapterIndex) : listStoryMemorySegments(workId);
@@ -4157,7 +4203,11 @@ async function buildNovelContext(workId, chapterId, mode = 'full', contextOpts =
   // 写法统一为 `...(omitLayerIds.has(x) ? [] : [L(x, …)])`：不传该参数时数组内容与顺序逐字节不变。
   const layers = [
     L('work', `${work.title}${work.description ? `\n${work.description.slice(0, 600)}` : ''}\n${workConfigText}`, { sourceIds: [work.id] }),
-    L('outline', outlineText, { sourceIds: shownChapterIds, note: cursorUsable ? cursorNote : '' }),
+    L('outline', outlineText, {
+      sourceIds: shownChapterIds,
+      // 收窄模式要留下可审计的说明：作者看到"大纲层只列了 3 章"时，必须能回答"为什么"。
+      note: scopedPlan ? `按章收窄：本章所属剧情线摘要 + ±1 章${cursorUsable ? `｜${cursorNote}` : ''}` : (cursorUsable ? cursorNote : ''),
+    }),
     memoryPolicy.included && !omitLayerIds.has('memory')
       ? L('memory', memoryBody, { sourceIds: memoryRowId ? [memoryRowId] : null, note: storyMemory ? `${storyMemory.length} 字` : '无记忆' })
       : null,
@@ -9540,6 +9590,77 @@ async function handleStoryStateRoute({ segments, method, query, req, res }) {
     }
     return sendError(res, 405, 'Method not allowed');
   }
+  // ---------- 一键成书 · 单次费用上限（AI 设置页的唯一入口）----------
+  // 目标：作者不碰文件系统、不重启服务、不改系统环境变量，就能把上限从 2 元改成 10 元，
+  // 并且"这个上限是哪来的"在接口里一眼可见（来源：设置页 / 环境变量 / 默认值）。
+  // 硬上限 100 元是代码常量，不通过接口暴露成可改值；这里只接受 [0.01, 100] 两位小数。
+  if (resource === 'novel' && segments[2] === 'ocb-budget' && segments[3] === undefined) {
+    if (method === 'GET') {
+      const info = applyOcbBudgetCap();
+      return sendJSON(res, 200, {
+        ok: true,
+        ...info,
+        budget_cap_source_label: BUDGET_CAP_SOURCE_LABEL[info.budget_cap_source] || info.budget_cap_source,
+        // 环境变量当前读到的值（只做展示：设置页存在时它不生效，作者要能看见这一点）。
+        env_cap_cny: (() => {
+          const n = Number(process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY);
+          return Number.isFinite(n) && n > 0 ? n : null;
+        })(),
+      });
+    }
+    if (method === 'PUT') {
+      const author = requireAuthorChannel(req, '一键成书预算上限');
+      if (!author.ok) return sendError(res, author.status, author.message);
+      const body = await readBody(req);
+      const before = applyOcbBudgetCap();
+      // clear:true 与「给一个数字」是两种明确意图。空值不清除（表单留空更可能是"没填"），
+      // 否则一次误保存就会把作者的设置静默抹掉——与 OpenViking Key 的"空串不等于清除"同一口径。
+      if (body && body.clear === true) {
+        setAppSettingDb(SETTING_OCB_BUDGET_CAP, '');
+        const after = applyOcbBudgetCap();
+        log({
+          level: 'info', layer: 'server', kind: 'ocb_budget_cap_saved',
+          message: `一键成书单次费用上限已恢复默认：${before.budget_cap_cny} 元 → ${after.budget_cap_cny} 元（来源：${BUDGET_CAP_SOURCE_LABEL[after.budget_cap_source] || after.budget_cap_source}）`,
+          context: { old_cny: before.budget_cap_cny, new_cny: after.budget_cap_cny, source: after.budget_cap_source, cleared: true },
+        });
+        return sendJSON(res, 200, {
+          ok: true, cleared: true, ...after,
+          budget_cap_source_label: BUDGET_CAP_SOURCE_LABEL[after.budget_cap_source] || after.budget_cap_source,
+        });
+      }
+      const rawValue = body && (body.cap_cny !== undefined ? body.cap_cny : body.budget_cap_cny);
+      if (rawValue === undefined || rawValue === null || String(rawValue).trim() === '') {
+        return sendError(res, 400, '缺少 cap_cny：请给出 0.01–100 之间的金额（或带 clear:true 恢复默认 2 元）', { code: 'CAP_VALUE_REQUIRED' });
+      }
+      const num = Number(rawValue);
+      if (!Number.isFinite(num)) {
+        return sendError(res, 400, `cap_cny 不是有效数字：${String(rawValue).slice(0, 40)}`, { code: 'CAP_VALUE_INVALID' });
+      }
+      if (num > HARD_CAP_CNY) {
+        return sendError(res, 400, `单次费用上限最多 ${HARD_CAP_CNY} 元（这是代码里的硬上限，不能通过设置放大）`, { code: 'CAP_ABOVE_HARD_LIMIT', detail: { hard_cap_cny: HARD_CAP_CNY, requested: num } });
+      }
+      if (num < 0.01) {
+        return sendError(res, 400, '单次费用上限至少 0.01 元（填 0 等于禁止任何付费调用）', { code: 'CAP_BELOW_MINIMUM', detail: { min_cny: 0.01, requested: num } });
+      }
+      // 两位小数：微元只有 6 位精度，但界面上填 3 位小数一定是误操作，直接拦掉比"帮作者取整"更诚实。
+      const rounded = Math.round(num * 100) / 100;
+      if (Math.abs(num - rounded) > 1e-9) {
+        return sendError(res, 400, `单次费用上限最多两位小数（收到 ${num}）`, { code: 'CAP_TOO_MANY_DECIMALS', detail: { requested: num } });
+      }
+      setAppSettingDb(SETTING_OCB_BUDGET_CAP, String(rounded));
+      const after = applyOcbBudgetCap();
+      log({
+        level: 'info', layer: 'server', kind: 'ocb_budget_cap_saved',
+        message: `一键成书单次费用上限已更新：${before.budget_cap_cny} 元 → ${after.budget_cap_cny} 元（来源：${BUDGET_CAP_SOURCE_LABEL[after.budget_cap_source] || after.budget_cap_source}）`,
+        context: { old_cny: before.budget_cap_cny, new_cny: after.budget_cap_cny, source: after.budget_cap_source },
+      });
+      return sendJSON(res, 200, {
+        ok: true, applied: after.budget_cap_cny, previous: before.budget_cap_cny, ...after,
+        budget_cap_source_label: BUDGET_CAP_SOURCE_LABEL[after.budget_cap_source] || after.budget_cap_source,
+      });
+    }
+    return sendError(res, 405, 'Method not allowed');
+  }
   // 一键把当前生效凭证写进 ~/.openviking/ovcli.conf，让 dsh 侧（GUI 会话 / 写作任务）共用同一套。
   if (resource === 'novel' && segments[2] === 'openviking' && segments[3] === 'global_config' && method === 'POST') {
     const author = requireAuthorChannel(req, 'OpenViking 全局配置');
@@ -11450,6 +11571,17 @@ try {
   });
 }
 
+// 一键成书的单次费用上限同样必须在接请求前注入：否则重启后向导显示的还是默认 2 元，
+// 而设置页里明明写着 10 —— "看起来生效、实际没生效"正是要避免的形态。
+{
+  const cap = applyOcbBudgetCap();
+  log({
+    level: 'info', layer: 'server', kind: 'ocb_budget_cap_loaded',
+    message: `一键成书单次费用上限：${cap.budget_cap_cny} 元（来源：${BUDGET_CAP_SOURCE_LABEL[cap.budget_cap_source] || cap.budget_cap_source}；硬上限 ${HARD_CAP_CNY} 元）`,
+    context: { cap_cny: cap.budget_cap_cny, source: cap.budget_cap_source, hard_cap_cny: HARD_CAP_CNY }
+  });
+}
+
 /**
  * 退出前冲刷（SIGINT/SIGTERM 与「关闭服务」路由共用）。
  *
@@ -11677,12 +11809,26 @@ async function ocbAutopilotBuildContext({ run, chapterId }) {
     err.code = 'CROSS_WORK_CHAPTER';
     throw err;
   }
+  // P3.4（T5b）：run.plan 里这一章有「本章目标」时，把章计划交给装配器做大纲层收窄。
+  // 为什么判"有没有 goal"而不是"有没有 plan"：旧 run 的 plan 章条没有 goal，
+  // 它们必须继续走旧大纲层（输出逐字节不变）；而且没有目标时收窄没有意义（P4 也 skipped）。
+  const planChapters = Array.isArray(run.plan?.chapters) ? run.plan.chapters : [];
+  const planEntry = planChapters.find((c) => Number(c?.chapter_id) === Number(chapterId)) || null;
+  const planGoal = String(planEntry?.goal || '').trim();
+  const chapterPlan = planGoal
+    ? {
+      chapters: planChapters,
+      // currentIndex 由 buildNovelContext 按 chapterId 反查（这里只传章号口径的 plan 条目）。
+      currentPlotlineId: Number(planEntry?.plotline_id) || null,
+    }
+    : null;
   const built = await buildNovelContext(workId, Number(chapterId), 'full', {
     requestId: `ocb:${run.run_id}:${chapterId}`.slice(0, 120),
     toolsAvailable: run.channel === 'harness',
     // 引擎在 blueprint/prose/repair 三个 prompt 顶部各放一份必达区块并逐条校验送达；
     // 宿主再造一个 mandatory 层就是同一份硬约束被发两遍（挤占 12,000 字预算）。
     omitMandatoryLayer: true,
+    ...(chapterPlan ? { chapterPlan } : {}),
   });
   if (!built || !String(built.assembled || '').trim()) {
     const err = new Error('上下文装配失败：装配器没有返回 assembled');

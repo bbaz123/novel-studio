@@ -398,12 +398,203 @@ export function styleOnlyBlocking(issues) {
   return blocking.length > 0 && blocking.every((i) => i.tier === 'style')
 }
 
+/**
+ * 单章蓝图的节拍上限（P4 校验与 P3.1 提示词读的**同一个数字**）。
+ *
+ * 为什么只在「本章有目标」时收紧到 4：没有目标的老计划（以及非 OCB 路径）必须继续走 3–6 条，
+ * 且提示词输出要与 P3.1 之前逐字节一致（用 sha256 对照守住，见 .git/scratch 的临时脚本）；
+ * 而有目标时一章只该实现一个目标，超过 4 条基本就是把后面几章的事提前写了。
+ * 两处各写一个数字必然漂移——所以提示词里也插值这个常量，不另抄字面量。
+ */
+export const BLUEPRINT_BEATS_MAX = 4
+
+/** P4 越界判定：后续章目标的 token 下限与覆盖率上限（方案 §P4 的 4 / 0.6）。 */
+export const BLUEPRINT_SCOPE_MIN_TOKENS = 4
+export const BLUEPRINT_SCOPE_COVERAGE = 0.6
+/** 只看后面 3 章：再往后的目标与本章的重合已经可以用"巧合"解释，判它没有判别力。 */
+export const BLUEPRINT_SCOPE_LOOKAHEAD = 3
+
+/**
+ * 越界判定用的 token：CJK 二元组 + ASCII 词。
+ *
+ * 为什么不上分词器：本项目零依赖，而且跨作品不能带词表（同 DEFAULT_TIC_WORDS 的教训——
+ * 共享代码里写死某部作品的人名，别的作品运行时会看到上下文里不存在的东西）。
+ * 二元组只回答一个问题：这份后续章目标里的**具体说法**有没有被本章蓝图用上；
+ * 它对同义改写不敏感，这是可接受的：越界判定是"宁可漏一点，不要误杀正常章节"的软约束。
+ */
+function scopeTokens(text) {
+  const tokens = new Set()
+  const src = String(text || '')
+  for (const m of src.matchAll(/[A-Za-z][A-Za-z0-9_-]{1,}/g)) tokens.add(m[0].toLowerCase())
+  for (const m of src.matchAll(/[\u4e00-\u9fa5]+/g)) {
+    const seg = m[0]
+    for (let i = 0; i + 2 <= seg.length; i += 1) tokens.add(seg.slice(i, i + 2))
+  }
+  return tokens
+}
+
+/** 计划里的章条。允许直接传数组，方便离线断言与 T5b 之外的调用方。 */
+function planChaptersOf(plan) {
+  if (Array.isArray(plan)) return plan
+  return Array.isArray(plan?.chapters) ? plan.chapters : []
+}
+
+/** 本章在计划里的下标：优先 chapter_id，其次章号；找不到返回 -1。 */
+function planEntryIndexOf(list, planned) {
+  const chapterId = Number(planned?.chapter_id) || 0
+  if (chapterId) {
+    const byId = list.findIndex((c) => Number(c?.chapter_id) === chapterId)
+    if (byId >= 0) return byId
+  }
+  const index = Number(planned?.index) || 0
+  if (index) return list.findIndex((c) => Number(c?.index) === index)
+  return -1
+}
+
+/**
+ * 本章目标：优先执行队列里带过来的 `goal`（wizard → buildRunPlan → runnableChapters 一路透传），
+ * 其次去计划里找对应章条。两处都没有 → 空串 = 「旧计划/占位章节」，P4 整段跳过。
+ */
+function scopeGoalOf(list, planned) {
+  const own = String(planned?.goal ?? '').trim()
+  if (own) return own
+  const at = planEntryIndexOf(list, planned)
+  return at >= 0 ? String(list[at]?.goal ?? '').trim() : ''
+}
+
+/** 后续 ≤N 章里带目标的那几条（跳过 skip 章：不写的章没有"提前实现"可言）。 */
+function subsequentGoalsOf(list, planned, limit = BLUEPRINT_SCOPE_LOOKAHEAD) {
+  const at = planEntryIndexOf(list, planned)
+  const index = Number(planned?.index) || 0
+  // 计划里找不到本章（旧计划常缺 chapter_id）时按章号兜底；两者都没有就只能放弃判定。
+  const after = at >= 0
+    ? list.slice(at + 1)
+    : (index > 0 ? list.filter((c) => (Number(c?.index) || 0) > index) : [])
+  const out = []
+  for (const c of after) {
+    if (!c || c.skip === true) continue
+    const goal = String(c?.goal ?? '').trim()
+    if (!goal) continue
+    out.push({ index: Number(c.index) || 0, goal })
+    if (out.length >= limit) break
+  }
+  return out
+}
+
+/** 蓝图里所有"会被读成情节"的字段拼成一段，统一做覆盖统计（漏一个字段就等于给了绕过的缝）。 */
+function blueprintScopeText(blueprint) {
+  const bp = blueprint || {}
+  return [
+    bp.goal, bp.hook,
+    ...(Array.isArray(bp.beats) ? bp.beats : []),
+    ...(Array.isArray(bp.must_include) ? bp.must_include : []),
+  ].map((x) => String(x ?? '')).join('\n')
+}
+
+/**
+ * P4：蓝图越界校验（纯函数，可离线断言；不调用模型、不读库）。
+ *
+ * 三条判据：
+ *   ① 本章没有目标 → `{ok:true, skipped:true}`，什么都不判（旧计划/占位章节走这条，零额外调用）；
+ *   ② 节拍数 > `BLUEPRINT_BEATS_MAX` → `BEATS_OVER_BUDGET`；
+ *   ③ 后续 ≤3 章里有目标的章，其目标被本章蓝图覆盖率 ≥0.6（token 至少 4 个才判）
+ *      → `OUT_OF_SCOPE`，结果里附命中章号与目标片段，作者能直接看出"哪一章被提前写了"。
+ *
+ * 为什么用"覆盖率"而不是关键词命中：一章目标是一句话，模型换个连接词就绕开单个关键词；
+ * 而"这句话里的具体说法有多少已经出现在蓝图里"是能一条阈值稳定衡量的量。
+ *
+ * @param {{blueprint?:object, plan?:object|Array, planned?:object}} o
+ *   plan = `run.plan`（`{chapters:[...]}`）或章条数组；planned = 本章执行队列里的那一条。
+ * @returns {{ok:boolean, skipped:boolean, codes:string[], violations:Array, hits:Array, reason?:string}}
+ */
+export function validateBlueprintScope({ blueprint = null, plan = null, planned = null } = {}) {
+  const list = planChaptersOf(plan)
+  const goal = scopeGoalOf(list, planned)
+  if (!goal) {
+    return {
+      ok: true, skipped: true, codes: [], violations: [], hits: [],
+      reason: '本章没有目标（旧计划/占位章节）：不做越界判定，也不额外调用模型',
+    }
+  }
+  const violations = []
+  const beats = Array.isArray(blueprint?.beats)
+    ? blueprint.beats.map((b) => String(b ?? '').trim()).filter(Boolean)
+    : []
+  if (beats.length > BLUEPRINT_BEATS_MAX) {
+    violations.push({
+      code: 'BEATS_OVER_BUDGET',
+      message: `蓝图规划了 ${beats.length} 个节拍，超过单章上限 ${BLUEPRINT_BEATS_MAX}`,
+      beats: beats.length, max: BLUEPRINT_BEATS_MAX,
+    })
+  }
+  const blueprintTokens = scopeTokens(blueprintScopeText(blueprint))
+  const hits = []
+  for (const later of subsequentGoalsOf(list, planned)) {
+    const goalTokens = scopeTokens(later.goal)
+    // 太短的目标不可度量：两三个字的目标随便一句正文都能"覆盖"，会把正常章节判成越界。
+    if (goalTokens.size < BLUEPRINT_SCOPE_MIN_TOKENS) continue
+    let matched = 0
+    for (const token of goalTokens) if (blueprintTokens.has(token)) matched += 1
+    const coverage = matched / goalTokens.size
+    if (coverage >= BLUEPRINT_SCOPE_COVERAGE) {
+      hits.push({
+        index: later.index,
+        coverage: Math.round(coverage * 1000) / 1000,
+        goal: later.goal.slice(0, 60),
+      })
+    }
+  }
+  if (hits.length) {
+    violations.push({
+      code: 'OUT_OF_SCOPE',
+      message: `蓝图覆盖了后续章节的目标：第 ${hits.map((h) => h.index).join('、')} 章`,
+      hits,
+    })
+  }
+  return { ok: violations.length === 0, skipped: false, codes: violations.map((v) => v.code), violations, hits }
+}
+
+/**
+ * 越界重生用的附加块（只拼在**第二次**蓝图提示词后面）。
+ * 为什么要把命中的后续章目标原文贴回去：只说"你越界了"模型会再猜一遍同一个错误；
+ * 把"这几句属于第 N 章"摊开，它才有可执行的具体约束（与反重演块的写法同源）。
+ */
+function blueprintScopeCorrectionBlock(scope) {
+  const beats = (scope.violations || []).find((v) => v.code === 'BEATS_OVER_BUDGET')
+  const hits = Array.isArray(scope.hits) ? scope.hits : []
+  return [
+    '',
+    '【越界纠正（上一版蓝图没有通过越界校验）】',
+    `- beats 最多 ${BLUEPRINT_BEATS_MAX} 条${beats ? `（上一版写了 ${beats.beats} 条）` : ''}：只留本章必须发生的节拍。`,
+    ...(hits.length ? [
+      '- 下面这些情节属于**后续章节**的目标，本章一个字都不要写：',
+      ...hits.map((h) => `  · 第 ${h.index} 章目标：${h.goal}`),
+    ] : []),
+    '- 只实现本章目标，写完停在章末钩子上；后续章的目标留给后续章。',
+  ].join('\n')
+}
+
 export function buildBlueprintPrompt({ contextText, chapter, run, prev = null, mandatoryBlock = '' }) {
+  // P3.1：本章有目标时才收紧蓝图（节拍 3–4、并插入「本章边界」段）。
+  // 没有目标的老计划/非 OCB 调用继续走原来的 3–6 条分支——那条路径的输出必须与收紧前
+  // **逐字节相同**（sha256 断言守着），所以这里只做插值，不动任何既有字面量。
+  const chapterGoal = String(chapter?.goal || '').trim()
+  const beatsHint = chapterGoal ? '3-4' : '3-6'
+  const beatsConstraint = chapterGoal ? '3–4' : '3–6'
   return [
     '你是长篇小说的结构编辑。只输出**一个** JSON 对象本身（不要解释、不要 Markdown 代码块、不要在 JSON 前后写任何文字）。',
-    'JSON 结构：{"goal": "本章目标（一句话）", "beats": ["3-6 个必须发生的节拍"], "must_include": ["必须出现的情节点/物件/对话要点"], "hook": "章末钩子", "target_words": 数字}',
-    '约束：goal 不超过 80 字；beats 3–6 条、每条不超过 60 字；must_include 最多 5 条、每条不超过 40 字；hook 不超过 60 字。保持简短，这是规划不是正文。',
+    `JSON 结构：{"goal": "本章目标（一句话）", "beats": ["${beatsHint} 个必须发生的节拍"], "must_include": ["必须出现的情节点/物件/对话要点"], "hook": "章末钩子", "target_words": 数字}`,
+    `约束：goal 不超过 80 字；beats ${beatsConstraint} 条、每条不超过 60 字；must_include 最多 5 条、每条不超过 40 字；hook 不超过 60 字。保持简短，这是规划不是正文。`,
     '你的输出会被程序直接 JSON.parse：多一个字符（解释/注释/尾随逗号）就会导致整章无法生成。',
+    // 本章边界属于**硬约束**：放在可裁剪的上下文之前（同 mandatoryBlock 的理由）。
+    ...(chapterGoal ? [
+      '',
+      '【本章边界（必须遵守）】',
+      `- 本章目标（本章唯一要实现的）：${chapterGoal.slice(0, 600)}`,
+      '- 不得提前实现后续章节的目标：后续章的转折、揭示、解决都不在本章发生。',
+      '- 大纲与剧情线摘要只用于避免矛盾（人名、地点、已发生事实），不是本章要写的内容。',
+      `- 单章只写 1 个主场景、1 次转折、1 个章末钩子；beats 控制在 ${BLUEPRINT_BEATS_MAX} 条以内。`,
+    ] : []),
     // 必达约束放在**被裁剪的上下文之前**：上下文可以按预算截断，硬约束不行。
     // 这一段由 ai/context/mandatory.mjs 生成并按条目校验送达（缺一条就不调用模型）。
     ...(mandatoryBlock ? ['', mandatoryBlock] : []),
@@ -432,9 +623,15 @@ export function buildBlueprintPrompt({ contextText, chapter, run, prev = null, m
   ].join('\n')
 }
 
-function buildProsePrompt({ contextText, blueprint, chapter, run, style, mandatoryBlock = '' }) {
+/**
+ * 正文提示词。与其它提示词构造函数一样导出：P3.1 的「无 goal 逐字节不变」只有在离线断言里
+ * 才能守住（sha256 对一个固定入参），而写在引擎私有方法里就只能靠肉眼。
+ */
+export function buildProsePrompt({ contextText, blueprint, chapter, run, style, mandatoryBlock = '' }) {
   const ticWords = ticWordsOf(style)
   const actionWords = ticWords.filter((w) => w !== '像是')
+  // P3.1：本章有目标时才插入「本章边界」段；没有目标（旧计划）时输出与收紧前逐字节相同。
+  const chapterGoal = String(chapter?.goal || '').trim()
   const rules = []
   if (style?.narrative_style) rules.push(`叙事风格：${style.narrative_style}`)
   if (style?.syntax) rules.push(`句式要求：${style.syntax}`)
@@ -448,6 +645,15 @@ function buildProsePrompt({ contextText, blueprint, chapter, run, style, mandato
     '必须遵守下面由服务端装配的上下文；不得引入上下文中不存在的角色、设定或事实。',
     // 硬约束先于可裁剪的上下文出现（见 ai/context/mandatory.mjs 的送达契约）。
     ...(mandatoryBlock ? ['', mandatoryBlock] : []),
+    ...(chapterGoal ? [
+      '',
+      '【本章边界（必须遵守）】',
+      `- 本章目标（本章唯一要写的）：${chapterGoal.slice(0, 600)}`,
+      '- 只写本章目标：不得提前实现后续章节的目标，后续章的转折、揭示、解决都不在本章发生。',
+      '- 上下文里的大纲/剧情线摘要只用于避免矛盾（人名、地点、已发生事实），不是本章要写的内容。',
+      '- 单章只写 1 个主场景、1 次转折、1 个章末钩子。',
+      '- 后续章目标禁止写入：即使上下文里出现了后续章的目标或计划，也一律不得写成本章已发生的情节。',
+    ] : []),
     '',
     '【本章上下文】',
     String(contextText || '').slice(0, 26000),
@@ -936,7 +1142,7 @@ export class AutopilotEngine {
       const blueprintPrompt = buildBlueprintPrompt({ contextText: ctx.text, chapter: chapterCtx, run, prev: prevBrief, mandatoryBlock: mandatoryBlock.text })
       const blueprintSystem = '你是长篇小说的结构编辑，只输出 JSON。'
       this.#assertMandatoryDelivery({ runId, chapterId, stage: 'BLUEPRINT', items: mandatoryItems, prompt: blueprintPrompt, system: blueprintSystem })
-      const bp = await this.#callPaid({
+      let bp = await this.#callPaid({
         runId, chapterId, stage: 'BLUEPRINT', signal,
         prompt: blueprintPrompt,
         system: blueprintSystem,
@@ -946,6 +1152,50 @@ export class AutopilotEngine {
         reasoningEffort: 'off',
       })
       blueprint = this.#parseBlueprint(bp.text)
+      // ── P4 越界校验（纯函数，零调用）──
+      // 没有本章目标的旧计划在这里是 `skipped`：整段跳过，不多花一次调用（旧 plan 的行为不变）。
+      const scope = validateBlueprintScope({ blueprint, plan: run.plan, planned: chapterCtx })
+      if (!scope.ok) {
+        const hitText = scope.hits.length ? `；提前实现了第 ${scope.hits.map((h) => h.index).join('、')} 章的目标` : ''
+        this.store.addDecision({
+          runId, chapterId, decision: 'BLUEPRINT_SCOPE_RETRY',
+          reason: `第 ${planned.index} 章蓝图越界（${scope.codes.join('、')}${hitText}）：带【越界纠正】块重生 1 次`,
+          automationScope: 'one_run', evidenceRefs: [`chapter:${chapterId}`],
+        })
+        this.#emit(runId, {
+          type: 'warning', status: this.store.getRun(runId).status, stage: 'BLUEPRINT', chapter_id: chapterId,
+          message: `第 ${planned.index} 章蓝图越界（${scope.codes.join('、')}${hitText}）：已记入决策账本，带纠正块重生 1 次`,
+        })
+        const retryPrompt = `${blueprintPrompt}\n${blueprintScopeCorrectionBlock(scope)}`
+        // 纠正块是追加在末尾的：外层 slice 与层内 cap 都可能把它切掉，所以重发前按条目再校验一次必达。
+        this.#assertMandatoryDelivery({ runId, chapterId, stage: 'BLUEPRINT', items: mandatoryItems, prompt: retryPrompt, system: blueprintSystem })
+        const bpRetry = await this.#callPaid({
+          runId, chapterId, stage: 'BLUEPRINT', signal, retryIndex: 1,
+          prompt: retryPrompt,
+          system: blueprintSystem,
+          maxTokens: 2600,
+          reasoningEffort: 'off',
+        })
+        const retriedBlueprint = this.#parseBlueprint(bpRetry.text)
+        const retriedScope = validateBlueprintScope({ blueprint: retriedBlueprint, plan: run.plan, planned: chapterCtx })
+        if (!retriedScope.ok) {
+          // 二次仍越界 → 停下。这是方案里「暂停」的等价表达：沿用既有 BLOCKED + failure_code 机制，
+          // **不新增状态机步骤**。
+          // 文案必须**可执行**（C1 复核）：`run.plan` 在 createRun 时已冻结进 plan_json，向导在确认后
+          // 就是 CONSUMED——"去改章节计划"没有任何端点能改到这次运行用的计划，所以只给两条真能走的路。
+          throw new AutopilotBlock('BLUEPRINT_OUT_OF_SCOPE',
+            `第 ${planned.index} 章蓝图连续两次越界（${retriedScope.codes.join('、')}）：已停止。`
+            + '要么点「重试」按同一份计划再试一次（模型采样可能不同），要么取消本次运行、重开向导把后续章目标写得更具体后重跑。',
+            {
+              codes: retriedScope.codes,
+              violations: retriedScope.violations,
+              hits: retriedScope.hits,
+              first_pass: scope.violations,
+            })
+        }
+        blueprint = retriedBlueprint
+        bp = bpRetry
+      }
       await this.deps.saveBlueprint({ run: this.store.getRun(runId), chapterId, blueprint, targetWords: chapterCtx.target_words })
       this.store.beginStep({ runId, chapterId, step: 'BLUEPRINT', inputHash: bp.input_hash })
       this.store.finishStep({

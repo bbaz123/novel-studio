@@ -7936,5 +7936,99 @@ P.traceStopStream();
   }
 }
 
+// ==================== T12/B2：一键成书「钱包相关」前端不变量 ====================
+/**
+ * 为什么单独补这两条：`#ocbv-budget-ack-block` 的展开与「改金额 → 旧勾选立刻失效」是**花钱**的
+ * 不变量，但它们此前在 frontend-test / ci-offline-checks / test-one-click-book 里全 absent——
+ * 坏掉不会有任何测试变红。这里按真实事件路径驱动：把输入事件交给视图自己绑的监听器，
+ * 断言的是视图写回 DOM 的结果（hidden / checked / 金额文本），不是源码里有没有几行字。
+ */
+{
+  const viewSrcB2 = fs.readFileSync(path.join(repoRoot, 'public', 'one-click-book-view.js'), 'utf8');
+  const inputListeners = new Set();
+  const clickListeners = new Set();
+  // 只实现这一步真正会读到的元素；视图内部统一走 $('#id')。
+  const els = {
+    '#ocbv-auto-budget': { id: 'ocbv-auto-budget', value: '2', dataset: {} },
+    '#ocbv-budget-ack-block': { hidden: true },
+    '#ocbv-budget-ack': { checked: false },
+    '#ocbv-budget-ack-amount': { textContent: '' },
+  };
+  const rootStub = {
+    dataset: {}, classList: { contains: () => true, add() {} }, innerHTML: '',
+    addEventListener: (type, fn) => { if (type === 'input') inputListeners.add(fn); if (type === 'click') clickListeners.add(fn); },
+    removeEventListener: (type, fn) => { if (type === 'input') inputListeners.delete(fn); if (type === 'click') clickListeners.delete(fn); },
+    querySelector: (sel) => els[sel] || null,
+    querySelectorAll: () => [],
+  };
+  const viewCtxB2 = vm.createContext({
+    window: null,
+    document: {
+      querySelector: (sel) => els[sel] || null, querySelectorAll: () => [],
+      addEventListener() {}, createElement: () => ({ style: {}, appendChild() {}, setAttribute() {} }),
+    },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    fetch: async () => ({ ok: true, status: 200, text: async () => '{}' }),
+    AbortSignal: { timeout: () => undefined },
+    console, setTimeout, clearTimeout, setInterval, clearInterval,
+  });
+  viewCtxB2.window = viewCtxB2;
+  let loadErr = null;
+  try { new vm.Script(viewSrcB2, { filename: 'one-click-book-view.js' }).runInContext(viewCtxB2, { timeout: 10000 }); } catch (e) { loadErr = e; }
+  const wizardB2 = {
+    wizard_id: 'wiz-wallet-b2', mode: 'new', current_step: 'automation',
+    budget_cap_cny: 2, hard_cap_cny: 100,
+    data: { basis: { total_chapters: 2 }, automation: { budget_cny: 2, api_call_limit: 20 } },
+  };
+  viewCtxB2.localStorage.getItem = (key) => (key === 'ns_ocb_wizard_id' ? wizardB2.wizard_id : null);
+  viewCtxB2.fetch = async (url) => {
+    const json = (data) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
+    if (String(url).endsWith('/work-options')) return json({ works: [], configs: [] });
+    return json({ ok: true, wizard: wizardB2 });
+  };
+  const viewB2 = viewCtxB2.OneClickBookView;
+  let renderErr = null;
+  try { viewB2.render(rootStub, {}); } catch (e) { renderErr = e; }
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const fireInput = (value) => {
+    els['#ocbv-auto-budget'].value = String(value);
+    for (const fn of inputListeners) fn({ target: els['#ocbv-auto-budget'] });
+  };
+  // ① 填到「当前生效上限 + 1」→ 金额级确认块必须出现，且金额文本跟着变
+  fireInput(3);
+  check('AD-P16 费用上限填到 cap+1 → 金额级确认块当场出现（#ocbv-budget-ack-block 不再 hidden）',
+    !loadErr && !renderErr && inputListeners.size > 0
+      && els['#ocbv-budget-ack-block'].hidden === false
+      && String(els['#ocbv-budget-ack-amount'].textContent) === '3',
+    loadErr ? String(loadErr.message) : `hidden=${els['#ocbv-budget-ack-block'].hidden} amount=${els['#ocbv-budget-ack-amount'].textContent} listeners=${inputListeners.size}`);
+  // ② 勾选确认后把金额改掉 → 旧勾选必须立刻失效（否则"确认 3 元、实际按 4 元花"）
+  els['#ocbv-budget-ack'].checked = true;
+  fireInput(4);
+  check('AD-P17 勾选金额级确认后改动金额 → 勾选立即失效（checked 回到 false）',
+    els['#ocbv-budget-ack'].checked === false
+      && els['#ocbv-budget-ack-block'].hidden === false
+      && String(els['#ocbv-budget-ack-amount'].textContent) === '4',
+    `checked=${els['#ocbv-budget-ack'].checked} amount=${els['#ocbv-budget-ack-amount'].textContent}`);
+  // 改回上限内：确认块收起（不给作者留一个"看起来还要确认"的空壳）
+  fireInput(2);
+  check('AD-P18 金额改回生效上限内 → 确认块收起且勾选清空',
+    els['#ocbv-budget-ack-block'].hidden === true && els['#ocbv-budget-ack'].checked === false,
+    `hidden=${els['#ocbv-budget-ack-block'].hidden} checked=${els['#ocbv-budget-ack'].checked}`);
+  try { viewB2.destroy(); } catch { /* 桩里没有可清理的定时器 */ }
+  // ③ T5b 新增的三个入口必须都在（否则作者没有入口：占位确认 / 生成章节计划 / >40 章只读表）。
+  // 这三条是"入口存在性"，与上面的行为断言互补：行为断言防"坏了没红"，这里防"入口被删了没红"。
+  check('AD-P19 新前端三个入口仍在：占位确认勾选 / 按剧情线生成章节计划 / >40 章只读表（且紧凑模式不发 chapters）',
+    /id="ocbv-accept-placeholder"/.test(viewSrcB2)
+      && /data-ocbv="plan-chapters"/.test(viewSrcB2)
+      && /class="ocbv-readonly-table"/.test(viewSrcB2)
+      && /delete out\.chapters/.test(viewSrcB2),
+    JSON.stringify({
+      ack: /id="ocbv-accept-placeholder"/.test(viewSrcB2),
+      plan: /data-ocbv="plan-chapters"/.test(viewSrcB2),
+      table: /class="ocbv-readonly-table"/.test(viewSrcB2),
+      compact: /delete out\.chapters/.test(viewSrcB2),
+    }));
+}
+
 console.log(`\n=== ${failures === 0 ? 'ALL PASS' : failures + ' FAILURES'} ===`);
 process.exit(failures ? 1 : 0);

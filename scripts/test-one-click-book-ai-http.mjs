@@ -77,6 +77,9 @@ async function sleep(ms) { return new Promise((r) => setTimeout(r, ms)) }
 
 // ── fake OpenAI 兼容 provider（SSE 流式，固定 usage）──────────────────────
 const providerLog = []
+// 章节计划生成的故障注入：'none' 正常；'all' 每个块都失败；'odd' 只让单次调用失败。
+let planCallMode = 'none'
+let planCallCount = 0
 const provider = http.createServer((req, res) => {
   if (req.method !== 'POST' || !String(req.url).includes('/chat/completions')) {
     res.writeHead(404, { 'Content-Type': 'application/json' })
@@ -96,6 +99,17 @@ const provider = http.createServer((req, res) => {
       content = JSON.stringify({ goal: '进入旧站台', beats: ['压票', '听轨', '进门'], must_include: ['车票'], hook: '登记簿', target_words: 600 })
     } else if (user.includes('状态记录员')) {
       content = JSON.stringify({ events: [{ kind: 'event', summary: '林川进入旧站台并拍下登记簿', note: '正文第三段' }], memory: '林川发现旧站台登记簿上有一个新名字。' })
+    } else if (user.includes('大纲编辑')) {
+      // T5b：按剧情线逐块生成章节计划。故意**不改章号、不增不减**，并回可解析的 JSON 数组。
+      planCallCount += 1
+      const failThis = planCallMode === 'all' || (planCallMode === 'odd' && planCallCount % 2 === 1)
+      if (failThis) {
+        content = '这不是 JSON：注入的失败'
+      } else {
+        const indexes = [...user.matchAll(/第\s*(\d+)\s*章/g)].map((m) => Number(m[1]))
+        const uniq = [...new Set(indexes)].filter((n) => n > 0).sort((a, b) => a - b)
+        content = JSON.stringify(uniq.map((n) => ({ index: n, goal: `第${n}章目标：查清旧站台的登记簿`, must_include: '车票', hook: `第${n}章钩子` })))
+      }
     } else if (user.includes('设定编辑')) {
       content = JSON.stringify([{ title: '灯塔', content: '海岸边的旧灯塔', keywords: '灯塔,海岸', priority: 60 }])
     } else {
@@ -174,6 +188,9 @@ try {
       // 与 `.p1-baseline/test-import-guard.mjs` 同口径：零计费套件只碰临时目录。
       NOVELSTUDIO_OV_DISABLED: '1',
       NOVELSTUDIO_ALLOW_LEGACY_AGENT_HEADER: '1',
+      // 预算上限的默认值必须可复现：作者机器上若设过 NOVELSTUDIO_OCB_BUDGET_CAP_CNY，
+      // 会把「默认 2 元 / 来源=default」这些断言变成环境相关的假失败。显式置空 = 走默认值。
+      NOVELSTUDIO_OCB_BUDGET_CAP_CNY: '',
       // 本机/CI 的 Edge 无头打印在受限 shell 里可能挂到超时：显式关闭 PDF，
       // 让"不支持"分支被真实覆盖（不生成空文件，也不把导出标成成功）。
       NOVELSTUDIO_DISABLE_PDF: '1',
@@ -237,9 +254,9 @@ try {
     return '7 步写入 + 重新读取一致'
   })
 
-  await step('E2b 费用上限超过服务端上限：按上限保存并明确返回 warnings（不再静默）', async () => {
+  await step('E2b 费用上限超过当前上限：400 BUDGET_ACK_REQUIRED（不再静默按上限保存）', async () => {
     // 2026-12-13 实测工坊：作者把费用上限填成 10 元、保存后界面仍是 2 元，且没有任何提示。
-    // 截断行为本身必须保留（预算保护不可绕过），但响应要说清楚"填了什么、实际生效什么"。
+    // P2 起改为**明确要求金额级确认**：无确认一律 400 并说明原因；上限内的值仍然直接保存。
     const cap = Number((await api('GET', `/api/one-click-book/wizard/${wizardId}`)).json.wizard.budget_cap_cny)
     assert(cap > 0, `向导必须回传服务端预算上限，实际 ${cap}`)
     const base = {
@@ -250,18 +267,146 @@ try {
     }
     const over = cap + 10
     const r = await api('POST', `/api/one-click-book/wizard/${wizardId}/step`, { step: 'automation', data: { ...base, budget_cny: over } })
-    assertEqual(r.status, 200, `超上限不是校验错误：${r.status} ${r.text.slice(0, 200)}`)
-    assert(Array.isArray(r.json.warnings) && r.json.warnings.length === 1, `必须回传一条截断提示：${JSON.stringify(r.json.warnings)}`)
-    assertEqual(r.json.warnings[0].requested, over, '提示带上作者填的值')
-    assertEqual(r.json.warnings[0].applied, cap, '提示带上实际生效值')
-    assertEqual(r.json.wizard.data.automation.budget_cny, cap, '实际按上限保存')
+    assertEqual(r.status, 400, `超上限必须 400（实际 ${r.status} ${r.text.slice(0, 200)}）`)
+    assertEqual(r.json.code, 'BUDGET_ACK_REQUIRED', `错误码 ${r.json.code}`)
+    // 真断言（A2）：此前这里是 `Array.isArray(detail) ? … : true` —— detail 实际是对象，永远走 `: true`，
+    // 等于什么都没验。现在 detail 固定为对象（逐字段 errors 收在 detail.errors 下）。
+    assertEqual(r.json.detail && r.json.detail.required_ack_cny, over, `detail.required_ack_cny 必须等于请求上限 ${over}`)
+    assertEqual(r.json.detail && r.json.detail.cap, cap, 'detail.cap 必须是当前生效上限')
+    assert(Array.isArray(r.json.detail && r.json.detail.errors), 'detail.errors 必须保留逐字段说明')
+    assertEqual(r.json.detail.errors[0] && r.json.detail.errors[0].field, 'budget_ack_cny', '逐字段说明要指向 budget_ack_cny')
+    // 被拒绝时不得改动已存值（不能"看起来存了"）。
     const persisted = await api('GET', `/api/one-click-book/wizard/${wizardId}`)
-    assertEqual(persisted.json.wizard.data.automation.budget_cny, cap, '持久化后仍是上限值')
-    // 还原到 2 元（或上限本身）：上限内保存不得再产生提示，后续估算/确认路径不受影响。
+    assertEqual(persisted.json.wizard.data.automation.budget_cny, 2, '拒绝后保存的仍是 2 元')
+    // 上限内保存不得产生任何提示，后续估算/确认路径不受影响。
     const back = await api('POST', `/api/one-click-book/wizard/${wizardId}/step`, { step: 'automation', data: { ...base, budget_cny: Math.min(cap, 2) } })
+    assertEqual(back.status, 200, `上限内保存 HTTP ${back.status}`)
     assertEqual((back.json.warnings || []).length, 0, '上限内保存不应产生提示')
     assertEqual(back.json.wizard.data.automation.budget_cny, Math.min(cap, 2), '上限内原样保存')
-    return `cap=${cap}；填 ${over} → 存 ${cap} 且带 warnings；填回 ${Math.min(cap, 2)} 无提示`
+    return `cap=${cap}；填 ${over} → 400 BUDGET_ACK_REQUIRED；填回 ${Math.min(cap, 2)} → 200 无提示`
+  })
+
+  await step('E2c 费用上限改在 AI 设置页：GET/PUT /api/novel/ocb-budget 保存即生效（不用重启）', async () => {
+    // 目标（方案 §P1）：作者不碰文件系统、不重启服务、不改环境变量，就能把上限从 2 元改成 10 元，
+    // 且"这个上限是哪来的"在接口里可见。这里直接打真实 HTTP 端点，不用任何桩。
+    const before = await api('GET', '/api/novel/ocb-budget')
+    assertEqual(before.status, 200, `GET ocb-budget HTTP ${before.status} ${before.text.slice(0, 200)}`)
+    assertEqual(before.json.budget_cap_cny, 2, '默认上限 2 元')
+    assertEqual(before.json.budget_cap_source, 'default', '默认来源=default')
+    assertEqual(before.json.budget_cap_source_label, '默认值', '来源人话标签')
+    assertEqual(before.json.hard_cap_cny, 100, '硬上限 100 元')
+    assertEqual(before.json.default_cap_cny, 2, '默认值 2 元')
+
+    // 非法输入必须 400，并且给机器可判的错误码（不能"看起来保存了、其实没保存"）。
+    const bad = [
+      [{}, 'CAP_VALUE_REQUIRED'],
+      [{ cap_cny: 'abc' }, 'CAP_VALUE_INVALID'],
+      [{ cap_cny: 500 }, 'CAP_ABOVE_HARD_LIMIT'],
+      [{ cap_cny: 0.001 }, 'CAP_BELOW_MINIMUM'],
+      [{ cap_cny: 10.005 }, 'CAP_TOO_MANY_DECIMALS'],
+    ]
+    for (const [body, code] of bad) {
+      const r = await api('PUT', '/api/novel/ocb-budget', body)
+      assertEqual(r.status, 400, `${JSON.stringify(body)} 必须 400（实际 ${r.status} ${r.text.slice(0, 160)}）`)
+      assertEqual(r.json.code, code, `${JSON.stringify(body)} 错误码`)
+    }
+    // 非法请求不得改动已保存的值。
+    assertEqual((await api('GET', '/api/novel/ocb-budget')).json.budget_cap_cny, 2, '非法请求后上限仍是 2 元')
+
+    const saved = await api('PUT', '/api/novel/ocb-budget', { cap_cny: 10 })
+    assertEqual(saved.status, 200, `PUT ocb-budget HTTP ${saved.status} ${saved.text.slice(0, 200)}`)
+    assertEqual(saved.json.budget_cap_cny, 10, '生效上限 10 元')
+    assertEqual(saved.json.budget_cap_source, 'setting', '来源=设置页')
+    assertEqual(saved.json.previous, 2, '返回改前的值')
+
+    // 关键断言：**同一个进程、没有重启**，向导立刻读到的就是 10。
+    const wiz = await api('GET', `/api/one-click-book/wizard/${wizardId}`)
+    assertEqual(wiz.json.wizard.budget_cap_cny, 10, 'wizardView 的上限立即变成 10（无需重启服务）')
+    assertEqual(wiz.json.wizard.budget_cap_source, 'setting', 'wizardView 回传来源')
+    assertEqual(wiz.json.wizard.hard_cap_cny, 100, 'wizardView 回传硬上限')
+
+    // 上限内填 10 元必须原样保存（这正是此前"填 10 存 2"的场景）。
+    const base = {
+      generate_empty_chapters: true, skip_existing_content: true, overwrite_existing_content: false,
+      auto_propose_events: true, auto_propose_memory: true, auto_commit_events: false, auto_commit_memory: false,
+      auto_repair: true, max_repairs_per_chapter: 2, review_enabled: false, pause_near_budget: true,
+      enter_export_ready: true, api_call_limit: 60, words_hint: 600,
+    }
+    const ten = await api('POST', `/api/one-click-book/wizard/${wizardId}/step`, { step: 'automation', data: { ...base, budget_cny: 10 } })
+    assertEqual(ten.status, 200, `保存 10 元 HTTP ${ten.status} ${ten.text.slice(0, 200)}`)
+    assertEqual((ten.json.warnings || []).length, 0, '上限内保存不得有截断提示')
+    assertEqual(ten.json.wizard.data.automation.budget_cny, 10, '向导里存的就是 10 元')
+
+    // 恢复默认：clear 清掉设置页的值，上限回落到默认 2 元（环境变量此时为空）。
+    const cleared = await api('PUT', '/api/novel/ocb-budget', { clear: true })
+    assertEqual(cleared.status, 200, `clear HTTP ${cleared.status} ${cleared.text.slice(0, 200)}`)
+    assertEqual(cleared.json.budget_cap_cny, 2, '清除后回落到默认 2 元')
+    assertEqual(cleared.json.budget_cap_source, 'default', '清除后来源=default')
+    assertEqual((await api('GET', `/api/one-click-book/wizard/${wizardId}`)).json.wizard.budget_cap_cny, 2, '向导上限同时回落')
+
+    // 最终把上限固定成 10 元并重新存一次授权：后续 E3 确认出来的 run 才能验证真实的运行预算。
+    // （顺序固定：先恢复默认、再改 10，确保"改上去"这条路径本身被走到两次。）
+    const again = await api('PUT', '/api/novel/ocb-budget', { cap_cny: 10 })
+    assertEqual(again.status, 200, '再次保存 10 元')
+    const ten2 = await api('POST', `/api/one-click-book/wizard/${wizardId}/step`, { step: 'automation', data: { ...base, budget_cny: 10 } })
+    assertEqual(ten2.status, 200, `再次保存 10 元授权 HTTP ${ten2.status}`)
+    assertEqual(ten2.json.wizard.data.automation.budget_cny, 10, '授权里的费用上限 = 10 元')
+    return 'GET 默认 2/100 → 5 类 400 → PUT 10 立即生效（向导同步）→ clear 回落 2'
+  })
+
+  await step('E2d 向导当场放大：金额级确认（budget_ack_cny）才放行，且 run 预算 = 确认金额', async () => {
+    // 回到默认安全线 2 元，走"向导里当场放大到 10 元"这条真实路径。
+    const cleared = await api('PUT', '/api/novel/ocb-budget', { clear: true })
+    assertEqual(cleared.json.budget_cap_cny, 2, '安全线回到 2 元')
+    const base = {
+      generate_empty_chapters: true, skip_existing_content: true, overwrite_existing_content: false,
+      auto_propose_events: true, auto_propose_memory: true, auto_commit_events: false, auto_commit_memory: false,
+      auto_repair: true, max_repairs_per_chapter: 2, review_enabled: false, pause_near_budget: true,
+      enter_export_ready: true, api_call_limit: 60, words_hint: 600,
+    }
+    const post = (data) => api('POST', `/api/one-click-book/wizard/${wizardId}/step`, { step: 'automation', data: { ...base, ...data } })
+
+    // 1) 无确认 → 400，且错误码可判、说明字段指向 budget_ack_cny。
+    const noAck = await post({ budget_cny: 10 })
+    assertEqual(noAck.status, 400, `无金额确认必须 400（实际 ${noAck.status} ${noAck.text.slice(0, 200)}）`)
+    assertEqual(noAck.json.code, 'BUDGET_ACK_REQUIRED', `错误码 ${noAck.json.code}`)
+    assert(!/INVALID_STEP/.test(noAck.text), '不再笼统返回 INVALID_STEP（界面要能按原因给补救动作）')
+
+    // 2) 确认金额与请求金额不一致 → 仍然 400（"确认 10 元"不能放行 50 元）。
+    const wrongAck = await post({ budget_cny: 10, budget_ack_cny: 5 })
+    assertEqual(wrongAck.status, 400, `金额对不上的确认必须 400（实际 ${wrongAck.status}）`)
+    assertEqual(wrongAck.json.code, 'BUDGET_ACK_REQUIRED', '错误码')
+
+    // 3) 超过硬上限：即使带确认也拒绝，且不按 100 截断。
+    const tooBig = await post({ budget_cny: 500, budget_ack_cny: 500 })
+    assertEqual(tooBig.status, 400, `超硬上限必须 400（实际 ${tooBig.status}）`)
+    assertEqual(tooBig.json.code, 'BUDGET_HARD_CAP', `错误码 ${tooBig.json.code}`)
+
+    // 4) 等额确认 → 放行，确认金额与时间戳都落库（at 由服务端在保存这一步生成）。
+    const ok = await post({ budget_cny: 10, budget_ack_cny: 10 })
+    assertEqual(ok.status, 200, `带确认必须放行（实际 ${ok.status} ${ok.text.slice(0, 200)}）`)
+    const a = ok.json.wizard.data.automation
+    assertEqual(a.budget_cny, 10, '保存的预算 = 确认的 10 元')
+    assertEqual(a.budget_ack_cny, 10, '确认金额落库')
+    assert(typeof a.budget_ack_at === 'string' && a.budget_ack_at.length >= 10, `确认时间落库（实际 ${a.budget_ack_at}）`)
+    assertEqual((ok.json.warnings || []).length, 1, '回传一条"已按确认放大"的提示')
+    assertEqual(ok.json.warnings[0].acked, true, '提示标明是已确认的放大')
+
+    // 5) 上限内保存要把旧确认清掉（否则下次放大看起来像已确认过）。
+    const shrink = await post({ budget_cny: 1.5 })
+    assertEqual(shrink.status, 200, '上限内保存 200')
+    assertEqual(shrink.json.wizard.data.automation.budget_cny, 1.5, '保存 1.5 元')
+    assert(!('budget_ack_cny' in shrink.json.wizard.data.automation), '上限内必须清空旧确认')
+
+    // 6) 回到 10 元（带确认）供 E3 用：确认后 run 的预算必须等于 10 元。
+    const finalSave = await post({ budget_cny: 10, budget_ack_cny: 10 })
+    assertEqual(finalSave.status, 200, '再次带确认保存 10 元')
+    const est = await api('POST', `/api/one-click-book/wizard/${wizardId}/estimate`)
+    assertEqual(est.status, 200, `估算 HTTP ${est.status}`)
+    // 同一份数据两次估算的 consent hash 必须一致（at 不能在 buildConsent 里取当前时间）。
+    const est2 = await api('POST', `/api/one-click-book/wizard/${wizardId}/estimate`)
+    assertEqual(est2.json.consent.hash, est.json.consent.hash, '同数据两次估算的 consent hash 必须一致')
+    return '无确认 400 → 错金额 400 → 超硬顶 400 → 等额确认 200（ack+at 落库）→ 缩回清空 → 估算 hash 稳定'
   })
 
   await step('E3 预检 + 估算 + 最终确认（确认后才建 run）', async () => {
@@ -287,6 +432,8 @@ try {
     runId = ok.json.run.run_id
     assert(runId.startsWith('run-'), 'run_id 前缀')
     assertEqual(ok.json.run.work_id > 0, true, '必须绑定正式 work_id')
+    // P1 的终点：设置页把上限改成 10 元后，run 的真实预算必须是 10,000,000 微元。
+    assertEqual(Number(ok.json.run.budget_limit_micros), 10_000_000, 'run 的单次预算 = 10 元（10000000 微元）')
     return `${runId} / work#${ok.json.run.work_id} / P50 ¥${est.json.estimate.cost_cny.p50}`
   })
 
@@ -554,7 +701,7 @@ try {
       assertEqual(needAccept.json.code, 'WARNINGS_NOT_ACCEPTED', '错误码')
     }
     const logStart = providerLog.length
-    const ok = await api('POST', `/api/one-click-book/wizard/${wizardId3}/confirm`, { confirmed: true, consent_hash: est.json.consent.hash, accept_warnings: true })
+    const ok = await api('POST', `/api/one-click-book/wizard/${wizardId3}/confirm`, { confirmed: true, consent_hash: est.json.consent.hash, accept_warnings: true, accept_placeholder_chapters: true })
     assertEqual(ok.status, 201, `确认 ${ok.status} ${ok.text.slice(0, 300)}`)
     existingRunId = ok.json.run.run_id
     const detail = await waitRun(existingRunId)
@@ -712,6 +859,321 @@ try {
     assertEqual(confirm.status, 409, `必须拒绝空运行，实际 ${confirm.status}`)
     assertEqual(confirm.json.code, 'NO_RUNNABLE_CHAPTERS', '错误码')
     return '0 可运行章 → 409 NO_RUNNABLE_CHAPTERS'
+  })
+
+  // ── 3. T5b：章节计划生成 / 占位确认 / 大纲层按章收窄 ────────────────────
+  let planWizardId = ''
+  let planRunId = ''
+  const PLAN_STEPS_BASE = {
+    generate_empty_chapters: true, skip_existing_content: true, overwrite_existing_content: false,
+    auto_propose_events: false, auto_propose_memory: false, auto_commit_events: false, auto_commit_memory: false,
+    auto_repair: true, max_repairs_per_chapter: 1, review_enabled: false, pause_near_budget: true,
+    enter_ready: true, enter_export_ready: true, budget_cny: 2, api_call_limit: 60, words_hint: 600,
+  }
+  // 新建一个"新作品"向导并填到剧情步骤（plot 的 chapters 由 plan-chapters 生成，这里留空）。
+  async function makePlanWizard({ totalChapters, title, lines = [] }) {
+    const created = await api('POST', '/api/one-click-book/wizard', { mode: 'new', channel: 'direct', config_id: configId })
+    assertEqual(created.status, 201, `建向导 HTTP ${created.status}`)
+    const id = created.json.wizard.wizard_id
+    const steps = [
+      ['name', { title, premise: '一个记者追查旧站台的登记簿', genre: '悬疑' }],
+      ['basis', { total_chapters: totalChapters, volumes: 1, words_min: 500, words_max: 600 }],
+      ['plot', { lines: lines.map((l) => ({ ...l })), chapters: [] }],
+      ['automation', PLAN_STEPS_BASE],
+    ]
+    for (const [name, data] of steps) {
+      const r = await api('POST', `/api/one-click-book/wizard/${id}/step`, { step: name, data })
+      if (r.status !== 200) throw new Error(`向导步骤 ${name} 失败：${r.status} ${r.text.slice(0, 300)}`)
+    }
+    return id
+  }
+
+  await step('H1 按剧情线生成章节计划（伪 provider，一次块覆盖 4 章，零计费）+ 续跑只补缺', async () => {
+    planCallMode = 'none'
+    planWizardId = await makePlanWizard({
+      totalChapters: 4, title: '计划之书',
+      lines: [
+        { title: '主线', kind: 'main', goal: '主线的独特摘要词' },
+        { title: '支线A', kind: 'sub', goal: '支线A的独特摘要词' },
+      ],
+    })
+    const logStart = providerLog.length
+    const r = await api('POST', `/api/one-click-book/wizard/${planWizardId}/plan-chapters`, { force: false })
+    assertEqual(r.status, 200, `plan-chapters HTTP ${r.status} ${r.text.slice(0, 300)}`)
+    assertEqual(r.json.calls, 1, `4 章应 1 块 1 次调用（实际 ${r.json.calls}）`)
+    assertEqual(r.json.updated, 4, '4 章都要拿到本章目标')
+    assertEqual((r.json.missing || []).length, 0, '不应有缺口')
+    const calls = providerLog.slice(logStart)
+    assertEqual(calls.length, 1, '一次调用只应发 1 个真实请求')
+    assert(calls[0].user.includes('大纲编辑'), '提示词必须标明是章节计划生成')
+    assert(calls[0].user.includes('第 1 章') && calls[0].user.includes('第 4 章'), '提示词必须给出本批章号')
+    assert(calls[0].user.includes('支线A'), '提示词必须带剧情线（按线分块）')
+    const got = await api('GET', `/api/one-click-book/wizard/${planWizardId}`)
+    const planChapters = got.json.wizard.data.plot.chapters
+    assertEqual(planChapters.length, 4, '计划章条应合并成 4 条')
+    assert(planChapters.every((c) => String(c.goal || '').length > 0), '每一章都必须有本章目标')
+    assert(planChapters.every((c) => Number(c.index) >= 1 && Number(c.index) <= 4), '章号不得被模型改掉')
+    assert(planChapters.every((c) => String(c.plotline_title || '') === '支线A'), '4 章都应按位置分到支线A')
+    // 只写向导草稿：作品还没建（不写正典库）
+    const works = await api('GET', '/api/works')
+    assertEqual((works.json || []).filter((w) => w.title === '计划之书').length, 0, '章节计划不得写正典库（确认时才建作品）')
+    // 续跑只补缺：清掉第 3 章目标 → 只补这一块，不重复生成已有目标的章
+    const emptied = planChapters.map((c) => ({ ...c, goal: Number(c.index) === 3 ? '' : c.goal }))
+    const save = await api('POST', `/api/one-click-book/wizard/${planWizardId}/step`, { step: 'plot', data: { lines: got.json.wizard.data.plot.lines, chapters: emptied } })
+    assertEqual(save.status, 200, `清空第 3 章目标 HTTP ${save.status}`)
+    const logStart2 = providerLog.length
+    const again = await api('POST', `/api/one-click-book/wizard/${planWizardId}/plan-chapters`, { force: false })
+    assertEqual(again.status, 200, `补缺 HTTP ${again.status}`)
+    assertEqual(again.json.calls, 1, '含缺口的块要补 1 次')
+    assertEqual((again.json.missing || []).length, 0, '补完后没有缺口')
+    assertEqual(providerLog.length - logStart2, 1, '补缺只发 1 个请求')
+    // 再点一次：全齐 → 0 次调用（续跑不重复付费）
+    const third = await api('POST', `/api/one-click-book/wizard/${planWizardId}/plan-chapters`, { force: false })
+    assertEqual(third.status, 200, '第三次 HTTP')
+    assertEqual(third.json.calls, 0, '全齐时不得再发起调用')
+    assertEqual(third.json.skipped_existing, true, '应明确回报 skipped_existing')
+    return `4 章 1 次调用 / 缺口补 1 次 / 全齐 0 次（提示词带章号与剧情线，未写正典）`
+  })
+
+  await step('H1b 作者手写的本章情节不被 force=false 补缺覆盖（按章补缺，不是按块重发）', async () => {
+    // A1：按块判定时"块里缺 1 章就整块重发"，模型文本会把作者手写的 goal 覆盖掉，且 source 仍是 author。
+    const got = await api('GET', `/api/one-click-book/wizard/${planWizardId}`)
+    const chapters = got.json.wizard.data.plot.chapters
+    const lines = got.json.wizard.data.plot.lines
+    // 第 3 章改成作者手写（三个字段都写了 → 它自己没有缺口）；
+    // 第 4 章清空 → 块里仍有缺口 → 触发一次补缺调用，用来检验"补缺不动已有值"。
+    const edited = chapters.map((c) => {
+      const index = Number(c.index)
+      if (index === 3) return { index, title: c.title || '', goal: '作者手写', must_include: '作者手写的要点', hook: '作者手写的钩子', target_words: Number(c.target_words) || 0, source: 'author' }
+      if (index === 4) return { index, title: c.title || '', goal: '', must_include: '', hook: '', target_words: Number(c.target_words) || 0, source: 'author' }
+      return { ...c }
+    })
+    const save = await api('POST', `/api/one-click-book/wizard/${planWizardId}/step`, { step: 'plot', data: { lines, chapters: edited } })
+    assertEqual(save.status, 200, `保存手写章条 HTTP ${save.status}`)
+    const before = (await api('GET', `/api/one-click-book/wizard/${planWizardId}`)).json.wizard.data.plot.chapters
+    assertEqual(before.find((c) => Number(c.index) === 3).goal, '作者手写', '前置：第 3 章是作者手写')
+    assertEqual(before.find((c) => Number(c.index) === 3).source, 'author', '前置：第 3 章 source=author')
+    const again = await api('POST', `/api/one-click-book/wizard/${planWizardId}/plan-chapters`, { force: false })
+    assertEqual(again.status, 200, `补缺 HTTP ${again.status} ${again.text.slice(0, 200)}`)
+    assertEqual(again.json.calls, 1, '块里有缺口 → 1 次调用')
+    const after = (await api('GET', `/api/one-click-book/wizard/${planWizardId}`)).json.wizard.data.plot.chapters
+    const third = after.find((c) => Number(c.index) === 3)
+    assertEqual(third.goal, '作者手写', '作者手写的 goal 不得被模型文本覆盖')
+    assertEqual(third.must_include, '作者手写的要点', '作者手写的要点不得被覆盖')
+    assertEqual(third.hook, '作者手写的钩子', '作者手写的钩子不得被覆盖')
+    assertEqual(third.source, 'author', '没有真正写入的章，source 必须仍是 author')
+    assert(String(after.find((c) => Number(c.index) === 4).goal || '').trim().length > 0, '缺口章必须被补齐')
+    assertEqual(after.find((c) => Number(c.index) === 4).source, 'model', '真正写入的章才标 model')
+    return '第 3 章三字段与 source=author 原样保留；第 4 章补齐并标 model；1 次调用'
+  })
+
+  await step('H2 章节计划的两道上限：块数 >24 → 400；全失败 502、部分失败 200 且保留已成功块', async () => {
+    // ① 块数上限：300 章 / 每块 12 = 25 块 > 24 → 400（不偷偷少生成）
+    const bigWizard = await makePlanWizard({ totalChapters: 300, title: '超大批量之书', lines: [{ title: '主线', kind: 'main' }] })
+    const logStart = providerLog.length
+    const tooMany = await api('POST', `/api/one-click-book/wizard/${bigWizard}/plan-chapters`, { force: false })
+    assertEqual(tooMany.status, 400, `300 章必须 400（实际 ${tooMany.status} ${tooMany.text.slice(0, 200)}）`)
+    assertEqual(tooMany.json.code, 'PLAN_TOO_MANY_CALLS', `错误码 ${tooMany.json.code}`)
+    assertEqual(providerLog.length - logStart, 0, '被上限拦下时不得发起任何调用')
+    // ② 全失败 → 502，且不写数据
+    const failWizard = await makePlanWizard({ totalChapters: 13, title: '失败之书', lines: [{ title: '主线', kind: 'main' }] })
+    planCallMode = 'all'
+    const allFail = await api('POST', `/api/one-click-book/wizard/${failWizard}/plan-chapters`, { force: false })
+    assertEqual(allFail.status, 502, `全失败必须 502（实际 ${allFail.status} ${allFail.text.slice(0, 200)}）`)
+    assertEqual(allFail.json.code, 'PLAN_ALL_FAILED', `错误码 ${allFail.json.code}`)
+    const failWizardAfter = await api('GET', `/api/one-click-book/wizard/${failWizard}`)
+    assertEqual((failWizardAfter.json.wizard.data.plot.chapters || []).length, 0, '全失败不得留下半套数据')
+    // ③ 部分失败 → 200 + errors[]/missing[]，已成功块保留
+    planCallMode = 'odd'
+    const partial = await api('POST', `/api/one-click-book/wizard/${failWizard}/plan-chapters`, { force: false })
+    assertEqual(partial.status, 200, `部分失败必须 200（实际 ${partial.status} ${partial.text.slice(0, 300)}）`)
+    assertEqual((partial.json.errors || []).length, 1, '13 章 2 块：单次失败应留 1 条错误')
+    assert(Number(partial.json.updated) > 0, '成功块必须保留（updated > 0）')
+    assert((partial.json.missing || []).length > 0, '失败块对应的章必须出现在 missing[]')
+    // ④ 复位后再跑：只补缺，且缺口减少
+    planCallMode = 'none'
+    const resumed = await api('POST', `/api/one-click-book/wizard/${failWizard}/plan-chapters`, { force: false })
+    assertEqual(resumed.status, 200, `复位后续跑 HTTP ${resumed.status}`)
+    assertEqual((resumed.json.missing || []).length, 0, '续跑后缺口应清零')
+    return '25 块 → 400 PLAN_TOO_MANY_CALLS（0 调用）；全失败 502 不落数据；单块失败 200 留错并续跑补齐'
+  })
+
+  await step('H3 没有本章目标不许静默开跑：409 PLACEHOLDER_CHAPTERS_NOT_ACKED → 勾选 → 201 且 run.plan 带 goal', async () => {
+    // ① 有目标的计划：确认后 run.plan 必须真的带着 goal（buildRunPlan 透传）
+    const est = await api('POST', `/api/one-click-book/wizard/${planWizardId}/estimate`)
+    assertEqual(est.status, 200, `估算 HTTP ${est.status} ${est.text.slice(0, 300)}`)
+    const wiz = await api('GET', `/api/one-click-book/wizard/${planWizardId}`)
+    assertEqual(wiz.json.wizard.data.plot.chapters.length, 4, '计划章条仍应是 4 条（浅合并没被清空）')
+    const ok = await api('POST', `/api/one-click-book/wizard/${planWizardId}/confirm`, { confirmed: true, consent_hash: est.json.consent.hash })
+    assertEqual(ok.status, 201, `有目标的计划应 201（实际 ${ok.status} ${ok.text.slice(0, 300)}）`)
+    planRunId = ok.json.run.run_id
+    const runDetail = await api('GET', `/api/one-click-book/runs/${planRunId}`)
+    const planRows = runDetail.json.run.plan.chapters
+    assert(planRows.every((c) => String(c.goal || '').trim().length > 0), 'run.plan 的每一章都必须带本章目标')
+    assert(String(planRows[0].goal).includes('第1章目标'), `goal 必须是向导里生成的那一条（实际 ${planRows[0].goal}）`)
+    assert(Number(planRows[0].plotline_id) > 0, 'plotline_title 必须在确认时解析成真 plotline_id')
+    assertEqual(runDetail.json.run.consent.accepted_placeholder_chapters === true, false, '没有缺口时不该有占位确认位')
+
+    // ② 没有目标的旧路径：409 → 勾选 → 201
+    const work = await api('POST', '/api/works', { title: '占位确认之书', description: '没有本章目标的旧作品', default_chapter_words: 600 })
+    assertEqual(work.status, 201, `建作品 HTTP ${work.status}`)
+    const workId = work.json.id
+    for (let i = 0; i < 3; i += 1) {
+      const ch = await api('POST', '/api/chapters', { work_id: workId, title: `第${i + 1}章`, content: '', position: i })
+      assertEqual(ch.status, 201, `建章 HTTP ${ch.status}`)
+    }
+    const wiz2 = await api('POST', '/api/one-click-book/wizard', { mode: 'existing', work_id: workId, channel: 'direct', config_id: configId })
+    const wizardId7 = wiz2.json.wizard.wizard_id
+    await api('POST', `/api/one-click-book/wizard/${wizardId7}/step`, { step: 'automation', data: { ...PLAN_STEPS_BASE, api_call_limit: 20 } })
+    const pre = await api('POST', `/api/one-click-book/wizard/${wizardId7}/preflight`)
+    assertEqual(pre.status, 200, '预检')
+    await api('POST', `/api/one-click-book/wizard/${wizardId7}/preflight`, { accepted_warning_ids: pre.json.preflight.warning_ids || [] })
+    const est2 = await api('POST', `/api/one-click-book/wizard/${wizardId7}/estimate`)
+    assertEqual(est2.status, 200, `估算 HTTP ${est2.status}`)
+    assertEqual(est2.json.placeholder_chapters.missing, 3, '估算必须如实报出 3 章没有本章目标')
+    assert((est2.json.warnings || []).some((w) => w.includes('没有本章目标')), '估算 warnings 必须提示占位章节浓缩')
+    const noAck = await api('POST', `/api/one-click-book/wizard/${wizardId7}/confirm`, { confirmed: true, consent_hash: est2.json.consent.hash, accept_warnings: true })
+    assertEqual(noAck.status, 409, `缺目标未确认必须 409（实际 ${noAck.status} ${noAck.text.slice(0, 200)}）`)
+    assertEqual(noAck.json.code, 'PLACEHOLDER_CHAPTERS_NOT_ACKED', `错误码 ${noAck.json.code}`)
+    assertEqual(noAck.json.detail.missing_count, 3, 'detail 必须给出缺失章数')
+    assert(Array.isArray(noAck.json.detail.sample) && noAck.json.detail.sample.length > 0, 'detail 必须给出示例章号')
+    assertEqual((await api('GET', '/api/one-click-book/runs')).json.runs.filter((r) => r.work_id === workId).length, 0, '被拒绝时不得创建 run')
+    const acked = await api('POST', `/api/one-click-book/wizard/${wizardId7}/confirm`, { confirmed: true, consent_hash: est2.json.consent.hash, accept_warnings: true, accept_placeholder_chapters: true })
+    assertEqual(acked.status, 201, `勾选占位确认后必须 201（实际 ${acked.status} ${acked.text.slice(0, 300)}）`)
+    // 占位确认进 consent（可审计）但**不进 hash**：同数据估算两次 hash 一致这点在 E2d 已守，
+    // 这里补一条：授权对象里能看到这个确认位。
+    const ackedRun = await api('GET', `/api/one-click-book/runs/${acked.json.run.run_id}`)
+    assertEqual(ackedRun.json.run.consent.accepted_placeholder_chapters, true, '占位确认必须写进 consent')
+    await api('POST', `/api/one-click-book/runs/${acked.json.run.run_id}/cancel`)
+    return `有目标 → 201 且 run.plan 带 goal+plotline_id；无目标 → 409（3 章/示例章号）→ 勾选 → 201（consent 留痕）`
+  })
+
+  const FROZEN_OUTLINE_SHA = 'b59bf34bf90a91b636e5f0e77426f2833d451b701a03bed5ddb3bbd1aa5b1799'
+  await step('H5 大纲层逐字节冻结基线：不传 chapterPlan 时输出与 HEAD 版本完全相同（sha256）', async () => {
+    // 这个常量由 `git worktree add <tmp> HEAD` 拉出旧版本、用**旧 server.js** 跑同一夹具后取出
+    // outline 层文本再 sha256 得到（见 .git/scratch/derive-outline-baseline.mjs）——不是拿当前实现自证。
+    const work = await api('POST', '/api/works', { title: '冻结基线之书', description: '大纲层逐字节基线', default_chapter_words: 600, total_chapters: 3 })
+    assertEqual(work.status, 201, `建作品 HTTP ${work.status}`)
+    const workId = work.json.id
+    const volume = await api('POST', '/api/volumes', { work_id: workId, title: '第一卷', summary: '入行', position: 0 })
+    assertEqual(volume.status, 201, `建卷 HTTP ${volume.status}`)
+    const main = await api('POST', '/api/plotlines', { work_id: workId, title: '主线', kind: 'main', summary: '主线的独特摘要词', position: 0 })
+    assertEqual(main.status, 201, `建主线 HTTP ${main.status}`)
+    const sub = await api('POST', '/api/plotlines', { work_id: workId, title: '支线A', kind: 'sub', summary: '支线A的独特摘要词', position: 1 })
+    assertEqual(sub.status, 201, `建支线 HTTP ${sub.status}`)
+    const chapterIds = []
+    for (let i = 0; i < 3; i += 1) {
+      // position 必须显式给（0/1/2）：章节行里的「第 N 节」由 position+1 拼出，
+      // 不传就全落 0 → 三行都变成「第1节」，冻结基线当然对不上。
+      const ch = await api('POST', '/api/chapters', { work_id: workId, title: `第${i + 1}章`, content: '', summary: `第${i + 1}章摘要`, position: i })
+      assertEqual(ch.status, 201, `建章 HTTP ${ch.status}`)
+      chapterIds.push(ch.json.id)
+    }
+    const ctx = await api('GET', `/api/novel/context?work_id=${workId}&chapter_id=${chapterIds[1]}&mode=full`)
+    assertEqual(ctx.status, 200, `上下文 HTTP ${ctx.status} ${ctx.text.slice(0, 200)}`)
+    const assembled = String(ctx.json.assembled || '')
+    const manifest = Array.isArray(ctx.json.context_manifest) ? ctx.json.context_manifest : []
+    // 按装入顺序 + renderedLength 切层：assemble() 用 '\n\n' 拼接各层，所以每层偏移 +2。
+    const layerText = (id) => {
+      let offset = 0
+      for (const m of manifest) {
+        const len = Number(m.renderedLength) || 0
+        if (m.id === id) return assembled.slice(offset, offset + len)
+        offset += len + 2
+      }
+      return ''
+    }
+    const outline = layerText('outline')
+    assert(outline.includes('【卷/剧情线/章节进度（大纲）】'), '必须切到大纲层（层名不符说明 manifest 口径变了）')
+    assertEqual(outline.includes('（其余 '), false, '旧路径不得出现收窄层的「其余 N 章」句')
+    const got = crypto.createHash('sha256').update(outline, 'utf8').digest('hex')
+    assertEqual(got, FROZEN_OUTLINE_SHA, '大纲层输出必须与 HEAD 版本逐字节相同（只信 sha256）')
+    return `outline sha256=${got.slice(0, 12)}… 与 HEAD 一致`
+  })
+
+  await step('H6 补缺口径按章：大作品只补少数章不被整本块数 400；无事可做 200+0 块；单会话 24 次后 429', async () => {
+    planCallMode = 'none'
+    // ① 300 章作品只缺最后 12 章：待补 1 块，必须 200（旧实现按整本 25 块判会 400）
+    const wiz = await makePlanWizard({ totalChapters: 300, title: '大作品之书', lines: [{ title: '主线', kind: 'main' }] })
+    const many = Array.from({ length: 300 }, (_, i) => {
+      const index = i + 1
+      const filled = index <= 288
+      return {
+        index, title: `第${index}章`,
+        goal: filled ? `作者目标${index}` : '',
+        must_include: filled ? `要点${index}` : '',
+        hook: filled ? `钩子${index}` : '',
+        target_words: 600, source: 'author',
+      }
+    })
+    const saved = await api('POST', `/api/one-click-book/wizard/${wiz}/step`, { step: 'plot', data: { lines: [{ title: '主线', kind: 'main' }], chapters: many } })
+    assertEqual(saved.status, 200, `保存 300 章计划 HTTP ${saved.status} ${saved.text.slice(0, 200)}`)
+    const logStart = providerLog.length
+    const partial = await api('POST', `/api/one-click-book/wizard/${wiz}/plan-chapters`, { force: false })
+    assertEqual(partial.status, 200, `只缺 12 章必须 200（旧实现会 400 PLAN_TOO_MANY_CALLS）：${partial.status} ${partial.text.slice(0, 200)}`)
+    assertEqual(partial.json.calls, 1, '12 章 = 1 块')
+    assertEqual((partial.json.missing || []).length, 0, '补齐后无缺口')
+    assertEqual(providerLog.length - logStart, 1, '只发 1 个请求')
+    // ② 补完之后再点：无事可做 → 200 + 0 块（不是 400，也不发起调用）
+    const noop = await api('POST', `/api/one-click-book/wizard/${wiz}/plan-chapters`, { force: false })
+    assertEqual(noop.status, 200, `无事可做必须 200（实际 ${noop.status} ${noop.text.slice(0, 200)}）`)
+    assertEqual(noop.json.calls, 0, '无事可做不得发起调用')
+    assertEqual(noop.json.blocks, 0, '无事可做应回报 0 块')
+    // ③ 单会话累计上限：force=true 反复重写（每次最多 24 章 = 2 块），累计 24 次后必须 429
+    let totalCalls = 1
+    let last = null
+    let rounds = 0
+    for (;;) {
+      rounds += 1
+      if (rounds > 20) throw new Error('连续 20 轮都没打到 429：单会话上限没生效')
+      last = await api('POST', `/api/one-click-book/wizard/${wiz}/plan-chapters`, { force: true, max_chapters: 24 })
+      if (last.status === 429) break
+      assertEqual(last.status, 200, `第 ${rounds} 轮应 200（实际 ${last.status} ${last.text.slice(0, 200)}）`)
+      // 末尾那轮可能只剩 1 次额度（24 - 已用 = 1），所以只要求 1–2 次，不做"每轮必须 2 次"的死断言。
+      assert(last.json.calls >= 1 && last.json.calls <= 2, `每轮最多 24 章 = 2 块（实际 ${last.json.calls}）`)
+      totalCalls += last.json.calls
+    }
+    assertEqual(last.status, 429, '累计 24 次后必须 429')
+    assertEqual(last.json.code, 'PLAN_CHAPTER_LIMIT_REACHED', `错误码 ${last.json.code}`)
+    assertEqual(last.json.detail && last.json.detail.used, 24, `detail.used 必须是 24（实际 ${last.json.detail && last.json.detail.used}）`)
+    assertEqual(totalCalls, 24, `累计调用必须正好 24 次才 429（实际 ${totalCalls}）`)
+    assert(rounds >= 2, '必须真打到上限才 429')
+    return `只缺 12 章 → 200/1 次；无事可做 → 200/0 块；累计 ${totalCalls} 次后 429`
+  })
+
+  await step('H4 大纲层按章收窄：只给本章所属剧情线摘要 + ±1 章；不传计划时仍走旧渲染', async () => {
+    const done = await waitRun(planRunId, 120000)
+    assertEqual(done.run.status, 'EXPORT_READY', `计划之书的 run 应完成（实际 ${done.run.status} ${done.run.failure_code || ''}）`)
+    const blueprintCalls = providerLog.filter((x) => String(x.user || '').includes('结构编辑'))
+    assert(blueprintCalls.length >= 1, 'fake provider 必须收到蓝图请求')
+    // 只看**本次作品**的蓝图请求：providerLog 累积了前面所有步骤的调用。
+    const scopedCalls = blueprintCalls.filter((x) => String(x.user || '').includes('计划之书'))
+    assert(scopedCalls.length >= 1, '必须收到「计划之书」的蓝图请求')
+    const scoped = scopedCalls[0].user
+    // ① 有 goal：本章边界真的进了提示词
+    assert(scoped.includes('【本章边界（必须遵守）】'), '有 goal 的蓝图提示词必须含本章边界段')
+    // ② 收窄：当前线（支线A）给完整摘要，其它线只剩标题
+    assert(scoped.includes('支线A的独特摘要词'), '本章所属剧情线必须给出摘要')
+    assert(scoped.includes('【主线】主线'), '其它剧情线只给标题')
+    assert(!scoped.includes('主线的独特摘要词'), '其它剧情线的摘要不得进入收窄后的大纲层')
+    // ③ ±1 章 + 其余计数（用 plan goal 的章号口径断言，不依赖"第 N 节"的序号口径）
+    assert(scoped.includes('（其余 ') && scoped.includes('仅用于避免矛盾'), '必须给出「其余 N 章仅用于避免矛盾」')
+    assert(scoped.includes('第1章目标'), '必须列出本章（带 plan goal）')
+    assert(scoped.includes('第2章目标'), '必须列出下一章（带 plan goal）')
+    assert(!scoped.includes('第3章目标') && !scoped.includes('第4章目标'), `±1 章之外的章不得进入收窄层（3=${scoped.includes('第3章目标')} 4=${scoped.includes('第4章目标')}）`)
+    // ④ 对照：同一作品走 /api/novel/context（不传 chapterPlan）必须仍是旧渲染
+    const workId = done.run.work_id
+    const chapters = await api('GET', `/api/chapters?work_id=${workId}`)
+    const firstChapter = (chapters.json || [])[0]
+    assert(firstChapter && firstChapter.id, '作品必须有章节')
+    const ctx = await api('GET', `/api/novel/context?work_id=${workId}&chapter_id=${firstChapter.id}&mode=full`)
+    assertEqual(ctx.status, 200, `旧路径上下文 HTTP ${ctx.status} ${ctx.text.slice(0, 200)}`)
+    const asm = String(ctx.json.assembled || '')
+    assert(asm.includes('主线的独特摘要词'), '不传计划时必须保留旧渲染（所有剧情线都给摘要）')
+    // 收窄层独有的句子是「（其余 N 章仅用于避免矛盾」；旧层本来就有「仅用于避免矛盾，不得提前写入正文」
+    // 这句（未来章说明），所以判别标记必须带上「其余 N 章」这一半，否则断言恒真。
+    assert(!asm.includes('（其余 '), '旧路径不得出现收窄层的「其余 N 章」说明句')
+    return `收窄：支线A 摘要 + 主线仅标题 + ±1 章 + 其余计数；旧路径仍给全部摘要`
   })
 
   await step('E15 导出 hash 被篡改后拒绝导出', async () => {

@@ -17,7 +17,14 @@ import { runPreflight, preflightDigest } from './preflight.mjs'
 import {
   stepsForMode, STEP_META, normalizeMode, normalizeWizardData, validateStep, buildConsent,
   estimateRun, buildRunPlan, selectExistingChapters, runnableChapters, budgetCapCny,
+  budgetCapSource, BUDGET_CAP_SOURCE_LABEL, HARD_CAP_CNY, setBudgetCapCny, budgetCapInfo,
+  allocateChapterPlan, PLAN_BLOCK_SIZE, PLAN_MAX_BLOCKS_PER_REQUEST,
 } from './wizard.mjs'
+// 费用上限的注入接口由本模块**转发**给 server.js（而不是让 server.js 直接 import wizard.mjs）。
+// 如实说明这条转发的意义：它**只为**让 docs/phase-map.md 从真实依赖推导出的回滚面不与实际脱钩
+// （服务端确实只经由本模块拿到注入点）。而 `server.js → service.mjs → wizard.mjs` 这条实际耦合
+// 并没有因此变轻：server.js 仍然间接依赖 wizard.mjs，撤掉 wizard.mjs 一样会打断线上路径。
+export { setBudgetCapCny, budgetCapInfo, BUDGET_CAP_SOURCE_LABEL, HARD_CAP_CNY }
 import { provisionNewWork, applyFillAction, applyCandidates } from './provision.mjs'
 import { formatCny } from './pricing.mjs'
 
@@ -33,6 +40,105 @@ const SUGGEST_PROMPTS = {
 
 function jsonSize(value) {
   try { return JSON.stringify(value).length } catch { return Infinity }
+}
+
+/**
+ * 「按剧情线生成章节计划」的提示词：一批（≤12 章）一次调用。
+ *
+ * 为什么把"不得提前写后续章"写进生成端：P4 的越界拦截是**事后**兜底（重生一次再 BLOCKED），
+ * 在生成端就说清能少烧一次调用；两处口径必须一致，否则"提示词说可以、校验说不行"。
+ */
+function planBlockPrompt({ brief, block, lines }) {
+  const lineText = (lines || [])
+    .map((l) => `- 【${l.kind === 'sub' ? '支线' : '主线'}】${l.title}${l.goal ? `：${String(l.goal).slice(0, 200)}` : ''}`)
+    .join('\n')
+  const chapterText = (block.chapters || []).map((c) => {
+    const head = `第 ${c.index} 章${c.title ? `《${c.title}》` : ''}（所属：${c.plotline_title || '未指定'}）`
+    return c.goal ? `${head}\n  已有目标（不要重复写）：${String(c.goal).slice(0, 120)}` : head
+  }).join('\n')
+  return [
+    '你是长篇小说的大纲编辑。请为下面这一批章节逐章写「本章情节」，只输出一个 JSON 数组，不要解释、不要 Markdown 代码块。',
+    'JSON 结构：[{"index": 章号, "goal": "本章目标（一句话）", "must_include": "必须出现的情节点（可空）", "hook": "章末钩子（可空）"}]',
+    '约束：每章 goal ≤120 字、must_include ≤200 字、hook ≤60 字；index 必须与下面给出的章号一一对应，不增不减、不改章号。',
+    '每条只服务本章：不得把后续章的目标写进本章，也不要把前面章已经发生的事重演一遍。',
+    '同一批章之间要有推进关系：前一章的钩子在下一章兑现，整批读起来是一条线。',
+    brief ? `\n【作品简报】\n${brief}` : '',
+    lineText ? `\n【剧情线】\n${lineText}` : '',
+    `\n【本批章节】\n${chapterText}`,
+  ].filter(Boolean).join('\n')
+}
+
+/** 解析章节计划调用结果：容忍代码块围栏与 `{chapters:[...]}` 包裹。 */
+function parsePlanRows(raw) {
+  const text = String(raw || '').replace(/^\s*```(?:json)?\s*/i, '').replace(/\s*```\s*$/, '').trim()
+  let parsed = null
+  try { parsed = JSON.parse(text) } catch { parsed = null }
+  if (parsed === null) {
+    const start = text.search(/[[{]/)
+    if (start >= 0) {
+      try { parsed = JSON.parse(text.slice(start)) } catch { parsed = null }
+    }
+  }
+  const rows = Array.isArray(parsed)
+    ? parsed
+    : (Array.isArray(parsed?.chapters) ? parsed.chapters : (Array.isArray(parsed?.items) ? parsed.items : []))
+  return rows.filter((r) => r && typeof r === 'object' && Number(r.index) > 0)
+}
+
+/**
+ * 章条还缺哪些「本章情节」字段。补缺判定的**唯一口径**（A1）：
+ * goal / must_include / hook 三个字段，缺哪个都算"这一章要补"。
+ */
+function planGapsOf(chapter) {
+  return ['goal', 'must_include', 'hook'].filter((key) => !String(chapter?.[key] || '').trim())
+}
+
+/**
+ * 把一批生成的章条按 index 合并进向导的计划章条。
+ *
+ * 四条口径：
+ *   · 只接受**本块章号**（模型多吐几章不改别的块，少吐的章留在 missing[] 里）；
+ *   · `overwrite=false`（force=false 的补缺路径）时**按章补缺**：只填空字段，已有值一律不动——
+ *     按块判会让"块里缺 1 章就整块重发"，把作者手写的 goal 用模型文本覆盖掉（2026-12-14 复核 A1）；
+ *   · `source` 只在**真正写入**时置 'model'：作者手写的条目永远保持 'author'；
+ *   · 顺手带上本块的 plotline_id / plotline_title（该块所属剧情线），供确认时解析成真 id。
+ *
+ * @param {{overwrite?:boolean}} [opts] force=true 时 overwrite=true（明确要求重写才动已有值）
+ * @returns {{chapters:Array, updated:number, written:number}} written = 真正写入字段的章数
+ */
+function upsertPlanChapters(existing, rows, block, { overwrite = false } = {}) {
+  const map = new Map()
+  for (const c of (Array.isArray(existing) ? existing : [])) map.set(Number(c?.index) || 0, { ...c })
+  const allowed = new Set((block?.indexes || []).map(Number))
+  let updated = 0
+  let written = 0
+  for (const row of rows) {
+    const index = Number(row?.index) || 0
+    if (!index || (allowed.size && !allowed.has(index))) continue
+    const prev = map.get(index) || { index, title: '', goal: '', must_include: '', hook: '', target_words: 0, source: 'model' }
+    const gaps = planGapsOf(prev)
+    const next = { ...prev }
+    let wrote = false
+    for (const [key, limit] of [['goal', 1200], ['must_include', 2000], ['hook', 400]]) {
+      const value = String(row?.[key] || '').trim().slice(0, limit)
+      if (!value) continue
+      // 已有值不动（除非 force 明确要求重写）：这是"作者输入不被覆盖"的硬边界。
+      if (!overwrite && !gaps.includes(key)) continue
+      next[key] = value
+      wrote = true
+    }
+    if (wrote) {
+      next.source = 'model'
+      written += 1
+    }
+    map.set(index, {
+      ...next,
+      ...(Number(block?.plotline_id) > 0 ? { plotline_id: Number(block.plotline_id) } : {}),
+      ...(String(block?.plotline_title || '').trim() ? { plotline_title: String(block.plotline_title).trim() } : {}),
+    })
+    updated += 1
+  }
+  return { chapters: [...map.values()].sort((a, b) => (Number(a.index) || 0) - (Number(b.index) || 0)), updated, written }
 }
 
 function workCounts(db, workId) {
@@ -178,7 +284,11 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
       },
       next_step: nextStepOf(session),
       // 界面用它把「费用上限」输入框的真实上限与文案对齐；不传的话前端只能猜（旧版写死 10000）。
+      // 来源也必须回传：上限来自设置页/环境变量/默认值，决定了作者下一步该去哪改。
       budget_cap_cny: budgetCapCny(),
+      budget_cap_source: budgetCapSource(),
+      budget_cap_source_label: BUDGET_CAP_SOURCE_LABEL[budgetCapSource()] || budgetCapSource(),
+      hard_cap_cny: HARD_CAP_CNY,
       can_confirm: session.mode === 'new'
         ? Boolean(session.data?.name?.title)
         : Boolean(session.work_id && session.preflight && session.preflight.verdict !== 'BLOCK'),
@@ -238,6 +348,36 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
     return { chapters: runnable.length, words: Number(auto.words_hint) || Number(work?.default_chapter_words) || 2000, selected }
   }
 
+  /**
+   * 本次运行里「没有本章目标」的章号。
+   *
+   * 为什么要在**建作品之前**算：新作品的章是确认那一步才建的，若先把章建出来再 409，
+   * 作者每重试一次就多出一部空作品。这里用与后面完全相同的口径先算一遍
+   * （chaptersForEstimate：新作品=总章数；已有作品=selectExistingChapters 的非跳过项）。
+   */
+  function placeholderChaptersOf(session, data) {
+    const planByIndex = new Map()
+    for (const c of (data?.plot?.chapters || [])) {
+      const index = Number(c?.index) || 0
+      if (index > 0) planByIndex.set(index, c)
+    }
+    const counts = chaptersForEstimate(session)
+    const numbers = session.mode === 'new'
+      ? Array.from({ length: Math.max(0, Number(counts.chapters) || 0) }, (_, i) => i + 1)
+      : (counts.selected || []).filter((c) => !c.skip).map((c) => Number(c.index) || 0).filter((n) => n > 0)
+    const missing = numbers.filter((n) => !String(planByIndex.get(n)?.goal || '').trim())
+    return { total: numbers.length, missing }
+  }
+
+  /** 本向导已经发生了多少次「章节计划」调用（按 stage 分别计数，不与 AI 候选的 8 次上限混算）。 */
+  function wizardPlanCalls(wizardId) {
+    try {
+      return Number(db.prepare("SELECT COUNT(*) AS n FROM ocb_usage WHERE run_id = ? AND stage = 'WIZARD_PLAN'").get(`wizard:${wizardId}`)?.n) || 0
+    } catch {
+      return 0
+    }
+  }
+
   function estimateForSession(session) {
     const data = normalizeWizardData({ ...(session.data || {}), automation: session.data?.automation })
     const counts = chaptersForEstimate(session)
@@ -258,6 +398,7 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
       configId: ch.config_id, model: ch.model, estimate,
     })
     const preRun = autopilotStore.usageSummary(`wizard:${session.wizard_id}`)
+    const placeholders = placeholderChaptersOf(session, data)
     return {
       ok: true,
       estimate,
@@ -265,6 +406,8 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
       channel: ch,
       chapters: counts.chapters,
       chapters_preview: counts.selected || null,
+      // 界面要用它判断"要不要展开占位确认勾选"：没有缺口就不该出现这个勾选。
+      placeholder_chapters: { missing: placeholders.missing.length, total: placeholders.total, sample: placeholders.missing.slice(0, 10) },
       pre_run_usage: {
         calls: preRun.calls,
         actual_cost_cny: preRun.unknown_cost_calls > 0 ? null : formatCny(preRun.actual_cost_micros),
@@ -281,6 +424,11 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
           ? [`最大可能费用 ${formatCny(estimate.cost_micros.max)} 超过预算上限 ${data.automation.budget_cny} 元：达到预算时会自动暂停。`]
           : []),
         ...(counts.chapters === 0 ? ['没有可运行的章节：请检查"跳过已有正文/章节范围"授权。'] : []),
+        // 「没有本章目标就开跑」不再静默：估算阶段就把缺口人数摆出来，
+        // 确认页会据此要求勾选占位确认（服务端 409 PLACEHOLDER_CHAPTERS_NOT_ACKED）。
+        ...(placeholders.missing.length > 0
+          ? [`${placeholders.missing.length} 章没有本章目标（共 ${placeholders.total} 章），会按占位章节浓缩：建议先在剧情步骤生成章节计划。`]
+          : []),
         ...(preRun.calls > 0 ? [`向导阶段已发生 ${preRun.calls} 次候选生成调用（${preRun.unknown_cost_calls > 0 ? '费用未知' : '¥' + (formatCny(preRun.actual_cost_micros) || '0')}），与运行预估分开计。`] : []),
       ],
     }
@@ -396,6 +544,7 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
     if (action === 'confirm') return await confirmWizard(req, res, session)
     if (action === 'suggest') return await suggestCandidates(req, res, session)
     if (action === 'apply-candidates') return await applyWizardCandidates(req, res, session)
+    if (action === 'plan-chapters') return await planWizardChapters(req, res, session)
     if (action === 'fill') return await fillWizard(req, res, session)
     return sendError(res, 404, `未知的向导动作：${action}`, { code: 'UNKNOWN_WIZARD_ACTION' })
   }
@@ -440,7 +589,25 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
     }
     const verdict = validateStep(step, body?.data ?? body, ctx)
     if (!verdict.ok) {
-      return sendError(res, 400, verdict.errors.map((e) => e.message).join('；'), { code: 'INVALID_STEP', detail: verdict.errors })
+      // 用 verdict.code 当错误码（BUDGET_ACK_REQUIRED / BUDGET_HARD_CAP / 其它）：
+      // 界面要按原因给出**不同的补救动作**（勾金额级确认 / 把金额调回硬上限内），
+      // 笼统的 INVALID_STEP 只能显示一句"保存失败"，作者不知道下一步点哪里。
+      return sendError(res, 400, verdict.errors.map((e) => e.message).join('；'), {
+        code: verdict.code || 'INVALID_STEP',
+        // `detail` 必须是**对象**（不给数组）：`verdict.detail || verdict.errors` 在只有 errors 时
+        // 会把数组塞进 detail，前端/断言拿 `detail.required_ack_cny` 一律 undefined——A2 复核发现的
+        // "恒真断言"正是这么来的。逐字段 errors 仍然保留（改名到 detail.errors）。
+        detail: { ...(verdict.detail && typeof verdict.detail === 'object' && !Array.isArray(verdict.detail) ? verdict.detail : {}), errors: verdict.errors },
+      })
+    }
+    // 金额级确认的时间戳必须在**保存这一步**生成：放进 buildConsent 会让
+    // estimate → confirm 的 consent_hash 漂移（同一个 ack 每次 hash 都变）。
+    // 用服务端时钟而不是浏览器传来的值：确认时间是可审计事实，不能由客户端指定。
+    if (step === 'automation') {
+      const patched = verdict.data?.automation
+      // 放款时写时间戳；没有放款时 patch 里带着 `budget_ack_cny: null`，
+      // 由归一化把旧确认清掉（**不能删掉这两个键**：浅合并会因此保留上一次的确认）。
+      if (patched && Number(patched.budget_ack_cny) > 0) patched.budget_ack_at = nowIso()
     }
     let data = mergeStepData(session, step, verdict.data[step] ?? verdict.data)
     // 频道/配置更新（任一写操作都可以顺带改执行通道）
@@ -625,6 +792,19 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
       })
     }
 
+    // 没有「本章目标」的章会让 P3.1 本章边界与 P4 越界判定整段跳过（按占位章节浓缩）。
+    // 以前这里是静默的：作者以为每章都有目标，实际整本按占位跑（2026-12-14 实测）。
+    // 现在必须显式接受；确认位进 consent（不进 hash），审计能回答"这次是不是被授权带占位章跑"。
+    const placeholders = placeholderChaptersOf(session, data)
+    if (placeholders.missing.length > 0 && body?.accept_placeholder_chapters !== true) {
+      return sendError(res, 409,
+        `${placeholders.missing.length} 章没有「本章目标」（共 ${placeholders.total} 章）：请先在剧情步骤生成章节计划，或显式接受按占位章节浓缩`,
+        {
+          code: 'PLACEHOLDER_CHAPTERS_NOT_ACKED',
+          detail: { missing_count: placeholders.missing.length, total: placeholders.total, sample: placeholders.missing.slice(0, 10) },
+        })
+    }
+
     // 1) 先确定目标章节与作品（新建作品在这里落库）。
     let workId = session.work_id
     let chapters = []
@@ -654,19 +834,37 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
       }
     }
 
+    // 章 → 剧情线：计划章条里可能只有 plotline_title（向导里的剧情线没有 DB id），
+    // 这里用**刚建好/已有的** plotlines 把标题解析成真 id —— P3.4 的大纲层按章收窄要的是真 id。
+    const plotlineIdByTitle = new Map(
+      (workId ? db.prepare('SELECT id, title FROM plotlines WHERE work_id = ?').all(workId) : [])
+        .map((r) => [String(r.title || '').trim(), Number(r.id)])
+    )
+    const planChapters = (data.plot?.chapters || []).map((c) => {
+      if (Number(c.plotline_id) > 0) return c
+      const resolved = plotlineIdByTitle.get(String(c.plotline_title || '').trim())
+      return resolved ? { ...c, plotline_id: resolved } : c
+    })
+    // 只喂给 buildRunPlan 的副本：向导会话数据保持作者看到的原样（解析出来的 id 是运行期事实）。
+    const planData = { ...data, plot: { ...(data.plot || {}), chapters: planChapters } }
+
     // 2) 用真实 work_id 重建最终授权（预览 hash 已在上面校验过一致性）。
     const finalConsent = buildConsent({
       data: { ...normalizeWizardData(session.data || {}), accepted_warning_ids: session.data?.accepted_warning_ids || [] },
       workId, mode: session.mode, channel: ch.requested, configId: ch.config_id, model: ch.model, estimate,
+      acceptPlaceholderChapters: body?.accept_placeholder_chapters === true,
     })
     finalConsent.consent.accepted_at = nowIso()
     const plan = buildRunPlan({
-      data, mode: session.mode, workId, chapters, channel: ch.requested, configId: ch.config_id,
+      data: planData, mode: session.mode, workId, chapters, channel: ch.requested, configId: ch.config_id,
       model: ch.model, reasoningEffort: ch.reasoning_effort, estimate,
       preflightDigest: preflightDigest(session.preflight) || null,
     })
     const idempotencyKey = String(body?.idempotency_key || `wizard:${session.wizard_id}:${finalConsent.hash.slice(0, 12)}`)
-    const budgetMicros = Math.round(Number(data.automation.budget_cny) * 1_000_000)
+    // 运行预算取**授权对象里的那一份**，而不是再算一次 data.automation.budget_cny：
+    // 两处各算一次就会分叉（buildConsent 会按金额级确认规则兜底），
+    // 于是"授权写 2 元、run 却按 50 元花"这种最坏的形态就出现了。
+    const budgetMicros = Number(finalConsent.consent.budget_micros) || 0
     let result
     try {
       result = autopilotStore.createRun({
@@ -758,6 +956,165 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
       source: 'model', model: ch.model, call_id: callId,
       usage: { ...usage, cost_known: priced.status === 'known', cost_cny: priced.status === 'known' ? formatCny(priced.cost_micros) : null },
       note: '候选**不会**自动写入正典：必须由作者确认后调用 apply-candidates',
+    })
+  }
+
+  /**
+   * POST /wizard/:id/plan-chapters —— 按剧情线逐块生成「每章情节」。
+   *
+   * 为什么不复用 suggestCandidates：那是"生成候选给你挑"，一次一个数组、受
+   * MAX_SUGGESTS_PER_SESSION=8 约束；这里是"把几百章补齐"，必须分批、可续跑、只补缺。
+   * 两者共用同一个向导用量账本（run_id = wizard:<id>），但阶段名与上限各自独立——
+   * 本端点的独立上限是 24 次（PLAN_MAX_BLOCKS_PER_REQUEST），**不提高**既有候选上限。
+   *
+   * 五条硬口径：
+   *   ① 逐块调用：每块最多 PLAN_BLOCK_SIZE(12) 章；块数 > 24 直接 400（不偷偷少生成）；
+   *   ② 续跑不重复付费：force=false 时只生成"还有章没有 goal"的块；
+   *   ③ 部分失败：200 + missing[]/errors[]，已成功块照样保留（作者可再点一次）；
+   *   ④ 全失败：502，且不写任何数据；
+   *   ⑤ **不写正典库**：只更新向导草稿（章节计划属于运行计划，确认时才进 run.plan）。
+   */
+  async function planWizardChapters(req, res, session) {
+    const body = await readBody(req)
+    if (session.status === 'CONSUMED' || session.status === 'PLAN_READY') {
+      return sendError(res, 409, '该向导已确认并启动运行：请新建一个向导再生成章节计划', { code: 'WIZARD_ALREADY_CONFIRMED' })
+    }
+    const force = body?.force === true
+    const maxChapters = Number(body?.max_chapters) > 0 ? Math.min(500, Math.floor(Number(body.max_chapters))) : 500
+    const data = normalizeWizardData(session.data || {})
+    const counts = chaptersForEstimate(session)
+    const numbers = (session.mode === 'new'
+      ? Array.from({ length: Math.min(maxChapters, Math.max(0, Number(counts.chapters) || 0)) }, (_, i) => i + 1)
+      : (counts.selected || []).filter((c) => !c.skip).map((c) => Number(c.index) || 0).filter((n) => n > 0))
+      .slice(0, maxChapters)
+    if (!numbers.length) {
+      return sendError(res, 400, '没有可生成的章节：请先填总章节数/选作品，或检查"跳过已有正文"授权', { code: 'NO_PLAN_CHAPTERS' })
+    }
+    const existing = data.plot?.chapters || []
+    const byIndex = new Map(existing.map((c) => [Number(c.index) || 0, c]))
+    const rows = numbers.map((n) => ({ ...(byIndex.get(n) || {}), index: n }))
+    const allocated = allocateChapterPlan({ chapters: rows, lines: data.plot?.lines || [] })
+    // 补缺口径统一按**章**（A1/C5）：force=false 只有"还缺字段的章"才算待补，
+    // 按块判会让整本 240 章里只缺 1 章的作品也整块重发、把作者手写的目标覆盖掉。
+    const chapterNeedsWork = (c) => planGapsOf(c).length > 0
+    const pendingChapters = force ? allocated.chapters.length : allocated.chapters.filter(chapterNeedsWork).length
+    // 无事可做：直接 200 + 0 块（不再因为"作品总章数 ≥289"被无意义地 400 掉）。
+    if (pendingChapters === 0) {
+      return sendJSON(res, 200, {
+        ok: true, blocks: 0, calls: 0, updated: 0,
+        missing: [], errors: [], skipped_existing: true,
+        message: '所有章节都已有本章情节（目标/要点/钩子）：没有发起调用（续跑不重复付费）',
+        wizard: wizardView(session),
+      })
+    }
+    const pending = allocated.blocks.filter((b) => b.chapters.some(chapterNeedsWork) || force)
+    // 上限按**待补章数**换算的块数判：只补 3 章的作品不该被"整本 300 章 = 25 块"拒掉。
+    if (pending.length > PLAN_MAX_BLOCKS_PER_REQUEST) {
+      return sendError(res, 400,
+        `本次需要补 ${pendingChapters} 章（合 ${pending.length} 块，每块 ${PLAN_BLOCK_SIZE} 章），超过单次上限 ${PLAN_MAX_BLOCKS_PER_REQUEST} 块：请用 max_chapters 缩小范围`,
+        { code: 'PLAN_TOO_MANY_CALLS', detail: { blocks: pending.length, pending_chapters: pendingChapters, block_size: PLAN_BLOCK_SIZE, max_blocks: PLAN_MAX_BLOCKS_PER_REQUEST } })
+    }
+    const usedCalls = wizardPlanCalls(session.wizard_id)
+    const budget = Math.max(0, PLAN_MAX_BLOCKS_PER_REQUEST - usedCalls)
+    const attempted = pending.slice(0, budget)
+    if (!attempted.length) {
+      return sendError(res, 429,
+        `本次向导已生成 ${usedCalls} 次章节计划（上限 ${PLAN_MAX_BLOCKS_PER_REQUEST} 次）：请人工补齐或重新开始向导`,
+        { code: 'PLAN_CHAPTER_LIMIT_REACHED', detail: { used: usedCalls, max: PLAN_MAX_BLOCKS_PER_REQUEST } })
+    }
+    const ch = resolveChannel({ workId: session.work_id || 0, channel: session.data?.channel || 'auto', configId: session.data?.config_id })
+    if (!ch.ok) return sendError(res, 409, `AI 通道不可用：${ch.reason}`, { code: 'NEEDS_CONFIG', detail: ch })
+    const brief = [
+      `作品名：${data.name.title || '（未命名）'}`,
+      `题材：${data.name.genre || '未指定'}`,
+      `premise：${data.name.premise || '未填写'}`,
+      `总章节数：${Number(data.basis.total_chapters) || numbers.length}`,
+      data.basis.era ? `世界时代：${data.basis.era}` : '',
+    ].filter(Boolean).join('\n')
+
+    const { normalizeUsage, computeCostMicros } = await import('./pricing.mjs')
+    const errors = []
+    let calls = 0
+    let costMicros = 0
+    let unknownCost = 0
+    let merged = existing.slice()
+    for (const block of attempted) {
+      const callId = newId('call')
+      const startedAt = nowIso()
+      const t0 = Date.now()
+      let result = null
+      try {
+        result = await deps.callModel({
+          run: {
+            run_id: `wizard:${session.wizard_id}`, work_id: session.work_id || 0,
+            channel: ch.channel, model: ch.model, reasoning_effort: ch.reasoning_effort, consent: {}, plan: {},
+          },
+          chapterId: null, stage: 'WIZARD_PLAN',
+          prompt: planBlockPrompt({ brief, block, lines: data.plot?.lines || [] }),
+          system: '你是长篇小说的大纲编辑，只输出 JSON 数组，不要解释。',
+          maxTokens: 3200, signal: null, meta: { call_id: callId, retry_index: 0 },
+        })
+      } catch (e) {
+        errors.push({ block: `${block.from}-${block.to}`, error: String(e?.message || e) })
+        continue
+      }
+      // 每次调用都如实记账（哪怕结果不可解析）：花掉的钱不能因为解析失败就消失。
+      const usage = normalizeUsage(result?.usage)
+      const priced = computeCostMicros(ch.model, usage, priceTable())
+      autopilotStore.recordUsage({
+        call_id: callId, run_id: `wizard:${session.wizard_id}`, work_id: session.work_id || 0, chapter_id: null,
+        stage: 'WIZARD_PLAN', channel: ch.channel, provider: ch.provider, model: ch.model,
+        reasoning_effort: ch.reasoning_effort, started_at: startedAt, finished_at: nowIso(),
+        duration_ms: Math.max(0, Date.now() - t0), success: true, retry_index: 0,
+        ...usage, finish_reason: '',
+        price_table_version: priceTable().version,
+        estimated_cost_micros: priced.status === 'known' ? null : Math.max(0, Math.round(String(brief).length * 1.6 * 2)),
+        actual_cost_micros: priced.status === 'known' ? Number(priced.cost_micros) : null,
+        error_code: priced.status === 'known' ? '' : priced.reason,
+      })
+      calls += 1
+      if (priced.status === 'known') costMicros += Number(priced.cost_micros) || 0
+      else unknownCost += 1
+      const parsed = parsePlanRows(result?.text)
+      if (!parsed.length) {
+        errors.push({ block: `${block.from}-${block.to}`, error: 'AI 没有返回可解析的章节计划数组' })
+        continue
+      }
+      // force=true 是作者明确要求重写，允许覆盖；force=false 只填空字段（A1：不覆盖作者手写内容）。
+      const upserted = upsertPlanChapters(merged, parsed, block, { overwrite: force })
+      merged = upserted.chapters
+    }
+    const mergedData = normalizeWizardData({ ...(session.data || {}), plot: { ...(data.plot || {}), chapters: merged } })
+    // 全失败：**一个字节都不写**（连 estimate 都不作废）——作者看到的应该是"这次什么都没成"，
+    // 而不是一个被清空/重置过的草稿。
+    if (calls === 0 || errors.length === attempted.length) {
+      return sendError(res, 502, `章节计划生成失败：${errors[0]?.error || 'AI 没有返回可用结果'}`, {
+        code: 'PLAN_ALL_FAILED', detail: { errors, blocks: attempted.length },
+      })
+    }
+    const updatedSession = autopilotStore.updateWizard(session.wizard_id, { data: mergedData, estimate: null })
+    // 缺口按"还缺任何一个情节字段"算（与补缺判定同一口径，不只盯 goal）。
+    const missing = numbers.filter((n) => {
+      const row = mergedData.plot.chapters.find((c) => Number(c.index) === n) || {}
+      return planGapsOf(row).length > 0
+    })
+    const placeholderMissing = placeholderChaptersOf(session, mergedData)
+    return sendJSON(res, 200, {
+      ok: true,
+      blocks: allocated.blocks.length,
+      calls,
+      updated: numbers.length - missing.length,
+      missing,
+      errors,
+      remaining_blocks: Math.max(0, pending.length - attempted.length),
+      placeholder_chapters: { missing: placeholderMissing.missing.length, total: placeholderMissing.total, sample: placeholderMissing.missing.slice(0, 10) },
+      usage: {
+        calls, cost_known: unknownCost === 0,
+        cost_cny: unknownCost === 0 ? formatCny(costMicros) : null,
+        unknown_cost_calls: unknownCost,
+      },
+      note: '章节计划只写向导草稿：**不写正典库**，确认运行时才进 run.plan',
+      wizard: wizardView(updatedSession),
     })
   }
 

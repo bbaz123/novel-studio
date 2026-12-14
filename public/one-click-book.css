@@ -223,3 +223,16 @@
   background: var(--bg-input, #191d1b); border-radius: var(--radius-sm, 7px);
   margin-top: 8px;
 }
+
+/* 章节计划 >40 章时的只读紧凑表：不进可编辑行（避免 DOM 爆炸与"用屏幕值覆盖服务端计划"）。 */
+.ocbv-readonly-table {
+  width: 100%; border-collapse: collapse; margin-top: 8px;
+  font-size: 12px; color: var(--text, #e7ece9);
+}
+.ocbv-readonly-table th, .ocbv-readonly-table td {
+  text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--border, #2c3430);
+  vertical-align: top;
+}
+.ocbv-readonly-table th { color: var(--muted, #98a2b3); font-weight: 500; white-space: nowrap; }
+.ocbv-readonly-table td:nth-child(1) { width: 56px; color: var(--muted, #98a2b3); }
+.ocbv-readonly-table td:nth-child(4) { width: 120px; }
