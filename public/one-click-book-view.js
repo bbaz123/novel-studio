@@ -48,6 +48,9 @@
     error: null,
     busy: false,
     acceptedWarnings: false,
+    // 服务端归一化产生的截断提示（如费用上限被夹到服务端上限）。
+    // 必须比 notice 活得久：估算会把 notice 覆盖成"估算完成"，警告却要跟着进确认页。
+    stepWarnings: null,
   }
   let root = null
   let boundRoot = null
@@ -451,6 +454,14 @@
   function formAutomation() {
     const a = d().automation || {}
     const on = (v, dflt) => (v === undefined ? dflt : v)
+    // 上限必须取服务端真值（wizardView.budget_cap_cny），不能写死：旧版输入框是 max="10000"，
+    // 作者填 10 元保存后被服务端静默截成 2 元，界面上看不出任何变化（2026-12-13 实测）。
+    const cap = Number(S.wizard && S.wizard.budget_cap_cny) > 0 ? Number(S.wizard.budget_cap_cny) : 2
+    // 历史向导可能存着比当前上限更大的值（上限被调小过）：如实提示会按上限保存。
+    const staleBudget = Number(a.budget_cny) > cap
+      ? `<div class="ocbv-notice warn">当前保存的费用上限 ${esc(a.budget_cny)} 元超过服务端上限 ${esc(cap)} 元：再次保存会按 ${esc(cap)} 元截断。</div>`
+      : ''
+    const saveWarnings = (S.stepWarnings || []).map((w) => `<div class="ocbv-notice warn">${esc(w)}</div>`).join('')
     return `
       <div class="ocbv-grid3">
         <label class="ocbv-check"><input type="checkbox" id="ocbv-auto-empty" ${on(a.generate_empty_chapters, true) ? 'checked' : ''}> 自动生成全部空章节</label>
@@ -470,11 +481,14 @@
         ${fieldText('ocbv-auto-range-to', '到（含）', a.chapter_range ? a.chapter_range.to : '', 'type="number" min="1" max="500"')}
         ${fieldText('ocbv-auto-repairs', '每章最大修复次数', a.max_repairs_per_chapter ?? 2, 'type="number" min="0" max="5"')}
         ${fieldText('ocbv-auto-calls', 'API 调用次数上限', a.api_call_limit ?? 120, 'type="number" min="1" max="10000"')}
-        ${fieldText('ocbv-auto-budget', '费用上限（元；默认单次 ≤ 2，服务端按上限校验）', a.budget_cny ?? 2, 'type="number" min="0.01" max="10000" step="0.01"')}
+        ${fieldText('ocbv-auto-budget', `费用上限（元；服务端单次上限 ${cap} 元，超出会按上限保存）`, a.budget_cny ?? 2, `type="number" min="0.01" max="${cap}" step="0.01"`)}
         ${fieldText('ocbv-auto-words', '每章目标字数提示', a.words_hint ?? 2000, 'type="number" min="300" max="20000"')}
       </div>
+      ${staleBudget}
+      ${saveWarnings}
       ${fieldArea('ocbv-auto-notes', '备注（会写进运行记录）', a.notes, 2)}
-      <p class="ocbv-muted">这些选择会形成服务端可验证的 run-scoped 授权（带 hash）；确认后浏览器再改也无效。</p>`
+      <p class="ocbv-muted">这些选择会形成服务端可验证的 run-scoped 授权（带 hash）；确认后浏览器再改也无效。</p>
+      <p class="ocbv-muted">单次上限由服务端决定（默认 2 元，可用 NOVELSTUDIO_OCB_BUDGET_CAP_CNY 放大），这里填更大的数不会生效。</p>`
   }
 
   function formWorkSelect() {
@@ -563,6 +577,7 @@
       ${est.status === 'unknown' ? `<div class="ocbv-notice warn">当前价格表没有该模型价格：实际费用将显示为「未知」。<label class="ocbv-check"><input type="checkbox" id="ocbv-accept-unpriced"> 我接受费用无法核实并继续（仍受调用次数上限约束）</label></div>` : ''}
       ${S.preRunUsage && S.preRunUsage.calls > 0 ? `<div class="ocbv-notice info">向导阶段已发生 ${S.preRunUsage.calls} 次 AI 候选生成调用（${S.preRunUsage.actual_cost_cny === null ? '费用未知' : '¥' + S.preRunUsage.actual_cost_cny}），与下面的运行预估分开计。</div>` : ''}
       ${(est.warnings || []).map((w) => `<div class="ocbv-notice warn">${esc(w)}</div>`).join('')}
+      ${(S.stepWarnings || []).map((w) => `<div class="ocbv-notice warn">${esc(w)}</div>`).join('')}
       <div class="ocbv-notice info">只有点击「最终确认并开始成书」才会创建运行并开始付费生成。授权 hash：<code>${esc((est.consent_hash || '').slice(0, 16))}…</code></div>
       <details class="ocbv-details"><summary>估算不确定性的来源</summary><ul>${(est.uncertainty || []).map((u) => `<li>${esc(u)}</li>`).join('')}</ul></details>`
   }
@@ -859,7 +874,7 @@
       if (action === 'pick-work') { await startExistingWizard(Number(el.dataset.workId)); return }
       if (action === 'choose-work') { await chooseWork(Number(el.dataset.workId)); return }
       if (action === 'resume-last') { await boot(); return }
-      if (action === 'save-exit') { cleanup(); S.wizard = null; S.run = null; S.screen = 'landing'; notice('已保存并退出：下次可从这里恢复', 'success'); renderAll(); return }
+      if (action === 'save-exit') { cleanup(); S.wizard = null; S.run = null; S.stepWarnings = null; S.screen = 'landing'; notice('已保存并退出：下次可从这里恢复', 'success'); renderAll(); return }
       if (action === 'goto-step') { await saveCurrentStep(); S.stepIndex = Number(el.dataset.stepIndex) || 0; renderAll(); return }
       if (action === 'prev-step') { await saveCurrentStep(); S.stepIndex = Math.max(0, S.stepIndex - 1); renderAll(); return }
       if (action === 'next-step') { await nextStep(); return }
@@ -970,6 +985,10 @@
     const data = collectCurrentStep()
     const r = await api('POST', `/wizard/${S.wizard.wizard_id}/step`, { step, data })
     S.wizard = r.wizard
+    // 服务端会归一化值（费用上限按上限截断等），归一化结果与作者输入不一致时必须说出来：
+    // 旧版什么都不提示，作者填 10 元、界面上仍是 2 元，看起来就像"改了没生效"。
+    const warn = (Array.isArray(r.warnings) ? r.warnings : []).filter((w) => w && w.message)
+    S.stepWarnings = warn.length ? warn.map((w) => String(w.message)) : null
   }
 
   async function nextStep() {
@@ -1031,6 +1050,7 @@
     S.estimate = null
     S.preRunUsage = null
     S.acceptedWarnings = false
+    S.stepWarnings = null
     S.candidates = null
     rememberWizard(S.wizard.wizard_id)
     notice('向导已创建：设置会逐步保存到服务端', 'success')
@@ -1048,6 +1068,7 @@
     S.estimate = null
     S.preRunUsage = null
     S.acceptedWarnings = false
+    S.stepWarnings = null
     S.candidates = null
     rememberWizard(S.wizard.wizard_id)
     S.screen = 'wizard'

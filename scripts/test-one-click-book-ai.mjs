@@ -56,6 +56,7 @@ const { ensureAutopilotSchema } = await import('../ai/one-click-book/autopilot/s
 const { AutopilotStore, canTransition } = await import('../ai/one-click-book/autopilot/store.mjs')
 const {
   normalizeWizardData, validateStep, buildConsent, estimateRun, selectExistingChapters, progressPercent, stepsForMode, stableStringify,
+  budgetCapCny,
 } = await import('../ai/one-click-book/autopilot/wizard.mjs')
 const { AutopilotEngine, evaluateChapterQuality, extractJson, resolveTargetWords, stripLeadingChapterTitle, duplicationOverlap, evaluateTemplateTics, buildBlueprintPrompt, buildReviewPrompt, styleOnlyBlocking, parseProposalOutput, normalizeContinuityGate } = await import('../ai/one-click-book/autopilot/engine.mjs')
 const { runPreflight } = await import('../ai/one-click-book/autopilot/preflight.mjs')
@@ -143,6 +144,41 @@ check('A5b 预算上限可由环境变量放大（默认仍是 2 元；非法值
   return '默认 2 元 / 环境变量放大 / 非法值回落'
 })
 
+check('A5b2 预算被截断必须回传 warnings（不能静默改成上限值）', () => {
+  // 2026-12-13 实测：作者把费用上限填成 10，向导保存成 2，界面上没有任何提示，
+  // 看起来就像"改了没生效"。截断行为本身不变（保护不可绕过），但必须说出来。
+  const prev = process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+  try {
+    delete process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+    assertEqual(budgetCapCny(), 2, '未配置环境变量时上限是 2 元')
+    const over = validateStep('automation', { budget_cny: 10 })
+    assertEqual(over.ok, true, '超上限不是校验失败，而是保存时截断')
+    assertEqual(over.data.automation.budget_cny, 2, '实际按上限保存')
+    assert(Array.isArray(over.warnings) && over.warnings.length === 1, `超上限必须回传一条提示，实际 ${JSON.stringify(over.warnings)}`)
+    const w = over.warnings[0]
+    assertEqual(w.field, 'budget_cny', '提示指向 budget_cny')
+    assertEqual(w.requested, 10, '提示带上作者填的值')
+    assertEqual(w.applied, 2, '提示带上实际生效值')
+    assertEqual(w.cap, 2, '提示带上服务端上限')
+    assert(String(w.message).includes('10') && String(w.message).includes('2'), `提示文案要说清 10 → 2：${w.message}`)
+    assert(String(w.message).includes('NOVELSTUDIO_OCB_BUDGET_CAP_CNY'), '提示要告诉作者怎么放宽上限')
+
+    const under = validateStep('automation', { budget_cny: 1.5 })
+    assertEqual(under.data.automation.budget_cny, 1.5, '上限内原样保存')
+    assertEqual((under.warnings || []).length, 0, '未截断时不产生提示')
+
+    process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY = '20'
+    assertEqual(budgetCapCny(), 20, '环境变量放大上限')
+    assertEqual((validateStep('automation', { budget_cny: 10 }).warnings || []).length, 0, '上限放大后填 10 不截断、不提示')
+    const clamped = validateStep('automation', { budget_cny: 99 })
+    assertEqual(clamped.data.automation.budget_cny, 20, '放大后仍按上限截断')
+    assertEqual(clamped.warnings.length, 1, '放大后超上限仍要提示')
+  } finally {
+    if (prev === undefined) delete process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY
+    else process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY = prev
+  }
+  return '超上限 10 → 2 带 warnings；上限内不提示；环境变量放大后按新上限'
+})
 check('A5c 章节标题不入正文；相邻章整段复述要判重（目标字数仍以章节设定为准）', () => {
   // 向导的 words_hint 只服务估算，不能覆盖章节 target_words（已有作品允许逐章设定）。
   assertEqual(resolveTargetWords({ consent: { flags: { words_hint: 1800 } } }, { target_words: 4000 }, { target_words: 4000 }), 4000, '章节字数优先于估算提示')

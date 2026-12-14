@@ -16,7 +16,7 @@ import { AutopilotEngine } from './engine.mjs'
 import { runPreflight, preflightDigest } from './preflight.mjs'
 import {
   stepsForMode, STEP_META, normalizeMode, normalizeWizardData, validateStep, buildConsent,
-  estimateRun, buildRunPlan, selectExistingChapters, runnableChapters,
+  estimateRun, buildRunPlan, selectExistingChapters, runnableChapters, budgetCapCny,
 } from './wizard.mjs'
 import { provisionNewWork, applyFillAction, applyCandidates } from './provision.mjs'
 import { formatCny } from './pricing.mjs'
@@ -177,6 +177,8 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
         status: preRun.unknown_cost_calls > 0 ? 'unknown' : 'known',
       },
       next_step: nextStepOf(session),
+      // 界面用它把「费用上限」输入框的真实上限与文案对齐；不传的话前端只能猜（旧版写死 10000）。
+      budget_cap_cny: budgetCapCny(),
       can_confirm: session.mode === 'new'
         ? Boolean(session.data?.name?.title)
         : Boolean(session.work_id && session.preflight && session.preflight.verdict !== 'BLOCK'),
@@ -465,7 +467,7 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
       preflight: preservesPreflight ? (session.preflight || null) : null,
       estimate: null,
     })
-    return sendJSON(res, 200, { ok: true, wizard: wizardView(updated) })
+    return sendJSON(res, 200, { ok: true, warnings: verdict.warnings || [], wizard: wizardView(updated) })
   }
 
   async function runWizardPreflight(req, res, session, initialBody = null) {

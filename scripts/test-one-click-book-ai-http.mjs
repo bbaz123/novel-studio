@@ -237,6 +237,33 @@ try {
     return '7 步写入 + 重新读取一致'
   })
 
+  await step('E2b 费用上限超过服务端上限：按上限保存并明确返回 warnings（不再静默）', async () => {
+    // 2026-12-13 实测工坊：作者把费用上限填成 10 元、保存后界面仍是 2 元，且没有任何提示。
+    // 截断行为本身必须保留（预算保护不可绕过），但响应要说清楚"填了什么、实际生效什么"。
+    const cap = Number((await api('GET', `/api/one-click-book/wizard/${wizardId}`)).json.wizard.budget_cap_cny)
+    assert(cap > 0, `向导必须回传服务端预算上限，实际 ${cap}`)
+    const base = {
+      generate_empty_chapters: true, skip_existing_content: true, overwrite_existing_content: false,
+      auto_propose_events: true, auto_propose_memory: true, auto_commit_events: false, auto_commit_memory: false,
+      auto_repair: true, max_repairs_per_chapter: 2, review_enabled: false, pause_near_budget: true,
+      enter_export_ready: true, api_call_limit: 60, words_hint: 600,
+    }
+    const over = cap + 10
+    const r = await api('POST', `/api/one-click-book/wizard/${wizardId}/step`, { step: 'automation', data: { ...base, budget_cny: over } })
+    assertEqual(r.status, 200, `超上限不是校验错误：${r.status} ${r.text.slice(0, 200)}`)
+    assert(Array.isArray(r.json.warnings) && r.json.warnings.length === 1, `必须回传一条截断提示：${JSON.stringify(r.json.warnings)}`)
+    assertEqual(r.json.warnings[0].requested, over, '提示带上作者填的值')
+    assertEqual(r.json.warnings[0].applied, cap, '提示带上实际生效值')
+    assertEqual(r.json.wizard.data.automation.budget_cny, cap, '实际按上限保存')
+    const persisted = await api('GET', `/api/one-click-book/wizard/${wizardId}`)
+    assertEqual(persisted.json.wizard.data.automation.budget_cny, cap, '持久化后仍是上限值')
+    // 还原到 2 元（或上限本身）：上限内保存不得再产生提示，后续估算/确认路径不受影响。
+    const back = await api('POST', `/api/one-click-book/wizard/${wizardId}/step`, { step: 'automation', data: { ...base, budget_cny: Math.min(cap, 2) } })
+    assertEqual((back.json.warnings || []).length, 0, '上限内保存不应产生提示')
+    assertEqual(back.json.wizard.data.automation.budget_cny, Math.min(cap, 2), '上限内原样保存')
+    return `cap=${cap}；填 ${over} → 存 ${cap} 且带 warnings；填回 ${Math.min(cap, 2)} 无提示`
+  })
+
   await step('E3 预检 + 估算 + 最终确认（确认后才建 run）', async () => {
     const pre = await api('POST', `/api/one-click-book/wizard/${wizardId}/preflight`)
     assertEqual(pre.status, 200, `预检 HTTP ${pre.status} ${pre.text.slice(0, 200)}`)

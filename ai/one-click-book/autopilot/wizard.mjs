@@ -186,14 +186,23 @@ export function normalizeWizardData(input = {}) {
   }
 }
 
+/**
+ * 单次运行的费用上限（元）：默认 2 元（防手滑），长跑/压测用环境变量放大：
+ * NOVELSTUDIO_OCB_BUDGET_CAP_CNY。默认值不变，安全语义与既有断言都不受影响；
+ * 上限只允许「放大」，非法值一律回落 2，避免配置写错时把保护变成无上限。
+ *
+ * 为什么单独导出：界面要显示真实上限。此前输入框写死 max=10000、文案含糊，
+ * 作者填 10 元保存后被静默截成 2 元，界面上看不出任何变化（2026-12-13 实测）。
+ */
+export function budgetCapCny() {
+  const capFromEnv = Number(process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY)
+  return Number.isFinite(capFromEnv) && capFromEnv > 0 ? capFromEnv : 2
+}
+
 export function normalizeAutomation(input = {}) {
   const a = input && typeof input === 'object' ? input : {}
   const words = int(a.words_hint, 2000, 300, 20000)
-  // 单次运行的费用上限默认 2 元（防手滑）。长跑/压测需要更大额度时用环境变量放开：
-  // NOVELSTUDIO_OCB_BUDGET_CAP_CNY。默认值不变，安全语义与既有断言都不受影响；
-  // 上限只允许「放大」，非法值一律回落 2，避免配置写错时把保护变成无上限。
-  const capFromEnv = Number(process.env.NOVELSTUDIO_OCB_BUDGET_CAP_CNY)
-  const budgetCap = Number.isFinite(capFromEnv) && capFromEnv > 0 ? capFromEnv : 2
+  const budgetCap = budgetCapCny()
   return {
     generate_empty_chapters: bool(a.generate_empty_chapters, true),
     skip_existing_content: bool(a.skip_existing_content, true),
@@ -351,11 +360,26 @@ export function validateStep(step, rawData, ctx = {}) {
 
   if (step === 'automation') {
     const a = normalizeAutomation(raw)
+    // 截断必须说出来：归一化是静默的（Math.min），作者填 10 元却存成 2 元时，
+    // 界面上看不到任何变化，只会以为"改了没生效"。这里把请求值与实际上限一起回传，
+    // 由界面明确提示；不改变截断行为本身（预算保护仍不可绕过）。
+    const cap = budgetCapCny()
+    const requested = Number(raw.budget_cny)
+    const warnings = []
+    if (Number.isFinite(requested) && requested > cap) {
+      warnings.push({
+        field: 'budget_cny',
+        requested,
+        applied: a.budget_cny,
+        cap,
+        message: `费用上限填的是 ${requested} 元，超过服务端单次上限 ${cap} 元，已按 ${a.budget_cny} 元保存；要放宽上限，启动服务前设置环境变量 NOVELSTUDIO_OCB_BUDGET_CAP_CNY。`,
+      })
+    }
     if (raw.overwrite_existing_content === true && raw.skip_existing_content === true) {
       field('overwrite_existing_content', '「跳过已有正文」与「允许覆盖已有正文」不能同时打开')
     }
-    if (errors.length) return { ok: false, errors, data: null }
-    return { ok: true, errors, data: { automation: a } }
+    if (errors.length) return { ok: false, errors, warnings, data: null }
+    return { ok: true, errors, warnings, data: { automation: a } }
   }
 
   if (step === 'work') {
