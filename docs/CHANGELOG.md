@@ -5,6 +5,48 @@
 
 ---
 
+### 🚀 v1.3.2（2026-12-14）
+
+> 承接 `v1.3.1`。本版只做一件事：把「一次运行能花多少钱」「一章装多少内容」这两条边界的控制权交回作者，
+> 并让越界全部有声、有据、可回滚。不改数据库结构、不改引擎已有的预算/次数硬保护。
+
+- **P0 截断必须说出来**：作者把费用上限填成 10 元、服务端按上限存成 2 元时，此前界面没有任何提示（看起来像"改了没生效"）。
+  现在把 requested / applied / cap 随保存响应回传（`validateStep('automation')` 的 `warnings`），向导与确认页都显示；
+  输入框 `max` 改用服务端真值 `wizardView.budget_cap_cny`（旧版写死 10000）。截断行为本身保留：预算保护不可绕过。
+- **P1 上限可配（AI 设置页成为唯一入口）**：新增 `GET/PUT /api/novel/ocb-budget`（写走作者通道 + `ocb_budget_cap_saved` 审计日志，带 old→new）。
+  优先级：设置页 → `NOVELSTUDIO_OCB_BUDGET_CAP_CNY` → 默认 2 元；硬上限 100 元是代码常量。
+  **保存即生效**（写库后立刻注入，下一次校验与 `wizardView` 读到的就是新值），不需要重启服务、不改系统环境变量；
+  `wizardView` 回传 `budget_cap_source / budget_cap_source_label / hard_cap_cny`，界面不再猜。
+- **P2 金额级确认（一次例外）**：安全线 C 之上、硬上限 100 以内的上限必须带**与金额完全一致**的 `budget_ack_cny=X`：
+  无 ack → 400 `BUDGET_ACK_REQUIRED`；金额对不上 → 拒绝（避免"确认 10 元、改成 50 元沿用旧 ack"）；`X>100` → 400 `BUDGET_HARD_CAP`（**不截断**）。
+  ack 进 `consent_hash`（`at` 由保存步骤生成，保证 estimate→confirm 的 hash 稳定），`buildConsent` 再判一次 fail-closed。
+- **P3.1 每章情节 + 提示词边界**：plan 章条可带 `goal`（≤240 字）/ `must_include`（≤600）/ `hook`（≤200）/ `plotline_id`，
+  **没有值就不建键**——旧 plan 的形状、提示词与大纲层输出**逐字节不变**（有 sha256 冻结基线守着）。
+  该章有 goal 时提示词插入「【本章边界（必须遵守）】」，并把 beats 提示收紧到 3–4 条。
+- **P3.2 按剧情线生成章节计划**：纯函数 `allocateChapterPlan` 先按章上真值，否则按章序把支线连续分块
+  （240 章 / 12 支线 = 每线 20 章，余数给主线；无支线时按全部线），再按每块 ≤12 章打包。
+  `POST /wizard/:id/plan-chapters` 逐块生成，只写**向导草稿**、不写正典；`force=false` 只补缺（**按章补，不覆盖作者手写目标**）；
+  部分失败 200 + `missing[]`/`errors[]`（保留已成功块），全失败 502 且不落一个字节；单次 ≤24 块、单会话累计 ≤24 次。
+  可运行章里存在没目标的章而未确认 → 409 `PLACEHOLDER_CHAPTERS_NOT_ACKED`（确认位进 consent 但**不进 hash**，同 `accepted_unpriced` 先例）。
+- **P3.4 大纲层按章收窄（仅一键成书作用域）**：只有带章计划时才走 `renderPlanScopedOutline`——本章所属剧情线给完整摘要、
+  其它线只给标题、章节只列前后各 1 章并带各自 goal、末尾注明「其余 N 章仅用于避免矛盾」；**未传章计划时输出逐字节不变**，非一键成书路径不受影响。
+- **P4 越界蓝图拦截**：新增 `validateBlueprintScope`：beats>4 → `BEATS_OVER_BUDGET`；提前实现了后续（≤3 章内）某章的目标
+  （CJK 二元组 + ASCII 词覆盖，覆盖率 ≥0.6）→ `OUT_OF_SCOPE`。违反时决策 `BLUEPRINT_SCOPE_RETRY` + 带「【越界纠正】」块重生 **1 次**（防叠加费用）；
+  二次仍违反 → `BLOCKED` + `failure_code=BLUEPRINT_OUT_OF_SCOPE`，文案给出两条真出路（原地重试 / 取消重开后把后续章目标写具体）。
+  复用已有蓝图（断点续跑）不重判，零额外调用。
+- **门禁口径两处修正**：`check-utf8` 跳过被 gitignore 的外部 worktree（`.agents/worktrees/`，git 跟踪数 0、内含别的会话按字节留存的证据文件）；
+  `book-project/ai-runs/` 运行产物纳入忽略——否则 `docs/phase-map.md`（生成文件）会把它们写进认领清单，导致**提交后在全新检出里门禁必红**。
+- **修掉两条「看起来在测」的断言**：`Array.isArray(detail) ? … : true`（`detail` 实为对象，恒真）与
+  `!out.includes('【卷】'.repeat(2))`（卷行用换行拼接，该串永不出现）；另补「改金额 → 旧勾选失效」等 4 条前端断言。
+- **验证（全部零计费，只信退出码）**：`ci-offline-checks` **82/82**、`test-one-click-book-ai` **64/64**、`test-one-click-book-ai-http` **30/30**、
+  `frontend-test` ALL PASS、`test-one-click-book` **34/0**、`verify-phase-map` / `check-utf8` 通过。
+  另把改动覆盖到「从目标提交检出的干净 worktree」里复跑七条门禁，同样全绿；新增断言均做过反证（把实现改回错误版本 → 断言变红 → 还原）。
+- **未验证**：真实付费成书未执行（10 章 ≈ ¥0.67、240 章 ≈ ¥16，需作者单独授权）；Windows 以外的平台未测。
+- **回滚**：`git revert 34e57af 587d474 91c6268`；`docs/phase-map.md` 用 `node .p1-baseline/verify-phase-map.mjs --write` 重生成；
+  数据库无 schema 变更；已提交章节不受影响（`goal` 是新增可选字段，缺省走旧行为）。
+
+---
+
 ### 🛠 v1.3.1（2026-12-13）
 
 > 承接 `v1.3.0`。本版只做一件事：把「AI 写作任务失败」从一句看不懂的源码定位，变成能照着做的指引，
