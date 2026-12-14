@@ -81,3 +81,11 @@ novel-studio-dsh-optimization-plan.md
 # 这些是本地设计材料与回滚材料，不是产品资产；同理 styles.css 的原始备份也在这里。
 # 需要长期保留的设计规范进 docs/（纯文本、描述当前代码），不在这里。
 design/
+
+# 一键成书的运行产物（book-project/ai-runs/<run_id>/ 下的导出件：docx/epub/pdf/md/txt、
+# 打印中间态 HTML、导出清单）。它们是某一次运行的结果与本地证据，不是产品资产；
+# 与 data/、.nsdsh/ 同源理由——新工具引入新产物时忽略清单必须跟上。
+# 为什么必须显式忽略：`docs/phase-map.md`（生成文件）会把工作区里"实际存在"的文件写进认领
+# 清单；这些产物一旦只是"未跟踪"而非"被忽略"，重生成阶段映射就会把它们写进文档，
+# 于是**提交后的仓库在全新检出里必然缺少这些文件 → verify-phase-map 必红**（2026-12-14 实测）。
+book-project/ai-runs/

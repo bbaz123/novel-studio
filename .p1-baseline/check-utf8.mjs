@@ -68,7 +68,9 @@ if (process.argv.includes('--self-test')) {
   const ROOT = process.argv[2] || '.';
   // .ps1/.cmd 此前不在表里 —— PowerShell 脚本从没被编码检查覆盖过，这就是缺口本身。
   const EXTS = ['.mjs', '.js', '.md', '.yml', '.yaml', '.json', '.ts', '.html', '.css', '.txt', '.ps1', '.cmd', '.bat'];
-  const SKIP = ['node_modules', '.git', 'data', 'gate-data', 'stress-data', 'suite-data', '.rehearsal', '.verify', '.blind', '.exp-settings', '.revert-matrix'];
+  // `.agents` 是本机多会话共存时的外部 worktree 根（`git ls-files .agents` 为空、被 .agents/worktrees/.gitignore 忽略）：
+// 里面的证据捕获文件是别的会话按字节留存的原始输出，不属于本仓库的文本资产，不该由本门禁判红。
+const SKIP = ['node_modules', '.git', '.agents', 'data', 'gate-data', 'stress-data', 'suite-data', '.rehearsal', '.verify', '.blind', '.exp-settings', '.revert-matrix'];
 
   let bad = 0, bomMissing = 0, total = 0;
   const walk = (dir) => {
