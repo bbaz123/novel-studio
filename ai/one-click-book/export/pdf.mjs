@@ -14,18 +14,20 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
 import { escapeXml } from './zip.mjs'
 
-const CANDIDATES = [
-  process.env.NOVELSTUDIO_EDGE_PATH,
+// 内置候选只写死盘符路径；`NOVELSTUDIO_EDGE_PATH` 在**每次调用时**读取，
+// 而不是模块加载时快照——否则运行中改环境变量（测试、换浏览器路径）永远不生效。
+const EDGE_CANDIDATES = [
   'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
   'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
-].filter(Boolean)
+]
 
-export function findEdge() {
-  for (const candidate of CANDIDATES) {
+export function findEdge(env = process.env) {
+  const candidates = [env.NOVELSTUDIO_EDGE_PATH, ...EDGE_CANDIDATES].filter(Boolean)
+  for (const candidate of candidates) {
     try {
       if (fs.existsSync(candidate)) return candidate
     } catch {
@@ -99,6 +101,20 @@ function waitForStableFile(file, timeoutMs = 30_000) {
   return false
 }
 
+export const PDF_RENDER_TIMEOUT_DEFAULT_MS = 45_000
+
+/**
+ * 打印等待上限（毫秒）。默认 45 秒：正常 4–50 章的浅排版打印 10–30 秒即可完成；
+ * 而 Edge 起不来（受限 shell / 无桌面会话 / 沙箱拒绝命名管道）时会**一直不产出文件**——
+ * 旧实现同步等 120 秒，作者看到的是界面假死。这里把等待上限收紧并允许覆盖。
+ * `NOVELSTUDIO_PDF_RENDER_TIMEOUT_MS` 钳制在 5 秒–5 分钟，非法值回落默认（不放大成无上限）。
+ */
+export function pdfRenderTimeoutMs(env = process.env) {
+  const raw = Number(env.NOVELSTUDIO_PDF_RENDER_TIMEOUT_MS)
+  if (!Number.isFinite(raw) || raw <= 0) return PDF_RENDER_TIMEOUT_DEFAULT_MS
+  return Math.min(300_000, Math.max(5_000, Math.round(raw)))
+}
+
 /** @returns {{buffer: Buffer, tool_version: string}} */
 export function renderPdf({ html, workDir, title = 'book' }) {
   // 显式环境开关：无头 CI / 受限 shell 里 Edge 可能根本无法启动（会挂到超时）。
@@ -121,9 +137,16 @@ export function renderPdf({ html, workDir, title = 'book' }) {
   const htmlFile = path.join(absWorkDir, `print-${stamp}.html`)
   const pdfFile = path.join(absWorkDir, `print-${stamp}.pdf`)
   const profileDir = path.join(os.tmpdir(), `ocb-edge-profile-${stamp}`)
-  fs.writeFileSync(htmlFile, html, 'utf8')
+  // 清理必须覆盖 writeFileSync 之后的**全部**步骤（含 spawnSync 与四个错误分支）：
+  // 只包住最后的读文件/校验会让失败路径把整书 HTML（含正文）与 Edge profile 目录留在磁盘上。
   try {
-    execFileSync(edge, [
+    fs.writeFileSync(htmlFile, html, 'utf8')
+    // 为什么用 spawnSync 而不是 execFileSync：要给打印等待一个**明确上限**。
+    // Edge 起不来（受限 shell / 沙箱拒绝命名管道）时进程永远不退出，execFileSync 只能干等；
+    // spawnSync 在 process 退出时立即返回，超时则杀掉进程并按"超时"报错，不再拖成假死。
+    const timeoutMs = pdfRenderTimeoutMs()
+    const startedAt = Date.now()
+    const result = spawnSync(edge, [
       '--headless=new',
       '--disable-gpu',
       '--no-first-run',
@@ -132,9 +155,26 @@ export function renderPdf({ html, workDir, title = 'book' }) {
       `--user-data-dir=${profileDir}`,
       `--print-to-pdf=${pdfFile}`,
       pathToFileURL(htmlFile).href,
-    ], { timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'] })
-    if (!waitForStableFile(pdfFile)) {
-      const err = new Error('Edge 未产出 PDF 文件')
+    ], { timeout: timeoutMs, killSignal: 'SIGKILL', stdio: 'ignore', windowsHide: true })
+    const elapsed = Date.now() - startedAt
+    if (result.error && result.error.code === 'ETIMEDOUT') {
+      const err = new Error(`Edge 打印超过 ${timeoutMs}ms 仍未产出 PDF（已终止）`)
+      err.code = 'PDF_RENDER_TIMEOUT'
+      throw err
+    }
+    if (result.error) {
+      const err = new Error(`Edge 启动失败：${result.error.message || result.error}`)
+      err.code = 'PDF_RENDER_FAILED'
+      throw err
+    }
+    if (!fs.existsSync(pdfFile)) {
+      const err = new Error(`Edge 已退出（exit ${result.status}${result.signal ? `/${result.signal}` : ''}，${elapsed}ms），没有产出 PDF`)
+      err.code = 'PDF_RENDER_FAILED'
+      throw err
+    }
+    // 进程已退出不等于文件已写完（实测"退出码 0 但 PDF 还在落盘"）：必须等大小稳定。
+    if (!waitForStableFile(pdfFile, Math.min(8000, timeoutMs))) {
+      const err = new Error('Edge 已退出，但 PDF 文件未落盘稳定')
       err.code = 'PDF_RENDER_FAILED'
       throw err
     }

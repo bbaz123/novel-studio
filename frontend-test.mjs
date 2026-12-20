@@ -942,12 +942,18 @@ globalThis.__probe = {
   revisionComparisonHtml, showRevisionComparison,
   patchSafetyEngine, patchSafetyOptions, patchSafetyGate, patchSafetyVerify, patchSafetyNotesHtml,
   WRITING_DISCIPLINE, WRITING_DISCIPLINE_REVIEW, buildAIWritingBlueprintPrompt, buildAIWritingProsePrompt, buildAIReviewPrompt, buildRedlineScanText, showReviewDiff, mergeReviewDiff, revisionBaseArticle, chapterTitleOf, refineByChecklist, runArticleReview, batchGenerateChapters, aiContextTruncated, directAIWrite,
+  // 2026-12-19（G2）：AI 设定修改 / 题材设置 / 红线格式适配的离线探针
+  buildAIWriteQualityPrompt, buildAIWriteRepairPrompt, parseCanonChangeOutput, buildAICanonChangePrompt,
+  canonChangeSetPanelHtml, captureCanonSelection, canonItemsOf, canonChangeBlockText, canonValueText, canonFeedbackLines,
+  canonDecisionLines, canonDecisionLabel, canonReviewSelectionOf, discardCanonDraftSet, renderCharacters,
+  redlineKindLabel, redlineSourceOf, redlineRowHtml, collectRedlineRows, openGenreSettingsModal, saveGenreSettings,
+  applyAIWritingArticle, showAIWritingResult,
   revisionMergeGate, revisionChapterBaseline, mergeConflictCopyOf, unresolvedIssueIdsOf, showMergeConflictDialog, rebaseMergeOnCurrentText, showForceOverwriteConfirm,
   revisionAuditChecksForWorkspace, reviewEvidenceHtml,
   continuityGuardSummaryHtml,
   streamAIDirectWrite,
   performToolbarAIWrite, askAIQuestion, askToolbarAIWriteRequirement, showBlueprintConfirm, openModal, closeModal, restoreChapterDraft, previewChapterDraft, dismissChapterDraft, refreshRecoveryBar, dismissJobResult, dismissChapterReview,
-  loadAIContext,
+  loadAIContext, aiFillChapterDetail, buildStoryBibleBlock, aiContextBlock, parseOutlineJson, parseDetailJson, buildAIOutlineMessages,
   WRITING_DIRECTION_MAX_CHARS, normalizeWritingDirectionText, clipWritingDirectionText, buildWritingDirectionFromBlueprint, directionKeyHashOf,
   newWriteTiming,
   withThinkingHeadroom,
@@ -957,6 +963,7 @@ globalThis.__probe = {
   pollHarnessJob, showAITaskProgress, runHarnessJob, handleAction,
   autoResumeChapterJob, resumeHarnessJob,
   ATTRIBUTIONS, renderThanks, AI_TABS,
+  openBatchDeleteChaptersModal, batchDeleteSelectedChapters, batchDeleteCheckedIds, updateBatchDeleteCount,
   loadEditRules, renderEditRulesCard, collectEditSelection, saveEditRules, scanEditRules, renderEditScanHtml,
   loadAuthorStyle, renderAuthorStyleCard, authorIntentRow, openAuthorSampleModal, saveAuthorSample, toggleAuthorSample, deleteAuthorSample, analyzeAuthorProfile, saveAuthorIntents,
   loadStoryState, renderStoryStateCard, toggleStoryState, refreshDisclosure, disclosureListHtml,
@@ -1129,6 +1136,49 @@ try {
       && wizard.data.basis?.era === '近未来' && view._state.stepIndex === 2);
     view.destroy();
     check('AD-P13 离开视图移除事件监听', listeners.size === 0);
+    // 完成页此前只给计数（"2 章有残留问题 / 4 条"），作者点不到是哪两章、改什么——2026-12-13 实测截图里
+    // 结论卡有数字、预览列表只有章节标题。这里钉住章节级明细与判据原文真的进 DOM，
+    // 且 major 不会和 minor 混成同一档"不影响交付"。
+    const previewFixture = {
+      ok: true, run_id: 'run-ui-issues', work_id: 1, title: '测试作品',
+      chapters: [
+        { chapter_id: 1, index: 1, title: '第 1 章', status: 'COMMITTED', is_formal: true, chars: 3047, content: '正文',
+          issues: [
+            { code: 'TIC_OVERUSE', severity: 'minor', message: '惯性词「看了一眼」本章 4 次（上限建议 1 次）' },
+            { code: 'REDLINE_HITS', severity: 'minor', message: '红线命中 1 处：嘴角' },
+          ] },
+        { chapter_id: 2, index: 2, title: '第 2 章', status: 'COMMITTED', is_formal: true, chars: 2020, content: '正文', issues: [] },
+        { chapter_id: 3, index: 3, title: '第 3 章', status: 'COMMITTED', is_formal: true, chars: 2773, content: '正文',
+          issues: [{ code: 'DIALOGUE_OVERLOAD', severity: 'major', message: '对话段落占比 80%（上限 72%）：需要补动作结果/环境变化' }] },
+      ],
+      volumes: [{ volume_id: 1, title: '卷一', chapters: [1, 2, 3] }],
+      summary: { chapters_total: 3, committed: 3, draft_only: 0, skipped: 0, pending: 0, chars: 7840 },
+      formal_notice: '只有 status=COMMITTED 的章节是正式交付内容；DRAFT_ONLY 只是候选草稿。',
+    };
+    viewCtx.localStorage.getItem = (key) => (key === 'ns_ocb_run_id' ? 'run-ui-issues' : null);
+    viewCtx.fetch = async (url) => {
+      const json = (data) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
+      if (url.endsWith('/work-options')) return json({ works: [], configs: [] });
+      if (url.endsWith('/preview')) return json(previewFixture);
+      if (/\/runs\/[^/]+$/.test(url)) return json({ ok: true, run: { run_id: 'run-ui-issues', status: 'COMPLETED' }, events: [] });
+      return json({});
+    };
+    view.render(root, {});
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const doneHtml = root.innerHTML;
+    check('AD-P14 完成页列出残留问题所在章节与判据原文（作者看得到改哪章、改什么）',
+      /残留问题与修改建议/.test(doneHtml)
+      && /2 章有残留问题/.test(doneHtml)
+      && /第 1 章、第 3 章/.test(doneHtml)
+      && /惯性词「看了一眼」本章 4 次（上限建议 1 次）/.test(doneHtml)
+      && /红线命中 1 处：嘴角/.test(doneHtml)
+      && /DIALOGUE_OVERLOAD/.test(doneHtml)
+      && /2 章共 3 条/.test(doneHtml));
+    check('AD-P15 major 级残留单独提示，不被当成"不影响交付的 minor"',
+      /该章按门禁本不该提交/.test(doneHtml)
+      && !/以上都是 minor 级残留/.test(doneHtml)
+      && /ocbv-status bad">major/.test(doneHtml));
+    view.destroy();
   }
 }
 // ---- 质量审计面板（dsh-novel-quality-auditor 阶段 5/6）：纯函数级断言 ----
@@ -5286,12 +5336,19 @@ check('64 服务端恢复正常后横幅自动消失', containers['#stale-banner
     answer === null, JSON.stringify({ answer }));
 
   const bp = P.showBlueprintConfirm({ scene_goal: '雨夜摊牌', plot_lines: '' });
+  let bpVal = 'unset';
+  bp.then((v) => { bpVal = v; });
   await new Promise((r) => setTimeout(r, 5));
   check('P-MODAL-3 蓝图确认框同样带遮罩保护（它是要填的表单，关掉＝放弃这次写作）',
     P.state.modalProtected === true && String(modalRoot.innerHTML).includes('bp-scene-goal'),
     JSON.stringify({ protected: P.state.modalProtected }));
   P.closeModal();
   await new Promise((r) => setTimeout(r, 5));
+  // 2026-12-18 实测缺陷：closeModal 以前漏了 pendingBlueprint → 点 ✕/取消 关掉蓝图框后
+  // showBlueprintConfirm 永不 resolve，aiWritePipelineRunning 永不释放、进度卡也没了（写作卡死）。
+  check('P-MODAL-3b 关闭蓝图确认框也把等待中的 Promise 收口为 null（否则写作管线永远挂起、互斥不释放）',
+    bpVal === null && P.state.pendingBlueprint === null,
+    JSON.stringify({ bpVal, pending: P.state.pendingBlueprint === undefined ? 'undefined' : (P.state.pendingBlueprint === null ? 'null' : typeof P.state.pendingBlueprint) }));
 
   // 第三处（作者截图报障）：AI 写作的**需求框**（✍️ AI 写作 · 写点什么？）。
   // 它同样带 textarea 与"开始生成"按钮，误触关闭＝丢需求 + 取消这次生成。
@@ -5318,6 +5375,33 @@ check('64 服务端恢复正常后横幅自动消失', containers['#stale-banner
   P.closeModal();
   await new Promise((r) => setTimeout(r, 5));
   modalRoot.innerHTML = savedHtml;
+
+  // 2026-12-18：写作进行中必须在页面上有一个随时点得到的「停止本次写作」，
+  // 不能只靠进度卡（卡可能被切走/没有取消句柄/等蓝图确认时压根没有卡）。
+  {
+    const appSrcStop = fs.readFileSync(path.join(repoRoot, 'public', 'app.js'), 'utf8');
+    const htmlSrcStop = fs.readFileSync(path.join(repoRoot, 'public', 'index.html'), 'utf8');
+    const cssSrcStop = fs.readFileSync(path.join(repoRoot, 'public', 'styles.css'), 'utf8');
+    check('P-MODAL-7 写作期间有常驻「停止本次写作」按钮（index.html / styles.css / app.js 三处接线齐全）',
+      /id="ai-write-stop-bar"/.test(htmlSrcStop)
+        && /data-action="ai-write-stop"/.test(htmlSrcStop)
+        && /\.ai-write-stop-bar\s*\{/.test(cssSrcStop)
+        && /\.ai-write-stop-bar\[hidden\]\s*\{\s*display:\s*none;?\s*\}/.test(cssSrcStop)
+        && /case 'ai-write-stop':/.test(appSrcStop)
+        && /function showWriteStopBar\(\)/.test(appSrcStop)
+        && /function hideWriteStopBar\(\)/.test(appSrcStop)
+        && /showWriteStopBar\(\);/.test(appSrcStop)
+        && /hideWriteStopBar\(\);/.test(appSrcStop)
+        && /let cancelActiveWritePipeline = null;/.test(appSrcStop)
+        && /页面顶部的「停止本次写作」/.test(appSrcStop)
+        && /throwIfWriteCancelled\(\);/.test(appSrcStop),
+      JSON.stringify({
+        bar: /id="ai-write-stop-bar"/.test(htmlSrcStop),
+        css: /\.ai-write-stop-bar\s*\{/.test(cssSrcStop),
+        action: /case 'ai-write-stop':/.test(appSrcStop),
+        cancel: /let cancelActiveWritePipeline = null;/.test(appSrcStop),
+      }));
+  }
 }
 
 // --- P-Q-1（2026-10-04 作者报障）：提问轮的产出是**问句**，必须当场标记已应用 ---
@@ -7378,9 +7462,10 @@ P.traceStopStream();
       && /\.editor-content\s*\{[^}]*min-height:\s*46vh/.test(css),
     'writing-layout / editor-content');
 
-  // 版本安全：只允许增量（v1.3.0 → v1.3.1），不得把既有能力改回去。
+  // 版本安全：只允许增量（v1.3.0 → 当前版本），不得把既有能力改回去。
+  // 2026-12-19（G2）：断言从过期的 1.3.1 更新为 package.json 实际版本 1.3.3（基线快照已记录该断言过期）。
   const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
-  check('QC-36 版本声明是 1.3.1（从 1.3.0 增量升级，不回退）', pkg.version === '1.3.1', String(pkg.version));
+  check('QC-36 版本声明与 package.json 一致且不回退（当前 1.3.3）', pkg.version === '1.3.3', String(pkg.version));
   const appSrc = fs.readFileSync(path.join(repoRoot, 'public', 'app.js'), 'utf8');
   const keep = [
     ['自动二次复修上限 2 轮', /REVISION_AUTO_REPAIR_MAX_ROUNDS\s*=\s*2/],
@@ -8028,6 +8113,2152 @@ P.traceStopStream();
       table: /class="ocbv-readonly-table"/.test(viewSrcB2),
       compact: /delete out\.chapters/.test(viewSrcB2),
     }));
+}
+
+// ==================== T12/B3：占位章 409 → 给「去剧情步骤」跳转按钮 ====================
+/**
+ * 为什么还要这一条：PLACEHOLDER_CHAPTERS_NOT_ACKED 的提示只告诉作者"请先在剧情步骤生成章节计划"，
+ * 但确认页在向导最后一步，作者得自己回到步骤条里找「剧情线与大纲」。这里按真实事件路径驱动：
+ * 确认返回 409 → 错误提示里出现跳转按钮 → 点它真的切到剧情步骤，并把这条过期提示清掉。
+ */
+{
+  const src = fs.readFileSync(path.join(repoRoot, 'public', 'one-click-book-view.js'), 'utf8');
+  const listeners = new Set();
+  const rootStub = {
+    dataset: {}, classList: { contains: () => true, add() {} }, innerHTML: '',
+    addEventListener: (type, fn) => { if (type === 'click') listeners.add(fn) },
+    removeEventListener: (type, fn) => { if (type === 'click') listeners.delete(fn) },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const wizardFixture = {
+    wizard_id: 'wiz-ph-jump', mode: 'new', current_step: 'confirm',
+    data: { plot: { chapters: [{ index: 1 }, { index: 2 }] } },
+    estimate: {
+      consent_hash: 'h', status: 'known', chapters: 2,
+      calls: { p50: 1, p90: 2, max: 3 },
+      tokens: { input: 100, output: 100, reasoning: 0, cache_hit_effect: '无' },
+      cost_micros: {}, cost_cny: {},
+      price_table_version: 'v', price_table_effective_at: '', model: 'm', channel: 'direct',
+      placeholder_chapters: { missing: 2, total: 2, sample: [1, 2] },
+      warnings: [], uncertainty: [],
+    },
+  };
+  const viewCtx = vm.createContext({
+    window: null,
+    document: {
+      querySelector: () => null, querySelectorAll: () => [],
+      addEventListener() {}, createElement: () => ({ style: {}, appendChild() {}, setAttribute() {} }),
+    },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    fetch: async () => ({ ok: true, status: 200, text: async () => '{}' }),
+    AbortSignal: { timeout: () => undefined },
+    console, setTimeout, clearTimeout, setInterval, clearInterval,
+  });
+  viewCtx.window = viewCtx;
+  new vm.Script(src, { filename: 'one-click-book-view.js' }).runInContext(viewCtx, { timeout: 10000 });
+  const view = viewCtx.OneClickBookView;
+  viewCtx.localStorage.getItem = (key) => (key === 'ns_ocb_wizard_id' ? wizardFixture.wizard_id : null);
+  viewCtx.fetch = async (url, opts = {}) => {
+    const u = String(url);
+    if (u.endsWith('/work-options')) return { ok: true, status: 200, text: async () => JSON.stringify({ works: [], configs: [] }) };
+    if (u.endsWith(`/wizard/${wizardFixture.wizard_id}`) && (opts.method || 'GET') === 'GET') return { ok: true, status: 200, text: async () => JSON.stringify({ wizard: wizardFixture }) };
+    if (u.endsWith(`/wizard/${wizardFixture.wizard_id}/confirm`)) {
+      return {
+        ok: false, status: 409,
+        text: async () => JSON.stringify({
+          error: '2 章没有「本章目标」（共 2 章）：请先在剧情步骤生成章节计划，或显式接受按占位章节浓缩',
+          code: 'PLACEHOLDER_CHAPTERS_NOT_ACKED', detail: { missing_count: 2, total: 2, sample: [1, 2] },
+        }),
+      };
+    }
+    return { ok: true, status: 200, text: async () => JSON.stringify({}) };
+  };
+  view.render(rootStub, {});
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const clickWith = async (attrs, dataset = {}) => {
+    const evt = { target: { closest: () => ({ getAttribute: (a) => attrs[a] ?? null, dataset }) } };
+    for (const fn of listeners) await fn(evt);
+  };
+  await clickWith({ 'data-ocbv': 'confirm-run' });
+  const afterErr = rootStub.innerHTML;
+  check('AD-P20 确认返回 PLACEHOLDER_CHAPTERS_NOT_ACKED → 错误提示里出现「去剧情步骤」跳转按钮',
+    /PLACEHOLDER_CHAPTERS_NOT_ACKED/.test(afterErr)
+      && /data-ocbv="goto-step-name"/.test(afterErr)
+      && /data-step-name="plot"/.test(afterErr)
+      && /去剧情步骤生成章节计划/.test(afterErr),
+    afterErr.slice(0, 400));
+  const titleBefore = view._state.stepIndex;
+  await clickWith({ 'data-ocbv': 'goto-step-name' }, { stepName: 'plot' });
+  check('AD-P21 点跳转按钮真的切到剧情步骤（stepIndex=4），并且过期错误提示被清掉',
+    titleBefore === 7 && view._state.stepIndex === 4
+      && view._state.notice === null
+      && /data-ocbv="plan-chapters"/.test(rootStub.innerHTML),
+    JSON.stringify({ before: titleBefore, after: view._state.stepIndex, notice: view._state.notice }));
+  try { view.destroy(); } catch { /* 桩里没有可清理的定时器 */ }
+}
+
+// ==================== T12/B4：已有作品预检「去补齐」跳到主界面设置位置 ====================
+/**
+ * 为什么还要这一条：已有作品向导只有 work/preflight/style/automation/confirm 五步，
+ * 预检里的 角色/设定/大纲/故事状态 不在向导步骤里——旧实现 gotoStepByName 找不到就静默不做任何事。
+ * 现在按真实事件路径驱动：渲染预检项 → 点「去补齐：角色与关系」→ 调 window.NovelStudioOpenSetting(workId, 'characters')。
+ */
+{
+  const src = fs.readFileSync(path.join(repoRoot, 'public', 'one-click-book-view.js'), 'utf8');
+  const listeners = new Set();
+  const rootStub = {
+    dataset: {}, classList: { contains: () => true, add() {} }, innerHTML: '',
+    addEventListener: (type, fn) => { if (type === 'click') listeners.add(fn) },
+    removeEventListener: (type, fn) => { if (type === 'click') listeners.delete(fn) },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const opened = [];
+  const wizardFixture = {
+    wizard_id: 'wiz-existing-jump', mode: 'existing', work_id: 7, current_step: 'preflight',
+    data: {},
+    preflight: {
+      summary: { total: 2, passed: 1, warnings: 1, blocking: 0 },
+      verdict: 'WARN', warning_ids: ['settings.knowledge'], blocking_ids: [],
+      items: [
+        { id: 'settings.relations', group: 'settings', label: '人物关系', status: 'PASS', severity: 'info', message: '7 条关系', suggestion: '补人物关系', jump: 'characters' },
+        { id: 'settings.knowledge', group: 'settings', label: '角色知识边界', status: 'WARNING', severity: 'medium', message: '没有角色知识边界', suggestion: '为关键角色登记', jump: 'characters' },
+        { id: 'story.events', group: 'story', label: '事件时间线', status: 'PASS', severity: 'info', message: '68 条事件', suggestion: '', jump: 'story-state' },
+      ],
+    },
+  };
+  const viewCtx = vm.createContext({
+    window: null,
+    document: {
+      querySelector: () => null, querySelectorAll: () => [],
+      addEventListener() {}, createElement: () => ({ style: {}, appendChild() {}, setAttribute() {} }),
+    },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    fetch: async () => ({ ok: true, status: 200, text: async () => '{}' }),
+    AbortSignal: { timeout: () => undefined },
+    console, setTimeout, clearTimeout, setInterval, clearInterval,
+  });
+  viewCtx.window = viewCtx;
+  viewCtx.window.NovelStudioOpenSetting = async (workId, target) => { opened.push([workId, target]); return true };
+  new vm.Script(src, { filename: 'one-click-book-view.js' }).runInContext(viewCtx, { timeout: 10000 });
+  const view = viewCtx.OneClickBookView;
+  viewCtx.localStorage.getItem = (key) => (key === 'ns_ocb_wizard_id' ? wizardFixture.wizard_id : null);
+  viewCtx.fetch = async (url, opts = {}) => {
+    const u = String(url);
+    if (u.endsWith('/work-options')) return { ok: true, status: 200, text: async () => JSON.stringify({ works: [], configs: [] }) };
+    if (u.endsWith(`/wizard/${wizardFixture.wizard_id}`) && (opts.method || 'GET') === 'GET') return { ok: true, status: 200, text: async () => JSON.stringify({ wizard: wizardFixture }) };
+    return { ok: true, status: 200, text: async () => JSON.stringify({}) };
+  };
+  view.render(rootStub, {});
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const html = rootStub.innerHTML;
+  check('AD-P22 已有作品预检项全部带「去补齐」按钮（事件时间线也在内），标签与设置位置对得上',
+    /data-ocbv="goto-step-name"[^>]*data-step-name="characters">去补齐：角色与关系/.test(html)
+      && /data-ocbv="goto-step-name"[^>]*data-step-name="story-state">去补齐：故事状态与披露/.test(html),
+    html.slice(0, 300));
+  const evt = { target: { closest: () => ({ getAttribute: (a) => ({ 'data-ocbv': 'goto-step-name' })[a] ?? null, dataset: { stepName: 'characters' } }) } };
+  for (const fn of listeners) await fn(evt);
+  check('AD-P23 点「去补齐：角色与关系」真的调用主界面跳转桥（workId + characters），不再静默无反应',
+    opened.length === 1 && opened[0][0] === 7 && opened[0][1] === 'characters',
+    JSON.stringify(opened));
+  // 桥必须在 app.js 里真的接管视图给出的每一个目标，否则视图点了仍然没反应。
+  const appSrcForBridge = fs.readFileSync(path.join(repoRoot, 'public', 'app.js'), 'utf8');
+  const bridgeStart = appSrcForBridge.indexOf('window.NovelStudioOpenSetting');
+  const bridgeEnd = appSrcForBridge.indexOf('// ---------- helpers ----------', bridgeStart);
+  const bridgeSrc = bridgeStart >= 0 && bridgeEnd > bridgeStart ? appSrcForBridge.slice(bridgeStart, bridgeEnd) : '';
+  const bridgeKeys = ['work-info', 'outline', 'detail', 'terms', 'characters', 'memory', 'st', 'story-state', 'temporal-settings', 'ai', 'writing', 'works'];
+  const notHandled = bridgeKeys.filter((k) => !new RegExp(`['"]${k}['"]`).test(bridgeSrc));
+  check('AD-P24 视图每个设置目标都被 app.js 的跳转桥接管（不会点了没反应）',
+    !!bridgeSrc && notHandled.length === 0,
+    JSON.stringify({ bridge: !!bridgeSrc, notHandled }));
+  try { view.destroy(); } catch { /* 桩里没有可清理的定时器 */ }
+}
+
+// ==================== T12/B5：已有作品占位章节：勾选必须真的发 accept_placeholder_chapters + 跳转去细纲 ====================
+/**
+ * 为什么还要这一条：确认页的占位复选框在 renderAll() 之后被重新 querySelector 读到的是
+ * 重画后的**未勾选**元素，导致「我接受占位后还是提示错误（409）」。这里按真实点击路径驱动：
+ * 勾着复选框点「最终确认并开始成书」→ 请求体必须带 accept_placeholder_chapters:true；
+ * 同时已有作品模式（没有剧情步骤）要给出「去细纲填写本章目标」跳转按钮，点了调跳转桥 detail。
+ */
+{
+  const src = fs.readFileSync(path.join(repoRoot, 'public', 'one-click-book-view.js'), 'utf8');
+  const listeners = new Set();
+  const els = { '#ocbv-accept-placeholder': { id: 'ocbv-accept-placeholder', checked: true } };
+  const rootStub = {
+    dataset: {}, classList: { contains: () => true, add() {} }, innerHTML: '',
+    addEventListener: (type, fn) => { if (type === 'click') listeners.add(fn) },
+    removeEventListener: (type, fn) => { if (type === 'click') listeners.delete(fn) },
+    querySelector: (sel) => els[sel] || null,
+    querySelectorAll: () => [],
+  };
+  const opened = [];
+  const bodies = [];
+  const wizardFixture = {
+    wizard_id: 'wiz-ph-existing', mode: 'existing', work_id: 57, current_step: 'confirm',
+    data: {},
+    estimate: {
+      consent_hash: 'h', status: 'known', chapters: 2,
+      calls: { p50: 1, p90: 2, max: 3 },
+      tokens: { input: 100, output: 100, reasoning: 0, cache_hit_effect: '无' },
+      cost_micros: {}, cost_cny: {},
+      price_table_version: 'v', price_table_effective_at: '', model: 'm', channel: 'direct',
+      placeholder_chapters: { missing: 2, total: 2, sample: [1, 2] },
+      warnings: [], uncertainty: [],
+    },
+  };
+  const viewCtx = vm.createContext({
+    window: null,
+    document: {
+      querySelector: () => null, querySelectorAll: () => [],
+      addEventListener() {}, createElement: () => ({ style: {}, appendChild() {}, setAttribute() {} }),
+    },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    fetch: async () => ({ ok: true, status: 200, text: async () => '{}' }),
+    AbortSignal: { timeout: () => undefined },
+    console, setTimeout, clearTimeout, setInterval, clearInterval,
+  });
+  viewCtx.window = viewCtx;
+  viewCtx.window.NovelStudioOpenSetting = async (workId, target) => { opened.push([workId, target]); return true };
+  new vm.Script(src, { filename: 'one-click-book-view.js' }).runInContext(viewCtx, { timeout: 10000 });
+  const view = viewCtx.OneClickBookView;
+  viewCtx.localStorage.getItem = (key) => (key === 'ns_ocb_wizard_id' ? wizardFixture.wizard_id : null);
+  viewCtx.fetch = async (url, opts = {}) => {
+    const u = String(url);
+    if (u.endsWith('/work-options')) return { ok: true, status: 200, text: async () => JSON.stringify({ works: [], configs: [] }) };
+    if (u.endsWith(`/wizard/${wizardFixture.wizard_id}`) && (opts.method || 'GET') === 'GET') return { ok: true, status: 200, text: async () => JSON.stringify({ wizard: wizardFixture }) };
+    if (u.endsWith(`/wizard/${wizardFixture.wizard_id}/confirm`)) {
+      bodies.push(opts.body ? JSON.parse(opts.body) : null);
+      return { ok: true, status: 201, text: async () => JSON.stringify({ ok: true, created: true, run: { run_id: 'run-ph', status: 'COMPLETED', chapters_total: 2, work_id: 57 } }) };
+    }
+    return { ok: true, status: 200, text: async () => JSON.stringify({}) };
+  };
+  view.render(rootStub, {});
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const html = rootStub.innerHTML;
+  check('AD-P25 已有作品占位提示带「去细纲填写本章目标」按钮（不是没有跳转）',
+    /data-ocbv="goto-step-name"[^>]*data-step-name="detail">去细纲填写本章目标/.test(html),
+    html.slice(0, 400));
+  const clickWith = async (attrs, dataset = {}) => {
+    const evt = { target: { closest: () => ({ getAttribute: (a) => attrs[a] ?? null, dataset }) } };
+    for (const fn of listeners) await fn(evt);
+  };
+  await clickWith({ 'data-ocbv': 'goto-step-name' }, { stepName: 'detail' });
+  check('AD-P26 点「去细纲填写本章目标」调到主界面细纲（workId + detail）',
+    opened.length === 1 && opened[0][0] === 57 && opened[0][1] === 'detail',
+    JSON.stringify(opened));
+  await clickWith({ 'data-ocbv': 'confirm-run' });
+  check('AD-P27 勾选占位确认后点最终确认 → 请求体真的带 accept_placeholder_chapters:true（不再 409）',
+    bodies.length === 1 && bodies[0] && bodies[0].accept_placeholder_chapters === true && bodies[0].confirmed === true,
+    JSON.stringify(bodies));
+  try { view.destroy(); } catch { /* 桩里没有可清理的定时器 */ }
+}
+
+// ==================== T12/B6：重试后 SSE 不从头重放（界面不能拨回第 1 章） ====================
+{
+  const src = fs.readFileSync(path.join(repoRoot, 'public', 'one-click-book-view.js'), 'utf8');
+  const rootStub = {
+    dataset: {}, classList: { contains: () => true, add() {} }, innerHTML: '',
+    addEventListener() {}, removeEventListener() {},
+    querySelector: () => null, querySelectorAll: () => [],
+  };
+  const sse = [];
+  class FakeEventSource { constructor(url) { this.url = url; this.closed = false; sse.push(this) } close() { this.closed = true } }
+  const runFixture = {
+    ok: true,
+    run: { run_id: 'run-live', status: 'RUNNING', stage: 'PROSE_GENERATION', chapters_total: 10, chapters_done: 3, current_chapter_id: 203, updated_at: new Date().toISOString() },
+    progress: { percent: 30, chapters_done: 3, chapters_total: 10, current_step: '第 4 章：生成正文', cost: {} },
+    usage: {}, can: { pause: true, resume: false, cancel: true, retry: false },
+    latest_seq: 500,
+    events: [{ seq: 500, type: 'stage', status: 'RUNNING', stage: 'PROSE_GENERATION', chapter_id: 203, chapters_done: 3, percent: 30, step: '第 4 章：生成正文', created_at: '' }],
+  };
+  const viewCtx = vm.createContext({
+    window: null,
+    document: { querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, createElement: () => ({ style: {}, appendChild() {}, setAttribute() {} }) },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    fetch: async () => ({ ok: true, status: 200, text: async () => '{}' }),
+    AbortSignal: { timeout: () => undefined },
+    EventSource: FakeEventSource,
+    console, setTimeout, clearTimeout, setInterval, clearInterval,
+  });
+  viewCtx.window = viewCtx;
+  new vm.Script(src, { filename: 'one-click-book-view.js' }).runInContext(viewCtx, { timeout: 10000 });
+  const view = viewCtx.OneClickBookView;
+  viewCtx.localStorage.getItem = (key) => (key === 'ns_ocb_run_id' ? 'run-live' : null);
+  viewCtx.fetch = async (url) => {
+    const u = String(url);
+    if (u.endsWith('/work-options')) return { ok: true, status: 200, text: async () => JSON.stringify({ works: [], configs: [] }) };
+    if (u.endsWith('/runs/run-live')) return { ok: true, status: 200, text: async () => JSON.stringify(runFixture) };
+    return { ok: true, status: 200, text: async () => JSON.stringify({}) };
+  };
+  view.render(rootStub, {});
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  check('AD-P28 恢复/重试的 SSE 用服务端 latest_seq 续传（不从第 1 章的历史事件重放）',
+    sse.length === 1 && /last_event_id=500/.test(sse[0].url),
+    sse[0] && sse[0].url);
+  // 旧事件（seq 小于游标，且是第 1 章的）绝不能把进度拨回去
+  sse[0].onmessage({ data: JSON.stringify({ seq: 300, type: 'delta', status: 'RUNNING', stage: 'PROSE_GENERATION', chapter_id: 201, chapters_done: 1, chapters_total: 10, percent: 10, step: '第 1 章：生成正文' }) });
+  check('AD-P29 重放里的旧事件被忽略：当前章/已完成章数/进度不倒退到第 1 章',
+    view._state.run.current_chapter_id === 203 && view._state.detail.progress.percent === 30 && view._state.events.length === 1,
+    JSON.stringify({ ch: view._state.run.current_chapter_id, pct: view._state.detail.progress.percent, n: view._state.events.length }));
+  sse[0].onmessage({ data: JSON.stringify({ seq: 501, type: 'stage', status: 'RUNNING', stage: 'PROSE_GENERATION', chapter_id: 204, chapters_done: 4, chapters_total: 10, percent: 40, step: '第 5 章：生成正文' }) });
+  check('AD-P30 新事件正常推进（seq 501 当前章 204 / 40%）',
+    view._state.run.current_chapter_id === 204 && view._state.detail.progress.percent === 40,
+    JSON.stringify({ ch: view._state.run.current_chapter_id, pct: view._state.detail.progress.percent }));
+  try { view.destroy(); } catch { /* 桩里没有可清理的定时器 */ }
+}
+
+// ==================== T12/B7：批量删除章节按钮 + 行为 ====================
+{
+  const appSrc = fs.readFileSync(path.join(repoRoot, 'public', 'app.js'), 'utf8');
+  check('AD-P31 批量删除章节入口与确认按钮存在（大纲页/写作台 + 弹窗）',
+    /data-action="batch-delete-chapters"/.test(appSrc) && /data-action="batch-delete-confirm"/.test(appSrc) && /class="batch-del-check"/.test(appSrc));
+  const saved = {
+    openModal: sandbox.openModal, api: sandbox.api, toast: sandbox.toast, confirm: sandbox.confirm,
+    loadWorkData: sandbox.loadWorkData, render: sandbox.render, closeModal: sandbox.closeModal, flushSave: sandbox.flushSave,
+  };
+  const modalBody = { title: '', body: '', footer: '' };
+  const calls = []; const toasts = [];
+  sandbox.openModal = (o) => { modalBody.title = o.title; modalBody.body = o.body; modalBody.footer = o.footer; };
+  sandbox.confirm = () => true;
+  sandbox.api = async (url, opts = {}) => { calls.push([String(url), opts.method || 'GET']); return { ok: true }; };
+  sandbox.toast = (msg, kind) => toasts.push({ msg, kind });
+  sandbox.loadWorkData = async () => {};
+  sandbox.render = async () => {};
+  sandbox.closeModal = () => {};
+  sandbox.flushSave = async () => {};
+  const savedState = { workId: P.state.workId, chapters: P.state.chapters, currentChapterId: P.state.currentChapterId };
+  P.state.workId = 1;
+  P.state.chapters = [{ id: 11, title: '第一章' }, { id: 12, title: '第二章' }, { id: 13, title: '第三章' }];
+  P.state.currentChapterId = 12;
+  P.openBatchDeleteChaptersModal();
+  check('AD-P32 批量删除弹窗列出全部章节（含勾选框/全选/范围）',
+    /class="batch-del-check"/.test(modalBody.body) && /3\. 第三章/.test(modalBody.body) && /batch-del-select-all/.test(modalBody.body) && /batch-del-select-range/.test(modalBody.body),
+    modalBody.body.slice(0, 200));
+  const deleted = await P.batchDeleteSelectedChapters([11, 12]);
+  check('AD-P33 批量删除真的逐个 DELETE、当前章被删后清空并刷新数据、提示删除数',
+    deleted === 2
+      && calls.filter((c) => c[1] === 'DELETE').length === 2
+      && calls.some((c) => c[0] === '/chapters/11') && calls.some((c) => c[0] === '/chapters/12')
+      && P.state.currentChapterId === null
+      && /已删除 2 章/.test(toasts.map((t) => t.msg).join('|')),
+    JSON.stringify({ deleted, calls, current: P.state.currentChapterId, toasts }));
+  Object.assign(sandbox, saved);
+  P.state.workId = savedState.workId;
+  P.state.chapters = savedState.chapters;
+  P.state.currentChapterId = savedState.currentChapterId;
+}
+
+// ==================== T6：一键成书自动修复界面与文案（方案 §四 / CONTRACT §5） ====================
+/**
+ * 真实渲染 public/one-click-book-view.js：用最小 vm 上下文 + fetch 桩驱动「运行页 / 完成页 / 向导」，
+ * 断言的是写进 DOM 的文案（门禁行、状态提案行、失败提示、自动修复记录、完成页结论与章节项），
+ * 同时钉住旧运行（无 auto_fix 字段 / T5 默认 null/''/[]）仍显示旧文案、不得写成"已自动修复"。
+ */
+{
+  const viewSrcT6 = fs.readFileSync(path.join(repoRoot, 'public', 'one-click-book-view.js'), 'utf8');
+  class FakeEventSourceT6 { constructor(url) { this.url = url; this.closed = false; } close() { this.closed = true; } }
+  const jsonRespT6 = (data) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
+  const makeViewCtxT6 = () => {
+    const ctx = vm.createContext({
+      window: null,
+      document: {
+        querySelector: () => null, querySelectorAll: () => [],
+        addEventListener() {}, createElement: () => ({ style: {}, appendChild() {}, setAttribute() {} }),
+      },
+      localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      fetch: async () => jsonRespT6({}),
+      AbortSignal: { timeout: () => undefined },
+      EventSource: FakeEventSourceT6,
+      console, setTimeout, clearTimeout, setInterval, clearInterval,
+    });
+    ctx.window = ctx;
+    new vm.Script(viewSrcT6, { filename: 'one-click-book-view.js' }).runInContext(ctx, { timeout: 10000 });
+    return ctx;
+  };
+  const makeRootT6 = () => ({
+    dataset: {}, classList: { contains: () => true, add() {} }, innerHTML: '',
+    addEventListener() {}, removeEventListener() {},
+    querySelector: () => null, querySelectorAll: () => [],
+  });
+  const renderRunT6 = async (detail) => {
+    const ctx = makeViewCtxT6();
+    const runId = detail.run.run_id;
+    ctx.localStorage.getItem = (key) => (key === 'ns_ocb_run_id' ? runId : null);
+    ctx.fetch = async (url) => {
+      const u = String(url);
+      if (u.endsWith('/work-options')) return jsonRespT6({ works: [], configs: [] });
+      if (u.endsWith(`/runs/${runId}`)) return jsonRespT6(detail);
+      return jsonRespT6({});
+    };
+    const root = makeRootT6();
+    const view = ctx.OneClickBookView;
+    view.render(root, {});
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const html = root.innerHTML;
+    try { view.destroy(); } catch { /* 桩里没有可清理的定时器 */ }
+    return html;
+  };
+  const renderCompleteT6 = async (preview) => {
+    const ctx = makeViewCtxT6();
+    const runId = preview.run_id || 'run-t6-complete';
+    const run = { run_id: runId, status: 'COMPLETED', work_id: preview.work_id || 1, chapters_total: preview.chapters.length };
+    ctx.localStorage.getItem = (key) => (key === 'ns_ocb_run_id' ? runId : null);
+    ctx.fetch = async (url) => {
+      const u = String(url);
+      if (u.endsWith('/work-options')) return jsonRespT6({ works: [], configs: [] });
+      if (u.endsWith('/preview')) return jsonRespT6(preview);
+      if (u.endsWith(`/runs/${runId}`)) return jsonRespT6({ ok: true, run, events: [], steps: [], decisions: [], progress: {}, usage: {} });
+      return jsonRespT6({});
+    };
+    const root = makeRootT6();
+    const view = ctx.OneClickBookView;
+    view.render(root, {});
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const html = root.innerHTML;
+    try { view.destroy(); } catch { /* 桩里没有可清理的定时器 */ }
+    return html;
+  };
+  const renderWizardT6 = async (wizard) => {
+    const ctx = makeViewCtxT6();
+    ctx.localStorage.getItem = (key) => (key === 'ns_ocb_wizard_id' ? wizard.wizard_id : null);
+    ctx.fetch = async (url) => {
+      const u = String(url);
+      if (u.endsWith('/work-options')) return jsonRespT6({ works: [], configs: [] });
+      if (u.endsWith(`/wizard/${wizard.wizard_id}`)) return jsonRespT6({ wizard });
+      return jsonRespT6({});
+    };
+    const root = makeRootT6();
+    const view = ctx.OneClickBookView;
+    view.render(root, {});
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const html = root.innerHTML;
+    try { view.destroy(); } catch { /* 桩里没有可清理的定时器 */ }
+    return html;
+  };
+  const gateRowT6 = (html, title) => {
+    const marker = `<code>${title}</code>`;
+    const start = html.indexOf(marker);
+    if (start < 0) return '';
+    const end = html.indexOf('</div>', start);
+    return end > start ? html.slice(start, end) : html.slice(start, start + 600);
+  };
+  const noticeT6 = (html, marker) => {
+    const at = html.indexOf(marker);
+    if (at < 0) return '';
+    const start = html.lastIndexOf('<div', at);
+    const end = html.indexOf('</div>', at);
+    return end > at ? html.slice(start, end) : html.slice(start, start + 800);
+  };
+  const autoFixCardT6 = (html) => {
+    const marker = '<h3>自动修复记录</h3>';
+    const start = html.indexOf(marker);
+    if (start < 0) return '';
+    const end = html.indexOf('</section>', start);
+    return end > start ? html.slice(start, end) : html.slice(start, start + 1200);
+  };
+  const baseRunT6 = (over = {}) => ({
+    ok: true,
+    run: {
+      run_id: 'run-t6', status: 'RUNNING', stage: 'PROSE_GENERATION', work_id: 57,
+      current_chapter_id: 521, chapters_total: 3, chapters_done: 1, updated_at: new Date().toISOString(),
+      ...(over.run || {}),
+    },
+    progress: { percent: 33, chapters_done: 1, chapters_total: 3, current_step: '', cost: {} },
+    usage: {},
+    can: { pause: true, resume: false, cancel: true, retry: false, ...(over.can || {}) },
+    latest_seq: 0, events: [],
+    steps: over.steps || [],
+    decisions: over.decisions || [],
+    ...(over.auto_fix_log !== undefined ? { auto_fix_log: over.auto_fix_log } : {}),
+  });
+
+  // ① 已自动修复：attempts>0, remaining 空, exception 空
+  {
+    const html = await renderRunT6(baseRunT6({
+      steps: [
+        { step: 'QUALITY_CHECK', chapter_id: 521, status: 'DONE', started_at: '2026-12-17T00:00:02Z', detail: { ok: true, issues: [] } },
+        { step: 'COMMIT', chapter_id: 521, status: 'DONE', started_at: '2026-12-17T00:00:04Z', detail: { receipt_key: 'rcpt-1', applied_proposals: ['e1'], text_sha256: 'abc', stored_sha256: 'def',
+          auto_fix: { attempts: 1, dsh_attempts: 0, resolved_codes: ['OVERSHOOTS_TARGET', 'DIALOGUE_HEAVY', 'REDLINE_HITS', 'TIC_OVERUSE'], remaining_codes: [], exception_codes: [] },
+          quality_exception: '', style_exception_codes: [] } },
+      ],
+    }));
+    const row = gateRowT6(html, '质量检查');
+    check('T6-UI-01 已自动修复：门禁行显示「已自动修复 X 条 / 修复 N 次」与「自动修复后通过」（不再显示旧文案）',
+      /gate-pass">已自动修复 4 条 \/ 修复 1 次/.test(row)
+        && /自动修复后通过/.test(row)
+        && !/已核验通过（/.test(row),
+      row.slice(0, 300));
+  }
+
+  // ② 仍未通过（QUALITY_CHECK FAILED 或 run.failure_code）
+  {
+    const html = await renderRunT6(baseRunT6({
+      run: { status: 'BLOCKED', failure_code: 'QUALITY_GATE_FAILED', failure_message: '质量门禁未通过：仍有 1 条阻断问题' },
+      steps: [
+        { step: 'QUALITY_CHECK', chapter_id: 521, status: 'FAILED', started_at: '2026-12-17T00:00:02Z',
+          detail: { ok: false, reason: '质量门禁未通过', issues: [{ code: 'DIALOGUE_OVERLOAD', severity: 'major', message: '对话段落占比 80%（上限 72%）' }] } },
+      ],
+    }));
+    const row = gateRowT6(html, '质量检查');
+    check('T6-UI-02 仍未通过（阻塞）：QUALITY_CHECK 失败时门禁行不显示成通过',
+      /gate-fail">仍未通过（阻塞）/.test(row) && !/已核验通过/.test(row),
+      row.slice(0, 300));
+  }
+
+  // ③ 带风格例外：未完全修复·带风格例外提交（codes）
+  {
+    const html = await renderRunT6(baseRunT6({
+      steps: [
+        { step: 'QUALITY_CHECK', chapter_id: 521, status: 'DONE', started_at: '2026-12-17T00:00:02Z', detail: { ok: true, issues: [] } },
+        { step: 'COMMIT', chapter_id: 521, status: 'DONE', started_at: '2026-12-17T00:00:04Z', detail: { receipt_key: 'rcpt-2', applied_proposals: [], text_sha256: 'abc', stored_sha256: 'def',
+          auto_fix: { attempts: 2, dsh_attempts: 1, resolved_codes: ['OVERSHOOTS_TARGET'], remaining_codes: [], exception_codes: ['DIALOGUE_OVERLOAD'] },
+          quality_exception: 'style_only', style_exception_codes: ['DIALOGUE_OVERLOAD'] } },
+      ],
+    }));
+    const row = gateRowT6(html, '质量检查');
+    check('T6-UI-03 带风格例外：门禁行显示「未完全修复·带风格例外提交（codes）」',
+      row.includes('未完全修复·带风格例外提交（DIALOGUE_OVERLOAD）') && !/gate-pass/.test(row),
+      row.slice(0, 300));
+  }
+
+  // ④ 残留轻微项：remaining_codes 非空
+  {
+    const html = await renderRunT6(baseRunT6({
+      steps: [
+        { step: 'QUALITY_CHECK', chapter_id: 521, status: 'DONE', started_at: '2026-12-17T00:00:02Z',
+          detail: { ok: true, issues: [{ code: 'TIC_OVERUSE', severity: 'minor', message: '惯性词「看了一眼」本章 4 次' }, { code: 'REDLINE_HITS', severity: 'minor', message: '红线命中 1 处' }] } },
+        { step: 'COMMIT', chapter_id: 521, status: 'DONE', started_at: '2026-12-17T00:00:04Z', detail: { receipt_key: 'rcpt-3', applied_proposals: [], text_sha256: 'abc', stored_sha256: 'def',
+          auto_fix: { attempts: 1, dsh_attempts: 0, resolved_codes: ['OVERSHOOTS_TARGET'], remaining_codes: ['TIC_OVERUSE', 'REDLINE_HITS'], exception_codes: [] },
+          quality_exception: '', style_exception_codes: [] } },
+      ],
+    }));
+    const row = gateRowT6(html, '质量检查');
+    check('T6-UI-04 残留轻微项：门禁行显示「残留 N 条轻微项（已尝试自动修复）」且 note 写出残留码',
+      row.includes('残留 2 条轻微项（已尝试自动修复）') && /残留码[^<]*TIC_OVERUSE/.test(row) && /REDLINE_HITS/.test(row),
+      row.slice(0, 300));
+  }
+
+  // ⑤ 旧运行无 auto_fix 字段兼容旧文案（不得写成已自动修复）
+  {
+    const html = await renderRunT6(baseRunT6({
+      steps: [
+        { step: 'QUALITY_CHECK', chapter_id: 521, status: 'DONE', started_at: '2026-12-17T00:00:02Z', detail: { ok: true,
+          issues: [
+            { code: 'OVERSHOOTS_TARGET', severity: 'minor', message: '字数 5112，超过目标区间' },
+            { code: 'DIALOGUE_HEAVY', severity: 'minor', message: '对话占比 58.3%' },
+            { code: 'REDLINE_HITS', severity: 'minor', message: '红线命中 1 处' },
+            { code: 'TIC_OVERUSE', severity: 'minor', message: '惯性词 4 次' },
+          ] } },
+        { step: 'COMMIT', chapter_id: 521, status: 'DONE', started_at: '2026-12-17T00:00:04Z', detail: { receipt_key: 'rcpt-old', applied_proposals: [], text_sha256: 'abc', stored_sha256: 'def' } },
+      ],
+    }));
+    const row = gateRowT6(html, '质量检查');
+    check('T6-UI-05 旧运行兼容：无 auto_fix 字段仍显示「已核验通过（N 条问题）」，不写成已自动修复',
+      row.includes('gate-pass">已核验通过') && row.includes('（4 条问题）') && !/已自动修复/.test(row),
+      row.slice(0, 300));
+  }
+
+  // ⑥ 状态提案 DONE：合并前后条数 + 纠正次数
+  {
+    const html = await renderRunT6(baseRunT6({
+      steps: [
+        { step: 'STATE_PROPOSALS', chapter_id: 521, status: 'DONE', started_at: '2026-12-17T00:00:03Z',
+          detail: { events_count: 9, before_events: 11, after_events: 9, corrections: 1, proposal_correction_used: true, proposal_correction_calls: 1, calls: 2,
+            pending: [], authorized: ['e1', 'e2', 'e3', 'e4', 'e5', 'e6', 'e7', 'e8', 'e9'] } },
+      ],
+    }));
+    const row = gateRowT6(html, '状态提案');
+    check('T6-UI-06 状态提案 DONE 行显示合并前后条数与纠正次数',
+      row.includes('合并前 11 条 → 合并后 9 条') && /纠正 1 次/.test(row) && /9 条随正文入账/.test(row),
+      row.slice(0, 300));
+  }
+
+  // ⑦ 状态提案 FAILED：错误码 + 原因 + 纠正尝试
+  {
+    const html = await renderRunT6(baseRunT6({
+      run: { status: 'BLOCKED', failure_code: 'STATE_PROPOSAL_TOO_LARGE', failure_message: '状态提案首次 11 条，上限 10，纠正 1 次后仍超限（不作静默裁剪）' },
+      steps: [
+        { step: 'STATE_PROPOSALS', chapter_id: 521, status: 'FAILED', started_at: '2026-12-17T00:00:03Z',
+          detail: { error_code: 'STATE_PROPOSAL_TOO_LARGE', reason: 'TOO_MANY_EVENTS', error: '状态提案首次 11 条，上限 10，纠正 1 次后仍超限（不作静默裁剪）',
+            events_count: 11, max_events: 10, corrections: 1, calls: 2, proposal_correction_used: true } },
+      ],
+    }));
+    const row = gateRowT6(html, '状态提案');
+    check('T6-UI-07 状态提案 FAILED 行显示错误码、原因与纠正尝试/调用次数',
+      row.includes('失败（STATE_PROPOSAL_TOO_LARGE）')
+        && /原因：TOO_MANY_EVENTS/.test(row)
+        && /实际 11 条 \/ 上限 10 条/.test(row)
+        && /纠正尝试 1 次 \/ 调用 2 次/.test(row),
+      row.slice(0, 360));
+  }
+
+  // ⑧ 旧运行无 STATE_PROPOSALS 步骤：按 run.failure_code / failure_message 展示。
+  // 2026-12-19（CR-31 明确新行为）：此用例里 QUALITY_CHECK 是 DONE + ok:true（质量检查本身已通过），
+  // 真正的阻塞来自状态提案阶段 → 质量行必须回落为「已核验通过」并注明阻塞来自其他阶段，
+  // 不再把非质量阶段的阻塞错误归因成「仍未通过（阻塞）」（旧断言正是被 CR-31 判为误报的那种写法）。
+  {
+    const html = await renderRunT6(baseRunT6({
+      run: { status: 'BLOCKED', failure_code: 'STATE_PROPOSAL_TOO_LARGE', failure_message: '状态提案首次 15 条，上限 14，纠正 1 次后仍超限（不作静默裁剪）' },
+      steps: [
+        { step: 'QUALITY_CHECK', chapter_id: 521, status: 'DONE', started_at: '2026-12-17T00:00:02Z', detail: { ok: true, issues: [] } },
+      ],
+    }));
+    const propRow = gateRowT6(html, '状态提案');
+    const qualityRow = gateRowT6(html, '质量检查');
+    check('T6-UI-08 旧运行无提案 step：按 failure_code/failure_message 展示失败原因；质量行不把非质量阻塞误报成质量未通过',
+      propRow.includes('失败（STATE_PROPOSAL_TOO_LARGE）')
+        && /失败原因：状态提案首次 15 条，上限 14/.test(propRow)
+        && /gate-pass">已核验通过/.test(qualityRow)
+        && !/仍未通过（阻塞）/.test(qualityRow)
+        && qualityRow.includes('运行阻塞于 STATE_PROPOSAL_TOO_LARGE')
+        && qualityRow.includes('与质量检查无关'),
+      JSON.stringify({ propRow: propRow.slice(0, 240), qualityRow: qualityRow.slice(0, 260) }));
+  }
+
+  // ⑧b 2026-12-19（CR-31）：非质量阶段失败（预算）且质量检查尚未开始 → 质量行不得显示「仍未通过（阻塞）」
+  {
+    const html = await renderRunT6(baseRunT6({
+      run: { status: 'BLOCKED', failure_code: 'BUDGET_REACHED', failure_message: '已达预算上限' },
+      steps: [],
+    }));
+    const qualityRow = gateRowT6(html, '质量检查');
+    check('T6-UI-21 非质量阶段阻塞（BUDGET_REACHED）且质量检查未开始：质量行回落「未开始」并注明阻塞原因，不误报成质量未通过',
+      /gate-pending">未开始/.test(qualityRow)
+        && !/仍未通过（阻塞）/.test(qualityRow)
+        && qualityRow.includes('运行阻塞于 BUDGET_REACHED')
+        && qualityRow.includes('质量检查未完成'),
+      qualityRow.slice(0, 260));
+  }
+
+  // ⑧c 2026-12-19（P3-06）：attempts=0 的残留轻微项（如 sourced-only 红线未触发自动修复）不得写「已尝试自动修复」
+  {
+    const html = await renderRunT6(baseRunT6({
+      steps: [
+        { step: 'QUALITY_CHECK', chapter_id: 521, status: 'DONE', started_at: '2026-12-17T00:00:02Z',
+          detail: { ok: true, issues: [{ code: 'REDLINE_HITS', severity: 'minor', message: '红线命中 1 处' }] } },
+        { step: 'COMMIT', chapter_id: 521, status: 'DONE', started_at: '2026-12-17T00:00:04Z', detail: { receipt_key: 'rcpt-p306', applied_proposals: [], text_sha256: 'abc', stored_sha256: 'def',
+          auto_fix: { attempts: 0, dsh_attempts: 0, resolved_codes: [], remaining_codes: ['REDLINE_HITS'], exception_codes: [] },
+          quality_exception: '', style_exception_codes: [] } },
+      ],
+    }));
+    const row = gateRowT6(html, '质量检查');
+    check('T6-UI-22 attempts=0 的残留轻微项显示「未触发自动修复」（不再谎称已尝试自动修复）',
+      row.includes('残留 1 条轻微项（未触发自动修复）')
+        && !row.includes('已尝试自动修复')
+        && /REDLINE_HITS/.test(row)
+        && /修复尝试 0 次/.test(row),
+      row.slice(0, 300));
+  }
+
+  // ⑨ 失败提示：预算/次数类不提示「修复后重试」
+  {
+    const bad = [];
+    for (const code of ['BUDGET_REACHED', 'BUDGET_EXCEEDED', 'API_CALL_LIMIT_REACHED', 'COST_UNVERIFIABLE']) {
+      const html = await renderRunT6(baseRunT6({
+        run: { status: 'BLOCKED', failure_code: code, failure_message: '模拟阻塞原因' },
+      }));
+      const notice = noticeT6(html, '失败阶段：');
+      if (!notice || /修复后/.test(notice) || /已完成步骤不会重复付费/.test(notice) || !/上限/.test(notice) || !/取消/.test(notice)) {
+        bad.push({ code, notice: notice.slice(0, 260) });
+      }
+    }
+    check('T6-UI-09 失败提示：预算/次数类（4 个码）不提示「修复后重试」，提示调整上限或取消',
+      bad.length === 0, JSON.stringify(bad));
+  }
+
+  // ⑩ 失败提示：状态提案超限/非法说明重试会重新抽取并计费
+  {
+    const bad = [];
+    for (const code of ['STATE_PROPOSAL_TOO_LARGE', 'STATE_PROPOSAL_INVALID']) {
+      const html = await renderRunT6(baseRunT6({
+        run: { status: 'BLOCKED', failure_code: code, failure_message: '状态提案失败原因' },
+      }));
+      const notice = noticeT6(html, '失败阶段：');
+      if (!notice || !notice.includes('重试会重新抽取状态提案并可能产生新的调用') || /已完成步骤不会重复付费/.test(notice)) {
+        bad.push({ code, notice: notice.slice(0, 260) });
+      }
+    }
+    check('T6-UI-10 失败提示：STATE_PROPOSAL_TOO_LARGE/INVALID 如实说明重试会重新抽取状态提案并可能产生新调用',
+      bad.length === 0, JSON.stringify(bad));
+  }
+
+  // ⑪ 失败提示：通用文案改为「已完成步骤不重跑；阻塞步骤重试可能产生新调用（会重新调用并计费）」
+  {
+    const html = await renderRunT6(baseRunT6({
+      run: { status: 'BLOCKED', failure_code: 'QUALITY_GATE_FAILED', failure_message: '质量门禁未通过' },
+    }));
+    const notice = noticeT6(html, '失败阶段：');
+    check('T6-UI-11 失败提示：通用文案改为「已完成步骤不重跑；阻塞步骤重试可能产生新调用（会重新调用并计费）」',
+      notice.includes('已完成步骤不重跑；阻塞步骤重试可能产生新调用（会重新调用并计费）')
+        && !/已完成步骤不会重复付费/.test(notice),
+      notice.slice(0, 360));
+  }
+
+  // ⑫ 自动修复记录（来自 detail.auto_fix_log）+ 不泄露 prompt/正文/密钥
+  {
+    const html = await renderRunT6(baseRunT6({
+      auto_fix_log: [
+        { decision: 'DSH_REPAIR_REQUESTED', chapter_id: 521, reason: 'prose_repair：OVERSHOOTS_TARGET', created_at: '2026-12-17T00:00:02Z', prompt: 'SECRET_PROMPT_123', content: '秘密正文内容', api_key: 'sk-secret' },
+        { decision: 'QUALITY_ADVISORY_REPAIR_APPLIED', chapter_id: 521, reason: '已自动修复 4 条', created_at: '2026-12-17T00:00:03Z' },
+      ],
+    }));
+    const card = autoFixCardT6(html);
+    check('T6-UI-12 自动修复记录卡渲染 auto_fix_log 的 decision/chapter_id/reason，且不泄露 prompt/正文/密钥',
+      card.includes('DSH_REPAIR_REQUESTED') && card.includes('QUALITY_ADVISORY_REPAIR_APPLIED')
+        && /章节 521/.test(card) && card.includes('prose_repair：OVERSHOOTS_TARGET') && card.includes('已自动修复 4 条')
+        && !card.includes('SECRET_PROMPT_123') && !card.includes('秘密正文内容') && !card.includes('sk-secret'),
+      card.slice(0, 400));
+  }
+
+  // ⑬ 自动修复记录：无 auto_fix_log 时从 detail.decisions 按同一组决策码过滤派生；无记录显示「无自动修复记录」
+  {
+    const html = await renderRunT6(baseRunT6({
+      decisions: [
+        { decision: 'DSH_REPAIR_APPLIED', chapter_id: 521, reason: 'DSH 正文修复成功', prompt: 'SECRET_PROMPT_456', content: '秘密正文' },
+        { decision: 'STATE_PROPOSAL_CORRECTION_RETRY', chapter_id: 521, reason: '首次 11 条，上限 10' },
+        { decision: 'COMMIT_WITH_STYLE_EXCEPTION', chapter_id: 521, reason: 'style_only: DIALOGUE_OVERLOAD' },
+        { decision: 'AUTHORIZED', chapter_id: 521, reason: '无关决策不应出现在自动修复记录' },
+      ],
+    }));
+    const card = autoFixCardT6(html);
+    const emptyHtml = await renderRunT6(baseRunT6({ decisions: [] }));
+    const emptyCard = autoFixCardT6(emptyHtml);
+    check('T6-UI-13 自动修复记录：从 decisions 按决策码过滤派生，只渲染摘要字段，无记录显示「无自动修复记录」',
+      card.includes('DSH_REPAIR_APPLIED') && card.includes('STATE_PROPOSAL_CORRECTION_RETRY')
+        && card.includes('COMMIT_WITH_STYLE_EXCEPTION') && card.includes('DSH 正文修复成功')
+        && card.includes('首次 11 条，上限 10') && card.includes('style_only: DIALOGUE_OVERLOAD')
+        && !card.includes('无关决策不应出现') && !card.includes('AUTHORIZED')
+        && !card.includes('SECRET_PROMPT_456') && !card.includes('秘密正文')
+        && emptyCard.includes('无自动修复记录'),
+      JSON.stringify({ card: card.slice(0, 360), empty: emptyCard.slice(0, 200) }));
+  }
+
+  // ⑭ 自动化说明 / 确认页补充 DSH 子进程说明
+  {
+    const autoHtml = await renderWizardT6({
+      wizard_id: 'wiz-t6-automation', mode: 'new', current_step: 'automation',
+      budget_cap_cny: 2, hard_cap_cny: 100,
+      data: { style: { auto_repair: true }, automation: { budget_cny: 2, max_repairs_per_chapter: 2, api_call_limit: 120 } },
+    });
+    const confirmHtml = await renderWizardT6({
+      wizard_id: 'wiz-t6-confirm', mode: 'new', current_step: 'confirm', data: {},
+      estimate: {
+        consent_hash: 'h', status: 'known', chapters: 1,
+        calls: { p50: 1, p90: 2, max: 3 },
+        tokens: { input: 100, output: 100, reasoning: 0, cache_hit_effect: '无' },
+        cost_micros: {}, cost_cny: {},
+        price_table_version: 'v', price_table_effective_at: '', model: 'm', channel: 'direct',
+        warnings: [], uncertainty: [],
+      },
+    });
+    const phrase = '可能调用本地 DSH 子进程，usage 不可得、实际费用未知';
+    check('T6-UI-14 自动化说明与确认页都写明「可能调用本地 DSH 子进程，usage 不可得、实际费用未知」',
+      autoHtml.includes(phrase) && confirmHtml.includes(phrase),
+      JSON.stringify({ automation: autoHtml.includes(phrase), confirm: confirmHtml.includes(phrase) }));
+  }
+
+  // ⑮ 完成页：章节项显示已自动修复（auto_fix：attempts/resolved_codes/remaining_codes/exception_codes）
+  {
+    const html = await renderCompleteT6({
+      ok: true, run_id: 'run-t6-complete-fixed', work_id: 57, title: '测试作品', status: 'COMPLETED',
+      chapters: [
+        { chapter_id: 521, index: 1, title: '第 1 章', status: 'COMMITTED', is_formal: true, chars: 1900, content: '正文', issues: [],
+          auto_fix: { attempts: 1, dsh_attempts: 0, resolved_codes: ['OVERSHOOTS_TARGET', 'DIALOGUE_HEAVY'], remaining_codes: [], exception_codes: [] },
+          quality_exception: '', style_exception_codes: [] },
+      ],
+      volumes: [{ volume_id: 1, title: '卷一', chapters: [521] }],
+      summary: { chapters_total: 1, committed: 1, draft_only: 0, skipped: 0, pending: 0, chars: 1900 },
+      formal_notice: '只有 status=COMMITTED 的章节是正式交付内容。',
+    });
+    check('T6-UI-15 完成页章节项带 auto_fix 时显示「已自动修复 X 条 / 修复 N 次」',
+      html.includes('已自动修复 2 条 / 修复 1 次') && /ocbv-status ok">已自动修复 2 条 \/ 修复 1 次/.test(html),
+      html.slice(0, 600));
+  }
+
+  // ⑯ 完成页：remaining_codes 非空时不得显示「全部通过」，显示残留轻微项
+  {
+    const html = await renderCompleteT6({
+      ok: true, run_id: 'run-t6-complete-remaining', work_id: 57, title: '测试作品', status: 'COMPLETED',
+      chapters: [
+        { chapter_id: 521, index: 1, title: '第 1 章', status: 'COMMITTED', is_formal: true, chars: 1900, content: '正文', issues: [],
+          auto_fix: { attempts: 1, dsh_attempts: 0, resolved_codes: ['OVERSHOOTS_TARGET'], remaining_codes: ['TIC_OVERUSE'], exception_codes: [] },
+          quality_exception: '', style_exception_codes: [] },
+      ],
+      volumes: [{ volume_id: 1, title: '卷一', chapters: [521] }],
+      summary: { chapters_total: 1, committed: 1, draft_only: 0, skipped: 0, pending: 0, chars: 1900 },
+      formal_notice: '只有 status=COMMITTED 的章节是正式交付内容。',
+    });
+    check('T6-UI-16 完成页：remaining_codes 非空显示「残留 1 条轻微项」且不显示「全部通过」',
+      !/全部通过/.test(html)
+        && html.includes('残留 1 条轻微项')
+        && /1 章有残留轻微项/.test(html)
+        && html.includes('TIC_OVERUSE')
+        && !/本次运行没有残留问题/.test(html),
+      html.slice(0, 700));
+  }
+
+  // ⑰ 完成页：quality_exception / style_exception_codes 显示「N 章带风格例外提交」与章节项状态
+  {
+    const html = await renderCompleteT6({
+      ok: true, run_id: 'run-t6-complete-exception', work_id: 57, title: '测试作品', status: 'COMPLETED',
+      chapters: [
+        { chapter_id: 521, index: 1, title: '第 1 章', status: 'COMMITTED', is_formal: true, chars: 1900, content: '正文', issues: [],
+          auto_fix: { attempts: 2, dsh_attempts: 1, resolved_codes: ['OVERSHOOTS_TARGET'], remaining_codes: [], exception_codes: ['DIALOGUE_OVERLOAD'] },
+          quality_exception: 'style_only', style_exception_codes: ['DIALOGUE_OVERLOAD'] },
+      ],
+      volumes: [{ volume_id: 1, title: '卷一', chapters: [521] }],
+      summary: { chapters_total: 1, committed: 1, draft_only: 0, skipped: 0, pending: 0, chars: 1900 },
+      formal_notice: '只有 status=COMMITTED 的章节是正式交付内容。',
+    });
+    check('T6-UI-17 完成页：带风格例外显示「1 章带风格例外提交」与章节项「带风格例外提交」，不显示全部通过',
+      html.includes('1 章带风格例外提交')
+        && html.includes('带风格例外提交（DIALOGUE_OVERLOAD）')
+        && !/全部通过/.test(html),
+      html.slice(0, 700));
+  }
+
+  // ⑱ 完成页：旧运行无新字段（含 T5 默认 null/''/[]）保持旧文案
+  {
+    const oldHtml = await renderCompleteT6({
+      ok: true, run_id: 'run-t6-complete-old', work_id: 57, title: '测试作品', status: 'COMPLETED',
+      chapters: [
+        { chapter_id: 521, index: 1, title: '第 1 章', status: 'COMMITTED', is_formal: true, chars: 3047, content: '正文',
+          issues: [{ code: 'TIC_OVERUSE', severity: 'minor', message: '惯性词「看了一眼」本章 4 次（上限建议 1 次）' }],
+          auto_fix: null, quality_exception: '', style_exception_codes: [] },
+        { chapter_id: 522, index: 2, title: '第 2 章', status: 'COMMITTED', is_formal: true, chars: 2020, content: '正文', issues: [] },
+        { chapter_id: 523, index: 3, title: '第 3 章', status: 'COMMITTED', is_formal: true, chars: 2773, content: '正文',
+          issues: [{ code: 'DIALOGUE_OVERLOAD', severity: 'minor', message: '对话段落占比 74%（上限 72%）' }],
+          auto_fix: null, quality_exception: '', style_exception_codes: [] },
+      ],
+      volumes: [{ volume_id: 1, title: '卷一', chapters: [521, 522, 523] }],
+      summary: { chapters_total: 3, committed: 3, draft_only: 0, skipped: 0, pending: 0, chars: 7840 },
+      formal_notice: '只有 status=COMMITTED 的章节是正式交付内容。',
+    });
+    const cleanHtml = await renderCompleteT6({
+      ok: true, run_id: 'run-t6-complete-oldclean', work_id: 57, title: '测试作品', status: 'COMPLETED',
+      chapters: [
+        { chapter_id: 521, index: 1, title: '第 1 章', status: 'COMMITTED', is_formal: true, chars: 2000, content: '正文', issues: [],
+          auto_fix: null, quality_exception: '', style_exception_codes: [] },
+      ],
+      volumes: [{ volume_id: 1, title: '卷一', chapters: [521] }],
+      summary: { chapters_total: 1, committed: 1, draft_only: 0, skipped: 0, pending: 0, chars: 2000 },
+      formal_notice: '只有 status=COMMITTED 的章节是正式交付内容。',
+    });
+    check('T6-UI-18 完成页旧运行兼容：无新字段保持「2 章有残留问题」旧文案，不出现已自动修复/例外/残留徽标；干净旧运行仍显示全部通过',
+      oldHtml.includes('2 章有残留问题') && oldHtml.includes('第 1 章、第 3 章')
+        && oldHtml.includes('惯性词「看了一眼」本章 4 次（上限建议 1 次）')
+        && !/已自动修复/.test(oldHtml) && !/带风格例外提交/.test(oldHtml) && !/残留轻微项/.test(oldHtml)
+        && cleanHtml.includes('全部通过')
+        && cleanHtml.includes('本次运行没有残留问题：已提交章节的质检全部通过。')
+        && !/已自动修复/.test(cleanHtml) && !/带风格例外提交/.test(cleanHtml) && !/残留轻微项/.test(cleanHtml),
+      JSON.stringify({ old: oldHtml.slice(0, 500), clean: cleanHtml.slice(0, 300) }));
+  }
+
+  // ⑲ 自动修复记录卡片：默认收起，带「展开 / 收起」按钮（长跑积累上百条时不再把运行页拉得很长）
+  {
+    const detail = baseRunT6({
+      auto_fix_log: [
+        { decision: 'DSH_REPAIR_REQUESTED', chapter_id: 521, reason: 'prose_repair：OVERSHOOTS_TARGET', created_at: '2026-12-17T00:00:02Z' },
+        { decision: 'QUALITY_ADVISORY_REPAIR_APPLIED', chapter_id: 521, reason: '已自动修复 4 条', created_at: '2026-12-17T00:00:03Z' },
+      ],
+    })
+    const ctx = makeViewCtxT6()
+    const runId = detail.run.run_id
+    ctx.localStorage.getItem = (key) => (key === 'ns_ocb_run_id' ? runId : null)
+    ctx.fetch = async (url) => {
+      const u = String(url)
+      if (u.endsWith('/work-options')) return jsonRespT6({ works: [], configs: [] })
+      if (u.endsWith(`/runs/${runId}`)) return jsonRespT6(detail)
+      return jsonRespT6({})
+    }
+    const listeners = new Set()
+    const root = {
+      dataset: {}, classList: { contains: () => true, add() {} }, innerHTML: '',
+      addEventListener: (type, fn) => { if (type === 'click') listeners.add(fn) },
+      removeEventListener: (type, fn) => { if (type === 'click') listeners.delete(fn) },
+      querySelector: () => null, querySelectorAll: () => [],
+    }
+    const view = ctx.OneClickBookView
+    view.render(root, {})
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const clickToggle = async () => {
+      for (const fn of listeners) {
+        await fn({ target: { closest: () => ({ getAttribute: (a) => (a === 'data-ocbv' ? 'toggle-autofix' : null), dataset: {} }) } })
+      }
+    }
+    const initialCard = autoFixCardT6(root.innerHTML)
+    check('T6-UI-19a 自动修复记录默认收起：显示「展开自动修复记录（N 条）」按钮与收起提示，记录表隐藏（display:none）',
+      initialCard.includes('data-ocbv="toggle-autofix"')
+        && initialCard.includes('展开自动修复记录（2 条）')
+        && initialCard.includes('自动修复记录已收起')
+        && /<div class="ocbv-table" style="display:none">/.test(initialCard)
+        && !/aria-expanded="true"/.test(initialCard),
+      initialCard.slice(0, 500))
+    await clickToggle()
+    const openedCard = autoFixCardT6(root.innerHTML)
+    check('T6-UI-19b 点「展开」后显示全部记录与「收起」按钮，记录表不再隐藏',
+      view._state.autoFixOpen === true
+        && openedCard.includes('收起自动修复记录（2 条）')
+        && openedCard.includes('aria-expanded="true"')
+        && /<div class="ocbv-table">/.test(openedCard)
+        && !/<div class="ocbv-table" style="display:none">/.test(openedCard)
+        && openedCard.includes('DSH_REPAIR_REQUESTED') && openedCard.includes('QUALITY_ADVISORY_REPAIR_APPLIED'),
+      openedCard.slice(0, 500))
+    await clickToggle()
+    const collapsedAgain = autoFixCardT6(root.innerHTML)
+    check('T6-UI-19c 再点「收起」回到收起态：记录表重新隐藏、按钮回到「展开」，记录仍在 DOM 中',
+      view._state.autoFixOpen === false
+        && collapsedAgain.includes('展开自动修复记录（2 条）')
+        && /<div class="ocbv-table" style="display:none">/.test(collapsedAgain)
+        && collapsedAgain.includes('DSH_REPAIR_REQUESTED'),
+      collapsedAgain.slice(0, 400))
+    try { view.destroy() } catch { /* 桩里没有可清理的定时器 */ }
+  }
+
+  // ⑳ 完成页逃生口：已提交章节被删 → 0 已提交（EXPORT_READY 仍占作品锁）时不能显示「全部通过」，
+  //    必须给出「取消该运行并返回入口」，否则运行既导不出（NO_COMMITTED_CHAPTERS）也取消不了，整部作品卡死。
+  {
+    const runId = 'run-t6-orphan'
+    const detail = {
+      ok: true,
+      run: { run_id: runId, status: 'EXPORT_READY', stage: 'EXPORT_READY', work_id: 57, current_chapter_id: 711, chapters_total: 1, chapters_done: 1, updated_at: new Date().toISOString() },
+      progress: { percent: 98, chapters_done: 1, chapters_total: 1, current_step: '', cost: {} },
+      usage: {}, can: { pause: false, resume: false, cancel: true, retry: false, export: true },
+      latest_seq: 0, events: [], steps: [], decisions: [],
+    }
+    const preview = {
+      ok: true, run_id: runId, work_id: 57, title: '测试作品', status: 'EXPORT_READY',
+      chapters: [{
+        chapter_id: 711, title: '第一章', index: 1, status: 'MISSING', is_formal: false, content: '', chars: 0, issues: [],
+        message: '章节已不存在于作品库', auto_fix: null, quality_exception: '', style_exception_codes: [],
+      }],
+      volumes: [], summary: { chapters_total: 1, committed: 0, draft_only: 0, skipped: 0, pending: 0, chars: 0 },
+      formal_notice: '只有 status=COMMITTED 的章节是正式交付内容；DRAFT_ONLY 只是候选草稿。',
+    }
+    const calls = []
+    const removedKeys = []
+    const ctx = makeViewCtxT6()
+    ctx.localStorage.getItem = (key) => (key === 'ns_ocb_run_id' ? runId : null)
+    ctx.localStorage.removeItem = (key) => { removedKeys.push(key) }
+    ctx.fetch = async (url, opts = {}) => {
+      const u = String(url)
+      calls.push([(opts.method || 'GET'), u])
+      if (u.endsWith('/work-options')) return jsonRespT6({ works: [], configs: [] })
+      if (u.endsWith(`/runs/${runId}/preview`)) return jsonRespT6(preview)
+      if (u.endsWith(`/runs/${runId}/cancel`)) return jsonRespT6({ ok: true, run: { ...detail.run, status: 'CANCELLED' } })
+      if (u.endsWith(`/runs/${runId}`)) return jsonRespT6(detail)
+      return jsonRespT6({})
+    }
+    const listeners = new Set()
+    const root = {
+      dataset: {}, classList: { contains: () => true, add() {} }, innerHTML: '',
+      addEventListener: (type, fn) => { if (type === 'click') listeners.add(fn) },
+      removeEventListener: (type, fn) => { if (type === 'click') listeners.delete(fn) },
+      querySelector: () => null, querySelectorAll: () => [],
+    }
+    const view = ctx.OneClickBookView
+    view.render(root, {})
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const clickAction = async (action) => {
+      for (const fn of listeners) {
+        await fn({ target: { closest: () => ({ getAttribute: (a) => (a === 'data-ocbv' ? action : null), dataset: {} }) } })
+      }
+    }
+    await clickAction('to-complete')
+    const completeHtml = root.innerHTML
+    check('T6-UI-20a 完成页 0 已提交章节：不显示「全部通过」，明确提示无已提交章节并提供「取消该运行并返回入口」',
+      completeHtml.includes('无已提交章节')
+        && !completeHtml.includes('全部通过')
+        && completeHtml.includes('本次运行没有已提交章节')
+        && completeHtml.includes('data-ocbv="cancel-and-home"'),
+      completeHtml.slice(0, 500))
+    await clickAction('cancel-and-home')
+    check('T6-UI-20b 点「取消该运行并返回入口」：真的 POST /cancel、清掉本地 run 并回到入口（作品锁释放）',
+      calls.some(([m, u]) => m === 'POST' && u.endsWith(`/runs/${runId}/cancel`))
+        && view._state.screen === 'landing'
+        && view._state.run === null
+        && removedKeys.includes('ns_ocb_run_id')
+        && String((view._state.notice && view._state.notice.text) || '').includes('已取消该运行'),
+      JSON.stringify({ calls: calls.slice(-4), screen: view._state.screen, removedKeys, notice: view._state.notice }))
+    try { view.destroy() } catch { /* 桩里没有可清理的定时器 */ }
+  }
+}
+
+// ==================== 2026-12-18：AI 生成细纲必须看本作大纲与设定 ====================
+{
+  // 作者报障：「AI 生成细纲」不看本小说的大纲和设定。旧实现把 loadAIContext 的结果直接丢掉，
+  // 只发章节标题/摘要/现有细纲；且上下文按写作台当前章装配，不是细纲页选中的章节。
+  // 这里用真实 API 桩驱动 aiFillChapterDetail，断言：① 按选定章节（3）取 /ai_context 且
+  // 不覆盖写作台当前章（2）的缓存；② 发给 /ai/outline 的消息同时包含故事基石（核心概念/主题/
+  // 三幕/冲突）、服务端装配的设置/剧情线上下文、目标章与邻章摘要；③ 返回的 8 字段填入草稿。
+  const hadBoard = Object.prototype.hasOwnProperty.call(containers, '#board-content')
+  const savedBoard = containers['#board-content']
+  if (!hadBoard) containers['#board-content'] = mkEl('board-content')
+  const saved = {
+    work: P.state.work, chapters: P.state.chapters, volumes: P.state.volumes, current: P.state.currentChapterId,
+    detailId: P.state.detailChapterId, draft: P.state.detailDraft, draftId: P.state.detailDraftChapterId,
+    apiConfigs: P.state.apiConfigs, api: sandbox.api, toast: sandbox.toast, aiContext: P.state.aiContext,
+  }
+  const calls = []
+  const toasts = []
+  P.state.volumes = [{ id: 1, title: '第一卷 · 雨夜' }]
+  P.state.work = { id: 9, title: '裂隙之书', outline_json: JSON.stringify({
+    concept: '一个少年为了找回失踪的姐姐，必须潜入时间裂隙',
+    theme: '成长不是变强而是学会选择',
+    acts: [{ label: '第一幕 · 开端', pct: '25%', beats: [{ name: '钩子', text: '姐姐在雨夜失踪' }] }],
+    conflict: { external: '与守门人对抗', internal: '害怕再次失去', interwoven: '每次开裂隙都要牺牲一段记忆' },
+  }) }
+  P.state.chapters = [
+    { id: 2, position: 1, title: '第一章 雨夜', summary: '姐姐在雨夜失踪', detail_json: JSON.stringify({ core_event: '雨夜失踪', hook: '怀表停在零点' }) },
+    { id: 3, position: 2, title: '第二章 裂隙', summary: '少年发现时间裂隙', detail_json: '{}', volume_id: 1 },
+    { id: 4, position: 3, title: '第三章 守门人', summary: '守门人现身', detail_json: '{}' },
+  ]
+  P.state.currentChapterId = 2 // 写作台停在第一章
+  P.state.detailChapterId = 3  // 细纲页选中第二章
+  P.state.detailDraft = null; P.state.detailDraftChapterId = null
+  P.state.apiConfigs = [{ id: 1, api_key: 'k', model: 'deepseek-flash' }]
+  P.state.aiContext = null
+  sandbox.toast = (msg) => { toasts.push(String(msg)) }
+  sandbox.api = async (p, o = {}) => {
+    const u = String(p); calls.push([u, o])
+    if (u.includes('/ai_context')) return { assembled: '【世界观】时间裂隙每开启一次都会吞噬一段记忆。\n【剧情线】主线：找回姐姐。', context_manifest: [], context_stats: {} }
+    if (u.endsWith('/ai/outline')) return { reply: JSON.stringify({ core_event: '少年在雨夜发现时间裂隙', goal: '查清姐姐失踪真相', conflict: '守门人阻拦', turn: '裂隙反噬', reveal: '姐姐留下的信号', foreshadow: '旧怀表', emotion: '恐惧中带着期待', hook: '裂隙里传来姐姐的声音' }) }
+    if (u.endsWith('/chapters/3')) return { id: 3, title: '第二章 裂隙' }
+    return {}
+  }
+  await P.aiFillChapterDetail(3)
+  const ctxCalls = calls.filter(([u]) => u.includes('/ai_context')).map(([u]) => u)
+  const outlineCall = calls.find(([u]) => u.endsWith('/ai/outline'))
+  const sent = JSON.stringify((outlineCall && outlineCall[1] && outlineCall[1].body && outlineCall[1].body.messages) || [])
+  check('AI-DETAIL-1 AI 生成细纲按细纲页选中的章节装配上下文（不是写作台当前章，也不覆盖当前章缓存）',
+    ctxCalls.some((u) => /chapter_id=3(&|$)/.test(u)) && !ctxCalls.some((u) => /chapter_id=2(&|$)/.test(u))
+      && P.state.aiContext === null,
+    JSON.stringify({ ctxCalls, aiContextTouched: P.state.aiContext !== null }))
+  check('AI-DETAIL-2 细纲请求包含本作故事基石（概念/主题/三幕/冲突）、服务端装配的设定/剧情线与邻章信息',
+    sent.includes('潜入时间裂隙') && sent.includes('成长不是变强而是学会选择')
+      && sent.includes('姐姐在雨夜失踪') && sent.includes('每次开裂隙都要牺牲一段记忆')
+      && sent.includes('时间裂隙每开启一次都会吞噬一段记忆')
+      && sent.includes('第二章 裂隙') && sent.includes('第一章 雨夜') && sent.includes('第三章 守门人')
+      && sent.includes('第一卷 · 雨夜') && sent.includes('怀表停在零点'),
+    JSON.stringify({ calls: calls.map(([u]) => u), toasts, sent: sent.slice(0, 300) }))
+  check('AI-DETAIL-3 模型返回的 8 个细纲字段填入草稿并给出成功提示',
+    !!P.state.detailDraft && P.state.detailDraft.core_event === '少年在雨夜发现时间裂隙'
+      && P.state.detailDraft.hook === '裂隙里传来姐姐的声音'
+      && P.state.detailDraft.goal === '查清姐姐失踪真相'
+      && toasts.some((t) => t.includes('AI 细纲已填入')),
+    JSON.stringify({ draft: P.state.detailDraft, toasts }))
+  // 恢复
+  Object.assign(P.state, {
+    work: saved.work, chapters: saved.chapters, volumes: saved.volumes, currentChapterId: saved.current,
+    detailChapterId: saved.detailId, detailDraft: saved.draft, detailDraftChapterId: saved.draftId,
+    apiConfigs: saved.apiConfigs, aiContext: saved.aiContext,
+  })
+  sandbox.api = saved.api; sandbox.toast = saved.toast
+  if (hadBoard) containers['#board-content'] = savedBoard
+  else delete containers['#board-content']
+}
+
+// ==================== 2026-12-19（G2）：AI 设定修改 / 审阅 / 重生成 / 题材设置 / 红线格式 ====================
+{
+  // 1) 策略源与兜底同步（防两侧漂移；P0-4b 已逐条比对，这里钉新增规则语义）
+  const snap = writingPolicySnapshot();
+  const rule = (id) => snap.rules.find((r) => r.id === id) || {};
+  check('G2-CANON-1 策略版本递增且新规则就位（有功能闲笔/支线/玩梗/伏笔；world_boundary 改为可补全）',
+    snap.version === '2026-12-19.1' && P.WRITING_POLICY_FALLBACK_VERSION === '2026-12-19.1'
+      && /有功能的闲笔/.test(rule('allow_human_slack').text || '') && /不设字数或次数配额/.test(rule('allow_human_slack').text || '')
+      && /玩梗/.test(rule('protect_human_slack').text || '') && /未闭合的伏笔/.test(rule('protect_human_slack').text || '')
+      && /可补全/.test(rule('diag_world_boundary').text || '') && /不要自行判为硬冲突/.test(rule('diag_world_boundary').text || '')
+      && !!rule('allow_subplot_touches').scopes?.includes('blueprint') && !!rule('allow_meme_teasing') && !!rule('allow_optional_foreshadow'),
+    JSON.stringify({ v: snap.version, ids: snap.rules.map((r) => r.id).filter((id) => /slack|subplot|meme|foreshadow|world_boundary/.test(id)) }));
+  const memSrc = fs.readFileSync(path.join(repoRoot, 'ai', 'memory-compress-prompt.mjs'), 'utf8');
+  check('G2-CANON-2 记忆压缩提示词以设定库为准（不再"只允许提到这些角色"）',
+    /以当前设定库与角色表为准/.test(memSrc) && !/只允许提到这些角色/.test(memSrc));
+
+  // 2) 提示词口径：题材边界 / 叙事手感 / 草稿正典 / 反馈；旧绝对禁令移除
+  {
+    const savedCtx = P.state.aiContext;
+    P.state.aiContext = {
+      assembled: '【装配正文】主角林昭。',
+      genre_contract: { genre: 'urban', world_mode: 'realistic', source: 'manual', allowed: ['日常'], forbidden: ['超自然', '系统'], block: '题材边界块XYZ：现实都市，禁止超自然。' },
+      narrative_blocks: { genre: '题材块G', rhythm: '节奏块R：允许有功能的闲笔，不设配额。', threads: '支线块T：可带 0-1 个触点。', foreshadow: '伏笔块F：自然埋 0-2 条。' },
+      canon_feedback: ['上次反馈：别乱加超能力']
+    };
+    const prose = P.buildAIWritingProsePrompt('续写本章', { scene_goal: '开场', new_foreshadow: '旧怀表', side_touches: '食堂闲聊' }, 2000, {
+      canonChangeSet: { id: 9, summary: '成文前概述', items: [{ id: 1, op: 'add', target: 'character', name: '新同学', before_json: '{}', after_json: '{"name":"新同学"}', reason: '蓝图中出现', evidence: '情节点一' }] }
+    });
+    check('G2-CANON-3 成文提示词带题材边界/叙事手感/草稿正典/反馈，并保留可选的 new_foreshadow/side_touches',
+      prose.includes('【题材边界（唯一内容硬门禁）】') && prose.includes('题材边界块XYZ')
+        && prose.includes('节奏块R') && prose.includes('支线块T') && prose.includes('伏笔块F')
+        && prose.includes('上次反馈：别乱加超能力') && prose.includes('本次草稿设定变更（草稿正典')
+        && prose.includes('新同学') && prose.includes('以本块为准')
+        && prose.includes('旧怀表') && prose.includes('食堂闲聊'),
+      prose.slice(0, 200));
+    check('G2-CANON-4 成文提示词移除旧绝对禁令（未登记不许写/先停下报告/不要注水），保留章界与不得为凑字数重复',
+      !/不得引入未登记的具名角色/.test(prose) && !/不得新增未登记的具名角色/.test(prose)
+        && !/若出现未登记的具名角色\/地点\/妖兽，先停下/.test(prose) && !/不要注水/.test(prose)
+        && /不得提前写后续章目标/.test(prose) && /不得为凑字数重复水内容/.test(prose)
+        && /题材边界内允许新增角色\/地点\/设定\/伏笔/.test(prose),
+      JSON.stringify({ old1: /不得引入未登记的具名角色/.test(prose), old2: /先停下/.test(prose) }));
+    const bp = P.buildAIWritingBlueprintPrompt('续写本章', [], 2000, true);
+    check('G2-CANON-5 蓝图提示词允许题材内自由补全、含可选字段与题材/叙事块（不含旧"未登记不许写"）',
+      bp.includes('题材边界块XYZ') && bp.includes('节奏块R') && bp.includes('"new_foreshadow"') && bp.includes('"side_touches"')
+        && !/不得引入未登记的具名角色/.test(bp) && /题材边界内可自由补全新角色/.test(bp),
+      bp.slice(bp.indexOf('【题材边界'), bp.indexOf('【题材边界') + 80));
+    const review = P.buildAIReviewPrompt('正文');
+    check('G2-CANON-6 审稿提示词硬伤口径改为草稿正典/题材边界冲突，并保护有功能闲笔/玩梗/支线/未闭合伏笔',
+      review.includes('硬伤口径（2026-12-19）') && review.includes('与本次草稿正典或题材边界冲突')
+        && review.includes('题材内新增角色/地点/设定/伏笔不算硬伤')
+        && review.includes('保护有功能的闲笔、玩梗、搞笑、腹黑、支线触点与未闭合伏笔')
+        && review.includes('题材边界块XYZ') && review.includes('节奏块R'),
+      review.slice(review.indexOf('硬伤口径'), review.indexOf('硬伤口径') + 80));
+    const q = P.buildAIWriteQualityPrompt('正文', { scene_goal: '开场' });
+    const rep = P.buildAIWriteRepairPrompt('正文', ['硬伤一'], { scene_goal: '开场' }, 2000);
+    check('G2-CANON-7 质检/修复提示词不再把"未登记实体"当硬伤，且修稿不得新增事实/设定、保护闲笔',
+      q.includes('与本次草稿正典或题材边界冲突') && !/新增未登记的具名角色/.test(q)
+        && rep.includes('不得新增正文与设定里没有的事实或设定') && rep.includes('不要把有功能的闲笔、玩梗、搞笑、腹黑、支线触点、未闭合伏笔当成低质量冗余删掉')
+        && rep.includes('题材边界块XYZ'),
+      JSON.stringify({ q: q.includes('未登记实体'), rep: rep.length }));
+    P.state.aiContext = savedCtx;
+  }
+
+  // 3) 设定修改输出解析 / 提示词协议
+  {
+    const ok = P.parseCanonChangeOutput('{"summary":"概述","changes":[{"op":"add","target":"character","name":"甲","data":{"name":"甲"},"reason":"r","evidence":"e"}]}');
+    const bad = P.parseCanonChangeOutput('这不是 JSON');
+    const missing = P.parseCanonChangeOutput('{"summary":"只有摘要"}');
+    const arr = P.parseCanonChangeOutput('[1,2]');
+    check('G2-CANON-8 设定修改输出解析：合法 JSON 取 changes；非 JSON/缺 changes/数组均判失败',
+      ok.ok && ok.summary === '概述' && ok.changes.length === 1 && ok.changes[0].name === '甲'
+        && !bad.ok && bad.error === 'not_json_object' && !missing.ok && missing.error === 'missing_changes' && !arr.ok,
+      JSON.stringify({ ok: ok.ok, bad: bad.error, missing: missing.error, arr: arr.error }));
+    const prePrompt = P.buildAICanonChangePrompt({ phase: 'pre', initial: '用户请求X', blueprint: { scene_goal: '目标Y', plot_points: '点Z' } });
+    const postPrompt = P.buildAICanonChangePrompt({ phase: 'post', article: '正文内容Q', changeSet: { id: 3, items: [{ id: 1, op: 'add', target: 'term', name: '词条A', after_json: '{"title":"词条A"}' }] } });
+    check('G2-CANON-9 成文前判断提示词含上下文/题材叙事块/反馈/蓝图/用户请求/协议与题材内全权',
+      prePrompt.includes('成文前设定修改判断') && prePrompt.includes('已确认的本章蓝图') && prePrompt.includes('目标Y')
+        && prePrompt.includes('用户请求X') && prePrompt.includes('"changes"') && prePrompt.includes('题材内你可以自由新增/修改/删除/回收')
+        && prePrompt.includes('输出协议') && prePrompt.includes('题材边界'),
+      prePrompt.slice(0, 120));
+    check('G2-CANON-10 成文后提取提示词含正文/草稿设定/只记录正文真的发生的',
+      postPrompt.includes('成文后设定提取') && postPrompt.includes('正文内容Q') && postPrompt.includes('词条A')
+        && postPrompt.includes('只记录正文里**实际发生/实际写出**的设定变化') && postPrompt.includes('changes: []'),
+      postPrompt.slice(postPrompt.indexOf('提取要求'), postPrompt.indexOf('提取要求') + 80));
+  }
+
+  // 4) 结果面板 / 决策收集 / 采纳 body
+  {
+    const emptyHtml = P.canonChangeSetPanelHtml({ id: 1, items: [] }, {});
+    const degradedHtml = P.canonChangeSetPanelHtml({ id: 1, items: [] }, { canonJudgeDegraded: true, canonExtractDegraded: true });
+    const panelHtml = P.canonChangeSetPanelHtml({
+      id: 9, summary: '概述S', items: [{
+        id: 701, seq: 1, op: 'update', target: 'character', name: '林昭',
+        before_json: '{"status":"存活"}', after_json: '{"status":"受伤"}', reason: '正文受伤', evidence: '他捂着伤口', author_action: '', author_note: ''
+      }]
+    }, {});
+    check('G2-CANON-11 设定修改面板：空变更集不显示空面板；降级时如实提示；有 items 时逐条显示 op/target/前后/原因/依据与决策控件',
+      emptyHtml === '' && degradedHtml.includes('本次未能判断设定修改') && degradedHtml.includes('成文后的设定提取未完成')
+        && panelHtml.includes('AI 设定修改（1 项）') && panelHtml.includes('修改') && panelHtml.includes('角色') && panelHtml.includes('林昭')
+        && panelHtml.includes('修改前：') && panelHtml.includes('修改后：') && panelHtml.includes('原因：正文受伤') && panelHtml.includes('依据：他捂着伤口')
+        && panelHtml.includes('data-canon-action') && panelHtml.includes('data-canon-value') && panelHtml.includes('data-canon-note')
+        && panelHtml.includes('接受并采纳正文') && panelHtml.includes('按我的设定重新成书'),
+      panelHtml.slice(0, 160));
+    // CR-10：remove 项界面不提供“编辑后接受”（服务端会 400 EDIT_NOT_SUPPORTED）。
+    const removePanelHtml = P.canonChangeSetPanelHtml({
+      id: 9, summary: '删除角色', items: [{
+        id: 702, seq: 1, op: 'remove', target: 'character', name: '旧角色',
+        before_json: '{"name":"旧角色"}', after_json: '{"name":"旧角色","archived":1}', reason: '已退场',
+      }]
+    }, {});
+    check('G2-CANON-11b CR-10 删除项不提供“编辑后接受”，编辑框禁用并提示改用拒绝',
+      !removePanelHtml.includes('value="edit"') && removePanelHtml.includes('value="accept"')
+        && removePanelHtml.includes('value="reject"') && removePanelHtml.includes('删除项不支持编辑')
+        && /data-canon-value[^>]*disabled/.test(removePanelHtml),
+      removePanelHtml.slice(0, 200));
+
+    const savedArticle = P.state.pendingAIArticle;
+    const savedQA = sandbox.document.querySelectorAll;
+    P.state.pendingAIArticle = { canonChangeSet: { id: 5, items: [{ id: 11, op: 'add', target: 'term', after_json: '{"title":"词条"}' }] } };
+    sandbox.document.querySelectorAll = () => [];
+    const defaultSel = P.captureCanonSelection();
+    sandbox.document.querySelectorAll = (sel) => (sel === '[data-canon-item]' ? [{
+      dataset: { itemId: '11' },
+      querySelector: (s) => ({ '[data-canon-action]': { value: 'edit' }, '[data-canon-note]': { value: '作者备注' }, '[data-canon-value]': { value: '{"title":"改后词条"}' } }[s])
+    }] : []);
+    const editSel = P.captureCanonSelection();
+    sandbox.document.querySelectorAll = (sel) => (sel === '[data-canon-item]' ? [{
+      dataset: { itemId: '11' },
+      querySelector: (s) => ({ '[data-canon-action]': { value: 'edit' }, '[data-canon-note]': { value: '' }, '[data-canon-value]': { value: '{bad json' } }[s])
+    }] : []);
+    const badSel = P.captureCanonSelection();
+    sandbox.document.querySelectorAll = savedQA;
+    P.state.pendingAIArticle = savedArticle;
+    check('G2-CANON-12 决策收集：默认接受；编辑值解析为对象并带备注；非法 JSON 明确报错（不关窗不丢输入）',
+      defaultSel.ok && defaultSel.changeSetId === 5 && defaultSel.decisions.length === 1 && defaultSel.decisions[0].action === 'accept'
+        && editSel.ok && editSel.decisions[0].action === 'edit' && editSel.decisions[0].value.title === '改后词条' && editSel.decisions[0].note === '作者备注'
+        && !badSel.ok && /不是合法 JSON/.test(badSel.error),
+      JSON.stringify({ def: defaultSel, edit: editSel, bad: badSel.error }));
+
+    // adopt body：带设定决策时追加 canon_change_set_id / canon_decisions；不带时旧 body 形状不变
+    const savedApi = sandbox.api; const savedFlush = sandbox.flushEditorSaves; const savedToast = sandbox.toast;
+    const adoptBodies = [];
+    sandbox.api = async (p, o = {}) => {
+      const u = String(p);
+      if (u.includes('/novel/adopt')) { adoptBodies.push(o.body); return { ok: true, adopt: { legacy: { events: 0, memories: 0 }, chapter_updated_at: 'v1' } }; }
+      if (/\/chapters\/107/.test(u)) return { id: 107, content_hash: 'h1', updated_at: 'v1' };
+      if (u.includes('/novel/draft')) return { ok: true };
+      return { ok: true };
+    };
+    sandbox.flushEditorSaves = async () => {};
+    sandbox.toast = () => {};
+    const savedWorkId = P.state.workId; const savedChapterId = P.state.currentChapterId;
+    P.state.workId = 1; P.state.currentChapterId = 107;
+    let adoptErr = '';
+    try {
+      await P.adoptEditorContentImpl({ targetChapterId: 107, html: '<p>正文甲</p>', selectionIds: [], canonChangeSetId: 77, canonDecisions: [{ item_id: 701, action: 'edit', value: { name: '作者定' }, note: '备注' }] });
+      await P.adoptEditorContentImpl({ targetChapterId: 107, html: '<p>正文乙</p>', selectionIds: [], adoptKind: 'review_merge' });
+    } catch (e) { adoptErr = String(e && e.message); }
+    P.state.workId = savedWorkId; P.state.currentChapterId = savedChapterId;
+    sandbox.api = savedApi; sandbox.flushEditorSaves = savedFlush; sandbox.toast = savedToast;
+    check('G2-CANON-13 adopt 携带 canon_change_set_id/canon_decisions（operation_key 每次新生成）；不带时旧 body 形状不变',
+      !adoptErr && adoptBodies.length === 2
+        && adoptBodies[0].canon_change_set_id === 77 && Array.isArray(adoptBodies[0].canon_decisions) && adoptBodies[0].canon_decisions[0].action === 'edit'
+        && adoptBodies[0].canon_decisions[0].value.name === '作者定' && adoptBodies[0].canon_decisions[0].note === '备注'
+        && !!adoptBodies[0].operation_key && adoptBodies[1].operation_key !== adoptBodies[0].operation_key
+        && !('canon_change_set_id' in adoptBodies[1]) && !('canon_decisions' in adoptBodies[1]),
+      adoptErr || JSON.stringify(adoptBodies.map((b) => ({ id: b.canon_change_set_id, key: b.operation_key }))));
+
+    // 结果弹窗面板渲染 + 按钮（只在有 changeSet items 时出现「按我的设定重新成书」）
+    sandbox.api = async () => ({ ok: true });
+    sandbox.toast = () => {};
+    const savedModalHtml = containers['#modal-root'].innerHTML;
+    containers['#modal-root'].innerHTML = '';
+    const p1 = sandbox.showAIWritingResult('正文A', null, null, 2000, null, { chapterId: 107, canonChangeSet: { id: 9, items: [{ id: 701, op: 'update', target: 'character', name: '林昭', before_json: '{"status":"存活"}', after_json: '{"status":"受伤"}', reason: '受伤', evidence: '引文' }] } });
+    const html1 = String(containers['#modal-root'].innerHTML);
+    P.closeModal(); await p1;
+    containers['#modal-root'].innerHTML = '';
+    const p2 = sandbox.showAIWritingResult('正文B', null, null, 2000, null, { chapterId: 107, canonChangeSet: { id: 9, items: [] } });
+    const html2 = String(containers['#modal-root'].innerHTML);
+    P.closeModal(); await p2;
+    P.state.aiContext && (P.state.aiContext = P.state.aiContext);
+    check('G2-CANON-14 结果弹窗：有变更时显示「AI 设定修改（N 项）」与「按我的设定重新成书」；空变更集不显示空面板/按钮',
+      html1.includes('AI 设定修改（1 项）') && html1.includes('data-action="ai-writing-revise-canon"')
+        && html1.includes('林昭') && html1.includes('修改前：') && html1.includes('修改后：')
+        && !html2.includes('AI 设定修改（') && !html2.includes('data-action="ai-writing-revise-canon"'),
+      JSON.stringify({ h1: html1.includes('AI 设定修改（1 项）'), h2: html2.includes('AI 设定修改（') }));
+    sandbox.api = savedApi; sandbox.toast = savedToast;
+    containers['#modal-root'].innerHTML = savedModalHtml;
+  }
+
+  // 5) 红线格式适配
+  {
+    const row = P.redlineRowHtml({ kind: 'format', pattern: 'format:para_dash', note: '格式说明', source: 'https://example.com/a', source_refs: ['S1'], enabled: true });
+    check('G2-CANON-15 红线 kind 支持 format（AI 味格式），保留来源与未知字段（data-r-raw），旧类型兼容',
+      P.redlineKindLabel('format') === 'AI 味格式' && P.redlineKindLabel('word') === '慎用词' && P.redlineKindLabel('regex') === '句式模式'
+        && row.includes('value="format" selected') && row.includes('AI 味格式') && row.includes('data-r-source')
+        && row.includes('https://example.com/a') && row.includes('data-r-raw') && row.includes('S1')
+        && P.redlineSourceOf({ source_refs: ['a', 'b'] }) === 'a、b' && P.redlineSourceOf({}) === ''
+        && P.redlineSourceOf({ sources: [{ id: 's1', url: 'https://example.com/s1', title: '来源一' }] }) === 'https://example.com/s1',
+      row.slice(0, 160));
+    // 收集时保留界面未编辑的字段（sourced/catalog_key/source_refs/sources 等）：保存 PUT 不丢来源关联。
+    const fakeRow = {
+      dataset: { rRaw: JSON.stringify({ kind: 'format', pattern: 'format:para_dash', sourced: true, catalog_key: 'k1', source_refs: ['s1'], sources: [{ id: 's1', url: 'https://example.com/s1' }], catalog_version: '1.0.0' }) },
+      querySelector: (s) => ({
+        '[data-r-kind]': { value: 'format' }, '[data-r-pattern]': { value: 'format:para_dash' },
+        '[data-r-note]': { value: '格式说明' }, '[data-r-exceptions]': { value: '' },
+        '[data-r-source]': { value: '' }, '[data-r-enabled]': { checked: true }
+      }[s])
+    };
+    const savedRedlineBox = containers['#redline-rows'];
+    containers['#redline-rows'] = { querySelectorAll: () => [fakeRow] };
+    const collected = P.collectRedlineRows();
+    if (savedRedlineBox === undefined) delete containers['#redline-rows']; else containers['#redline-rows'] = savedRedlineBox;
+    check('G2-CANON-15b 保存红线时保留 sourced/catalog_key/source_refs/sources 等服务端字段（不因界面未编辑而丢）',
+      collected.length === 1 && collected[0].kind === 'format' && collected[0].sourced === true
+        && collected[0].catalog_key === 'k1' && collected[0].source_refs[0] === 's1'
+        && collected[0].sources[0].url === 'https://example.com/s1' && collected[0].catalog_version === '1.0.0',
+      JSON.stringify(collected));
+    const fmtHit = P.buildRedlineScanText({ total: 1, hits: [{ kind: 'format', pattern: 'format:para_dash', note: '', count: 1 }] });
+    const scanHtml = sandbox.redlineScanSummaryHtml ? sandbox.redlineScanSummaryHtml({ enabled: true, total: 1, hits: [{ kind: 'format', note: '格式说明', count: 2 }] }) : '';
+    check('G2-CANON-16 红线命中展示新 kind 不出现 undefined（扫描文本标出 AI 味格式；缺字段有占位）',
+      fmtHit.includes('AI 味格式') && fmtHit.includes('format:para_dash') && !fmtHit.includes('undefined')
+        && scanHtml.includes('AI 味格式') && !scanHtml.includes('undefined'),
+      JSON.stringify({ fmtHit, scanHtml }));
+  }
+
+  // 6) 题材/手感设置入口（GET/PUT /novel/genre_contract）
+  {
+    const savedApi = sandbox.api; const savedToast = sandbox.toast; const savedWorkId = P.state.workId; const savedChapter = P.state.currentChapterId; const savedCtx = P.state.aiContext;
+    const calls = [];
+    P.state.workId = 2; P.state.currentChapterId = 107; P.state.aiContext = { assembled: 'ctx' };
+    sandbox.api = async (p, o = {}) => {
+      calls.push({ p: String(p), o });
+      if (String(p).includes('/novel/genre_contract') && (o.method || 'GET') === 'GET') {
+        return { ok: true, contract: { genre: 'urban', world_mode: 'realistic', source: 'manual', tone: { humor: 'light', meme: 'off', teasing: 'medium', slack: 'high' }, block: '题材边界块ABC' }, feedback: [] };
+      }
+      if (String(p).includes('/ai_context')) return { assembled: 'ctx', context_manifest: [], context_stats: { truncatedLayers: 0 } };
+      return { ok: true };
+    };
+    sandbox.toast = () => {};
+    containers['#modal-root'].innerHTML = '';
+    let openErr = '';
+    try { await P.handleAction('open-genre-settings', { dataset: { action: 'open-genre-settings' } }); } catch (e) { openErr = e.message; }
+    const modalHtml = String(containers['#modal-root'].innerHTML);
+    check('G2-CANON-17 题材与手感弹窗读取 GET /novel/genre_contract 并渲染 genre/world_mode/四类 tone 控件',
+      !openErr && calls.some((c) => c.p.includes('/novel/genre_contract?work_id=2'))
+        && modalHtml.includes('genre-contract-genre') && modalHtml.includes('genre-contract-world-mode')
+        && modalHtml.includes('genre-contract-tone-humor') && modalHtml.includes('genre-contract-tone-meme')
+        && modalHtml.includes('genre-contract-tone-teasing') && modalHtml.includes('genre-contract-tone-slack')
+        && modalHtml.includes('save-genre-settings') && modalHtml.includes('题材边界块ABC'),
+      openErr || modalHtml.slice(0, 120));
+    // 保存：注册假控件（El 桩不解析 innerHTML）
+    const els = [
+      mkEl('genre-contract-genre', 'input'), mkEl('genre-contract-world-mode', 'select'),
+      mkEl('genre-contract-tone-humor', 'select'), mkEl('genre-contract-tone-meme', 'select'),
+      mkEl('genre-contract-tone-teasing', 'select'), mkEl('genre-contract-tone-slack', 'select')
+    ];
+    els[0].value = 'xuanhuan'; els[1].value = 'high_fantasy';
+    els[2].value = 'medium'; els[3].value = 'high'; els[4].value = 'light'; els[5].value = 'off';
+    let saveErr = '';
+    try { await P.handleAction('save-genre-settings', { dataset: { action: 'save-genre-settings' } }); } catch (e) { saveErr = e.message; }
+    const put = calls.find((c) => c.p === '/novel/genre_contract' && c.o && c.o.method === 'PUT');
+    const ctxRefresh = calls.find((c) => c.p.includes('/ai_context') && c.p.includes('stage=draft'));
+    els.forEach((el, i) => { const id = ['genre-contract-genre', 'genre-contract-world-mode', 'genre-contract-tone-humor', 'genre-contract-tone-meme', 'genre-contract-tone-teasing', 'genre-contract-tone-slack'][i]; registered.delete('#' + id); });
+    P.state.workId = savedWorkId; P.state.currentChapterId = savedChapter; P.state.aiContext = savedCtx;
+    sandbox.api = savedApi; sandbox.toast = savedToast;
+    check('G2-CANON-18 保存题材/手感：PUT 带 genre/world_mode/四类 tone，保存后刷新上下文（stage=draft）',
+      !saveErr && !!put && put.o.body.work_id === 2 && put.o.body.genre === 'xuanhuan' && put.o.body.world_mode === 'high_fantasy'
+        && put.o.body.tone.humor === 'medium' && put.o.body.tone.meme === 'high' && put.o.body.tone.teasing === 'light' && put.o.body.tone.slack === 'off'
+        && !!ctxRefresh,
+      saveErr || JSON.stringify({ put: put && put.o.body, refresh: !!ctxRefresh }));
+  }
+
+  // 7) 手动 AI 写作链路：成文前判断 → 建 change set → 成文 → 成文后提取 PATCH → 审阅 → revise 重生成
+  {
+    const saved = {
+      api: sandbox.api, toast: sandbox.toast, directAIWrite: sandbox.directAIWrite, streamAIDirectWrite: sandbox.streamAIDirectWrite,
+      verifyAIDraft: sandbox.verifyAIDraft, runHarnessJob: sandbox.runHarnessJob, showBlueprintConfirm: sandbox.showBlueprintConfirm,
+      showAIWritingResult: sandbox.showAIWritingResult, applyAIWritingArticle: sandbox.applyAIWritingArticle,
+      showAITaskProgress: sandbox.showAITaskProgress, reportClientLog: sandbox.reportClientLog,
+      workId: P.state.workId, work: P.state.work, currentChapterId: P.state.currentChapterId, chapters: P.state.chapters,
+      apiConfigs: P.state.apiConfigs, activeConfigId: P.state.activeConfigId, aiContext: P.state.aiContext,
+      aiTaskRunning: P.state.aiTaskRunning, aiWritePipelineRunning: P.state.aiWritePipelineRunning
+    };
+    const prevEditor = containers['#editor-content'];
+    const editor = mkEl('editor-content', 'div');
+    editor.innerHTML = '<p>原文</p>'; editor.dataset = { chapterId: '107' };
+    containers['#editor-content'] = editor;
+    P.state.workId = 2; P.state.work = { id: 2, title: '测试作品' }; P.state.currentChapterId = 107;
+    P.state.chapters = [{ id: 107, title: '第107章', target_words: 2500, content: '<p>原文</p>' }];
+    P.state.aiContext = null; P.state.aiTaskRunning = false; P.state.aiWritePipelineRunning = false;
+    P.state.apiConfigs = [{ id: 1, api_key: 'sk-test', base_url: 'https://api.deepseek.com', model: 'deepseek-flash', temperature: 0.8, max_tokens: 4096 }];
+    P.state.activeConfigId = 1;
+    const toasts = []; sandbox.toast = (m) => { toasts.push(String(m)); };
+    sandbox.reportClientLog = () => {};
+    sandbox.showAITaskProgress = () => ({ note() {}, close() {}, track: () => () => {}, runCancel() {}, update() {}, setCancel() {} });
+
+    const directPrompts = [];
+    const preJson = { summary: '成文前概述', changes: [{ op: 'add', target: 'character', name: '新同学', data: { name: '新同学', status: '普通学生' }, reason: '蓝图中出现新同学', evidence: '蓝图情节点一' }] };
+    const postJson = { summary: '成文后概述', changes: [{ op: 'update', target: 'character', name: '主角', data: { name: '主角', status: '受伤' }, reason: '正文写了受伤', evidence: '他捂着伤口' }] };
+    const bp = { scene_goal: '雨夜摊牌', plot_points: '对峙', conflicts: '旧账', character_changes: '主角动摇', hook: '门外有人', references: '', new_foreshadow: '旧怀表', side_touches: '食堂闲聊' };
+    sandbox.directAIWrite = async (messages) => {
+      const prompt = String((messages && messages[0] && messages[0].content) || '');
+      directPrompts.push(prompt);
+      if (prompt.includes('成文前设定修改判断')) return JSON.stringify(preJson);
+      if (prompt.includes('成文后设定提取')) return JSON.stringify(postJson);
+      if (prompt.includes('第一行必须严格是【蓝图】')) return `【蓝图】\n${JSON.stringify(bp)}`;
+      return '';
+    };
+    let confirmBp = null;
+    sandbox.showBlueprintConfirm = async (b) => { confirmBp = { ...b }; return { ...b, skip: false, target_words: 2500 }; };
+    const prosePrompts = [];
+    const proseTexts = ['正文A：他捂着伤口走出门。', '正文B：按作者设定重写的正文。'];
+    let proseIdx = 0;
+    sandbox.streamAIDirectWrite = async (body) => {
+      prosePrompts.push(String((body && body.messages && body.messages[0] && body.messages[0].content) || ''));
+      const text = proseTexts[Math.min(proseIdx, proseTexts.length - 1)]; proseIdx += 1;
+      return { text, via: 'direct', scan: { enabled: true, total: 0, hits: [] }, proposals: null, usage: null };
+    };
+    sandbox.runHarnessJob = async () => ({ output: '' });
+    sandbox.verifyAIDraft = async () => ({ pass: true, verdict: 'pass', issues: [], deferred: [], beats: [], blocked: false });
+    const apiCalls = [];
+    const ctxStub = {
+      assembled: '【装配正文】主角林昭。',
+      genre_contract: { genre: 'urban', world_mode: 'realistic', block: '题材边界块XYZ', allowed: ['日常'], forbidden: ['超自然'], source: 'manual' },
+      narrative_blocks: { rhythm: '节奏块R', threads: '支线块T', foreshadow: '伏笔块F' },
+      canon_feedback: ['上次反馈：别乱加超能力'],
+      context_manifest: [], context_stats: { truncatedLayers: 0 }
+    };
+    sandbox.api = async (p, o = {}) => {
+      const u = String(p); const method = String((o && o.method) || 'GET').toUpperCase();
+      apiCalls.push({ u, method, body: o && o.body });
+      if (u.includes('/ai_context')) return ctxStub;
+      if (u.includes('/novel/chapter_blueprint')) return { ok: true };
+      if (u === '/novel/canon/change-sets' && method === 'POST') {
+        return { ok: true, change_set: { id: 77, status: 'draft', revision: 1, summary: preJson.summary, items: [{ id: 701, seq: 1, op: 'add', target: 'character', name: '新同学', before_json: '{}', after_json: JSON.stringify(preJson.changes[0].data), reason: '蓝图中出现新同学', evidence: '蓝图情节点一' }] } };
+      }
+      if (u === '/novel/canon/change-sets/77' && method === 'PATCH') {
+        return { ok: true, change_set: { id: 77, status: 'draft', revision: 1, summary: postJson.summary, items: [
+          { id: 701, seq: 1, op: 'add', target: 'character', name: '新同学', before_json: '{}', after_json: JSON.stringify(preJson.changes[0].data), reason: '蓝图中出现新同学', evidence: '蓝图情节点一' },
+          { id: 702, seq: 2, op: 'update', target: 'character', name: '主角', before_json: '{}', after_json: JSON.stringify(postJson.changes[0].data), reason: '正文写了受伤', evidence: '他捂着伤口' }
+        ] } };
+      }
+      if (u === '/novel/canon/change-sets/77/revise' && method === 'POST') {
+        return { ok: true, change_set: { id: 78, status: 'draft', revision: 2, summary: '作者修订', items: [
+          { id: 801, seq: 1, op: 'add', target: 'character', name: '新同学（作者定）', before_json: '{}', after_json: '{"name":"新同学（作者定）"}', reason: '作者编辑', evidence: '蓝图情节点一' },
+          { id: 802, seq: 2, op: 'update', target: 'character', name: '主角', before_json: '{}', after_json: JSON.stringify(postJson.changes[0].data), reason: '正文写了受伤', evidence: '他捂着伤口' }
+        ] }, feedback: [{ action: 'edit', target: 'character', author_note: '改成这样', author_value: { name: '新同学（作者定）' } }] };
+      }
+      if (u === '/novel/canon/change-sets/78' && method === 'PATCH') {
+        return { ok: true, change_set: { id: 78, status: 'draft', revision: 2, summary: '作者修订', items: [
+          { id: 801, seq: 1, op: 'add', target: 'character', name: '新同学（作者定）', before_json: '{}', after_json: '{"name":"新同学（作者定）"}', reason: '作者编辑', evidence: '蓝图情节点一' }
+        ] } };
+      }
+      if (u.includes('/novel/scan')) return { ok: true, total: 0, hits: [] };
+      if (u.includes('/ai/eval')) return { ok: true };
+      return { ok: true };
+    };
+    const resultCalls = [];
+    sandbox.showAIWritingResult = async (article, scan, proposals, target, jobId, meta) => {
+      resultCalls.push({ article, meta });
+      if (resultCalls.length === 1) {
+        P.state.pendingCanonRevise = {
+          changeSetId: Number(meta.canonChangeSet && meta.canonChangeSet.id),
+          decisions: [{ item_id: 701, action: 'edit', value: { name: '新同学（作者定）' }, note: '改成这样' }],
+          note: '整体备注'
+        };
+        return 'revise_canon';
+      }
+      return 'replace';
+    };
+    const applied = [];
+    sandbox.applyAIWritingArticle = async (...a) => { applied.push(a); };
+    let flowErr = '';
+    try { await P.performToolbarAIWrite('续写本章'); } catch (e) { flowErr = e.message; }
+
+    const preJudgePrompt = directPrompts.find((x) => x.includes('成文前设定修改判断')) || '';
+    const postJudgePrompts = directPrompts.filter((x) => x.includes('成文后设定提取'));
+    const createCall = apiCalls.find((c) => c.u === '/novel/canon/change-sets' && c.method === 'POST');
+    const patch77 = apiCalls.find((c) => c.u === '/novel/canon/change-sets/77' && c.method === 'PATCH');
+    const reviseCall = apiCalls.find((c) => c.u === '/novel/canon/change-sets/77/revise');
+    check('G2-CANON-19 蓝图确认后调用一次成文前设定修改判断（含上下文/题材/叙事块/反馈/蓝图/请求，协议 JSON）',
+      !flowErr && directPrompts.filter((x) => x.includes('成文前设定修改判断')).length === 1
+        && preJudgePrompt.includes('题材边界块XYZ') && preJudgePrompt.includes('节奏块R')
+        && preJudgePrompt.includes('上次反馈：别乱加超能力') && preJudgePrompt.includes('已确认的本章蓝图')
+        && preJudgePrompt.includes('雨夜摊牌') && preJudgePrompt.includes('续写本章')
+        && preJudgePrompt.includes('"changes"') && preJudgePrompt.includes('题材内你可以自由新增/修改/删除/回收'),
+      flowErr || preJudgePrompt.slice(0, 100));
+    check('G2-CANON-20 蓝图可选字段 new_foreshadow/side_touches 经解析与确认保留',
+      !!confirmBp && confirmBp.new_foreshadow === '旧怀表' && confirmBp.side_touches === '食堂闲聊',
+      JSON.stringify({ nf: confirmBp && confirmBp.new_foreshadow, st: confirmBp && confirmBp.side_touches }));
+    check('G2-CANON-21 创建 manual change set（带成文前 changes），成文提示词按草稿正典写且带题材/叙事/反馈',
+      !!createCall && createCall.body.mode === 'manual' && createCall.body.work_id === 2 && createCall.body.chapter_id === 107
+        && createCall.body.summary === '成文前概述' && createCall.body.changes[0].name === '新同学'
+        && prosePrompts.length >= 1
+        && prosePrompts[0].includes('本次草稿设定变更（草稿正典') && prosePrompts[0].includes('新同学')
+        && prosePrompts[0].includes('题材边界块XYZ') && prosePrompts[0].includes('节奏块R') && prosePrompts[0].includes('支线块T') && prosePrompts[0].includes('伏笔块F')
+        && prosePrompts[0].includes('上次反馈：别乱加超能力') && prosePrompts[0].includes('旧怀表') && prosePrompts[0].includes('食堂闲聊'),
+      JSON.stringify({ create: createCall && createCall.body && createCall.body.summary, prose: prosePrompts[0] && prosePrompts[0].slice(0, 60) }));
+    check('G2-CANON-22 成文后调用设定提取（输入正文+题材+当前变更集），PATCH append_changes 追加且面板 meta 带完整 change_set',
+      postJudgePrompts.length >= 1 && postJudgePrompts[0].includes('正文A：他捂着伤口走出门。') && postJudgePrompts[0].includes('新同学')
+        && !!patch77 && patch77.body.append_changes[0].name === '主角' && patch77.body.append_changes[0].data.status === '受伤'
+        && resultCalls.length === 2 && resultCalls[0].meta.canonChangeSet && resultCalls[0].meta.canonChangeSet.id === 77
+        && resultCalls[0].meta.canonChangeSet.items.length === 2 && resultCalls[0].meta.canonJudgeDegraded === false && resultCalls[0].meta.canonExtractDegraded === false,
+      JSON.stringify({ post: postJudgePrompts.length, patch: patch77 && patch77.body, rc: resultCalls.length, cs: resultCalls[0] && resultCalls[0].meta.canonChangeSet && resultCalls[0].meta.canonChangeSet.id }));
+    check('G2-CANON-23 「按我的设定重新成书」：revise 带决策/编辑值/备注 → 用新 items + 反馈重生成正文（不重走蓝图确认）→ 再次弹出审阅',
+      !!reviseCall && reviseCall.body.decisions[0].item_id === 701 && reviseCall.body.decisions[0].action === 'edit'
+        && reviseCall.body.decisions[0].value.name === '新同学（作者定）' && reviseCall.body.decisions[0].note === '改成这样'
+        && reviseCall.body.note === '整体备注'
+        && prosePrompts.length === 2 && prosePrompts[1].includes('新同学（作者定）')
+        && prosePrompts[1].includes('作者对 AI 设定修改的反馈') && prosePrompts[1].includes('改成这样')
+        && resultCalls.length === 2 && resultCalls[1].meta.canonChangeSet && resultCalls[1].meta.canonChangeSet.id === 78
+        && applied.length === 1 && applied[0][0] === 'replace' && applied[0][1] === '正文B：按作者设定重写的正文。',
+      JSON.stringify({ revise: reviseCall && reviseCall.body, proseCount: prosePrompts.length, applied: applied.length, rc: resultCalls.length }));
+
+    // 降级路径：判断/提取失败不阻断成文，但如实提示
+    const saved2 = {
+      directAIWrite: sandbox.directAIWrite, streamAIDirectWrite: sandbox.streamAIDirectWrite,
+      verifyAIDraft: sandbox.verifyAIDraft, showBlueprintConfirm: sandbox.showBlueprintConfirm,
+      showAIWritingResult: sandbox.showAIWritingResult, applyAIWritingArticle: sandbox.applyAIWritingArticle,
+      api: sandbox.api, toast: sandbox.toast
+    };
+    sandbox.showBlueprintConfirm = async (b) => ({ ...b, skip: false, target_words: 2000 });
+    sandbox.streamAIDirectWrite = async () => ({ text: '降级正文。', via: 'direct', scan: { enabled: true, total: 0, hits: [] }, proposals: null, usage: null });
+    sandbox.verifyAIDraft = async () => ({ pass: true, verdict: 'pass', issues: [], deferred: [], beats: [], blocked: false });
+    const runDegrade = async (mode) => {
+      const toasts2 = [];
+      const results = [];
+      const applied2 = [];
+      sandbox.toast = (m) => { toasts2.push(String(m)); };
+      sandbox.directAIWrite = async (messages) => {
+        const prompt = String((messages && messages[0] && messages[0].content) || '');
+        if (prompt.includes('第一行必须严格是【蓝图】')) return `【蓝图】\n${JSON.stringify({ scene_goal: '目标', plot_points: '点' })}`;
+        if (mode === 'judge_fail') return '这不是 JSON';
+        // create_fail：成文前判断成功（随后建集 404），成文后提取失败
+        if (prompt.includes('成文前设定修改判断')) return JSON.stringify(preJson);
+        return '这不是 JSON';
+      };
+      sandbox.api = async (p, o = {}) => {
+        const u = String(p);
+        if (u.includes('/ai_context')) return ctxStub;
+        if (u.includes('/novel/canon/change-sets')) { const e = new Error('canon 接口不可用'); e.status = 404; throw e; }
+        if (u.includes('/novel/scan')) return { ok: true, total: 0, hits: [] };
+        return { ok: true };
+      };
+      sandbox.showAIWritingResult = async (article, scan, proposals, target, jobId, meta) => { results.push(meta); return 'insert'; };
+      sandbox.applyAIWritingArticle = async (...a) => { applied2.push(a); };
+      let err = '';
+      try { await P.performToolbarAIWrite('续写本章'); } catch (e) { err = e.message; }
+      return { toasts: toasts2, results, applied: applied2, err };
+    };
+    const degJudge = await runDegrade('judge_fail');
+    check('G2-CANON-24 成文前判断失败不阻断成文：toast 如实提示「本次未能判断设定修改」，面板 meta 标记降级',
+      !degJudge.err && degJudge.results.length === 1 && degJudge.applied.length === 1
+        && degJudge.toasts.some((t) => t.includes('本次未能判断设定修改'))
+        && degJudge.toasts.some((t) => t.includes('成文后设定提取未能完成'))
+        && degJudge.results[0].canonChangeSet === null && degJudge.results[0].canonJudgeDegraded === true && degJudge.results[0].canonExtractDegraded === true,
+      degJudge.err || JSON.stringify({ toasts: degJudge.toasts, meta: degJudge.results[0] && { j: degJudge.results[0].canonJudgeDegraded, e: degJudge.results[0].canonExtractDegraded } }));
+    const degCreate = await runDegrade('create_fail');
+    check('G2-CANON-25 建集失败/成文后提取失败不阻断成文：如实提示"设定修改草稿未能保存/提取未完成"，不伪造 change_set',
+      !degCreate.err && degCreate.results.length === 1 && degCreate.applied.length === 1
+        && degCreate.toasts.some((t) => t.includes('设定修改草稿未能保存到设定库'))
+        && degCreate.toasts.some((t) => t.includes('成文后设定提取未能完成'))
+        && degCreate.results[0].canonChangeSet === null && degCreate.results[0].canonJudgeDegraded === false && degCreate.results[0].canonExtractDegraded === true,
+      degCreate.err || JSON.stringify({ toasts: degCreate.toasts, meta: degCreate.results[0] && { j: degCreate.results[0].canonJudgeDegraded, e: degCreate.results[0].canonExtractDegraded } }));
+
+    // 恢复
+    sandbox.api = saved.api; sandbox.toast = saved.toast; sandbox.directAIWrite = saved.directAIWrite;
+    sandbox.streamAIDirectWrite = saved.streamAIDirectWrite; sandbox.verifyAIDraft = saved.verifyAIDraft;
+    sandbox.runHarnessJob = saved.runHarnessJob; sandbox.showBlueprintConfirm = saved.showBlueprintConfirm;
+    sandbox.showAIWritingResult = saved.showAIWritingResult; sandbox.applyAIWritingArticle = saved.applyAIWritingArticle;
+    sandbox.showAITaskProgress = saved.showAITaskProgress; sandbox.reportClientLog = saved.reportClientLog;
+    sandbox.toast = saved.toast;
+    P.state.workId = saved.workId; P.state.work = saved.work; P.state.currentChapterId = saved.currentChapterId;
+    P.state.chapters = saved.chapters; P.state.apiConfigs = saved.apiConfigs; P.state.activeConfigId = saved.activeConfigId;
+    P.state.aiContext = saved.aiContext; P.state.aiTaskRunning = saved.aiTaskRunning; P.state.aiWritePipelineRunning = saved.aiWritePipelineRunning;
+    if (prevEditor === undefined) delete containers['#editor-content']; else containers['#editor-content'] = prevEditor;
+  }
+}
+
+// ==================== 2026-12-19（task-2）：前端状态机 / 提示词 / canon 决策 / 归档角色 补修断言 ====================
+// 对应代码审查报告 CR-04/05/06/20/27/28/29/31/32/13（前端部分）、P3-06/10/13。
+{
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const savedGlobal = {
+    api: sandbox.api, toast: sandbox.toast, directAIWrite: sandbox.directAIWrite, streamAIDirectWrite: sandbox.streamAIDirectWrite,
+    verifyAIDraft: sandbox.verifyAIDraft, runHarnessJob: sandbox.runHarnessJob, showBlueprintConfirm: sandbox.showBlueprintConfirm,
+    showAIWritingResult: sandbox.showAIWritingResult, applyAIWritingArticle: sandbox.applyAIWritingArticle,
+    showAITaskProgress: sandbox.showAITaskProgress, reportClientLog: sandbox.reportClientLog,
+    askAIQuestion: sandbox.askAIQuestion, openModal: sandbox.openModal, closeModal: sandbox.closeModal,
+    flushEditorSaves: sandbox.flushEditorSaves, render: sandbox.render, confirm: sandbox.confirm,
+  };
+  const savedState = {
+    workId: P.state.workId, work: P.state.work, currentChapterId: P.state.currentChapterId, chapters: P.state.chapters,
+    apiConfigs: P.state.apiConfigs, activeConfigId: P.state.activeConfigId, aiContext: P.state.aiContext,
+    aiTaskRunning: P.state.aiTaskRunning, aiWritePipelineRunning: P.state.aiWritePipelineRunning,
+    pendingAIFinal: P.state.pendingAIFinal, pendingAIArticle: P.state.pendingAIArticle, pendingCanonSelection: P.state.pendingCanonSelection,
+    pendingCanonRevise: P.state.pendingCanonRevise, pendingReviewDiff: P.state.pendingReviewDiff,
+    pendingProposalSelection: P.state.pendingProposalSelection, pendingReview: P.state.pendingReview,
+    activeCanonDraft: P.state.activeCanonDraft, showArchivedCharacters: P.state.showArchivedCharacters,
+    characters: P.state.characters, relations: P.state.relations, plotlines: P.state.plotlines,
+    plotlineCharacters: P.state.plotlineCharacters, currentCharacterId: P.state.currentCharacterId,
+  };
+  const prevEditor = containers['#editor-content'];
+  const editor = mkEl('editor-content', 'div');
+  editor.innerHTML = '<p>原文</p>';
+  editor.dataset = { chapterId: '107' };
+  containers['#editor-content'] = editor;
+  const stopBar = mkEl('ai-write-stop-bar', 'div');
+  stopBar.hidden = true;
+
+  const baseCtxStub = {
+    assembled: '【装配正文】主角林昭。',
+    genre_contract: { genre: 'urban', world_mode: 'realistic', block: '题材边界块XYZ', allowed: ['日常'], forbidden: ['超自然'], source: 'manual' },
+    narrative_blocks: { rhythm: '节奏块R', threads: '支线块T', foreshadow: '伏笔块F' },
+    canon_feedback: [], context_manifest: [], context_stats: { truncatedLayers: 0 }
+  };
+  const bpStub = { scene_goal: '雨夜摊牌', plot_points: '对峙', conflicts: '旧账', character_changes: '主角动摇', hook: '门外有人', references: '' };
+  const preJson = { summary: '成文前概述', changes: [{ op: 'add', target: 'character', name: '新同学', data: { name: '新同学', status: '普通学生' }, reason: '蓝图', evidence: '点一' }] };
+  const postJson = { summary: '成文后概述', changes: [{ op: 'update', target: 'character', name: '主角', data: { name: '主角', status: '受伤' }, reason: '受伤', evidence: '他捂着伤口' }] };
+
+  const csFor = (id) => {
+    const rev = Number(id) > 77 ? Number(id) - 76 : 1;
+    return {
+      id, status: 'draft', revision: rev, summary: rev > 1 ? '作者修订' : preJson.summary,
+      items: rev > 1
+        ? [
+          { id: id * 10 + 1, seq: 1, op: 'add', target: 'character', name: '新同学（作者定）', before_json: '{}', after_json: '{"name":"新同学（作者定）"}', reason: '作者编辑', evidence: '点一' },
+          { id: id * 10 + 2, seq: 2, op: 'update', target: 'character', name: '主角', before_json: '{}', after_json: JSON.stringify(postJson.changes[0].data), reason: '受伤', evidence: '他捂着伤口' }
+        ]
+        : [
+          { id: 701, seq: 1, op: 'add', target: 'character', name: '新同学', before_json: '{}', after_json: JSON.stringify(preJson.changes[0].data), reason: '蓝图', evidence: '点一' },
+          { id: 702, seq: 2, op: 'update', target: 'character', name: '主角', before_json: '{}', after_json: JSON.stringify(postJson.changes[0].data), reason: '受伤', evidence: '他捂着伤口' }
+        ]
+    };
+  };
+
+  // 启动一次「已确认蓝图 → 设定判断 → 建集 → 成文 → 质检 → 提取 → 结果弹窗」的完整手动管线所需桩。
+  const setupPipeline = (opts = {}) => {
+    const rec = { toasts: [], evalPosts: [], api: [], applies: [], results: [], discards: [], revises: [], adopts: [] };
+    P.state.workId = 2; P.state.work = { id: 2, title: '第2部' };
+    P.state.currentChapterId = 107;
+    P.state.chapters = [{ id: 107, title: '第107章', target_words: 2500, content: '<p>原文</p>' }];
+    P.state.aiContext = { ...baseCtxStub };
+    P.state.aiTaskRunning = false; P.state.aiWritePipelineRunning = false;
+    P.state.apiConfigs = [{ id: 1, api_key: 'sk-test', base_url: 'https://api.deepseek.com', model: 'deepseek-flash', temperature: 0.8, max_tokens: 4096 }];
+    P.state.activeConfigId = 1;
+    P.state.pendingAIFinal = null; P.state.pendingAIArticle = null; P.state.pendingCanonSelection = null;
+    P.state.pendingCanonRevise = null; P.state.pendingReviewDiff = null; P.state.pendingProposalSelection = null;
+    P.state.pendingReview = null; P.state.activeCanonDraft = null;
+    stopBar.hidden = true;
+    sandbox.toast = (m) => rec.toasts.push(String(m));
+    sandbox.reportClientLog = () => {};
+    sandbox.openModal = savedGlobal.openModal;
+    sandbox.closeModal = savedGlobal.closeModal;
+    sandbox.showAITaskProgress = () => ({ note() {}, close() {}, track: () => () => {}, runCancel() {}, update() {}, setCancel() {} });
+    sandbox.directAIWrite = opts.directAIWrite || (async (messages) => {
+      const prompt = String((messages && messages[0] && messages[0].content) || '');
+      if (prompt.includes('第一行必须严格是【蓝图】')) return `【蓝图】\n${JSON.stringify(bpStub)}`;
+      if (prompt.includes('成文前设定修改判断')) return JSON.stringify(preJson);
+      if (prompt.includes('成文后设定提取')) return JSON.stringify(postJson);
+      return '';
+    });
+    sandbox.streamAIDirectWrite = async () => ({ text: '正文A：他捂着伤口走出门。', via: 'direct', scan: { enabled: true, total: 0, hits: [] }, proposals: null, usage: null });
+    sandbox.verifyAIDraft = async () => ({ pass: true, verdict: 'pass', issues: [], deferred: [], beats: [], blocked: false });
+    sandbox.showBlueprintConfirm = async (b) => ({ ...b, skip: false, target_words: 2500 });
+    sandbox.runHarnessJob = async () => ({ output: '' });
+    sandbox.askAIQuestion = async () => ({ type: 'skip' });
+    sandbox.applyAIWritingArticle = async (...a) => { rec.applies.push(a); if (opts.applyImpl) return opts.applyImpl(...a); };
+    sandbox.showAIWritingResult = opts.useRealResult
+      ? savedGlobal.showAIWritingResult
+      : (async (article, scan, proposals, target, jobId, meta) => {
+        rec.results.push({ article, meta });
+        return opts.resultModes ? opts.resultModes[Math.min(rec.results.length - 1, opts.resultModes.length - 1)] : 'replace';
+      });
+    sandbox.api = async (url, o = {}) => {
+      const u = String(url); const method = String((o && o.method) || 'GET').toUpperCase();
+      rec.api.push({ u, method, body: o && o.body });
+      if (u.includes('/ai_context')) return { ...baseCtxStub };
+      if (u.includes('/chapters/107')) return { id: 107, content: '<p>原文</p>', content_hash: 'H1', updated_at: 'T1' };
+      if (u.includes('/novel/chapter_blueprint')) return { ok: true };
+      if (u === '/novel/canon/change-sets' && method === 'POST') return { ok: true, change_set: csFor(77) };
+      let m = /^\/novel\/canon\/change-sets\/(\d+)$/.exec(u);
+      if (m && method === 'PATCH') return { ok: true, change_set: csFor(Number(m[1])) };
+      m = /^\/novel\/canon\/change-sets\/(\d+)\/revise$/.exec(u);
+      if (m && method === 'POST') {
+        rec.revises.push({ id: Number(m[1]), body: o.body });
+        if (opts.reviseFailOnce && rec.revises.length === 1) { const e = new Error('模拟修订失败'); e.status = 500; throw e; }
+        const newId = Number(m[1]) + 1;
+        return { ok: true, change_set: csFor(newId), feedback: [{ action: 'note', target: 'character', author_note: '作者备注', author_value: { name: '新同学（作者定）' } }] };
+      }
+      m = /^\/novel\/canon\/change-sets\/(\d+)\/discard$/.exec(u);
+      if (m && method === 'POST') { rec.discards.push(Number(m[1])); return { ok: true }; }
+      if (u.includes('/novel/adopt')) { rec.adopts.push(o.body); return { ok: true, adopt: { legacy: { events: 0, memories: 0 }, chapter_updated_at: 'v2' } }; }
+      if (u.includes('/novel/review') && method === 'PUT') return { ok: true, review_id: 1, findings_accepted: 0, findings_rejected: 0, findings_shape_defects: 0, findings_state: 'empty', quote_base: {} };
+      if (u.includes('/novel/scan')) return { ok: true, total: 0, hits: [] };
+      if (u.includes('/novel/continuity_guard')) return { ok: true, findings: [] };
+      if (u.includes('/ai/eval')) { rec.evalPosts.push(o.body); return { ok: true }; }
+      if (u.includes('/novel/draft')) return { ok: true };
+      return { ok: true };
+    };
+    return rec;
+  };
+
+  // ---------- CR-04：结果弹窗打开时点「停止本次写作」→ 取消收口、互斥释放、停止条隐藏、后续 apply 被拒 ----------
+  {
+    const rec = setupPipeline({ useRealResult: true });
+    containers['#modal-root'].innerHTML = '';
+    const p = P.performToolbarAIWrite('续写本章');
+    let opened = false;
+    for (let i = 0; i < 200 && !opened; i += 1) {
+      await sleep(10);
+      opened = String(containers['#modal-root'].innerHTML).includes('AI 写作结果');
+    }
+    const runningBefore = P.state.aiWritePipelineRunning === true && stopBar.hidden === false && typeof P.state.pendingAIFinal === 'function';
+    const pendingBefore = P.state.pendingAIFinal;
+    await P.handleAction('ai-write-stop', { dataset: { action: 'ai-write-stop' } }, {});
+    let settled = 'pending';
+    await Promise.race([p.then(() => { settled = 'resolved'; }), sleep(1200).then(() => { settled = 'timeout'; })]);
+    // 取消之后即使再点「替换当前正文」，也不得再采纳已取消的正文/设定
+    await P.handleAction('ai-writing-replace', { dataset: { action: 'ai-writing-replace' } }, {});
+    await sleep(30);
+    check('CR-04 结果弹窗打开时「停止本次写作」：Promise 以取消收口、互斥释放、停止条隐藏、草稿清理、已取消稿不能再被采纳',
+      opened && runningBefore && !!pendingBefore && settled === 'resolved'
+        && P.state.aiWritePipelineRunning === false && stopBar.hidden === true
+        && P.state.pendingAIFinal === null && P.state.activeCanonDraft === null
+        && rec.discards.includes(77) && rec.adopts.length === 0 && rec.applies.length === 0
+        && rec.toasts.some((t) => t.includes('已取消 AI 写作')),
+      JSON.stringify({ opened, runningBefore, settled, running: P.state.aiWritePipelineRunning, barHidden: stopBar.hidden, pending: P.state.pendingAIFinal === null, discards: rec.discards, adopts: rec.adopts.length, applies: rec.applies.length, toasts: rec.toasts.slice(-3) }));
+    containers['#modal-root'].innerHTML = '';
+  }
+
+  // ---------- CR-05 + CR-06：先审稿再应用 → 结果 Promise 收口/互斥释放；审稿 prompt 注入草稿正典与决策 ----------
+  {
+    const rec = setupPipeline({ useRealResult: true });
+    const reviewJobs = [];
+    sandbox.runHarnessJob = async (job, label) => {
+      reviewJobs.push({ job, label });
+      return { output: JSON.stringify({ summary: '总评', issues: ['问题一'], strengths: [], deferred: [] }), job_id: 'job-rev-1' };
+    };
+    containers['#modal-root'].innerHTML = '';
+    const p = P.performToolbarAIWrite('续写本章');
+    let opened = false;
+    for (let i = 0; i < 200 && !opened; i += 1) {
+      await sleep(10);
+      opened = String(containers['#modal-root'].innerHTML).includes('AI 写作结果');
+    }
+    const savedQSA = sandbox.document.querySelectorAll;
+    sandbox.document.querySelectorAll = (sel) => (sel === '[data-canon-item]' ? [{
+      dataset: { itemId: '701' },
+      querySelector: (s) => ({
+        '[data-canon-action]': { value: 'edit' },
+        '[data-canon-note]': { value: '改成这样' },
+        '[data-canon-value]': { value: '{"name":"新同学（作者定）"}' }
+      }[s])
+    }] : []);
+    await P.handleAction('ai-writing-review', { dataset: { action: 'ai-writing-review' } }, {});
+    sandbox.document.querySelectorAll = savedQSA;
+    let settled = 'pending';
+    await Promise.race([p.then(() => { settled = 'resolved'; }), sleep(1200).then(() => { settled = 'timeout'; })]);
+    const afterPipeline = {
+      running: P.state.aiWritePipelineRunning, barHidden: stopBar.hidden, activeDraft: P.state.activeCanonDraft,
+      pendingFinal: P.state.pendingAIFinal, selection: P.state.pendingCanonSelection,
+    };
+    // 等审稿流程跑完（它是 fire-and-forget 异步继续的）
+    let reviewDone = false;
+    for (let i = 0; i < 200 && !reviewDone; i += 1) {
+      await sleep(10);
+      reviewDone = !!(P.state.pendingReview && P.state.pendingReview.review);
+    }
+    const reviewPrompt = String((reviewJobs[0] && reviewJobs[0].job && reviewJobs[0].job.prompt) || '');
+    const reviewInfo = P.state.pendingReview && P.state.pendingReview.info;
+    check('CR-05 「先审稿再应用」resolve 结果 Promise：互斥释放、停止条隐藏、activeCanonDraft 清空（管线不再永久挂死）',
+      opened && settled === 'resolved'
+        && afterPipeline.running === false && afterPipeline.barHidden === true && afterPipeline.activeDraft === null
+        && afterPipeline.pendingFinal === null
+        && afterPipeline.selection && afterPipeline.selection.changeSetId === 77 && afterPipeline.selection.chapterId === 107
+        && rec.discards.length === 0,
+      JSON.stringify({ opened, settled, ...afterPipeline, selection: afterPipeline.selection && { id: afterPipeline.selection.changeSetId, ch: afterPipeline.selection.chapterId }, discards: rec.discards }));
+    check('CR-06 审稿 prompt 注入本次草稿正典（含作者决策/备注）；审稿 info 与 pendingReview 带同一份决策',
+      reviewDone && reviewPrompt.includes('本次草稿设定变更（草稿正典，审稿以此为准')
+        && reviewPrompt.includes('新同学') && reviewPrompt.includes('作者改为') && reviewPrompt.includes('作者备注：改成这样')
+        && reviewPrompt.includes('本块是草稿正典：审稿以它为准')
+        && !!reviewInfo && reviewInfo.canonChangeSet && reviewInfo.canonChangeSet.id === 77
+        && Array.isArray(reviewInfo.canonDecisions) && reviewInfo.canonDecisions[0].item_id === 701 && reviewInfo.canonDecisions[0].action === 'edit',
+      JSON.stringify({ reviewDone, hasBlock: reviewPrompt.includes('本次草稿设定变更（草稿正典，审稿以此为准'), hasNote: reviewPrompt.includes('作者备注：改成这样'), jobs: reviewJobs.length }));
+    containers['#modal-root'].innerHTML = '';
+    P.state.pendingReview = null;
+  }
+
+  // ---------- CR-06：审稿/修稿 prompt 正负路径（无草稿正典的旧路径不受影响） ----------
+  {
+    const cs = { id: 9, summary: '成文前概述', items: [{ id: 1, op: 'add', target: 'character', name: '新同学', before_json: '{}', after_json: '{"name":"新同学"}', reason: '蓝图中出现', evidence: '情节点一' }] };
+    const decisions = [{ item_id: 1, action: 'edit', value: { name: '新同学（作者定）' }, note: '改成这样' }];
+    const reviewWith = P.buildAIReviewPrompt('正文', '', '', 0, { canonChangeSet: cs, canonDecisions: decisions });
+    const reviewWithout = P.buildAIReviewPrompt('正文');
+    const revWith = P.buildAIRevisionPrompt('正文', ['问题一'], { canonChangeSet: cs, canonDecisions: decisions });
+    const revWithout = P.buildAIRevisionPrompt('正文', ['问题一']);
+    const patchWith = P.buildAIRevisionPatchPrompt('正文', ['问题一'], { canonChangeSet: cs, canonDecisions: decisions });
+    const patchWithout = P.buildAIRevisionPatchPrompt('正文', ['问题一']);
+    check('CR-06 审稿/修稿提示词注入本次草稿正典与作者决策（正路径）；旧路径（无草稿正典）不注入且保留原文案（负路径）',
+      reviewWith.includes('本次草稿设定变更（草稿正典，审稿以此为准') && reviewWith.includes('新同学')
+        && reviewWith.includes('作者改为') && reviewWith.includes('作者备注：改成这样') && reviewWith.includes('审稿以它为准')
+        && !reviewWithout.includes('本次草稿设定变更（草稿正典')
+        && revWith.includes('本次草稿设定变更（草稿正典，修稿以此为准') && revWith.includes('修稿以本次草稿正典为准')
+        && revWith.includes('不得新增草稿正典没有的设定或事实') && revWith.includes('作者备注：改成这样')
+        && !revWith.includes('修稿不得新增正文与设定里没有的事实或设定')
+        && revWithout.includes('修稿不得新增正文与设定里没有的事实或设定') && !revWithout.includes('本次草稿设定变更（草稿正典')
+        && patchWith.includes('本次草稿设定变更（草稿正典，修稿以此为准') && patchWith.includes('修稿以本次草稿正典为准')
+        && patchWith.includes('作者备注：改成这样')
+        && patchWithout.includes('修稿不得新增正文与设定里没有的事实或设定') && !patchWithout.includes('本次草稿设定变更（草稿正典'),
+      JSON.stringify({ rw: reviewWith.includes('草稿正典，审稿以此为准'), ro: reviewWithout.includes('草稿正典'), vw: revWith.includes('以本次草稿正典为准'), vo: revWithout.includes('不得新增正文与设定'), pw: patchWith.includes('作者备注：改成这样'), po: patchWithout.includes('草稿正典') }));
+  }
+
+  // ---------- CR-20：手动链路题材块不重复（genre_contract 与 narrative_blocks.genre 只保留一份） ----------
+  {
+    const savedCtx20 = P.state.aiContext;
+    P.state.aiContext = {
+      assembled: '【装配正文】主角林昭。',
+      genre_contract: { genre: 'urban', world_mode: 'realistic', source: 'manual', block: '题材契约块ABC', allowed: ['日常'], forbidden: ['超自然'] },
+      narrative_blocks: { genre: '题材契约块ABC', rhythm: '节奏块R', threads: '支线T', foreshadow: '伏笔F' },
+      canon_feedback: [], context_manifest: [], context_stats: { truncatedLayers: 0 }
+    };
+    const prose20 = P.buildAIWritingProsePrompt('续写', { scene_goal: '目标' }, 2000);
+    const review20 = P.buildAIReviewPrompt('正文');
+    const canon20 = P.buildAICanonChangePrompt({ phase: 'pre', initial: '续写', blueprint: { scene_goal: '目标' } });
+    const countProse = (prose20.match(/题材契约块ABC/g) || []).length;
+    const countReview = (review20.match(/题材契约块ABC/g) || []).length;
+    const countCanon = (canon20.match(/题材契约块ABC/g) || []).length;
+    P.state.aiContext = {
+      assembled: '上下文', genre_contract: null,
+      narrative_blocks: { genre: '旧服务端题材块G', rhythm: '节奏R2' },
+      canon_feedback: [], context_manifest: [], context_stats: { truncatedLayers: 0 }
+    };
+    const proseOld = P.buildAIWritingProsePrompt('续写', { scene_goal: '目标' }, 2000);
+    const reviewOld = P.buildAIReviewPrompt('正文');
+    P.state.aiContext = savedCtx20;
+    check('CR-20 题材块不重复：genre_contract 与 narrative_blocks.genre 同时存在时三个手动 prompt 都只出现一次；只有 narrative.genre 时仍保留兜底',
+      countProse === 1 && countReview === 1 && countCanon === 1
+        && prose20.includes('节奏块R') && prose20.includes('支线T') && prose20.includes('伏笔F')
+        && proseOld.includes('旧服务端题材块G') && reviewOld.includes('旧服务端题材块G') && !proseOld.includes('【题材边界（唯一内容硬门禁）】\n题材边界块'),
+      JSON.stringify({ countProse, countReview, countCanon, oldFallback: proseOld.includes('旧服务端题材块G') }));
+  }
+
+  // ---------- CR-28：accept+note 改发 note；草稿正典块输出 author_note ----------
+  {
+    const savedArticle = P.state.pendingAIArticle;
+    const savedQA = sandbox.document.querySelectorAll;
+    P.state.pendingAIArticle = { canonChangeSet: { id: 5, items: [{ id: 11, op: 'add', target: 'term', after_json: '{"title":"词条"}' }] } };
+    sandbox.document.querySelectorAll = (sel) => (sel === '[data-canon-item]' ? [{
+      dataset: { itemId: '11' },
+      querySelector: (s) => ({ '[data-canon-action]': { value: 'accept' }, '[data-canon-note]': { value: '保留这个设定' }, '[data-canon-value]': { value: '{}' } }[s])
+    }] : []);
+    const acceptNote = P.captureCanonSelection();
+    sandbox.document.querySelectorAll = (sel) => (sel === '[data-canon-item]' ? [{
+      dataset: { itemId: '11' },
+      querySelector: (s) => ({ '[data-canon-action]': { value: 'accept' }, '[data-canon-note]': { value: '' }, '[data-canon-value]': { value: '{}' } }[s])
+    }] : []);
+    const acceptPlain = P.captureCanonSelection();
+    sandbox.document.querySelectorAll = savedQA;
+    P.state.pendingAIArticle = savedArticle;
+    const cs = { id: 5, items: [{ id: 11, op: 'add', target: 'term', name: '词条', after_json: '{"title":"词条"}' }] };
+    const blockWithNote = P.canonChangeBlockText({ ...cs, items: [{ ...cs.items[0], author_note: '作者备注存库' }] });
+    const blockNoNote = P.canonChangeBlockText(cs);
+    check('CR-28 「接受 + 备注」改发 action=note（后端才写 setting_feedback）；无备注仍发 accept；草稿正典块输出 author_note',
+      acceptNote.ok && acceptNote.decisions[0].action === 'note' && acceptNote.decisions[0].note === '保留这个设定'
+        && acceptPlain.ok && acceptPlain.decisions[0].action === 'accept' && !('note' in acceptPlain.decisions[0])
+        && blockWithNote.includes('作者备注：作者备注存库') && !blockNoNote.includes('作者备注：'),
+      JSON.stringify({ note: acceptNote.decisions[0], plain: acceptPlain.decisions[0], withNote: blockWithNote.includes('作者备注：作者备注存库'), noNote: blockNoNote.includes('作者备注：') }));
+  }
+
+  // ---------- CR-27：审稿差异里「撤销一处」后保留 canonChangeSetId/canonDecisions（与入账提案选择） ----------
+  {
+    const article = '第一段：陈默走进雨里。\n\n第二段：他站着没动。';
+    const at = (s) => ({ start: article.indexOf(s), end: article.indexOf(s) + s.length });
+    const p1 = '第一段：陈默走进雨里。';
+    const p2 = '第二段：他站着没动。';
+    const patches = [
+      { issue: 1, op: 'replace', anchor: p1, revised: '第一段：陈默撑着伞走进雨里。', ...at(p1) },
+      { issue: 2, op: 'replace', anchor: p2, revised: '第二段：他把伞收了。', ...at(p2) }
+    ];
+    const coverage = [{ issue_id: '1', status: 'patched' }, { issue_id: '2', status: 'patched' }];
+    const savedSel = P.state.pendingCanonSelection;
+    const savedDiff = P.state.pendingReviewDiff;
+    const savedChapter = P.state.currentChapterId;
+    const savedChapters = P.state.chapters;
+    const savedOpen = sandbox.openModal;
+    P.state.currentChapterId = 108;
+    P.state.chapters = [{ id: 108, title: '第108章' }];
+    P.state.pendingReviewDiff = null;
+    P.state.pendingCanonSelection = { changeSetId: 77, decisions: [{ item_id: 701, action: 'note', note: '备注甲' }], chapterId: 108 };
+    P.state.pendingProposalSelection = { workId: 2, ids: [71], refs: ['event:71'] };
+    sandbox.openModal = () => {};
+    P.showReviewDiff(article, article.replace(p1, '第一段：陈默撑着伞走进雨里。'), {
+      chapterId: 108, applied: 1, patches, coverage, proposalIds: [71], proposalRefs: ['event:71'],
+    });
+    sandbox.openModal = savedOpen;
+    const before = P.state.pendingReviewDiff || {};
+    await P.handleAction('diff-drop-issue', { dataset: { issue: '1' } }, {});
+    const after = P.state.pendingReviewDiff || {};
+    check('CR-27 「撤销一处」重建预览后保留 canonChangeSetId/canonDecisions 与入账提案选择（合并采纳仍带 canon）',
+      before.canonChangeSetId === 77 && Array.isArray(before.canonDecisions) && before.canonDecisions[0].note === '备注甲'
+        && after.canonChangeSetId === 77 && Array.isArray(after.canonDecisions)
+        && after.canonDecisions[0] && after.canonDecisions[0].item_id === 701 && after.canonDecisions[0].note === '备注甲'
+        && Array.isArray(after.proposalRefs) && after.proposalRefs.join(',') === 'event:71',
+      JSON.stringify({ before: { id: before.canonChangeSetId, dec: before.canonDecisions }, after: { id: after.canonChangeSetId, dec: after.canonDecisions, refs: after.proposalRefs } }));
+    // 负路径：没有草稿正典的旧审稿差异 → 不伪造 canon
+    P.closeModal();
+    P.state.pendingReviewDiff = null;
+    P.state.pendingCanonSelection = null;
+    sandbox.openModal = () => {};
+    P.showReviewDiff('甲。', '乙。', { chapterId: 108 });
+    sandbox.openModal = savedOpen;
+    check('CR-27b 没有草稿正典的旧审稿路径：重建/首建预览的 canonChangeSetId 仍为 null（不伪造、不串用）',
+      P.state.pendingReviewDiff && P.state.pendingReviewDiff.canonChangeSetId === null
+        && Array.isArray(P.state.pendingReviewDiff.canonDecisions) && P.state.pendingReviewDiff.canonDecisions.length === 0,
+      JSON.stringify({ id: P.state.pendingReviewDiff && P.state.pendingReviewDiff.canonChangeSetId }));
+    P.closeModal();
+    P.state.pendingReviewDiff = savedDiff;
+    P.state.pendingCanonSelection = savedSel;
+    P.state.currentChapterId = savedChapter;
+    P.state.chapters = savedChapters;
+    P.state.pendingProposalSelection = null;
+  }
+
+  // ---------- CR-29：revise 失败重开结果弹窗（保留草稿与重试入口）→ 重试成功 → 重新成文 → 采纳 ----------
+  {
+    const rec = setupPipeline();
+    sandbox.showAIWritingResult = async (article, scan, proposals, target, jobId, meta) => {
+      rec.results.push({ article, meta });
+      const idx = rec.results.length;
+      if (idx <= 2) {
+        P.state.pendingCanonRevise = {
+          changeSetId: Number(meta.canonChangeSet && meta.canonChangeSet.id),
+          decisions: [{ item_id: 701, action: 'edit', value: { name: '新同学（作者定）' }, note: '改成这样' }],
+          note: '整体备注'
+        };
+        return 'revise_canon';
+      }
+      return 'replace';
+    };
+    sandbox.api = (() => {
+      const base = sandbox.api;
+      return async (url, o = {}) => {
+        const u = String(url);
+        if (/\/revise$/.test(u) && rec.revises.length === 0) {
+          rec.api.push({ u, method: 'POST', body: o && o.body });
+          rec.revises.push({ id: 77, body: o && o.body });
+          const e = new Error('模拟修订失败'); e.status = 500; throw e;
+        }
+        return base(url, o);
+      };
+    })();
+    let flowErr = '';
+    try { await P.performToolbarAIWrite('续写本章'); } catch (e) { flowErr = e.message; }
+    check('CR-29 revise 失败后重开结果弹窗（保留草稿与重试入口）：重试成功→按新 items 重新成文→再次审阅→采纳',
+      !flowErr && rec.results.length === 3
+        && rec.results[0].meta.canonChangeSet && rec.results[0].meta.canonChangeSet.id === 77 && rec.results[0].meta.reopen !== true
+        && rec.results[1].meta.reopen === true && rec.results[1].meta.canonChangeSet && rec.results[1].meta.canonChangeSet.id === 77
+        && rec.results[2].meta.canonChangeSet && rec.results[2].meta.canonChangeSet.id === 78 && rec.results[2].meta.reopen !== true
+        && rec.revises.length === 2 && rec.revises[0].body && rec.revises[0].body.note === '整体备注'
+        && rec.applies.length === 1 && rec.applies[0][0] === 'replace' && rec.applies[0][1] === '正文A：他捂着伤口走出门。'
+        && rec.discards.length === 0
+        && rec.toasts.some((t) => t.includes('当前草稿仍在，可重试'))
+        && P.state.aiWritePipelineRunning === false && stopBar.hidden === true,
+      flowErr || JSON.stringify({ results: rec.results.map((r) => ({ id: r.meta.canonChangeSet && r.meta.canonChangeSet.id, reopen: r.meta.reopen === true })), revises: rec.revises.length, applies: rec.applies.length, discards: rec.discards, toasts: rec.toasts.slice(0, 3) }));
+  }
+
+  // ---------- P3-13：第 6 轮达上限时不再调用 revise（且结果弹窗不再提供按我的设定重新成书） ----------
+  {
+    const rec = setupPipeline();
+    sandbox.showAIWritingResult = async (article, scan, proposals, target, jobId, meta) => {
+      rec.results.push({ article, meta });
+      const idx = rec.results.length;
+      if (idx <= 6) {
+        const first = (meta.canonChangeSet && meta.canonChangeSet.items && meta.canonChangeSet.items[0]) || { id: 0 };
+        P.state.pendingCanonRevise = { changeSetId: Number(meta.canonChangeSet && meta.canonChangeSet.id), decisions: [{ item_id: Number(first.id) || 0, action: 'accept' }], note: '' };
+        return 'revise_canon';
+      }
+      return 'replace';
+    };
+    let flowErr = '';
+    try { await P.performToolbarAIWrite('续写本章'); } catch (e) { flowErr = e.message; }
+    const roundMetas = rec.results.map((r) => r.meta);
+    check('P3-13 第 6 轮达上限时不再调用 revise：只重开结果弹窗（标记上限）并允许直接采纳',
+      !flowErr && rec.results.length === 7
+        && rec.revises.length === 5
+        && roundMetas.slice(0, 5).every((m) => m.canonReviseLimitReached === false)
+        && roundMetas[5].canonReviseLimitReached === true
+        && roundMetas[6].canonReviseLimitReached === true && roundMetas[6].reopen === true
+        && rec.revises.every((r) => r.id >= 77 && r.id <= 82)
+        && rec.applies.length === 1 && rec.applies[0][0] === 'replace'
+        && rec.discards.length === 0
+        && rec.toasts.some((t) => t.includes('已达上限（6 轮）'))
+        && P.state.aiWritePipelineRunning === false && stopBar.hidden === true,
+      flowErr || JSON.stringify({ results: rec.results.length, revises: rec.revises.map((r) => r.id), limitFlags: roundMetas.map((m) => m.canonReviseLimitReached === true), applies: rec.applies.length, toasts: rec.toasts.slice(-2) }));
+    // 负/正对照：第 6 轮结果弹窗 HTML 不再渲染「按我的设定重新成书」按钮，其余轮次仍渲染
+    containers['#modal-root'].innerHTML = '';
+    sandbox.showAIWritingResult = savedGlobal.showAIWritingResult;
+    const lastRound = roundMetas[5];
+    const pLast = savedGlobal.showAIWritingResult('正文', null, null, 2000, null, { chapterId: 107, canonChangeSet: lastRound.canonChangeSet, canonReviseLimitReached: true });
+    const htmlLimit = String(containers['#modal-root'].innerHTML);
+    P.closeModal(); await pLast;
+    const pNormal = savedGlobal.showAIWritingResult('正文', null, null, 2000, null, { chapterId: 107, canonChangeSet: lastRound.canonChangeSet });
+    const htmlNormal = String(containers['#modal-root'].innerHTML);
+    P.closeModal(); await pNormal;
+    check('P3-13b 达上限的结果弹窗不渲染「按我的设定重新成书」并给出上限说明；未达上限时按钮照旧出现',
+      !htmlLimit.includes('data-action="ai-writing-revise-canon"') && htmlLimit.includes('已达 6 轮重新成书上限')
+        && htmlNormal.includes('data-action="ai-writing-revise-canon"') && !htmlNormal.includes('已达 6 轮重新成书上限'),
+      JSON.stringify({ limitBtn: htmlLimit.includes('ai-writing-revise-canon'), normalBtn: htmlNormal.includes('ai-writing-revise-canon') }));
+  }
+
+  // ---------- CR-32：三处 mode==='regenerate'（成文/canon 路径、跳过蓝图路径、兜底路径）在互斥释放后真的发起新一轮 ----------
+  const runRegenerateRoute = async (route) => {
+    const rec = setupPipeline({
+      directAIWrite: route === 'canon'
+        ? undefined
+        : (async () => (route === 'final' ? '这是直接成文的正文。' : '【成文】')),
+    });
+    sandbox.showAIWritingResult = async (article, scan, proposals, target, jobId, meta) => {
+      rec.results.push({ article, meta });
+      // 第二轮（重新生成后的新管线）作者取消：null 必须是真的 null（不是字符串 'null'）。
+      return rec.results.length === 1 ? 'regenerate' : null;
+    };
+    let err = '';
+    try { await P.performToolbarAIWrite('续写本章'); } catch (e) { err = e.message; }
+    return { rec, err };
+  };
+  {
+    const results = [];
+    for (const route of ['canon', 'final', 'fallback']) {
+      // eslint-disable-next-line no-await-in-loop
+      const { rec, err } = await runRegenerateRoute(route);
+      results.push({
+        route, err,
+        resultCount: rec.results.length,
+        busyToast: rec.toasts.some((t) => t.includes('本次写作还在进行中')),
+        applies: rec.applies.length,
+        running: P.state.aiWritePipelineRunning,
+        barHidden: stopBar.hidden,
+        discards: rec.discards.slice(),
+      });
+    }
+    check('CR-32 「重新生成」在 finally 释放互斥后生效：三条结果路径都真的发起第二轮（不再 toast「本次写作还在进行中」）',
+      results.every((r) => !r.err && r.resultCount === 2 && !r.busyToast && r.applies === 0 && r.running === false && r.barHidden === true)
+        && results[0].discards.includes(77),
+      JSON.stringify(results));
+  }
+
+  // ---------- CR-29：adopt 失败保留 pendingCanonSelection（重试入口）；成功才消费 ----------
+  {
+    const rec = setupPipeline();
+    sandbox.flushEditorSaves = async () => {};
+    sandbox.toast = (m) => rec.toasts.push(String(m));
+    const savedApiReal = sandbox.api;
+    // 失败：adopt 抛非 409 普通错误 → 编辑器还原、决策保留
+    let adoptMode = 'fail';
+    sandbox.api = async (url, o = {}) => {
+      const u = String(url);
+      rec.api.push({ u, method: String(o && o.method || 'GET').toUpperCase(), body: o && o.body });
+      if (u.includes('/novel/adopt')) {
+        if (adoptMode === 'fail') { const e = new Error('服务端拒绝：模拟写入失败'); e.status = 500; throw e; }
+        rec.adopts.push(o.body); return { ok: true, adopt: { legacy: { events: 0, memories: 0 }, chapter_updated_at: 'v2' } };
+      }
+      if (u.includes('/chapters/107')) return { id: 107, content: '<p>原文</p>', content_hash: 'H1', updated_at: 'T1' };
+      if (u.includes('/novel/draft')) return { ok: true };
+      if (u.includes('/novel/scan')) return { ok: true, total: 0, hits: [] };
+      return { ok: true };
+    };
+    P.state.pendingCanonSelection = { changeSetId: 77, decisions: [{ item_id: 701, action: 'note', note: '保留备注' }] };
+    let failErr = '';
+    try { await P.applyAIWritingArticle('append', '<p>新正文段落。</p>', 107); } catch (e) { failErr = e.message; }
+    const afterFail = P.state.pendingCanonSelection;
+    let successErr = '';
+    adoptMode = 'ok';
+    try { await P.applyAIWritingArticle('append', '<p>新正文段落。</p>', 107); } catch (e) { successErr = e.message; }
+    const afterSuccess = P.state.pendingCanonSelection;
+    sandbox.api = savedApiReal;
+    check('CR-29 adopt 失败保留 pendingCanonSelection（决策不丢、草稿可重试）；采纳成功才消费并随 adopt 原子携带 canon',
+      !failErr && afterFail && afterFail.changeSetId === 77 && afterFail.decisions[0].note === '保留备注'
+        && !successErr && afterSuccess === null
+        && rec.adopts.length === 1 && rec.adopts[0].canon_change_set_id === 77
+        && Array.isArray(rec.adopts[0].canon_decisions) && rec.adopts[0].canon_decisions[0].action === 'note' && rec.adopts[0].canon_decisions[0].note === '保留备注',
+      JSON.stringify({ failErr, successErr, afterFail: afterFail && { id: afterFail.changeSetId }, afterSuccess, adopts: rec.adopts.map((a) => ({ id: a.canon_change_set_id, dec: a.canon_decisions })) }));
+  }
+
+  // ---------- P3-13：revise_canon / review 埋点单列 channel（不再混记成 closed） ----------
+  {
+    const savedApiEval = sandbox.api;
+    const evalPosts = [];
+    sandbox.api = async (p, o = {}) => { if (String(p) === '/ai/eval') { evalPosts.push(o.body); return {}; } return { ok: true }; };
+    containers['#modal-root'].innerHTML = '';
+    const p1 = savedGlobal.showAIWritingResult('正文', null, null, 2000, null, { chapterId: 107, canonChangeSet: { id: 77, items: [{ id: 701, op: 'add', target: 'term', after_json: '{"title":"词条"}' }] } });
+    P.state.pendingAIFinal('revise_canon');
+    await p1;
+    containers['#modal-root'].innerHTML = '';
+    const p2 = savedGlobal.showAIWritingResult('正文', null, null, 2000, null, { chapterId: 107 });
+    P.state.pendingAIFinal('review');
+    await p2;
+    containers['#modal-root'].innerHTML = '';
+    const p3 = savedGlobal.showAIWritingResult('正文', null, null, 2000, null, { chapterId: 107 });
+    P.closeModal();
+    await p3;
+    sandbox.api = savedApiEval;
+    const ch = evalPosts.filter((e) => e.action !== 'generate').map((e) => `${e.action}/${e.channel}`);
+    check('P3-13 埋点单列去向：revise_canon 记 discard/revise_canon、审稿记 discard/review、关窗才记 discard/closed',
+      ch.includes('discard/revise_canon') && ch.includes('discard/review') && ch.includes('discard/closed')
+        && ch.filter((x) => x === 'discard/closed').length === 1,
+      JSON.stringify(ch));
+  }
+
+  // ---------- P3-13：批量删除弹窗单章勾选也刷新「已选 N 章」 ----------
+  {
+    const countEl = mkEl('batch-del-count', 'span');
+    const savedQSA = sandbox.document.querySelectorAll;
+    const checks = [{ checked: true, dataset: { id: '11' } }, { checked: true, dataset: { id: '12' } }, { checked: false, dataset: { id: '13' } }];
+    sandbox.document.querySelectorAll = (sel) => (sel === '.batch-del-check:checked' ? checks.filter((c) => c.checked) : []);
+    const listeners = docListeners.get('change') || [];
+    let err = '';
+    try {
+      for (const fn of listeners) await fn({ target: { matches: (sel) => sel === '.batch-del-check', id: '', value: '' } });
+    } catch (e) { err = e.message; }
+    sandbox.document.querySelectorAll = savedQSA;
+    check('P3-13 批量删除弹窗中单独勾选章节时「已选 N 章」同步刷新（change 事件委托）',
+      !err && countEl.textContent === '已选 2 章',
+      err || String(countEl.textContent));
+    registered.delete('#batch-del-count');
+  }
+
+  // ---------- P3-10：红线来源输入框只回显/提交用户 source；目录派生来源只作 placeholder 提示 ----------
+  {
+    const rowDerived = P.redlineRowHtml({ kind: 'word', pattern: '轻轻', note: '', enabled: true, sources: [{ id: 's1', url: 'https://example.com/s1' }] });
+    const rowUser = P.redlineRowHtml({ kind: 'word', pattern: '自定义', enabled: true, source: '作者自己的来源', source_refs: ['S1'] });
+    const savedBox = containers['#redline-rows'];
+    const mkRow = (raw, sourceVal) => ({
+      dataset: { rRaw: JSON.stringify(raw) },
+      querySelector: (s) => ({
+        '[data-r-kind]': { value: raw.kind }, '[data-r-pattern]': { value: raw.pattern },
+        '[data-r-note]': { value: raw.note || '' }, '[data-r-exceptions]': { value: '' },
+        '[data-r-source]': { value: sourceVal }, '[data-r-enabled]': { checked: true }
+      }[s])
+    });
+    containers['#redline-rows'] = { querySelectorAll: () => [mkRow({ kind: 'word', pattern: '轻轻', source_refs: ['S1'], sources: [{ id: 's1', url: 'https://example.com/s1' }], sourced: true, catalog_key: 'k1' }, '')] };
+    const collectedBlank = P.collectRedlineRows();
+    containers['#redline-rows'] = { querySelectorAll: () => [mkRow({ kind: 'word', pattern: '自定义', source_refs: ['S1'] }, '作者自己的来源')] };
+    const collectedUser = P.collectRedlineRows();
+    if (savedBox === undefined) delete containers['#redline-rows']; else containers['#redline-rows'] = savedBox;
+    const derivedValue = (rowDerived.match(/data-r-source[^>]*value="([^"]*)"/) || [])[1] || '';
+    check('P3-10 红线来源输入框 value 不含目录派生来源（只在 placeholder 提示）；保存只发送用户填写的 out.source',
+      derivedValue === '' && /placeholder="[^"]*目录来源[^"]*https:\/\/example\.com\/s1/.test(rowDerived)
+        && /value="作者自己的来源"/.test(rowUser)
+        && collectedBlank.length === 1 && !('source' in collectedBlank[0]) && collectedBlank[0].catalog_key === 'k1'
+        && collectedUser.length === 1 && collectedUser[0].source === '作者自己的来源',
+      JSON.stringify({ derivedValue, userValue: (rowUser.match(/data-r-source[^>]*value="([^"]*)"/) || [])[1], blank: collectedBlank[0], user: collectedUser[0] }));
+  }
+
+  // ---------- CR-13（前端）：归档角色默认隐藏；展开后带「已归档」；详情给恢复入口；恢复发 PUT archived=0 ----------
+  {
+    const content = mkEl('characters-content', 'div');
+    P.state.characters = [
+      { id: 1, name: '活跃角色甲', identity: '主角', archived: 0 },
+      { id: 2, name: '归档角色乙', identity: '旧配角', archived: 1 }
+    ];
+    P.state.relations = []; P.state.plotlineCharacters = []; P.state.plotlines = [];
+    P.state.currentCharacterId = 1;
+    P.state.showArchivedCharacters = false;
+    await P.renderCharacters(content);
+    const htmlDefault = String(content.innerHTML);
+    P.state.showArchivedCharacters = true;
+    await P.renderCharacters(content);
+    const htmlWithArchived = String(content.innerHTML);
+    P.state.currentCharacterId = 2;
+    await P.renderCharacters(content);
+    const htmlSelectedArchived = String(content.innerHTML);
+    const calls = []; const toastMsgs = [];
+    const savedApiC = sandbox.api; const savedToastC = sandbox.toast; const savedRenderC = sandbox.render;
+    sandbox.api = async (url, o = {}) => { calls.push({ url: String(url), method: String(o.method || 'GET'), body: o.body }); return { id: 2, name: '归档角色乙', archived: 0, identity: '旧配角' }; };
+    sandbox.toast = (m) => toastMsgs.push(String(m));
+    sandbox.render = async () => {};
+    let restoreErr = '';
+    try { await P.handleAction('restore-character', { dataset: { id: '2' } }, {}); } catch (e) { restoreErr = e.message; }
+    sandbox.api = savedApiC; sandbox.toast = savedToastC; sandbox.render = savedRenderC;
+    const restored = P.state.characters.find((c) => Number(c.id) === 2);
+    check('CR-13 角色页归档展示/过滤：默认隐藏归档角色、展开后带「已归档」标记；归档角色详情给恢复入口，恢复发 PUT archived=0',
+      !htmlDefault.includes('归档角色乙') && htmlDefault.includes('活跃角色甲') && htmlDefault.includes('显示已归档（1）')
+        && htmlWithArchived.includes('归档角色乙') && htmlWithArchived.includes('已归档')
+        && htmlSelectedArchived.includes('恢复角色') && htmlSelectedArchived.includes('该角色已归档')
+        && !restoreErr && calls.some((c) => c.url === '/characters/2' && c.method === 'PUT' && c.body && c.body.archived === 0)
+        && restored && Number(restored.archived) === 0 && toastMsgs.some((t) => t.includes('已恢复角色')),
+      restoreErr || JSON.stringify({ def: htmlDefault.includes('归档角色乙'), withA: htmlWithArchived.includes('归档角色乙'), restoreBtn: htmlSelectedArchived.includes('恢复角色'), calls: calls.map((c) => `${c.method} ${c.url}`), restored: restored && restored.archived }));
+    P.state.showArchivedCharacters = false;
+  }
+
+  // ---------- 恢复全局/状态 ----------
+  Object.assign(P.state, savedState);
+  Object.assign(sandbox, savedGlobal);
+  if (prevEditor === undefined) delete containers['#editor-content']; else containers['#editor-content'] = prevEditor;
+  containers['#modal-root'].innerHTML = '';
+  stopBar.hidden = true;
 }
 
 console.log(`\n=== ${failures === 0 ? 'ALL PASS' : failures + ' FAILURES'} ===`);

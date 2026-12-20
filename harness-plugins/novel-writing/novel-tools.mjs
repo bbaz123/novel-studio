@@ -15,6 +15,7 @@
  *  - novel_foreshadow_update 标记伏笔状态（resolved/dropped/open，可回链回收事件）
  *  - novel_consistency    生成后核对：未闭合伏笔/出场角色状态/最近事件 vs 本章正文
  *  - novel_scan           对一段正文做确定性“反 AI 腔”红线扫描（可跳过引号内对话）
+ *  - novel_ai_flavor      AI 味检测（红线 + 已启用编辑诊断 + 结构测量 + 语义复核清单）与改写前后复核
  *  - novel_style_contract 读取当前写作红线清单（风格契约）
  *  - novel_event_add      关键剧情/伏笔/状态变化写入事件账本（支持伏笔状态与回收、去重）
  *  - novel_memory_update  长期记忆增量/压缩提交（带版本快照，可回滚）
@@ -32,7 +33,7 @@
 
 export const name = 'novel-tools'
 export const inject = ['tools']
-export const PLUGIN_VERSION = '0.17.0'
+export const PLUGIN_VERSION = '0.18.0'
 
 const DEFAULT_BASE = 'http://127.0.0.1:3737'
 
@@ -554,6 +555,7 @@ export function apply(ctx, config) {
   register('novel_scan', [
     '对一段正文做确定性“反 AI 腔”红线扫描（词/句式/正则三类，返回命中条目与出现次数、示例上下文）。',
     '写作完成或润色后调用，把命中条目作为自检报告；命中较多时应主动改写后重扫。',
+    '需要更完整的 AI 味检测（含已启用编辑诊断、结构测量与语义复核清单）或改写前后复核，用 novel_ai_flavor。',
     'skip_dialogue=true 时先剥掉引号内对话再扫：角色台词里的口语词不应按叙述标准误杀。',
     '注意：若任务响应已附 scan 报告（novel-studio 网页启动的任务通常如此），不必重复调用本工具。',
   ].join('\n'), {
@@ -569,6 +571,127 @@ export function apply(ctx, config) {
     if (!hits.length) return '红线扫描通过：未命中任何反 AI 腔条目。'
     const lines = hits.map((h) => `- ${h.pattern}（${h.kind}）x${h.count}${h.sample ? `\n  示例：…${String(h.sample).slice(0, 80)}…` : ''}`)
     return `红线扫描命中 ${data.total ?? hits.length} 处（建议改写后重扫）：\n${lines.join('\n')}`
+  })
+
+  register('novel_ai_flavor', [
+    'AI 味检测与改写复核（只读、确定性、零模型调用、不写正文、不写状态）。',
+    'action=detect（默认）：对 chapter_id 对应正文（text 缺省时）或传入的 text 做三层检测：',
+    '  ① 红线词句；② 作者已启用的确定性编辑诊断（带段落位置/摘录/建议）；③ 与能力开关无关的叙事结构测量（时间锚点/同形流程簇/群众反应段/非转播镜头词/主视角比）；',
+    '  并附【语义复核清单】——过度解释、否定式解释、角色声音同化、信息饱和、功能重复、细节功能密度、疑似伏笔是否 deferred。',
+    '检测结果是**线索不是判决**：请逐条判断是否真的成立（尤其否定式解释/功能重复只在明显时算），只改写确认的问题；',
+    '不要全文重写：保留第一次完整展示、人物高辨识度对白与人味段落；不设配额、不设禁词；改表达不改事实（数字/编号/专名/时间地点/因果/角色已知信息/转场桥不碰，不新增设定与剧情）。',
+    'action=revise：先自行改写，再传原稿 text（或 chapter_id）与改写后的 revised_text 复核：返回前后红线/诊断条数、减少/新增/残留项、结构测量差值、数字/编号是否变化。',
+    '只报告差异，不判"改好了"：仍有残留或新增问题时继续改并再次复核。',
+    '⚠ 本工具不写回章节：确认满意后请作者批准并用 novel_chapter_save（需 approval_id）写回正文。',
+  ].join('\n'), {
+    action: { type: 'string', description: 'detect（默认，检测）| revise（复核改写稿）' },
+    work_id: { type: 'string', description: '作品 id（可选，缺省用环境身份）' },
+    chapter_id: { type: 'string', description: '章节 id（可选；text 缺省时用该章正文）' },
+    text: { type: 'string', description: '被检测的正文（缺省用 chapter_id 对应正文；action=revise 时为原稿）' },
+    revised_text: { type: 'string', description: 'action=revise 必填：改写后的候选正文' },
+    skip_dialogue: { type: 'boolean', description: '可选：红线扫描跳过引号内对白（默认 false）' },
+  }, async (args) => {
+    const action = dispatchEnum(args.action, ['detect', 'revise'], { dflt: 'detect', tool: 'novel_ai_flavor' })
+    const workId = envId(args, 'work_id')
+    if (workId === undefined) throw new Error('缺少 work_id（可用 novel_works 确认）')
+    const chapterId = envId(args, 'chapter_id')
+    const text = String(args.text || '')
+    const revised = String(args.revised_text || '')
+    if (action === 'revise' && !revised.trim()) {
+      throw new Error('action=revise 需要 revised_text（改写后的候选正文）；只检测原稿请用 action=detect')
+    }
+    const body = { work_id: workId, chapter_id: chapterId, text, skip_dialogue: args.skip_dialogue === true }
+    if (action === 'revise') body.compare_text = revised
+    const data = await jfetch('/api/novel/ai_flavor', { method: 'POST', body, timeout: 30000 })
+    const renderDetection = (det, title) => {
+      const d = det || {}
+      const out = [`${title}${d.stats ? `（${d.stats.chars} 字 / ${d.stats.paragraphs} 段）` : ''}`]
+      const red = d.redlines || {}
+      const redHits = Array.isArray(red.hits) ? red.hits : []
+      if ((red.total || 0) > 0) {
+        out.push(`■ 红线词句：命中 ${red.total} 处`)
+        for (const h of redHits.slice(0, 20)) {
+          out.push(`  - ${h.pattern}（${h.kind || '词'}）×${h.count}${h.sample ? `｜示例：…${String(h.sample).slice(0, 60)}…` : ''}`)
+        }
+      } else {
+        out.push('■ 红线词句：未命中')
+      }
+      const f = d.findings || {}
+      const items = Array.isArray(f.items) ? f.items : []
+      if (items.length) {
+        const sc = f.severity_counts || {}
+        out.push(`■ 确定性编辑诊断：${items.length} 条（high ${sc.high || 0} / medium ${sc.medium || 0} / low ${sc.low || 0}）`)
+        for (const x of items.slice(0, 30)) {
+          const where = x.paragraph === null || x.paragraph === undefined ? '' : ` 第${x.paragraph + 1}段`
+          out.push(`  - [${x.severity || '?'}]${where} ${x.rule_id || ''}：${x.message || ''}`)
+          if (x.excerpt) out.push(`      摘录：${String(x.excerpt).slice(0, 100)}`)
+          if (x.suggestion) out.push(`      建议：${String(x.suggestion).slice(0, 160)}`)
+        }
+        if (items.length > 30) out.push(`  … 其余 ${items.length - 30} 条略`)
+      } else {
+        out.push('■ 确定性编辑诊断：未产生条目')
+      }
+      const m = d.structure && d.structure.measurements ? d.structure.measurements : null
+      if (m) {
+        const clusters = Array.isArray(m.process_shape_clusters) ? m.process_shape_clusters.length : 0
+        const crowd = Array.isArray(m.crowd_reaction_paragraphs) ? m.crowd_reaction_paragraphs.length : 0
+        const cam = Array.isArray(m.camera && m.camera.outside_media) ? m.camera.outside_media.length : 0
+        out.push(`■ 结构测量（与能力开关无关，只描述不裁决）：时间锚点 ${m.timeline_period_count || 0} 个｜同形流程簇 ${clusters}｜群众反应段 ${crowd}｜非转播镜头词 ${cam}${m.pov ? `｜主视角主动/看听比 ${m.pov.active_ratio}` : ''}`)
+      }
+      return out
+    }
+    const lines = []
+    if (action === 'revise') {
+      lines.push(renderDetection(data.detection || {}, '【AI 味改写复核 · 原稿】').join('\n'))
+      lines.push('')
+      lines.push(renderDetection(data.revised || {}, '【AI 味改写复核 · 改写稿】').join('\n'))
+      const c = data.comparison || {}
+      const r = c.redlines || {}
+      const fi = c.findings || {}
+      lines.push('')
+      lines.push(`【对照】红线 ${r.before ?? 0} → ${r.after ?? 0}｜诊断 ${fi.before ?? 0} → ${fi.after ?? 0}｜字数 ${c.chars?.before ?? 0} → ${c.chars?.after ?? 0}`)
+      if ((r.resolved || []).length) lines.push(`  减少的红线：${r.resolved.map((x) => `${x.key}（${x.before}→${x.after}）`).join('、')}`)
+      if ((r.introduced || []).length) lines.push(`  ⚠ 新增/加重的红线：${r.introduced.map((x) => `${x.key}（${x.before}→${x.after}）`).join('、')}`)
+      if ((r.remaining || []).length) lines.push(`  仍命中的红线：${r.remaining.map((x) => `${x.key}×${x.after}`).join('、')}`)
+      if ((fi.resolved || []).length) lines.push(`  减少的诊断：${fi.resolved.map((x) => `${x.key}（${x.before}→${x.after}）`).join('、')}`)
+      if ((fi.introduced || []).length) lines.push(`  ⚠ 新增/加重的诊断：${fi.introduced.map((x) => `${x.key}（${x.before}→${x.after}）`).join('、')}`)
+      if ((fi.remaining || []).length) lines.push(`  仍存在的诊断：${fi.remaining.map((x) => `${x.key}×${x.after}`).join('、')}`)
+      const n = c.numbers || {}
+      if (n.preserved === false) {
+        const parts = [
+          ...(n.missing || []).map((x) => `缺 ${x.token}`),
+          ...(n.added || []).map((x) => `增 ${x.token}`),
+          ...(n.changed || []).map((x) => `${x.token} ${x.before}→${x.after}`),
+        ]
+        lines.push(`  ⚠ 数字/编号有变化：${parts.join('、')}（除非作者明确要求改事实，否则必须恢复）`)
+      } else {
+        lines.push('  数字/编号：未变化')
+      }
+      const sb = c.structure && c.structure.before
+      const sa = c.structure && c.structure.after
+      if (sb && sa) {
+        lines.push(`  结构：时间锚点 ${sb.timeline_period_count}→${sa.timeline_period_count}｜同形流程簇 ${sb.process_shape_clusters}→${sa.process_shape_clusters}｜群众反应段 ${sb.crowd_reaction_paragraphs}→${sa.crowd_reaction_paragraphs}｜非转播镜头词 ${sb.camera_outside_media}→${sa.camera_outside_media}`)
+      }
+      lines.push('')
+      lines.push('⚠ 本工具只读，未写回正文。仍有残留或新增问题时继续改写并再次 action=revise；确认满意后请作者批准并用 novel_chapter_save 写回（需 approval_id）。')
+    } else {
+      const d = data.detection || {}
+      const head = `【AI 味检测（确定性线索，不是好坏判决）】${data.source === 'chapter' ? `章节 #${data.chapter_id} 正文` : '给定文本'}｜${d.stats?.chars ?? 0} 字 / ${d.stats?.paragraphs ?? 0} 段`
+      const enabled = Array.isArray(data.selection?.abilities) ? data.selection.abilities : []
+      lines.push(head)
+      lines.push(`已启用的确定性编辑能力：${enabled.length ? enabled.join('、') : '无（只做红线与结构测量；作者可在「编辑规则」里启用能力）'}`)
+      lines.push(renderDetection(d, '【检测结果】').join('\n'))
+      const checks = Array.isArray(d.semantic_checks) ? d.semantic_checks : []
+      if (checks.length) {
+        lines.push('')
+        lines.push('【语义复核（机器判不了，必须由你逐条判断，只改确认的问题）】')
+        checks.forEach((item, i) => lines.push(`  ${i + 1}. ${item.question}`))
+      }
+      lines.push('')
+      lines.push('改写纪律：检测是线索不是判决；不全文重写，只改确认的问题；保留第一次完整展示、人物高辨识度对白与人味段落；改表达不改事实（数字/编号/专名/时间地点/因果/角色已知信息/转场桥不碰，不新增设定）。')
+      lines.push('改完用 novel_ai_flavor action=revise（text=原稿，revised_text=改写稿）复核；写回正文仍需作者批准后走 novel_chapter_save。')
+    }
+    return lines.join('\n')
   })
 
   register('novel_style_contract', [

@@ -79,6 +79,17 @@ function validSha(value) {
   return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
 }
 
+/**
+ * 可选：随正文原子应用的设定变更组 id。0/缺省 = 旧命令（没有该扩展）。
+ * 只有非空值才进入校验与回执摘要——旧命令不传或传 0 时 digest 必须逐字节不变。
+ */
+function canonChangeSetIdOf(command) {
+  const raw = command?.canon_change_set_id
+  if (raw === undefined || raw === null || raw === '') return 0
+  const n = Number(raw)
+  return Number.isSafeInteger(n) && n > 0 ? n : 0
+}
+
 function validateCommand(c) {
   for (const key of ['key', 'run_id']) {
     if (typeof c[key] !== 'string' || !c[key].trim()) fail('COMMAND_INVALID', `${key} 必填`)
@@ -94,6 +105,12 @@ function validateCommand(c) {
   // 要标记为已应用的草稿。0 = 没有草稿（旧调用方），正整数 = 具体那一份。
   if (!Number.isSafeInteger(c.draft_id) || c.draft_id < 0) {
     fail('COMMAND_INVALID', 'draft_id 必须是非负整数')
+  }
+  // 可选的设定变更组：缺省/0 表示旧命令；给了就必须是非负整数（>0 才参与应用）。
+  if (c.canon_change_set_id !== undefined && c.canon_change_set_id !== null && c.canon_change_set_id !== '') {
+    if (!Number.isSafeInteger(c.canon_change_set_id) || c.canon_change_set_id < 0) {
+      fail('COMMAND_INVALID', 'canon_change_set_id 必须是非负整数')
+    }
   }
   if (!validSha(c.text_sha256)) fail('COMMAND_INVALID', 'text_sha256 必须是服务端算出的 sha256')
   if (!validSha(c.stored_html_sha256)) fail('COMMAND_INVALID', 'stored_html_sha256 必须是服务端算出的 sha256')
@@ -116,7 +133,7 @@ function validateCommand(c) {
 
 /** 回执摘要：只含"这次提交的内容"的可比较身份，不含时间/自增 id。 */
 export function commitDigest(command) {
-  return sha256(canonical({
+  const payload = {
     key: command.key,
     run_id: command.run_id,
     chapter_id: command.chapter_id,
@@ -135,7 +152,41 @@ export function commitDigest(command) {
     required_checks: [...(command.gates?.required_checks || [])].sort(),
     proposals: [...(command.proposals || [])]
       .map((p) => `${p.type === 'memory' ? 'memory' : 'event'}:${Number(p.id)}`).sort(),
-  }))
+  }
+  // 设定变更组只在非空时进摘要：旧命令（无该字段或 0）的 digest 必须保持逐字节不变。
+  const canonId = canonChangeSetIdOf(command)
+  if (canonId > 0) payload.canon_change_set_id = canonId
+  return sha256(canonical(payload))
+}
+
+/**
+ * 校验设定变更组适配器的返回值：必须能证明"已应用"，否则整次提交回滚。
+ * 返回实际应用条数（数组长度/数字）；结果只声明 applied/状态时返回 null（不伪造条数）。
+ */
+function validateCanonApplyResult(result, canonId) {
+  const failApply = (message, detail = {}) => fail('CANON_APPLY_FAILED', message, { change_set_id: canonId, ...detail })
+  // 不能用裸 true 当"已应用"证据：适配器必须给出可核验的结果——applied 数组/数字，
+  // 或明确的 status==='applied'（P3-08：裸布尔值无法区分"真的应用了"与"适配器忘了接线"）。
+  if (!result || typeof result !== 'object' || Array.isArray(result)) {
+    failApply('设定变更组应用未返回可校验的 applied 结果：正文与提案必须一起回滚')
+  }
+  const errorValue = result.error
+  const errorText = errorValue
+    ? String(typeof errorValue === 'object' ? (errorValue.message || JSON.stringify(errorValue)) : errorValue).trim()
+    : ''
+  if (result.ok === false || result.applied === false || errorText) {
+    failApply(`设定变更组应用失败：${errorText || String(result.message || 'adapter 返回失败')}`)
+  }
+  const field = result.applied
+  if (Array.isArray(field)) return field.length
+  if (typeof field === 'number' && Number.isFinite(field)) {
+    if (field < 0) failApply('设定变更组应用数非法', { applied: field })
+    return field
+  }
+  if (result.status === 'applied' || result.change_set?.status === 'applied') {
+    return Array.isArray(result.items) ? result.items.length : null
+  }
+  failApply('设定变更组适配器没有返回 applied 结果：不能当作已应用')
 }
 
 /**
@@ -146,11 +197,16 @@ export function commitDigest(command) {
 export function commitChapterAtomically(command, deps) {
   for (const name of REQUIRED_ADAPTERS) assertSyncAdapter(name, deps?.[name])
   if (deps.afterCommit !== undefined) assertSyncAdapter('afterCommit', deps.afterCommit)
+  if (deps.applyCanonChangeSet !== undefined && deps.applyCanonChangeSet !== null) {
+    assertSyncAdapter('applyCanonChangeSet', deps.applyCanonChangeSet)
+  }
   const c = freezeDeep(JSON.parse(canonical(command)))
   validateCommand(c)
+  const canonId = canonChangeSetIdOf(c)
   const digest = commitDigest(c)
   const invoke = (name, ...args) => callSync(name, deps[name], ...args)
   let bodyFinished = false
+  let canonApplied = null
   const outcome = invoke('withTx', () => {
     const previous = invoke('loadReceipt', c.key)
     if (previous) {
@@ -158,7 +214,13 @@ export function commitChapterAtomically(command, deps) {
         fail('IDEMPOTENCY_CONFLICT', `同一提交键对应不同内容：${c.key}`, { key: c.key })
       }
       bodyFinished = true
-      return { receipt: previous, replayed: true }
+      // 回执表的列里没有 canon_change_set_id，它只存进 detail_json：回放时把顶层字段从
+      // detail 补回来，保证回执形状与首次提交一致（否则按回执读顶层字段的调用方会看到缺失）。
+      const detailCanonId = canonChangeSetIdOf({ canon_change_set_id: previous?.detail?.canon_change_set_id })
+      const replayReceipt = canonId > 0 && !(Number(previous.canon_change_set_id) > 0) && detailCanonId > 0
+        ? { ...previous, canon_change_set_id: detailCanonId }
+        : previous
+      return { receipt: replayReceipt, replayed: true }
     }
     const head = invoke('readChapterHead', c)
     if (c.expected && c.expected.content_sha256 && head?.content_sha256 !== c.expected.content_sha256) {
@@ -190,6 +252,14 @@ export function commitChapterAtomically(command, deps) {
       fail('PROPOSAL_RESULT_INCONSISTENT', '提案处理数与授权数不一致', { applied: appliedCount, rejected: rejectedCount, allowed: allowed.length })
     }
     if (appliedCount !== allowed.length) fail('PROPOSAL_NOT_APPLIED', '有提案未真正应用（不得声称已入账）')
+    // 设定变更组与正文/提案同一事务：命令要求应用却没有适配器时 fail-closed，
+    // 不能出现"正文已入账、草稿设定还留在 draft"的半状态。
+    if (canonId > 0) {
+      if (typeof deps.applyCanonChangeSet !== 'function') {
+        fail('CANON_ADAPTER_MISSING', `提交命令带 canon_change_set_id=${canonId}，但宿主未接线 applyCanonChangeSet 适配器：拒绝只提交正文而漏掉设定变更`, { change_set_id: canonId })
+      }
+      canonApplied = validateCanonApplyResult(invoke('applyCanonChangeSet', c, canonId), canonId)
+    }
     if (invoke('advanceCursor', c) !== 1) fail('CURSOR_CONFLICT', '章节游标推进失败（版本已变化）')
     const receipt = freezeDeep({
       key: c.key, run_id: c.run_id, chapter_id: c.chapter_id, digest,
@@ -200,6 +270,8 @@ export function commitChapterAtomically(command, deps) {
       consent_hash: c.consent_hash || '', gate_status: c.gates.status,
       required_checks: [...(c.gates.required_checks || [])],
       applied_proposals: allowed.map((p) => `${p.type === 'memory' ? 'memory' : 'event'}:${Number(p.id)}`),
+      // 设定变更组 id 只在非空时出现在回执：旧命令的回执字段集合保持逐字节兼容。
+      ...(canonId > 0 ? { canon_change_set_id: canonId } : {}),
       // `detail` 会被**原样持久化**（store.saveCommitReceipt → detail_json），回放时从这里取回
       // version_id。因此它只能放"可重放的派生信息"，不能放时间戳或一次性的运行时句柄。
       // `cas` 如实记录这次有没有做并发版本比较：没有 expected 指纹时是 `not_provided`
@@ -209,6 +281,7 @@ export function commitChapterAtomically(command, deps) {
         cas: c.expected?.content_sha256 ? 'checked' : 'not_provided',
         cursor: { expected: c.expected_cursor, next: c.expected_cursor + 1 },
         draft_id: c.draft_id || 0,
+        ...(canonId > 0 ? { canon_change_set_id: canonId, canon_applied: canonApplied } : {}),
       },
     })
     invoke('saveReceipt', receipt)
@@ -226,5 +299,15 @@ export function commitChapterAtomically(command, deps) {
       notification = { status: 'deferred', code: String(error?.code || 'NOTIFY_FAILED'), message: String(error?.message || error) }
     }
   }
-  return { committed: true, replayed: !!outcome.replayed, receipt: outcome.receipt, notification }
+  const result = { committed: true, replayed: !!outcome.replayed, receipt: outcome.receipt, notification }
+  if (canonId > 0) {
+    const appliedFromReceipt = outcome.receipt?.detail?.canon_applied
+    result.canon_change_set_id = canonId
+    result.canon = {
+      change_set_id: canonId,
+      applied: outcome.replayed ? (appliedFromReceipt ?? null) : canonApplied,
+      replayed: !!outcome.replayed,
+    }
+  }
+  return result
 }

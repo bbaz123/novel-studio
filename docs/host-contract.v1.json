@@ -1,7 +1,7 @@
 {
   "$comment": "Host Contract 的可机读契约面（由真实代码导出，不是手抄）。任何字段的变化都必须走主体变更流程：改代码 → 改本文件 → 改 docs/host-contract.md → 跑 .p1-baseline/test-host-contract.mjs。",
-  "host_contract": "1.23.0",
-  "frozen_at": "2026-12-06",
+  "host_contract": "1.24.0",
+  "frozen_at": "2026-12-16",
   "host": {
     "service": "novel-studio",
     "engine": "novel-core",
@@ -732,6 +732,7 @@
       "novel_foreshadow_update",
       "novel_consistency",
       "novel_scan",
+      "novel_ai_flavor",
       "novel_style_contract",
       "novel_event_add",
       "novel_memory_read",
@@ -760,6 +761,7 @@
       "GET/PUT /api/novel/redlines?work_id=",
       "GET/PUT /api/novel/semantic",
       "POST /api/novel/scan",
+      "POST /api/novel/ai_flavor",
       "GET/POST /api/novel/events",
       "GET /api/novel/foreshadows?work_id=&status=",
       "POST /api/novel/foreshadows/:id/status",
@@ -1020,6 +1022,11 @@
       "version": "1.23.0",
       "frozen_at": "2026-12-06",
       "note": "附加式：新增**必达条目层**（层 id `mandatory`，kind=fixed，正文由 ai/context/mandatory.mjs 产生）——本章 active 契约（required_beats / forbidden_beats / required_events / continuity_constraints）与作者 is_pinned 的世界观条目合成一层，排在红线之前参加装配；装不下时 fail-closed 返回 409 MANDATORY_CONTEXT_INCOMPLETE（BLOCK_OVERFLOW / ITEM_TOO_LONG / ITEM_EMPTY / ITEM_COUNT_OVERFLOW）。该层不在 LAYERS 里（不改变层数、层序与 computeFloor），无契约且无置顶条目的作品装配结果与 1.22.0 逐字节一致。context_envelope 新增 perspective_mode（author / character；未启用时态游标时一律 author，缺参数时该键不出现）。manifest 每层新增可选字段 mandatory（items / dropped / oversized），仅必达层出现。errors.statuses 增列 409（REVISION_NOT_VERIFIED / REVISION_VERIFICATION_STALE / MANDATORY_CONTEXT_INCOMPLETE / REVISION_FORCE_NOT_CONFIRMED 等），409 不可重试。profile 与 policy 面未变。"
+    },
+    {
+      "version": "1.24.0",
+      "frozen_at": "2026-12-16",
+      "note": "附加式：AI 味检测与改写复核。新增只读端点 POST /api/novel/ai_flavor（work_id + 可选 chapter_id/text/compare_text/skip_dialogue；确定性、零模型调用、不写库）与模型工具 novel_ai_flavor（action=detect|revise；只读）。检测汇总红线词句（scanAgainstRedlines）+ 作者已启用的确定性编辑诊断（scanEditing，abilities 只读作者现有 selection、不接受请求体覆盖）+ 与能力开关无关的结构测量（narrativeStyleDiagnosis），并附语义复核清单（policy_rule_id 挂回 ai/writing/policy.mjs）；compare_text 给出前后红线/诊断减少·新增·残留项、结构测量差值、数字/编号锁检查。不新增上下文层、表或字段；默认生成路径与既有端点/工具语义不变。"
     }
   ]
 }

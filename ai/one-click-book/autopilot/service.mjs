@@ -25,7 +25,7 @@ import {
 // （服务端确实只经由本模块拿到注入点）。而 `server.js → service.mjs → wizard.mjs` 这条实际耦合
 // 并没有因此变轻：server.js 仍然间接依赖 wizard.mjs，撤掉 wizard.mjs 一样会打断线上路径。
 export { setBudgetCapCny, budgetCapInfo, BUDGET_CAP_SOURCE_LABEL, HARD_CAP_CNY }
-import { provisionNewWork, applyFillAction, applyCandidates } from './provision.mjs'
+import { provisionNewWork, applyFillAction, applyCandidates, writeWizardGenre } from './provision.mjs'
 import { formatCny } from './pricing.mjs'
 
 const SUGGEST_KINDS = new Set(['world', 'terms', 'characters', 'plotlines', 'outline'])
@@ -349,6 +349,43 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
   }
 
   /**
+   * 已有作品章节自身的「本章目标」：细纲（detail_json.goal）与当前章节契约（chapter_goal）。
+   *
+   * 为什么需要：已有作品向导**没有 plot 步骤**，data.plot.chapters 永远为空——
+   * 若只看向导数据，每章都会被判成「没有本章目标」，作者在细纲里写过的目标也不算数。
+   * 索引口径与 chaptersForEstimate/selectExistingChapters 一致：position ASC, id ASC 的 1 基章序。
+   */
+  function existingDbChapterGoals(session) {
+    if (session.mode !== 'existing' || !session.work_id) return new Map()
+    const goals = new Map()
+    let chapters = []
+    try {
+      chapters = db.prepare('SELECT id, detail_json FROM chapters WHERE work_id = ? ORDER BY position ASC, id ASC').all(session.work_id)
+    } catch { return goals }
+    const contracts = new Map()
+    try {
+      const rows = db.prepare(`
+        SELECT c.chapter_id, c.contract_json FROM chapter_contracts c
+        JOIN chapters ch ON ch.id = c.chapter_id
+        WHERE ch.work_id = ?
+          AND c.version = (SELECT MAX(x.version) FROM chapter_contracts x WHERE x.chapter_id = c.chapter_id)
+      `).all(session.work_id)
+      for (const r of rows) {
+        let goal = ''
+        try { goal = String(JSON.parse(r.contract_json || '{}')?.chapter_goal || '').trim() } catch { goal = '' }
+        if (goal) contracts.set(Number(r.chapter_id), goal)
+      }
+    } catch { /* 旧库没有章节契约表：按无契约处理 */ }
+    chapters.forEach((row, i) => {
+      let goal = ''
+      try { goal = String(JSON.parse(row.detail_json || '{}')?.goal || '').trim() } catch { goal = '' }
+      if (!goal) goal = contracts.get(Number(row.id)) || ''
+      if (goal) goals.set(i + 1, goal)
+    })
+    return goals
+  }
+
+  /**
    * 本次运行里「没有本章目标」的章号。
    *
    * 为什么要在**建作品之前**算：新作品的章是确认那一步才建的，若先把章建出来再 409，
@@ -361,11 +398,12 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
       const index = Number(c?.index) || 0
       if (index > 0) planByIndex.set(index, c)
     }
+    const dbGoals = existingDbChapterGoals(session)
     const counts = chaptersForEstimate(session)
     const numbers = session.mode === 'new'
       ? Array.from({ length: Math.max(0, Number(counts.chapters) || 0) }, (_, i) => i + 1)
       : (counts.selected || []).filter((c) => !c.skip).map((c) => Number(c.index) || 0).filter((n) => n > 0)
-    const missing = numbers.filter((n) => !String(planByIndex.get(n)?.goal || '').trim())
+    const missing = numbers.filter((n) => !String(planByIndex.get(n)?.goal || '').trim() && !String(dbGoals.get(n) || '').trim())
     return { total: numbers.length, missing }
   }
 
@@ -427,7 +465,7 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
         // 「没有本章目标就开跑」不再静默：估算阶段就把缺口人数摆出来，
         // 确认页会据此要求勾选占位确认（服务端 409 PLACEHOLDER_CHAPTERS_NOT_ACKED）。
         ...(placeholders.missing.length > 0
-          ? [`${placeholders.missing.length} 章没有本章目标（共 ${placeholders.total} 章），会按占位章节浓缩：建议先在剧情步骤生成章节计划。`]
+          ? [`${placeholders.missing.length} 章没有本章目标（共 ${placeholders.total} 章），会按占位章节浓缩：${session.mode === 'existing' ? '建议先在「故事设计 → 细纲」填写本章目标。' : '建议先在剧情步骤生成章节计划。'}`]
           : []),
         ...(preRun.calls > 0 ? [`向导阶段已发生 ${preRun.calls} 次候选生成调用（${preRun.unknown_cost_calls > 0 ? '费用未知' : '¥' + (formatCny(preRun.actual_cost_micros) || '0')}），与运行预估分开计。`] : []),
       ],
@@ -717,7 +755,11 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
       }
       return sendError(res, 409, `无法估算：${result.reason} ${result.detail || ''}`.trim(), { code: 'NEEDS_CONFIG', detail: result })
     }
-    autopilotStore.updateWizard(session.wizard_id, { estimate: { ...result.estimate, consent_hash: result.consent.hash } })
+    autopilotStore.updateWizard(session.wizard_id, {
+      // placeholder_chapters / warnings 一起存：刷新后恢复向导时确认页仍能画出占位勾选与跳转，
+      // 只存 estimate 会让"勾选占位"整块消失（服务端却仍会按缺口 409）。
+      estimate: { ...result.estimate, consent_hash: result.consent.hash, placeholder_chapters: result.placeholder_chapters, warnings: result.warnings },
+    })
     return sendJSON(res, 200, result)
   }
 
@@ -798,7 +840,7 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
     const placeholders = placeholderChaptersOf(session, data)
     if (placeholders.missing.length > 0 && body?.accept_placeholder_chapters !== true) {
       return sendError(res, 409,
-        `${placeholders.missing.length} 章没有「本章目标」（共 ${placeholders.total} 章）：请先在剧情步骤生成章节计划，或显式接受按占位章节浓缩`,
+        `${placeholders.missing.length} 章没有「本章目标」（共 ${placeholders.total} 章）：${session.mode === 'existing' ? '请先在「故事设计 → 细纲」填写本章目标' : '请先在剧情步骤生成章节计划'}，或显式接受按占位章节浓缩`,
         {
           code: 'PLACEHOLDER_CHAPTERS_NOT_ACKED',
           detail: { missing_count: placeholders.missing.length, total: placeholders.total, sample: placeholders.missing.slice(0, 10) },
@@ -823,6 +865,19 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
         logger('warn', 'ocb_after_work_created_failed', `新作品后处理失败（不阻断）：${e?.message || e}`, { work_id: workId })
       }
     } else {
+      // 复用已有作品：向导里明确填了题材才回写 works.genre（genre_source=wizard）；没填不动，
+      // 保留作者手填或 G1 推断的来源，避免把"复用作品"误记成新选题材。
+      if (data.name?.genre) {
+        try {
+          const updatedGenre = writeWizardGenre(db, workId, data.name.genre)
+          if (updatedGenre > 0) {
+            logger('info', 'ocb_wizard_genre_written', `复用作品 #${workId}：向导题材已写入 works.genre（${data.name.genre}）`, { work_id: workId })
+          }
+        } catch (e) {
+          // 题材元数据回写失败不阻断成书（引擎上下文由 genre_contract 推断兜底）。
+          logger('warn', 'ocb_wizard_genre_write_failed', `复用作品 #${workId} 题材回写失败（不阻断）：${e?.message || e}`, { work_id: workId })
+        }
+      }
       const rows = db.prepare('SELECT id, title, content, target_words FROM chapters WHERE work_id = ? ORDER BY position ASC, id ASC').all(workId)
       chapters = selectExistingChapters({
         chapters: rows.map((r, i) => ({ chapter_id: Number(r.id), title: r.title, index: i + 1, target_words: Number(r.target_words) || 0, content: r.content })),
@@ -840,11 +895,30 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
       (workId ? db.prepare('SELECT id, title FROM plotlines WHERE work_id = ?').all(workId) : [])
         .map((r) => [String(r.title || '').trim(), Number(r.id)])
     )
+    const dbGoals = existingDbChapterGoals(session)
     const planChapters = (data.plot?.chapters || []).map((c) => {
-      if (Number(c.plotline_id) > 0) return c
-      const resolved = plotlineIdByTitle.get(String(c.plotline_title || '').trim())
-      return resolved ? { ...c, plotline_id: resolved } : c
+      const next = { ...c }
+      // 注意不能写 `Number(...) <= 0`：undefined 会变成 NaN，`NaN <= 0` 为 false，
+      // 没有 plotline_id 的章条会整段跳过解析（H3/H4 实测）。沿用 `> 0` 的肯定判定。
+      if (!(Number(next.plotline_id) > 0)) {
+        const resolved = plotlineIdByTitle.get(String(next.plotline_title || '').trim())
+        if (resolved) next.plotline_id = resolved
+      }
+      const index = Number(next.index) || 0
+      // 已有作品没有 plot 步骤：把细纲/章节契约里的本章目标补进计划副本，
+      // 这样 P3.1 本章边界与 P4 越界拦截对已有作品同样生效（不改向导草稿）。
+      if (session.mode === 'existing' && index > 0 && !String(next.goal || '').trim()) {
+        const dbGoal = dbGoals.get(index)
+        if (dbGoal) next.goal = dbGoal
+      }
+      return next
     })
+    if (session.mode === 'existing' && dbGoals.size) {
+      const seen = new Set(planChapters.map((c) => Number(c.index) || 0))
+      for (const [index, goal] of dbGoals) {
+        if (!seen.has(index)) planChapters.push({ index, goal })
+      }
+    }
     // 只喂给 buildRunPlan 的副本：向导会话数据保持作者看到的原样（解析出来的 id 是运行期事实）。
     const planData = { ...data, plot: { ...(data.plot || {}), chapters: planChapters } }
 
@@ -1196,16 +1270,25 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
   function runDetail(run, query = {}) {
     const usage = autopilotStore.usageSummary(run.run_id)
     const steps = autopilotStore.listSteps(run.run_id)
-    const events = autopilotStore.listEvents(run.run_id, { sinceSeq: Math.max(0, Number(query?.since_seq) || 0), limit: 200 })
+    const sinceSeq = Math.max(0, Number(query?.since_seq) || 0)
+    // 没有 since_seq 时给**最近** 200 条：最早的 200 条全是第 1 章附近的正文 delta，
+    // 前端拿它算 SSE 续传游标 maxSeq 会算小 → 重连从第 1 章重放、重试后像"从第 1 章重新开始"。
+    const events = sinceSeq > 0
+      ? autopilotStore.listEvents(run.run_id, { sinceSeq, limit: 200 })
+      : autopilotStore.listRecentEvents(run.run_id, 200)
     const workRow = (() => { try { return db.prepare('SELECT title FROM works WHERE id = ?').get(run.work_id) } catch { return null } })()
+    const decisions = autopilotStore.listDecisions(run.run_id)
     return {
       ok: true,
       run,
       work_title: workRow?.title || '',
       usage,
       events,
+      latest_seq: autopilotStore.latestEventSeq(run.run_id),
       steps,
-      decisions: autopilotStore.listDecisions(run.run_id),
+      decisions,
+      // 自动修复记录：结构化摘要（不含 prompt/正文/密钥）；旧运行没有这些决策时为空数组。
+      auto_fix_log: buildAutoFixLog(decisions),
       exports: autopilotStore.listExports(run.run_id),
       progress: progressOf(run, usage, steps),
       channel: {
@@ -1218,7 +1301,12 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
       can: {
         pause: ACTIVE_RUN_STATUSES.includes(run.status) && run.status !== 'PLAN_READY',
         resume: run.status === 'PAUSED',
-        cancel: ACTIVE_RUN_STATUSES.includes(run.status) || run.status === 'PAUSED' || run.status === 'BLOCKED',
+        // 取消必须覆盖 EXPORT_READY：它既是"未终态"（active_work_id 仍占着作品，
+        // 新运行会被 WORK_RUN_ACTIVE 拒绝），又不在 ACTIVE_RUN_STATUSES 里（不会被执行器恢复）。
+        // 若已提交章节后来被删除，preview 没有正式章节 → 导出 409 NO_COMMITTED_CHAPTERS，
+        // 旧 can.cancel 又为 false，运行既导不出也取消不了，整部作品被锁死。
+        // 服务端 cancelRun 的守卫是"非终态即可取消"，这里让 can 与它同一口径（!terminal）。
+        cancel: !terminal(run.status),
         retry: run.status === 'BLOCKED' || run.status === 'FAILED',
         export: run.status === 'EXPORT_READY' || run.status === 'COMPLETED',
       },
@@ -1280,15 +1368,31 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
     if (run.status !== 'BLOCKED' && run.status !== 'FAILED') {
       return sendError(res, 409, `只有 BLOCKED/FAILED 可以重试（当前 ${run.status}）`, { code: 'NOT_RETRYABLE' })
     }
-    // 质检达上限而阻塞：重试必须给这一章一个新的修复预算，否则会立刻撞回同一上限。
-    // 只清"本次尝试的修复计数"；正文草稿、上下文与已付费调用全部保留。
+    // 作者重试必须给当前章一个新的修复/纠正预算：否则质检达上限、状态提案超限、DSH 修复已试过
+    // 等情况会立刻撞回同一上限，让"重试"按钮变成摆设。
+    // 只重置当前章"本次尝试的计数"；正文草稿、已完成步骤与已付费调用全部保留，由引擎按 DONE 跳过。
+    // patchStepDetail 对尚不存在的步骤返回 null（例如更早阶段就阻塞）：那不算失败。
     let repairBudgetReset = false
-    if (run.failure_code === 'QUALITY_GATE_FAILED' && run.current_chapter_id) {
-      const patched = autopilotStore.patchStepDetail({
+    if (run.current_chapter_id) {
+      const prosePatched = autopilotStore.patchStepDetail({
         runId: run.run_id, chapterId: run.current_chapter_id, step: 'PROSE_GENERATION',
-        patch: { repairs_used: 0 },
+        patch: {
+          repairs_used: 0,
+          dsh_repair_attempts: 0,
+          advisory_repair_used: false,
+          dsh_attempted_fingerprints: [],
+          dsh_applied_fingerprints: [],
+        },
       })
-      repairBudgetReset = !!patched
+      const proposalPatched = autopilotStore.patchStepDetail({
+        runId: run.run_id, chapterId: run.current_chapter_id, step: 'STATE_PROPOSALS',
+        patch: {
+          proposal_correction_used: false,
+          proposal_correction_calls: 0,
+          dsh_repair_attempts: 0,
+        },
+      })
+      repairBudgetReset = !!prosePatched || !!proposalPatched
     }
     // 重试会重新进入活动态；同作品若已有别的活动 run，数据库部分唯一索引会拒绝。
     let updated
@@ -1304,7 +1408,7 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
     }
     autopilotStore.appendEvent(run.run_id, {
       type: 'retry', status: 'RUNNING', stage: updated.stage,
-      payload: { message: '作者重试：已完成步骤不会重复付费', repair_budget_reset: repairBudgetReset },
+      payload: { message: '作者重试：已完成步骤不重跑；阻塞步骤重试会重新调用并可能计费', repair_budget_reset: repairBudgetReset },
     })
     autopilotEngine.start(run.run_id)
     return sendJSON(res, 200, { ok: true, run: updated, repair_budget_reset: repairBudgetReset })
@@ -1351,6 +1455,7 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
         chapters.push({
           chapter_id: Number(planned.chapter_id), title: planned.title, index: planned.index,
           status: 'MISSING', message: '章节已不存在于作品库', content: '', chars: 0,
+          auto_fix: null, quality_exception: '', style_exception_codes: [],
         })
         continue
       }
@@ -1359,6 +1464,15 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
       const quality = stepOf(row.id, 'QUALITY_CHECK')
       const status = commit?.status === 'DONE' ? 'COMMITTED' : commit?.status === 'SKIPPED' ? 'SKIPPED' : (prose?.status === 'DONE' ? 'DRAFT_ONLY' : 'PENDING')
       const text = status === 'COMMITTED' ? deps.plainText(row.content) : ''
+      // 自动修复结论只认已提交章节的 COMMIT 明细；旧运行（无这些字段）与非提交章节一律给默认值，
+      // 界面才能用同一组空值区分"旧运行兼容"与"新运行确实自动修复过"。
+      const commitDetail = status === 'COMMITTED' ? (commit?.detail || {}) : {}
+      const rawAutoFix = commitDetail.auto_fix
+      const autoFix = rawAutoFix && typeof rawAutoFix === 'object' && !Array.isArray(rawAutoFix) ? rawAutoFix : null
+      const qualityException = String(commitDetail.quality_exception || '')
+      const styleExceptionCodes = Array.isArray(commitDetail.style_exception_codes)
+        ? commitDetail.style_exception_codes.map((code) => String(code))
+        : []
       chapters.push({
         chapter_id: Number(row.id), title: row.title, index: planned.index,
         volume_id: row.volume_id === null ? null : Number(row.volume_id),
@@ -1370,6 +1484,9 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
         sha256: commit?.status === 'DONE' ? String(commit.detail?.stored_sha256 || commit.output_hash || '') : '',
         quality_ok: quality ? quality.status === 'DONE' : null,
         issues: quality?.detail?.issues || [],
+        auto_fix: autoFix,
+        quality_exception: qualityException,
+        style_exception_codes: styleExceptionCodes,
         message: status === 'SKIPPED' ? '按授权跳过（已有正文）' : status === 'DRAFT_ONLY' ? '已有候选草稿但未提交：不计入正式交付' : '',
       })
     }
@@ -1586,6 +1703,48 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
     // 供测试/诊断直接调用（不经过 HTTP）
     _internal: { resolveChannel, estimateForSession, previewOf, usageDetail, workCounts },
   }
+}
+
+/**
+ * 自动修复记录（runDetail.auto_fix_log）纳入的决策码前缀。
+ *
+ * 只收"修复/纠正/例外提交"这几类结构化决策：它们能回答"自动修复做了什么、结果如何"，
+ * 而 CHAPTER_COMMIT_AUTO / PROPOSAL_PENDING_AUTHOR 等常规决策已经由 decisions 全量提供给审计。
+ * COMMIT_WITH_STYLE_EXCEPTION 没有下划线后缀，是既有稳定决策码，保持逐字匹配。
+ */
+const AUTO_FIX_LOG_PREFIXES = [
+  'QUALITY_ADVISORY_REPAIR_',
+  'QUALITY_REPAIR_',
+  'DSH_REPAIR_',
+  'STATE_PROPOSAL_CORRECTION_',
+  // 顶层未声明元数据字段被剥离也要进「自动修复记录」：它不是静默丢弃，作者应能在运行页看到。
+  'STATE_PROPOSAL_UNDECLARED_FIELDS_',
+  'COMMIT_WITH_STYLE_EXCEPTION',
+]
+const AUTO_FIX_LOG_LIMIT = 100
+
+/**
+ * 把决策行压成结构化摘要：只保留决策码/章/原因/时间。
+ * 不复制 evidence_refs/input_hash/output_hash，更不复制 prompt、正文或密钥——
+ * 这些摘要会随 GET /runs/:id 发给界面，必须按白名单字段构造。
+ * 超过上限时取**最近** 100 条（按原时间顺序返回），界面看的是最近发生了什么。
+ */
+function buildAutoFixLog(decisions) {
+  const log = []
+  for (const d of Array.isArray(decisions) ? decisions : []) {
+    const decision = String(d?.decision || '')
+    if (!AUTO_FIX_LOG_PREFIXES.some((prefix) => decision.startsWith(prefix))) continue
+    const chapterId = d?.chapter_id === null || d?.chapter_id === undefined || d?.chapter_id === ''
+      ? null
+      : Number(d.chapter_id) || 0
+    log.push({
+      decision,
+      chapter_id: chapterId,
+      reason: String(d?.reason || ''),
+      created_at: String(d?.created_at || ''),
+    })
+  }
+  return log.slice(-AUTO_FIX_LOG_LIMIT)
 }
 
 function charCount(text) {

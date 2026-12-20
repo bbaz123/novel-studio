@@ -1,0 +1,825 @@
+PASS  AD-P1 严格质检模块随页面加载（先于 app.js）
+PASS  AD-P2 pass 与非空 issues 同时出现 → unknown（不再放行）
+PASS  AD-P3 coverage 缺项/为 false → unknown
+PASS  AD-P4 issues 结论但 issues 为空 → unknown；正常 pass 仍为 pass
+PASS  AD-P5 引文不在正文里 → unknown；界面只为 pass 开放自动提交
+PASS  AD-P6 app.js 的质检判定委托给 NovelQualityStrict（判据只有一份）
+PASS  AD-P7 index.html 里 quality-strict.js 位于 app.js 之前
+PASS  AD-P8 一键成书视图可加载且暴露入口（无顶层运行时错误）
+PASS  AD-P9 视图里有「门禁与提交证据」并区分 UNKNOWN/失败/待确认（不把未知显示成通过）
+PASS  AD-P10 旧记录与旧提交显式降级（DONE 不足以证明核验/回执）
+PASS  AD-P11 基础设定顶部有可见保存入口
+PASS  AD-P12 纯粘贴输入单击下一步只提交一次且 basis 落库后进入 world
+PASS  AD-P13 离开视图移除事件监听
+PASS  AD-P14 完成页列出残留问题所在章节与判据原文（作者看得到改哪章、改什么）
+PASS  AD-P15 major 级残留单独提示，不被当成"不影响交付的 minor"
+PASS  QA-P1 审计面板模块随页面加载（先于 app.js）
+PASS  QA-P2 写作台只显示一行状态（含 4/6 与未通过数）
+PASS  QA-P3 无审计运行时不占位
+PASS  QA-P4 任一非 PASS（含越权/部分修复）都不得显示"全部完成"
+PASS  QA-P5 终验表逐条显示终态/原因/可复修目标，并写明"补丁已应用 ≠ 验收通过"
+PASS  QA-P6 BLOCKED_SCOPE / STALE 禁止合并；PARTIAL 允许带标签合并
+PASS  QA-P8 独立复核入口三态可见（未做/进行中/已复核），并写明"会消耗额度"
+PASS  QA-P9 缺依赖弹窗内容含名称/原因/可复制命令/一键安装
+PASS  QA-P10 依赖清单新增审计插件行；dsh 状态文案带版本与启动方式
+PASS  QA-P11 页面样式包含入口条与缺依赖横幅（不是无声无色的裸文本）
+PASS  QA-P7 审稿报告与差异预览都接入了独立审计入口（动作名真实存在于 app.js）
+PASS  1 app.js 在最小 DOM 环境下无顶层运行时错误
+PASS  1b 探针成功取出追踪模块引用
+PASS  1c 补丁协议 v2 模块随页面加载（UMD，先于 app.js）  — 2.0.0
+PASS  QA-P14 单条终验显示子条件进度与"模型原判被降级"（不让 PARTIAL 看起来像随便判的）
+PASS  QA-P15 缺字段台账逐行给出 问题/字段/期望/实际/怎么修，并写明"不进逐项验收"
+PASS  QA-P16 反例相关性降级写成"不改判为作者判错"，并给出共享词证据
+PASS  QA-P17 ADVISORY_NEEDS_REVIEW 有中文标签（不会以英文码出现在界面）
+PASS  QA-P19 费用未知时不打印"实际 ¥0.00"（真实跑完的审计不能显示成免费）
+PASS  QA-P18 审计被契约拒绝时弹出缺字段台账（跑真实函数，断言弹窗内容）
+PASS  QA-P12 回执里"库内正文为空"单独显示，不说成"与正文无差异"
+PASS  QA-P13 库内正文判空与服务端同口径（<br>/只有标点算空；有汉字不算；未知章节不误伤）
+PASS  P0-01a 409 保存失败进入可见冲突态而非静默丢稿
+PASS  P0-01b 冲突态 flushSave 明确等待作者决策
+PASS  P0-01c 以本地为准读取最新版本并再次 PUT，清除冲突态
+PASS  P0-01d 本地决策后自动保存闸门恢复
+PASS  P0-01e 以服务端为准加载正文并清除冲突态
+PASS  P0-01f 服务端决策后自动保存闸门恢复
+PASS  P-STOP-1 没有显式注册取消回调的任务，点「停止」也会真的发出 /harness/cancel  — {"stillRunning":true,"calls":[{"job_id":"job-stop-1"}]}
+PASS  P-STOP-2 取消后轮询立即结束（不再继续等这条任务）  — {"done":true}
+PASS  P-EMPTY-1 编辑器被清空时写入被拦下（正文没有被覆盖，也没有替作者确认清空）  — ret=false peak=1800 puts=[{"title":"第三章 我的S级天赋去哪了？","content":"","summary":"","_if_updated_at":"base-1"}]
+PASS  P-EMPTY-2 显式写入空正文时进入「已暂停」态（不是冲突、也不是静默丢稿）  — verdict="empty" blocked=true conflict=false code=EMPTY_OVERWRITE_BLOCKED
+PASS  P-EMPTY-3 判空口径=去掉标签后没有可读字符（`<div><br></div>`、纯空白都算空）
+PASS  P-EMPTY-4 只有作者显式确认才带 confirm_empty 落库（这是唯一的空正文写入口）
+PASS  P-EMPTY-5 恢复条给出两条出路（取回历史版本 / 确认清空本章），作者不会卡在"已暂停"上
+PASS  P-EMPTY-6 空内容暂停不再锁死导航（flushSave 放行；只有 409 真冲突才拦人）
+PASS  P-EMPTY-7 编辑器已有正文时，粘性暂停态自动清除（不再把这一章当成空稿）
+PASS  P-EMPTY-8 内部等待落盘不弹任何提示（采纳/合并路径不再听到"编辑器是空的"）  — []
+PASS  P-EMPTY-9 真的还空着时，导航仍给出那条提示并放行（提示搬到了导航层）  — ["编辑器是空的，已暂停保存以免覆盖正文：正在为你自动保存；也可以点编辑器上方的「立即保存」马上存一次（不会打断你现在的操作）"]
+PASS  P-EMPTY-10 编辑器为空时合并修稿：写进去的是**修订稿**，且不弹"编辑器是空的"警报  — {"bodies":["<p>这是修稿后的正文，必须写进去。</p>"],"msgs":[]}
+PASS  P-EMPTY-11 空稿被自动保存闸门拦下时，恢复条当场给出「取回历史版本 / 确认清空本章」  — {"blocked":true,"bar":"<div class=\"recovery-bar\"><span class=\"recovery-item\">本章编辑器是空的，<b>自动保存已暂停</b>（正文没有被覆盖：库里仍有 3982 字）\n      <button class=\"btn small\" data-acti"}
+PASS  P-EMPTY-12 服务端拦下空正文后，恢复条同样当场给出两条出路（不是只在状态栏写"已暂停"）  — <div class="recovery-bar"><span class="recovery-item">本章编辑器是空的，<b>自动保存已暂停</b>（正文没有被覆盖：库里仍有 3982 字）
+      <button class="btn small" data-action="editor-empty-res
+PASS  2 顶栏注入了运行追踪开关按钮
+PASS  3 追踪开关按钮带录制态样式钩子
+PASS  4 追踪页渲染出工具栏与列表容器
+PASS  5 追踪页含开始/停止录制按钮
+PASS  6 追踪页含筛选与历史录制区
+PASS  7 追踪页说明了「不记正文」与慢通道边界
+PASS  8 点击开关后进入录制态
+PASS  9 开启时向后端发起 /api/debug/start
+PASS  10 按钮切换为「录制中」
+PASS  11 处理链执行后回传客户端节点
+PASS  12 上报内容含操作标题与节点  — title=保存本章 nodes=4
+PASS  13 节点含前端处理链与 API 调用  — kinds=ui,api,fn,ui
+PASS  14 API 节点带代码位置与耗时  — app.js:385
+PASS  15 上报含渲染快照与状态  — {"view":"trace","work_id":null,"chapter_id":null,"settings_tab":"outline","ai_tab":"ai"}
+PASS  16 上报的形状摘要不含正文原文  — [{},{"type":"object","keys":["id","title","description","author_note"],"critical
+PASS  17 被追踪的 API 请求带 X-Trace-Op 头
+PASS  22 SSE 收到 op-end 摘要后 nodes 仍为数组
+PASS  23 摘要之后到来的节点帧不再崩溃
+PASS  24 摘要里的节点计数转入 nodeCount 且与数组长度并存  — nodes=4
+PASS  25 合并服务端摘要不会清空本地已收节点
+PASS  26 列表级 errors 计入后到的 error 节点  — errors=1
+PASS  27「只看错误」筛选能捞到这条操作
+PASS  28 畸形 JSON 直接解析确实失败（样本有效性）
+PASS  29 畸形 JSON 仍能抢救出审稿报告  — issues=2
+PASS  30 抢救出的总评完整  — 本章完成度较高。
+PASS  31 抢救出的优点未被丢弃  — strengths=1
+PASS  32 抢救出的问题文本未被截断  — ”均与示例一字不差。",
+PASS  32b 畸形尾巴的多余引号不残留在正文里  — "字不差。\","
+PASS  33 合法 JSON 仍走严格解析且结果一致
+PASS  34 完全不可解析时返回 null（交由上层存原文）
+PASS  34b 结构化 findings 被保留（id / verdict / 反证 / 逐字引用），供下游核验使用  — [{"id":"2","id_generated":false,"title":"","type":"other","severity":"medium","confidence":null,"explanation":"","verdict":"confirmed","counterevidence":"也可能是有意留白","evidence":[{"span_id":"p1s1","quote":"他站着没动。","role":"candidate_edit","required":true}],"acceptance":{"rule":"","preserve":[],"must_contain":[],"min_chars":0},"legacy":false}]
+PASS  34c 老报告（无 findings）如实留空数组 —— 不伪造逐字引用（伪造会让修后核验得出错误结论）  — []
+PASS  34d evidence 写成单个对象（不是数组）时同样归一，不静默丢掉引用  — [{"id":"1","id_generated":false,"title":"","type":"other","severity":"medium","confidence":null,"explanation":"","verdict":"unknown","counterevidence":"","evidence":[{"span_id":"","quote":"单条证据写成对象而非数组","role":"candidate_edit","required":true}],"acceptance":{"rule":"","preserve":[],"must_contain":[],"min_chars":0},"legacy":false}]
+PASS  34e ID-12 审稿弹窗显示 issue.text，不出现 [object Object]  —  AI 审稿报告 ✕ 总评 未做独立复核 会启动一次独立的盲审 + 初审对照，消耗模型额度 开始独立复核（盲审→对照） 本次修稿的两个可选授权（默认关闭；只影响
+PASS  34f ID-08/09 复选框同时带位置与稳定 id（重排不改身份）  — ok
+PASS  34g ID-10 结构不完整时「按确认清单修稿」被禁用，并显示 REVIEW_FINDINGS_MISSING  — ok
+PASS  34h ID-13 结构化报告里无逐字证据的问题被置灰、不默认勾选（否则映射闸门整体 fail-closed）  — linked=<input type="checkbox" data-review-issue="0" data-review-issue-id="R-0001"  checked > locked=<input type="checkbox" data-review-issue="1" data-review-issue-id="UNLINKED-2" data-review
+PASS  34h2 ID-13b 存量报告（无 findings）的问题仍可勾选，兼容路径不被改成"不可用"  —  AI 审稿报告 ✕ 总评 未做独立复核 当前是旧报告/缺 findings：可以复核，但结论上限是「待核验」 开始独立复核（盲审→对照） 本次修稿的两个可选授权（默认关闭；只影响这次修稿，不改变生成
+PASS  35 AI 设置页渲染出 OpenViking 记忆库卡
+PASS  36 AI 设置页渲染出 dsh 创作内核卡
+PASS  37 AI 设置页渲染出工具与环境清单卡
+PASS  38 卡片操作按钮齐备
+PASS  39 页面标题上真的挂了帮助标记
+PASS  39b AI 设置页真的渲染了横幅容器（不只是桩里存在）
+PASS  40 OpenViking 卡回填了生效地址与来源  — 生效地址：<b>http://127.0.0.1:1933</b>（来源：默认值） · Key：已配置（来源：~/.openviking/ovcli.conf） · 连接： 服务在
+PASS  41 OpenViking 卡回填了连接状态
+PASS  42 Key 输入框给出「留空则沿用」的提示  — 留空则沿用：~/.openviking/ovcli.conf（已配置）
+PASS  43 工具清单渲染出四类工具
+PASS  44 工具清单状态来自检测结果（版本号来自接口）  — 
+      <div class="env-row">
+        <div class="env-head">
+
+PASS  45 插件行报告真实安装位置
+PASS  46 清单带安装地址与可复制命令
+PASS  47 dsh 卡回填路径来源与实际路径  — <span class="env-chip ok">已找到并已构建</span> <span class="env-chip warn">路径来源：工坊仓库隔壁的 deepseek
+PASS  48 dsh 未找到时清单显示「未找到」
+PASS  49 找到了但不是 dsh 仓库时如实提示
+PASS  50 全就绪时清单显示「已就绪」并报出安装位置
+PASS  51 清单状态里掺入的 HTML 被转义
+PASS  52 没有永远不会显示的帮助文案（死条目）
+PASS  53 helpDot/fieldHelp 的 key 都真实存在（拼错不会静默变空白）
+PASS  54 用户点名的术语既写好了解释、也真的挂到了界面上
+PASS  55 帮助标记可悬停也可键盘聚焦
+PASS  56 未知 key 不产生半个空标签
+PASS  57 字段小字把说明写进了 DOM
+PASS  58 悬停帮助标记能取到标题与解释
+PASS  58a 用户面改名为创作上下文，且旧键仍可用（兼容 alias）  — 创作上下文
+PASS  58b 菜单里不再出现旧名，AI 标签仍是内部键 st  — [["ai","AI 设置"],["st","创作上下文"],["rules","编辑规则"],["style","作者样文与文风"],["story-state","故事状态与披露"],["branch","剧情分支沙盘"],["rebuild","导入后重建"]]
+PASS  58c 借鉴与致谢页列出三类关系（运行组件 / 设计参考 / 实际资产）
+PASS  58d 每张外链卡都带 noopener noreferrer（外链安全）  — 7/7
+PASS  58e 不显示 stars、不暗示官方合作/背书
+PASS  58f 参考项目都带许可核验版本（日期 + 仓库@commit + LICENSE）
+PASS  58g 未完成能力不写成已集成（状态字段如实标注“设计参考”）
+PASS  58h 编辑规则独立页渲染出编辑规则卡（开关 / 档位 / 题材 / 能力 / 扫描 / 保存）  — has-card
+PASS  58i 三档编辑都出现在界面上（轻度润色 / 去 AI 腔 / 深度修稿）
+PASS  58j 能力卡带说明与适用任务（不是只有一个开关）
+PASS  58k 保存前收集作者选择（开关 / 档位 / 题材 / 能力列表）  — {"enabled":true,"tier":"light","genre":"mystery","abilities":[]}
+PASS  58l 保存真的发出 PUT /api/novel/editing（设置持久化走服务端）  — {"enabled":true,"tier":"light","genre":"mystery","abilities":[]}
+PASS  58m 扫描结果渲染出严重性 / 规则 id / 摘录 / 建议  — <div class="muted" style="font-size:12px">确定性检查命中 1 条（规则/位置/摘录/建议；语义问题仍走「审稿」的模型链，不在这里下结论）<
+PASS  R09-1 作者样文独立页渲染出作者样文卡（添加 / 启用开关 / 编辑 / 删除 / 样文行）  — has-card
+PASS  R09-2 卡片写明样文是独立数据来源（不进入正典事实 / 人物 / 地点 / 事件）与上限
+PASS  R09-3 文风档案区显示过期徽标 / 指标数字 / 计算口径
+PASS  R09-4 三级意图三个输入框 + 硬约束复选框 + 冲突提请裁决都在界面上
+PASS  R09-5 停用样文发出 PUT（enabled=false，走服务端而不是只改本地）  — {"work_id":1,"id":5,"enabled":false}
+PASS  R09-6 分析 = POST /novel/style/profile（确定性计数，零模型调用）  — ["/api/novel/style/profile","/api/novel/style/samples?work_id=1","/api/novel/style/profile?work_id=1","/api/novel/author_intent?work_id=1&chapt"]
+PASS  R09-7 保存三级意图发出三条 PUT（层级 / 章节归属 / 硬约束正确）  — [{"work_id":1,"chapter_id":0,"tier":"long_term","text":"保持克制的叙述","hard":true},{"work_id":1,"chapter_id":0,"tier":"stage","text":"第二卷写决裂","hard":false},{"work_id":1,"chapter_id":7,"tier":"chapter","text":"本章以雨夜追捕收尾","hard":false}]
+PASS  R09-8 清空某一档 → 删除该档意图（不是写空字符串）  — ["PUT /api/novel/author_intent","DELETE /api/novel/author_intent?work_id=1&chapter_id=0&tier=stage","PUT /api/novel/author_intent","GET /api/novel/style/samples?work_id=1","GET /api/novel/style/profile?work_id=1","GET /api/novel/author_intent?work_id=1&chapter_id=7"]
+PASS  R09-9 删除样文发出 DELETE 并带 work_id / id  — /api/novel/style/samples?work_id=1&id=5
+PASS  R09-10 卡片内容来自服务端读回（GET style/samples + style/profile + author_intent）
+PASS  R10-1 故事状态独立页渲染出故事状态卡（开关 / 计数 / 状态哈希 / 重算入口）  — has-card
+PASS  R10-2 三档视图都在：作者真相（读者未披露）/ 读者已披露 / 未披露，且带证据章与"已写/未写"
+PASS  R10-3 视图按当前章重算并给出指纹与口径（不是一句"读者已知"）
+PASS  R10-4 角色掌握分档显示：可行动 / 显式不知道 / 未定义（不得当成已知）
+PASS  R10-5 开关真的发 PUT /novel/story_state（enabled=false，作者显式控制）  — {"work_id":1,"enabled":false}
+PASS  R10-6 重算只读：再次 GET /novel/state/disclosure，且没有任何写请求  — ["GET /api/novel/story_state?work_id=1","GET /api/novel/state/disclosure?work_id=1&chapte"]
+PASS  R11-1 剧情分支独立页渲染出沙盘进度与候选（核心行动/冲突/计数/来源）  — has-card
+PASS  R11-2 过期候选显式标"重新采纳必须先复核"，卡片写明"未采纳前不进正文…模型侧 403"
+PASS  R11-3 只有未丢弃候选才有 采用/丢弃 按钮（已丢弃的只可查看）  — adopt=2
+PASS  R11-4 「复制沙盘提示词」把 novel_branch 的用法复制给会话（复制本身不调模型）
+PASS  R11-5 开沙盘 = POST /novel/branch/sandboxes（work_id/chapter_id/requested 都来自界面）  — {"work_id":1,"chapter_id":7,"requested":4}
+PASS  R11-6 「填入模板」给出可解析的候选 JSON（core_action/character_choices/consequences 齐）  — [
+  {
+    "title": "方向一（示例：请替换成真实方向）",
+    "core_action": "林昭在第一章做出第一个关键选择",
+   
+PASS  R11-6 提交候选 = POST /novel/branch/candidates（解析成数组、带 sandbox_id，不是把 JSON 当字符串发）  — {"work_id":1,"chapter_id":7,"sandbox_id":"21","candidates":[{"title":"方向一（示例：请替换成真实方向）","core_action":"林昭在第一章做出第一个关键选择",
+PASS  R11-9 查看 = GET 单条候选 + 采纳计划（只写蓝图；never_touched 明示）  — GET 单条候选 + 采纳计划已渲染
+PASS  R11-7 采纳 = POST …/adopt（recheck=false；作者通道不带 X-Novel-Agent）  — {"work_id":1,"recheck":false}
+PASS  R11-7 「复核并采用」= 同端点 recheck=true（过期候选不静默覆盖）  — {"work_id":1,"recheck":true}
+PASS  R11-8 比较 = POST /novel/branch/compare（≥2 个非丢弃候选），只列差异、不替作者打分  — [101,102]
+PASS  R11-10 丢弃/取消/重启恢复分别打到对应端点（都是作者动作，不带模型标记）  — ["POST /api/novel/branch/candidates/102/discard","GET /api/novel/branch/sandboxes?work_id=1&chapter_id=7","GET /api/novel/branch/candidates?work_id=1&chapter_id=7","POST /api/novel/branch/sandboxes/21/cancel","GET /api/novel/branch/sandboxes?work_id=1&chapter_id=7","GET /api/novel/branch/candidates?work_id=1&chapter_id=7","POST /api/novel/branch/sandboxes/21/reopen","GET /api/novel/branch/sandboxes?work_id=1&chapter_id=7","GET /api/novel/branch/candidates?work_id=1&chapter_id=7"]
+PASS  R12-1 重建卡渲染批次与状态（可复用/待抽取/候选数/基线指纹），并写明取舍口径  — 
+    <div class="card mb-12">
+      <div class="card-head">
+        <span class="card-title">导入后重建创作状态<span class="help-
+PASS  R12-2 只有已抽取未确认的批次显示「确认应用本批」，待抽取的显示「抽取本批」  — 
+    <div class="card mb-12">
+      <div class="card-head">
+        <span class="card-title">导入后重建创作状态<span class="help-dot" data-help="import_rebuild" data-help-title="导入后重建创作状态" tabindex="0" role="n
+PASS  R12-3 「规划分析批次」= POST /import/rebuild/plan（带 work_id；不是把整本一次发给模型）  — {"work_id":1,"run_id":31}
+PASS  R12-4 「抽取本批」按批请求（注入 runner，不触发真实模型），围栏 JSON 能解析后 record（带 run_id/batch_index/items）  — runnerCalls=1 body={"run_id":31,"batch_index":0,"result":{"items":[{"category":"entity","chapter_id":7,"chapter_index":0,"evidence":{"quote toast=已规划 2 个批次（可复用 1 / 过期 0 / 待抽取 1） / 批次 1 已记录：1 条候选待确认
+PASS  R12-5 「确认应用本批」= POST …/confirm（batch_indexes=[0]，作者通道不带模型标记）  — {"run_id":31,"batch_indexes":[0]}
+PASS  R12-6 「确认全部」不带 batch_indexes（整跑确认）+「取消」保留已记录结果（都走作者通道）  — ["POST /api/import/rebuild/confirm","GET /api/import/rebuild/status?work_id=1","GET /api/stats?work_id=1","POST /api/import/rebuild/cancel","GET /api/import/rebuild/status?work_id=1","GET /api/stats?work_id=1"]
+PASS  LIB-1 资料库页渲染：标题 / 开关卡 / 列表行（字数·块数·分类）/ 导入卡 / 帮助入口齐备  — has-page
+PASS  LIB-2 未进入作品时开关卡只提示、不开按钮（开关按作品生效，默认关闭）  — hint-only
+PASS  LIB-2b 渲染资料库页从不悄悄替作者开 / 关资料层（没有 PUT /library/enabled）  — 0
+PASS  LIB-2c 等待期间切换作品：过期 status 被丢弃（不把作品 1 的开关贴到作品 2）  — library=null
+PASS  LIB-2d 等待服务端期间切走视图：过期渲染不覆盖当前页面  — <div id="works-marker">作品列表页</div>
+PASS  LIB-5c 快速连读两篇：迟到的旧响应不覆盖新结果（读原文请求序号）  — doc=42
+PASS  LIB-3e 连续检索：迟到的旧响应不覆盖新结果（检索请求序号）  — q=短句
+PASS  LIB-3 检索 = GET /novel/library/search（q 与 limit 来自界面），按服务端 mode/hits 渲染（语义 + 相关度）  — /api/novel/library/search?q=%E8%AE%B0%E8%B4%A6&limit=20
+PASS  LIB-3b 没有命中时如实说明"语义与关键词都没找到"，并标出当前走的是关键词兜底  — empty-state
+PASS  LIB-3d 检索框回车 = 点「检索」（只在 library-q 上触发；结果按服务端返回渲染）  — enterReqs=1
+PASS  LIB-3c 分类按钮来自服务端 summary.categories（含计数）；切到某类后列表只剩该类资料  — filtered
+PASS  LIB-4 读原文 = GET /novel/library/doc（id/offset/limit 均为界面参数），服务端返回的正文真的渲染出来  — /api/novel/library/doc?id=41&offset=0&limit=30
+PASS  LIB-5 分派 library-doc-page：用当前文档 id + 新 offset 再取一段；末段禁用「下一段」、可回退  — /api/novel/library/doc?id=41&offset=30&limit=30
+PASS  LIB-5b 分派 library-doc-close：读原文卡收起（不残留）
+PASS  LIB-6 「扫描预览」= POST /novel/library/import（绝不带 confirm、不写任何东西）  — /api/novel/library/import
+PASS  LIB-6b 预览渲染新增/更新/未变/跳过计数与跳过原因中文说明；「未变」条目不进待写入清单  — plan-rendered
+PASS  LIB-7 预览后目录被改 → 拒绝导入且不发确认请求（必须对新目录重新扫描）  — plan=kept
+PASS  LIB-7b 「确认导入」先经作者确认框，再 POST /import/confirm；结果卡给出写入/未变/异步索引说明  — confirmCalls=1 docs=3
+PASS  LIB-8 分派 library-toggle = PUT /novel/library/enabled（带 work_id），开启后以服务端回读显示「已开启」  — {"work_id":1,"enabled":true}
+PASS  LIB-9 「标记缺失」= DELETE 不带 confirm=1（记忆库文件与登记行都不删），列表随服务端状态刷新  — /api/novel/library/doc/42
+PASS  LIB-9b 「确认删除」点取消 → 不发删除请求（登记行与记忆库文件都不动）  — confirmCalls=2
+PASS  LIB-9c 分派 library-delete：确认后 DELETE 带 confirm=1，登记行随服务端回读消失  — /api/novel/library/doc/41?confirm=1
+PASS  LIB-10 分派 library-refresh = 强制重取 GET /novel/library/status（刷新后以服务端最新状态渲染）  — docs=1
+PASS  LIB-11 记忆库总闸关闭时如实说明：可预览 / 关键词兜底，但确认导入与删除会被拒绝
+PASS  LIB-11b 旧服务端不提供该接口时如实提示重启，而不是空列表 / 报错
+PASS  58n 五个目标正文入口都不再 slice(0, 6000/12000)
+PASS  58o 邻接段被显式标成 context-only（不许改、不许回吐）
+PASS  58p 长正文分段模块已加载（与 index.html 的脚本顺序一致）
+PASS  58q 短正文走单请求、超限正文自动分段（按最终序列化请求判定）  — single/segmented/4
+PASS  58r 片号由内容 hash 得出且稳定（不含随前文漂移的字符 offset）
+PASS  58s 单片消息含该片全文与片号，邻接段带 context-only 围栏
+PASS  58t 分段跑完整章：每片恰好一次、覆盖清单通过、可合并  — calls=4/4 ok=true
+PASS  58u 状态摘要含原文档位/片数/覆盖结论（UI 显示处理到哪儿）
+PASS  58v 单片刻失败 → 不合并（merged=null），失败片可见并可点名
+PASS  58w 续跑只补失败片（已成功且源版本一致的片不重复调用）
+PASS  58x 模型回吐邻接段 → 判越界（violation）且拒绝合并
+PASS  58y 处理中源正文被改动 → 候选过期（stale）且拒绝合并
+PASS  58z 分段审稿：报告按片合并、每条问题带片号，形态与单请求一致
+PASS  58aa 取消在片间生效：不再继续调用，且不产生可合并结果
+PASS  58ab 状态摘要按 HTML 转义（正文/模型文本不会变成脚本）
+PASS  58ac 分段模块缺失时硬失败，拒绝用截断方式处理整章
+PASS  58ad 修稿单请求路径可直接解析补丁（解析不得要求 segment）  — {"applied":1,"unresolved":0,"noop":false,"blocked":0,"blockedList":[],"findings":[],"appliedIssueIds":["1"],"coverage":[{"issue_id":"1","status":"patched","reason":"补一笔动作"}],"reconstruct_ok":true}
+PASS  58ad2 新修稿作业（v2）不接受 legacy 自动应用（旧格式只作为独立兼容通道可读）  — 补丁未能定位到本片段落（该片将标为失败并可续跑）
+PASS  58ae 单请求路径交回调用方执行：模块内不再预跑一次模型（避免一次任务双倍计费）  — calls=0
+PASS  58af 其它任务（润色）单请求路径行为不变：模块内执行并返回结果
+PASS  59 未知帮助 key 不产生空气泡
+PASS  60 词条链接没有缓存时不产生空气泡
+PASS  61 旧服务端时清单给出可执行的提示（而不是 API not found）  — <div class="empty">检测失败：服务端仍在运行旧代码（这个接口要重启工坊之后才会出现）。重启方法：关掉那个黑色服务窗口（或在
+PASS  62 OpenViking 卡同样翻译成可执行提示
+PASS  63 页面顶部出现版本不一致横幅
+PASS  64 服务端恢复正常后横幅自动消失
+PASS  65 段落之间保留空行（差异比对据此分段）  — "第一段\n\n第二段"
+PASS  66 该文本能被 diffParagraphs 切成多段  — tokens=2
+PASS  67 行内 <br> 只断一行、不制造新段落
+PASS  68 块内多余空白折叠、首尾去空
+PASS  69 script/style 内容不进正文
+PASS  70 空输入给空串，不制造假正文
+PASS  71 解析器不可用时原样返回（而不是静默交空白给 AI）
+PASS  72 走完整解析路径（注入解析器）
+PASS  73 打开「上次审稿」不再抛错
+PASS  74 审稿报告真的渲染进了弹窗
+PASS  77 严格 JSON 补丁可解析  — patches=2
+PASS  78 只改命中的段落，未涉及的段落一字不动
+PASS  79 段落仍以空行分隔（差异预览按 \n{2,} 分段）  — 3
+PASS  80 该结果能被 diffParagraphs 正确切成 3 段  — tokens=5
+PASS  80b 前提：这条载荷是合法严格 JSON（故 81/82 只覆盖"全角引号"，不覆盖抢救）
+PASS  81 值里带全角引号（”）仍能正常解析  — patches=2
+PASS  82 该结果里的 anchor 仍可用于定位
+PASS  80c 前提：这条载荷连"修引号重试"都救不回（才会落到抢救分支）
+PASS  80d 抢救分支真的能从裸引号里取出 anchor/revised（删掉它这组必红）  — patches=2
+PASS  83 定位不到的改动进 unresolved 且不改正文  — "在正文里找不到这段原文"
+PASS  84 改后内容为空的补丁被拒并说明原因  — 缺 revised（改后内容为空）
+PASS  85 长 anchor 允许"包含"式退让命中（模型漏抄尾标点）  — applied=1
+PASS  86 过短的 anchor 不参与模糊匹配（防误改）
+PASS  87 tryApplyRevisionOutput：补丁可用时返回 ok
+PASS  88 解析不出补丁时返回 null（调用方回退整章重写）
+PASS  89 空补丁清单 = 合法"无修改"（ok+noop，不回退整章重写）
+PASS  90 补丁都定位不到时 ok=false（调用方不得据此整章重写，见 94s）
+PASS  90a 重复 anchor（逐字相同出现两段）拒绝改动并说明  — "重复 anchor：正文里有 2 段完全相同，无法唯一确定要改哪一段（已保持原样，请手工处理）"
+PASS  90b 包含型 anchor 命中多段时拒绝（非唯一）  — "包含型 anchor 命中 2 段（非唯一），拒绝猜测要改哪一段"
+PASS  90c 重叠补丁（同段两条）显式拒绝第二条、保留第一条  — "与前面的补丁指向同一段（第 1 段）——重叠补丁已拒绝，未做二次覆盖"
+PASS  91 补丁提示词含 JSON 契约与协议 v2 字段（span_id/op/original/replacement）
+PASS  92 补丁提示词明确"只修相关跨度、其余不要输出"
+PASS  93 补丁提示词带上确认清单
+PASS  94 整章重写提示词仍保留（兜底路径）
+PASS  94a 安全门禁模块随页面加载（UMD 纯函数模块，与 long-text.js 同序、先于 app.js）  — 1.1.0
+PASS  94b 删除物件来源（递面包那一句）被门禁拦下，正文保持原样  — {"ok":true,"allBlocked":true,"applied":0}
+PASS  94c 拦截码是 object_provenance，原因可读（含被删词面与后文证据）  — ["object_provenance"]
+PASS  94c2 整段删除形态（revised 为空）同样按物件来源断裂拦下  — ["object_provenance"]
+PASS  94d 删除场景锚点（大屏切到海澜市）被拦下：scene_anchor  — ["scene_anchor"]
+PASS  94e 删除首次人物主体（一个女生）被拦下：reference_anchor  — ["reference_anchor"]
+PASS  94f 新增正式事实（B区 + 整段新增剧情）被拦下：story_fact  — [{"code":"new_zone","evidence":"B区"}]
+PASS  94g 删多余光效（纯表达压缩）放行，且分级为 wording（Level 1）  — {"blocked":0,"scope":"wording"}
+PASS  94h 删除章尾冗余总结放行（代词仍有先行语、后文不依赖该句）  — {"applied":1,"blocked":0}
+PASS  94i 阴性对照：压缩同功能描写不被拦（零误报）
+PASS  94j 阴性对照：先行语仍在前文（王磊）时放行，不误判指代断裂  — []
+PASS  94k 逐条粒度：只拦命中的那一条，同批其余补丁照旧应用  — {"blocked":1,"applied":1}
+PASS  94l 修后核验能发现整章重写造成的物件断裂（object_provenance）  — ["object_provenance"]
+PASS  94m 修后核验不误报：原文原样当新文时零断裂
+PASS  94n 命中保护句的改写被拦下：protected_content  — ["protected_content"]
+PASS  94o 保护句原样保留时不算命中（逐字子串判据，零误报）
+PASS  94p 门禁不可用时 fail-closed：不放行任何补丁但明示 safety_unavailable（不静默降级）  — {"allowed":0,"blocked":["safety_unavailable"]}
+PASS  94q 差异预览出现「安全门禁」分区并逐条说明未自动应用的原因  —  修稿差异预览（应用 0 个局部补丁） ✕ 绿色 =修稿新增/改写， 红色 =旧稿被删改。确认无误后合并到正文。 这份修稿属于《#1》，你现在打开的是《》。点「合并到正文」会写回《#1》——当前这一章不会被改动。 正文 24 → 24 字（字数无变化）；距本章目标 2000 字仍差 1976 字（风格上限约 3000 
+PASS  94r 门禁零命中时不渲染安全分区（不制造噪音）
+PASS  94s 补丁协议 v2 模块随页面加载（index.html 顺序先于 app.js）  — 2.0.0
+PASS  94t 精确跨度替换：只授权长段里的一句时只改这一句（其余逐字不变）  — "第一句很短。\n\n第二段：他站着没动。"
+PASS  94u 应用层把"已改/未完成/被拦下"分开报（覆盖率可解释）
+PASS  94v patches:[{}] → schema_error（不是 noop 成功），且原文不动  — {"ok":false,"code":"schema_error"}
+PASS  94w 源稿变化后旧补丁按 stale 拒绝，不覆盖作者新稿  — {"ok":false,"code":"stale"}
+PASS  94x refineByChecklist 里不再出现"解析失败就整章重写"的回退分支  — len=25435
+PASS  94y 整章重写被拆成独立函数，且只被显式动作调用
+PASS  94z 修稿失败时给作者显式选择（重试补丁 / 整章重写），而不是自动改写整章  —  按段修改没有产出可用补丁（正文未被改动） ✕ 问题一 本次没有改动正文，也没有自动改用整章重写。可以先只重试补丁修稿；确认要整章重写时再点下面那个按钮。 知道了 整章重写（更慢、更贵） 重试补丁修稿 
+PASS  94A 修稿提示词下发授权跨度目录（span_id｜逐字原文）  — 【授权跨度（span_id｜逐字原文，只能在这些跨度里改动）】（本次没能从问题描述里定位到具体原句，因此给整章跨度；引用
+PASS  94A2（S04-1）"未传 plan → 整章目录"不再是默认；显式 opt-in 才恢复旧语义  — {"defaultLoose":false}
+PASS  94B 审稿提示词带诊断口径（判据 / 不许输出改写稿 / 要给反证）  — 【本轮是审稿/诊断，不是重写】上面这些是**判据**：逐条检查正文是否违反，并给
+PASS  94C 审稿轮仍带完整写作纪律（阶段化 = 换口径，不是删规则）
+PASS  94D 生成轮不带审稿口径（诊断规则不回流进生成提示词）
+PASS  94E 阶段审计摘要证明诊断规则没有流入生成阶段  — {"draft":{"preference":10},"verify":{"diagnostic":9}}
+PASS  94F 蓝图情节点不再把"身体动作"列为每点必填
+PASS  94G 阶段通过真实请求 URL 下发（白名单外的一律不加）  — ["?chapter_id=107&stage=verify_style&tools=0","?work_id=1&chapter_id=107&mode=full&tools=0&stage=verify_style","?chapter_id=107&stage=verify_style&tools=0","?work_id=1&chapter_id=107&mode=full&tools=0&stage=verify_style","?chapter_id=107&tools=0","?work_id=1&chapter_id=107&mode=full&tools=0"]
+PASS  94H 协议模块缺失时给出可读结论码（不把原因错写成"模型没输出 JSON"）  — {"ok":false,"code":"schema_unavailable"}
+PASS  94H2 协议模块缺失时在**付费之前**拒绝（0 次 AI 请求 + 明确文案）  — {"posts":0,"toast":"已删除：viking://user/default/resources/novel-studio-library/设定/tide-ledger.md ｜ 旧报告"}
+PASS  94H3 进程内引用仍然指向已恢复的模块（前后一致）
+PASS  94I 差异预览渲染问题覆盖表（每个已选问题的处置可见，含未改的那个）  — ok
+PASS  94I2 没有覆盖数据时不渲染空表（不制造噪音）
+PASS  94J 空补丁时把 blocked/keep 的处置与理由摊给作者（不谎称"不需要改"）  —  模型对 2 个问题给出了&quot;不自动改&quot;的处置（未改动正文） ✕ 问题覆盖（每个已选问题的处置；补丁条数 ≠ 解决的问题数） #1 · 被拦下/无法应用 结论：待语义复核（语义未运行
+PASS  94K 修稿失败不产生整章重写请求（运行时证据，非源码正则）  — {"posts":2,"fullRewriteAsked":false}
+PASS  94K2 §6.6 的格式失败只做**一次**仅格式重试（同一授权范围，不叠成无限调用）  — {"posts":2}
+PASS  94K3 失败后给作者的是**显式选择**（重试补丁 / 整章重写），不是自动改写
+PASS  94K4 E03：修稿前写独立选择记录（含勾选集合 / 快照 / selection_hash / 章节）  — {"work_id":0,"chapter_id":107,"snapshot_id":"107@fnv1a:e508f10:23","base_hash":"fnv1a:e508f10:23","selection_hash":"370cabd51","plan_hash":"a5b1e931bb","selected_issue_ids":["2"],"source":"ui"}
+PASS  94K5 选择记录用**稳定编号**（只勾第 2 条就记 "2"，不按当前勾选顺序重编成 1）
+PASS  94L 计划把问题描述里的引号片段定位成**片段级**授权跨度  — ["第二段：他站着没动。"]
+PASS  94L2 有计划时只下一套跨度：只读上下文块收窄到热点段落，且不再出现原生 span_id 目录  — 【相关段落（只读上下文，不是可改范围）】下面的文字只用于判断前后文与人物动作。可改范围**只有上面【本次授权范围】里登记的跨度**：patch 的 span_id 与 origin
+PASS  94L3（E01-A）定位不到 → needs_scope；计划在手时**不**退回整章目录（旧退位分支已删除）
+PASS  94L4 计划是干跑：不含候选正文、不写盘（dry_run）
+PASS  94M 审稿报告带两个可选授权开关（默认关闭；只影响这次修稿）  — ok
+PASS  94N 预览给出逐条改动：问题 ID / 改动前后 / 理由 / 「撤销这一处」入口  — len=2437
+PASS  94O 预览给出校验状态（不让"未核验"看起来像"已验证"）
+PASS  94P 相对结论只给"相对"观察并要求作者确认（不把指标变化写成质量结论）
+PASS  94P2 未读 diff 时不给改善结论（守卫可达）
+PASS  94Q 撤销一处后重建候选：被撤销的那处不再出现在候选里  — {"notice":true,"issue1":false,"issue2":true,"dropped":true,"toast":"已撤销 #1（候选里还剩 1 处改动）"}
+PASS  94Q2 撤销后该问题在覆盖表里标成 dropped（处置可解释）
+PASS  94R 对照视图并列三类证据（模型/人工/结构），不把结构指标当质量结论  — len=908
+PASS  94R2 样本不足时明确标注"不得据此判断趋势"，且不出现改善类结论
+PASS  94R3 样本够时也只说"相对观察"，不宣告质量结论
+PASS  94R4 结构化结论与拒收条数分开展示（引用没通过核验的要看得见）
+PASS  94R5 审稿报告里给出「模型/人工/结构对照」入口（带章节号）
+PASS  94R6 打开对照时按章请求数据（不是拿当前章硬套）  — /api/novel/revision/comparison?chapter_id=108
+PASS  95 蓝图提示词内联了写作纪律（直连没有插件人设）  — 2779 字
+PASS  96 纪律常量本身含"不要编造与既有设定冲突的内容"
+PASS  96b 蓝图专用那条（references）只出现在蓝图提示词里
+PASS  96c 直连成文提示词仍写明"不要编造与既有设定冲突的内容"（明确事实限制）  — len=3041
+PASS  96d 直连成文提示词不含诊断阶段的东西（逐项评分任务 / 完整判据 / 审稿清单）
+PASS  96e 审稿提示词仍带完整判据（诊断阶段没有被"去自评"削掉）
+PASS  97 审稿提示词带确定性红线扫描结果
+PASS  98 扫描不可用时不出现空标题（不编造"零命中"）
+PASS  98b 审稿提示词不带蓝图专用字段（references 对不上审稿的 JSON 契约）
+PASS  S01-a（S01）扫描结果被明确声明为"候选信号"，不再强制命中进 issues  — {"candidate":true,"forced":false}
+PASS  S01-b（S01）提示词给出 not_applicable 出口与逐条判断要求（词命中 ≠ 文学错误）  — {"na":true}
+PASS  S01-c（S01）合法语境可用 keep/deferred 处置，不靠"命中过扫描"定罪  — {"deferred":true,"counter":true}
+PASS  98e 审稿提示词声明篇幅权威口径（本章目标字数）
+PASS  98f 拿不到目标字数时不编造数字（不出现空的篇幅口径段）
+PASS  98g 有章号时零命中照旧写"四项均未发现问题"
+PASS  98h 无章号时如实标注"未指定章节"（不谎称四项都通过）
+PASS  98i 已忽略项显示原话、键退到 title（作者看得懂忽略的是哪条）
+PASS  98j 「恢复」按钮带章号（刷新必须与列表同口径）
+PASS  98c 扫描文本按服务端字段渲染，不出现 undefined  — 命中 2 处：嘴角勾起×2、微微×1
+PASS  98d 零命中时不编造命中项
+PASS  98e 扫描命中字段名与服务端契约一致（防 h.word 这类错位）  — 服务端=[kind,pattern,note,count,sample] 前端读=[kind,pattern,count,note] 缺=[无]
+PASS  99 取不到上下文时保守判为截断（宁可慢）
+PASS  100 无截断时允许走直连
+PASS  101 有截断层时回退慢通道（工具能取回被截断原文）
+PASS  102 溢出同样判为截断
+PASS  103 首次空回复后重试并拿到内容  — 重试后拿到的正文
+PASS  104 确实发生了两次调用  — 2 次
+PASS  105 第一次空回复后先保持原思考强度重试（不降 low）
+PASS  106 重试时放宽输出上限（≥8192）  — 8192
+PASS  107a 只知"改好几处"时标题不借用"按 N 条清单"口径，且不把补丁数说成已修好  —  修稿差异预览（应用 2 个局部补丁）
+PASS  107b 正常流程同时给出清单条数与实际应用的补丁数（并明确不是"改好 N 处"）  —  修稿差异预览（按 3 条清单修改，应用 2 个局部补丁）
+PASS  107c 未定位提示不再泄漏 Markdown 字面量（**）
+PASS  107d 未定位条数与正文一致（不再出现标题/正文互斥）
+PASS  107e 差异预览把章号绑定到"修稿那一章"（不是当前打开的章）  — 107
+PASS  107f 看的不是那一章时，弹窗明确说明会写回哪一章  — 
+      <div class="muted mb-8"><span class="diff-add-inline">绿色</span>
+PASS  107g 合并走整次采纳且写回的是修稿所属的那一章（不是当前打开的章）  — 107
+PASS  107g2 整次采纳携带勾选提案 id 与稳定的幂等键 operation_key  — {"ids":[71,72],"key":"merge-107-mxr6n2ao-l7a3p5"}
+PASS  107g3 不再出现"先正文后提案"的两次请求（旧路径必须消失）  — /chapters/107,/novel/adopt,/novel/draft?chapter_id=107,/novel/review?chapter_id=107,/harness/recoverable?chapter_id=107,/novel/chapter_blueprints?chapter_id=107
+PASS  107g4 整次采纳同时携带带来源类型的提案引用（event:71 / event:72）  — ["event:71","event:72"]
+PASS  107h 跨章合并后明确告知写到了哪一章  — 已合并到《第107章》（你当前看的是另一章，它没有被改动；旧稿已存历史版本）
+PASS  107h2 原文在预览后被修改 → 普通合并被门禁拒绝（不再静默覆盖），候选仍在  — {"verdict":"BASE_STALE","calls":["/chapters/107"]}
+PASS  107h3 作者确认覆盖后仍然写入正文，且请求体带 mode=explicit_force + force_ack + base_conflict  — 已合并到《第107章》（你当前看的是另一章，它没有被改动；旧稿已存历史版本； 这一章正文在差异预览之后被改过，这次按你的明确覆盖替换了它 —— 覆盖前的那一版已存进本章历史版本）
+PASS  P2-06a 未复验候选 409 后不得补发回执自证（无回执请求、只发 1 次 adopt）  — {"receipts":0,"adopts":1,"toast":["合并失败（正文未被改动，这份修稿仍在，可再次点「合并到正文」重试）：这份候选还没有服务端复验回执"]}
+PASS  P2-06b 已复验候选 409 后可按本次正文补发回执并重试（同 operation_key / 同正文）  — {"receipts":1,"adopts":2}
+PASS  107m 空正文的章节且基线一致：普通合并照常写入（不被误拒）  — 已合并到《#119》（你当前看的是另一章，它没有被改动；旧稿已存历史版本）
+PASS  107n 空基线之后作者自己写了正文：普通合并不写库（不再静默覆盖新写的内容）  — ["已取消本次合并：正文没有被改动（这份修稿仍在，可再次点「合并到正文」）"]
+PASS  107n1 作者明确覆盖后才写入，并在提示里点明是它覆盖了更新的那一版  — 已合并到《#119》（你当前看的是另一章，它没有被改动；旧稿已存历史版本； 这一章正文在差异预览之后被改过，这次按你的明确覆盖替换了它 —— 覆盖前的那一版已存进本章历史版本）
+PASS  107n2 这次覆盖留下客户端日志（事后可查"为什么覆盖了"）  — ["review_merge_overwrite"]
+PASS  107o 正文在预览后被清空：普通合并不写库（先让作者看见这一章变过）
+PASS  107o1 明确覆盖后写入（覆盖前那一版由服务端存进历史版本）  — 已合并到《#119》（你当前看的是另一章，它没有被改动；旧稿已存历史版本； 这一章正文在差异预览之后被改过，这次按你的明确覆盖替换了它 —— 覆盖前的那一版已存进本章历史版本）
+PASS  107p 读不到这一章正文：普通合并不写库（不在"不知道覆盖谁"的情况下整篇替换）
+PASS  107p1 明确覆盖后写入，并如实说明没能读到（覆盖前那一版可在历史版本找回）  — 已合并到《#119》（你当前看的是另一章，它没有被改动；旧稿已存历史版本； 合并前没能读到这一章正文，这次按你的明确覆盖写入，被覆盖的那一版可在「历史版本」里找回）
+PASS  107q 底稿读取区分「读不到」（抛错）与「空正文」（返回空串）  — threw="读不到这一章的正文" emptyRead=""
+PASS  107i 目标章不是当前章时：取那一章已保存的正文当补丁底稿  — {"otherBase":"<p>目标章正文</p>","fetchCalls":["/chapters/107"]}
+PASS  107j 目标章就是当前章时：用编辑器正文（含未保存改动），不发多余请求  — {"sameBase":"<p>当前章正文</p>"}
+PASS  107k 章节标题查不到时退回 #id（不显示 undefined）  — #999 / 第107章
+PASS  107l 编辑器不在 DOM 时退回库里正文，而不是静默给空底稿  — {"fallbackBase":"<p>库里那一章的正文</p>","calls2":["/chapters/108"]}
+PASS  108h 被护栏拦下时说明原因（含缺失实体名），不再只说"已保留"  — 有 1 条记忆提案未通过零损失护栏（已保留待处理，可修正后再采纳）：实体覆盖率 50% 低于下限 100%（丢失 1/2）：林晚（社里人称“晚姐”）；这项原因刻意写得很长这项原因刻
+PASS  108h2 超长原因被截断后，缺失实体名仍在可见文案内（不被前缀挤出截断线）  — len=214
+PASS  108i 没有提案被拦时保持原有提示（不误报护栏拦截）  — 提案已保留，可稍后在「长期记忆」页处理
+PASS  108j 旧服务端不返回 guard_failed 时不误报、不抛错  — 提案已保留，可稍后在「长期记忆」页处理
+PASS  108k 正常采纳仍提示已采纳条数（成功路径未受影响）  — 已采纳 2 条入账提案
+PASS  108a 底稿为空时不发起修稿调用（空底稿必花钱必无用）  — harness=0
+PASS  108b 底稿为空时明确告知原因  — 旧报告：缺少结构化逐字证据，本次修稿结论最多到「待核验」，不会宣称精确修复完成 | 没有拿到这一章的正文，未发起修稿：请
+PASS  108c 正文为空时不发起审稿调用  — harness=0
+PASS  108d 空正文审稿被拦下时给出可执行的提示  — 旧报告：缺少结构化逐字证据，本次修稿结论最多到「待核验」，不会宣称精确修复完成 | 没有拿到这一章的正文，未发起修稿：请
+PASS  108e 有底稿时正常发起修稿（证明 108a 不是"函数根本不会调用"）  — harness=1
+PASS  107 模型跳过蓝图直接给正文时既不抛错、也不弹错误框  — err= errModal=false toasts=[]
+PASS  108 该降级路径确实走到了结果弹窗  — opened=1 cardInv=2 directInv=1 directCalls=3 logs=[] trunc=false ctx={}
+PASS  108f 结果弹窗拿到入口捕获的章号（不是弹窗出现时的当前章）  — {"chapterId":107,"channel":"direct","model":"deepseek-flash","ms":1,"timing":{"total_ms":1,"ttft_ms":null,"rounds":1,"direct_ms":0,"harness_ms":0,"phases":[{"name":"blueprint","ms":0,"via":"direct"}]}}
+PASS  108h 结果弹窗拿到真实的通道/模型与分轮耗时账本（埋点不再记空串与 0）  — {"channel":"direct","model":"deepseek-flash","ms":1,"phases":[{"name":"blueprint","ms":0,"via":"direct"}]}
+PASS  108g 写作期间切章后，应用动作仍写回发起写作的那一章  — 107
+PASS  108i 前提：这条事故样本严格 JSON 解析必然失败（否则测不到那条兜底路径）
+PASS  108j 蓝图解析能按字段抢救出全部六段（不再把整篇蓝图当成成文）  — salvaged｜["references","scene_goal","conflicts","plot_points","character_changes","hook"]
+PASS  108k 抢救出的情节点未截断（换行与内容都在，弹窗里作者能直接改）  — "单被汗捏出折痕。\n2｜主检测台·轮到他：按手、三秒，暗黄色。"
+PASS  108l 交付闸门拦下"带【蓝图】过程头的规划"  — 输出仍以【蓝图】/【提问】过程头开头，不是章节正文
+PASS  108m 交付闸门拦下"没有过程头但字段名齐全的规划"  — 输出含蓝图字段（scene_goal、plot_points、hook）而非章节正文
+PASS  108n 交付闸门不误拦真正文（对话里的引号与项目符号都不算规划）  — ""
+PASS  108o 纠正提示词明确禁止过程标记与 JSON（重生成才有机会拿到正文）
+PASS  108p0 前提：本章已保存蓝图（旧实现会因此跳过蓝图轮 —— 2026-10-04 起不再跳过）
+PASS  108p 成文轮连续返回规划时：不打开结果弹窗、不写回章节（绝不把蓝图正文写进去）  — opened=0 applied=0 err=
+PASS  108q 拦下时如实说明原因（作者知道发生了什么，而不是静默无结果）  — 
+    <div class="modal-backdrop" data-modal-backdrop>
+      <div class="modal ">
+        <div class="modal-head">
+      
+PASS  108r 拦下这件事留下客户端日志（事故在日志里必须可见）  — ["ai_write_stream_fallback","prose_output_rejected","ai_write_failed"]
+PASS  108s 确实重生成过一次（不是一次失败就放弃）  — ["你是资深中文网络小说创作助手。请根据已确认的章节","你上一次的输出不是章节正文，而是写作规划：输出仍"]
+PASS  108p1 本章已有蓝图也不再跳过蓝图轮：成文轮之前先跑了一轮"要蓝图"  — ["你是资深中文网络小说创作助手。请根据已确认的章节","你上一次的输出不是章节正文，而是写作规划：输出仍"]
+PASS  109a 批量生成对成文全文跑红线自检，且不再自动补足字数（无续写片段）  — "正文第一段。"
+PASS  109a2 批量路径不再出现任何续写补足轮（直连与慢通道都没有）  — {"direct":1,"harness":2}
+PASS  109b 命中时收尾 toast 如实报出命中数与章名  — 批量生成完成：1 章已写入正文，用时 0 秒（平均 0 秒/章）。红线自检命中 2 处（第107章 2 处）。AI 提交的事件/记忆提案可在「长期记忆 → 待确认提案」处理
+PASS  109c 命中时仍保留提案去处指路  — 批量生成完成：1 章已写入正文，用时 0 秒（平均 0 秒/章）。红线自检命中 2 处（第107章 2 处）。AI 提交的事件/记忆提案可在「长期记忆 → 待确认提案」处理
+PASS  109d 零命中时报"通过"，不谎报命中也不省略  — 批量生成完成：1 章已写入正文，用时 0 秒（平均 0 秒/章）。红线自检通过（1 章均未命中反 AI 腔词句）。AI 提交的事件/记忆提案可在「长期记忆 → 待确认提案」处理
+PASS  109e 扫描不可用时如实说明，且不影响写回  — 批量生成完成：1 章已写入正文，用时 0 秒（平均 0 秒/章）。红线自检不可用（不影响正文，可在参考面板「红线」里手工核对）。AI 提交的事件/记忆提案可在「长期记忆 → 待确认提案」处理
+PASS  109f 三种口径互斥（同一次运行只出现其中一种说法）  — ["批量生成完成：1 章已写入正文，用时 0 秒（平均 0 秒/","批量生成完成：1 章已写入正文，用时 0 秒（平均 0 秒/","批量生成完成：1 章已写入正文，用时 0 秒（平均 0 秒/"]
+PASS  110a 蓝图走直连时**不再占用慢通道**（慢通道任务数比回退路径正好少一次）  — {"viaDirect":1,"fallback":2}
+PASS  110b 蓝图走直连时，蓝图内容仍然落库（直连产物被正常解析）  — [{"chapter_id":107,"blueprint":{"scene_goal":"直连开场","plot_points":"一","hook":"钩"},"target_words":0}]
+PASS  110c 直连不可用（空回复）时蓝图回退慢通道，且回退路径恰好比直连路径多占用一次慢通道  — {"fallback":2,"viaDirect":1,"kinds":["bp","prose"]}
+PASS  110d 上下文被预算截断时蓝图**不走直连**（只有慢通道能取回被裁掉的原文）  — {"direct":0}
+PASS  110e 已成文后不再按字数续写（直连/慢通道都不出现续写轮）  — {"harnessPrompts":1,"scanned":"正文第一段。"}
+PASS  110f 收尾 toast 报出本批实际耗时（让"提速有没有生效"当场可核对）  — 批量生成完成：1 章已写入正文，用时 0 秒（平均 0 秒/章）。红线自检命中 2 处（第107章 2 处）。AI 提交的事件/记忆提案可在「长期记忆 → 待确认提案」处理
+PASS  111a 成文提示词内联了写作纪律（与蓝图轮/审稿轮同源，不再只有红线词表）  — 你是资深中文网络小说创作助手。请根据已确认的章节蓝图，输出本章完整正文。
+【写作纪律（务必遵守）】
+1. 上面的【当前小说上下文】就是你的资料。若某处标注「已按预算截断」，只依据现有信息作答，并在相应字段注明不确定；不要编造与既有设定冲突的
+PASS  119a 成文提示词的场面要求是**功能驱动**（旧写法"每个场面必须有"已删，否则与策略源冲突）  — ok
+PASS  119b 成文提示词同时写明"第一次要写足"（避免把首展也一起压掉）  — ok
+PASS  119c 写作纪律含第五批总原则（不要为了证明读者已经理解的事实再解释第二遍）  — 个功能相同的细节反复证明；位置、等级、规则交代过一次就够。反过来，**第一次**要写足——读者需要那一次才能理解规则，不要为了"避免重复"把首次展示也一起压掉。
+PASS  119d 修稿（补丁式）提示词写明"同类机制只完整演示一次，第一次必须保留"  — 规则：
+1. 一处改动一条 patch；同一跨度有多条问题时合并为一条。
+2. original 必须与授权跨度**逐字
+PASS  119e 成文提示词带上了策略源的三条新偏好（渐进揭示 / 结果优先 / 首展写足）  — 渐进揭示:true 结果与差异:true
+PASS  111b 空回复会先保持原思考强度并放宽输出上限重试一次  — [{"m":4096},{"m":8192}]
+PASS  111c 重试成功时用重试结果交付（不再整章白等、也不再报错）  — {"text":"重试后拿到的正文","scan":null,"proposals":null,"via":"direct","ms":0,"ttftMs":0,"usage":null,"generation":{"status":"UNKNOWN_TERMINATION","finish_reason":null,"finish_reason_observed":false,"requested_max_tokens":null,"stream_terminated_normally":false}}
+PASS  111d 保持原思考强度重试仍空后，再降 low 兜底；三次都空才抛错  — {"calls":3,"msg":"直连通道返回空内容（思考可能吃光了输出预算），已重试两次仍为空","bodies":[{"m":4096},{"m":8192},{"e":"low","m":8192}]}
+PASS  111e 半截流（有正文但没等到 done）仍抛错——绝不把残缺正文当成品交付  — 流式连接中断，未收到完成信号（可重试或改用精写内核）
+PASS  112a 成文埋点写入了真实通道/模型/上下文规模（不再是空串与 0）  — {"work_id":2,"chapter_id":107,"draft_key":"c107-mxr6n2bq","action":"generate","channel":"direct","model":"deepseek-flash","chars_in":1234,"chars_out":2,"ms":0}
+PASS  112b 每次成文留下分轮耗时账（总时长 / 首字 / 直连与慢通道分量可核对）  — {"draft_key":"c107-mxr6n2bq","work_id":2,"chapter_id":107,"channel":"direct","model":"deepseek-flash","chars_in":1234,"chars_out":2,"total_ms":0,"ttft_ms":2100,"rounds":2,"direct_ms":31700,"harness_ms":0,"phases":[{"name":"blueprint","ms":1200,"via":"direct"},{"name":"prose","ms":30500,"via":"direct","ttft_ms":2100,"chars":8000}]}
+PASS  112c 采纳行与生成行共用 draft_key（口径 B 交付时间 = 两行时间之差，可直接算出来）  — [{"a":"generate","k":"c107-mxr6n2bq"},{"a":"adopt","k":"c107-mxr6n2bq"}]
+PASS  113a 预算被思考吃光时也走完整的 3 次阶梯（不再跳过"保强度"的那次重试）  — [{"m":1500},{"m":8192},{"e":"low","m":8192}]
+PASS  113b 第一次重试保持原思考强度、只放宽输出上限（不拿降强度换速度）  — [{"m":1500},{"m":8192},{"e":"low","m":8192}]
+PASS  113c 只有第三次才允许受控降级到 low（前两次都是原强度）  — [{"m":1500},{"m":8192},{"e":"low","m":8192}]
+PASS  113d 整条失败阶梯留一条可诊断的结构化日志（每次的额度 / 结束原因 / 思考 token 都在）  — {"base_max":1500,"larger_max":8192,"attempts":[{"step":1,"max_tokens":1500,"finish_reason":"length","completion_tokens":1500,"reasoning_tokens":1500,"prompt_tokens":null,"cached_tokens":null},{"step":2,"max_tokens":8192,"finish_reason":"length","completion_tokens":1500,"reasoning_tokens":1500,"prompt_tokens":null,"cached_tokens":null},{"step":3,"max_tokens":8192,"finish_reason":"length","completion_tokens":1500,"reasoning_tokens":1500,"prompt_tokens":null,"cached_tokens":null}]}
+PASS  113e 质检轮的额度带上了思考余量（不再是连思考都不够的 1500）  — {"v":false,"m":[9692]}
+PASS  113f 思考余量函数本身：只抬上限、封顶 16384（不凭空产生 token）  — 9692,16192,16384,8192
+PASS  113g 已取消按字数机械补足：续写提示词/两处补足轮/旧函数都不再存在  — hit=0
+PASS  P0-2a 质检返回空对象 → unknown（不再算 pass）  — {"v":"unknown","pass":false}
+PASS  P0-2b verdict=issues 但 issues 为空 → unknown（有问题却无证据）  — {"v":"unknown"}
+PASS  P0-2c coverage 明确为 false → unknown（覆盖不全不算通过）  — {"v":"unknown"}
+PASS  P0-2d0 缺 coverage 的 pass → unknown（覆盖未声明不算核验完）  — {"v":"unknown"}
+PASS  P0-2d 显式 pass + 完整覆盖 仍是唯一"通过"态  — {"v":"pass"}
+PASS  P0-2e 有证据的 issues 正常成立  — {"v":"issues"}
+PASS  P0-1 篇幅不足但无漏写证据 → short_but_complete（不触发续写）  — {"status":"short_but_complete","chars":3,"target":100,"gap":97}
+PASS  P0-1b 质检指出漏写 → missing_content（交作者决定，不自动补）  — {"status":"missing_content","chars":3,"target":100,"gap":97}
+PASS  P0-3 提示词不再出现全局硬配额（3～5 场景 / 系统 5～15 次 / 有效场景不足 3 个）  — {"bp":false,"prose":false}
+PASS  P0-4 提示词使用统一策略源的无配额规则文本  — {"bp":true}
+PASS  P0-4b 前端兜底规则与策略源真源逐条一致（id/type/scopes/priority/text）  — {"server":25,"front":25,"version":"2026-10-08.2"}
+PASS  P0-4c 有服务端已编译分区时优先使用（本地编译只作兜底）  — ["- 来自服务端"]
+PASS  114a 服务端随 done 下发的用量被如实透传（缓存命中 / 思考 token 都留得下来）  — {"prompt_tokens":12980,"prompt_cache_hit_tokens":11520,"completion_tokens":4210,"completion_tokens_details":{"reasoning_tokens":1830}}
+PASS  114b 旧服务端不下发用量时记 null（不编造、不拿 0 冒充实测值）  — null
+PASS  114c 服务端确实把流式用量与终止原因随 done 下发（回流 + 回调 + 下发三处齐全）  — {"emit":true,"wire":true,"frame":true,"termination":true}
+PASS  114d 成文轮的账本保留 token 明细（缓存命中与思考占比能逐轮核对）  — {"name":"prose","ms":1234,"via":"direct","ttft_ms":900,"chars":3000,"prompt_tokens":12980,"cached_tokens":11520,"completion_tokens":4210,"reasoning_tokens":1830}
+PASS  114e 前端接线完整：成文轮把 usage 展开进账本，非流式留痕也带上输入侧用量
+PASS  115a 点「停止」后已生成的正文不再被销毁（落成草稿，且只保存、不应用）  — {"n":1,"ch":107,"len":260,"apply":0}
+PASS  115b 取消提示如实告诉作者去哪里取回（不再只有一句"已取消"）  — ["章节蓝图已保存","已取消 AI 写作；已生成的 260 字已存为草稿，可在章节里「取回生成稿」"]
+PASS  115c 取消仍然是"取消"语义：不弹错误框  — {"cancelHooked":true,"modal":""}
+PASS  115d 误点「停止」产生的碎片不落草稿（否则会顶掉「取回生成稿」里的上一份好稿）  — {"drafts":0,"toast":["章节蓝图已保存","已取消 AI 写作"]}
+PASS  115e 断流/超时同样保住已写出的部分，且错误弹窗说明草稿去处  — {"drafts":1,"modal":"\n     \n       \n         \n            AI 写作未完成 \n           ✕ \n         \n         \n            AI 没有返回正文内容  \n           常见"}
+PASS  115f 取回生成稿时把纯文本草稿转成段落 HTML（<p> 齐备，不再是裸换行）  — err= content="<p>第一段正文。</p><p>第二段正文，带一个行内换行。<br>这里接上一行。</p><p>第三段正文。</p>"
+PASS  115g 段落内的单换行保留为 <br>（不被压平、也不被拆成两段）  — "<p>第一段正文。</p><p>第二段正文，带一个行内换行。<br>这里接上一行。</p><p>第三段正文。</p>"
+PASS  115h 已经是 HTML 的草稿原样写回（不二次包装）
+PASS  P-DISMISS-1 生成稿那条上同时有「取回生成稿 / 预览 / 关闭」（关闭不再缺失）  — <div class="recovery-bar"><span class="recovery-item">有未应用的生成稿（219 字，22:48:44）
+      <button class="btn small" data-action="restore-draft">取回生成稿</button>
+      <button class="btn small secondary" data
+PASS  P-DISMISS-2 「关闭」落在专用接口上，且带的是**这一份**草稿的 id  — ["/novel/draft/dismiss"]
+PASS  P-DISMISS-3 关闭后本地立刻同步：那条提示从恢复条上消失（不必等切章/刷新）
+PASS  P-DISMISS-4 关闭**不是写路径**：没有任何正文写入请求（不影响正常写作）  — ["/novel/draft/dismiss"]
+PASS  P-DISMISS-5 关闭后若还有更早的未应用草稿，界面按服务端真值显示它（不静默藏掉）  — <div class="recovery-bar"><span class="recovery-item">有未应用的生成稿（88 字，18:00:00）
+      <button class="btn small" data-action="restore-draft">取回生成稿</button>
+      <
+PASS  P-DISMISS-6 确认框里选「取消」时不发任何请求、草稿原样留着（误点不丢稿）  — []
+PASS  P-DISMISS-7 已完成/失败的任务行都有「关闭」，正在跑的那行没有（跑着的只能停止/接回）  — <div class="recovery-bar"><span class="recovery-item">AI 写作：<b class="recovery-run">进行中</b>
+      
+      
+      <button class="btn small" data-action="resume-job" data-id="job-run-1">接回进度</button></span><span class="recovery-item">AI 写作：<b class="recovery-ok">
+PASS  P-DISMISS-8 关闭一条结果：落到 /harness/mark_applied（带这条 job id），成功后本行从恢复条上收起  — {"calls":["/harness/mark_applied"],"left":["job-run-1","job-failed-1"]}
+PASS  P-DISMISS-9 服务端拒绝时不移除本地那一行，并明确报错（不允许"关了又自己回来"）  — {"jobs":["job-done-1"],"msgs":["关闭失败：API not found"]}
+PASS  P-DISMISS-10 取消确认时不发任何请求、那一行还在（误点不丢结果）  — []
+PASS  AR-1 刷新后本章有「在跑」的任务 → 自动发起接回（不再等作者点按钮）  — ["/harness/recovered?id=job-auto-1"]
+PASS  AR-2 阴性对照：只有「已完成 / 已中断」的任务 → 不自动接（那要作者裁决：取回 / 重试 / 放弃）  — []
+PASS  AR-3 阴性对照：已有 AI 任务在跑 → 不抢锁、不自动接（复用既有互斥语义，不新造状态）  — []
+PASS  AR-4 同一条任务只自动接回一次（否则 render→接回→render 会反复触发）  — {"firstHits":1,"secondHits":1}
+PASS  AR-5 同时有多条在跑时只接**一条**（不并发抢模型槽位）  — ["/harness/recovered?id=job-auto-1"]
+PASS  P-DISMISS-11 审稿那条上有「查看 / 关闭」（关闭不再缺失）  — <div class="recovery-bar"><span class="recovery-item">上次审稿（3 个问题，21:42:59）
+      <button class="btn small secondary" data-action="open-last-review">查看</button>
+      <button class="btn small secondary
+PASS  P-DISMISS-12 dismissed=1 的审稿不再渲染那一条（它是唯一一条时，整条恢复条随之消失）  — ""
+PASS  P-DISMISS-13 关闭审稿提示：落到 /novel/review/dismiss（带这一章的 review id），成功后本地同步、那行消失  — {"calls":["/novel/review/dismiss"],"dismissed":1}
+PASS  P-DISMISS-14 服务端拒绝时不收起本行，并明确报错（避免"关了又回来"）  — {"dismissed":0,"msgs":["关闭失败：API not found"]}
+PASS  P-DISMISS-15 取消确认时不发请求、那一条还在（误点不丢报告）  — []
+PASS  P-MODAL-1 AI 写作的提问窗口带遮罩保护（点窗口外面不会关掉它）  — {"protected":true,"html":"\n    <div class=\"modal-backdrop\" data-modal-backdrop>\n      <div class=\"modal \">\n        <div class=\"modal-head\">\n      "}
+PASS  P-MODAL-2 保护状态下「✕/取消」仍然一按就关（只是不再被误触关闭）  — {"answer":null}
+PASS  P-MODAL-3 蓝图确认框同样带遮罩保护（它是要填的表单，关掉＝放弃这次写作）  — {"protected":true}
+PASS  P-MODAL-4 AI 写作需求框带遮罩保护（点外面不会把需求框关掉）  — {"protected":true,"html":"\n    <div class=\"modal-backdrop\" data-modal-backdrop>\n      <div class=\"modal \">\n        <div class="}
+PASS  P-MODAL-5 需求框的「✕/取消」仍然一按就关（返回 null = 明确放弃）  — {"reqVal":null}
+PASS  P-MODAL-6 openModal 默认带保护；显式 protectedBackdrop:false 可放行（保留"点外面关闭"的能力）  — {"defaultProtected":true,"optOut":true}
+PASS  P-Q-1 提问轮任务在问句展示后立刻标记已应用（不再以"结果待应用"挂在恢复条上）  — {"asked":10,"marked":10,"err":""}
+PASS  116a 进入思考时进度卡改说"模型正在思考"（十几秒的思考不再看起来像卡死）  — ["模型正在思考（正文还没开始输出）…","AI 写作（2/3 成文）· 模型正在思考…","正文","AI 写作（2/3 成文）· 正在生成正文（已 2 字）…"]
+PASS  116a2 思考期心跳让进度卡带上"已思考 Ns"与思考规模（首字到来前也在动）  — ["模型正在思考（正文还没开始输出）…","AI 写作（2/3 成文）· 模型正在思考…","模型正在思考（正文还没开始输出）…已思考 8s · 思考已写 380 字","AI 写作（2/3 成文）· 模型正在思考（8s）…","正文","AI 写作（2/3 成文）· 正在生成正文（已 2 字）…"]
+PASS  116b 思考相位不影响正文：交付的正文仍然只有模型写出的那部分  — "正文"
+PASS  116c 老服务端不发思考相位时一切照旧（兼容，且不误报"正在思考"）  — ["正文","AI 写作（2/3 成文）· 正在生成正文（已 2 字）…"]
+PASS  116d 服务端只上报相位、不转发思考内容（推理过程不外泄，也不多传数据）  — {"detects":true,"wires":true}
+PASS  117a 轮询间隔上限是 3s（发现延迟从平均约 5s 降到约 1.5s，且不必新增推送端点）  — [1500,2500,3000,3000,3000,3000,3000,3000]
+PASS  117b 收窄上限后轮询照常收尾（任务完成立即返回产出，不改变语义）  — {"out":"正文成品","calls":13,"err":null}
+PASS  75 护栏前提成立：读到了服务端函数名（以 plainText 为已知样本）  — C:\Users\a1941\Desktop\DeepSeek\novel-studio 文件=8 函数名=449
+PASS  76 没有"只存在于服务端"的幽灵调用
+PASS  18 停止后退出录制态
+PASS  19 停止后按钮恢复未录制显示
+PASS  C1a 方向规范化：非字符串一律视为未提供
+PASS  C1b 方向规范化：控制字符折叠为空格、连续空白压平、首尾去空
+PASS  C1c 方向规范化：超长按 400 Unicode 码点截断（代理对不撕裂）
+PASS  C1d 方向规范化：同输入同输出、不同输入可区分（纯函数）
+PASS  C1e 截断尽量落在句子边界（句末标点处收口）
+PASS  C1f 找不到句子边界时按额度硬截
+PASS  C1g 蓝图→方向按字段优先级拼装（references 最前、hook 最后；数组用；连接）
+PASS  C1h 蓝图→方向是纯文本（不夹带 JSON 结构/换行）
+PASS  C1i 蓝图无有效字段时回退到 fallback；两者都空则为空串
+PASS  C1j 蓝图→方向仍受 400 码点硬上限；被截断后不再拼后续字段（不产生半句）
+PASS  C1k 前端方向哈希稳定、可区分（仅用于 in-flight 去重）
+PASS  C3a 方向化装配：direction / phase / source 全部进请求（中文已编码；用服务端 assembled）  — {"dirUrl":"/ai_context?chapter_id=601&direction=%E6%96%B9%E5%90%91%E7%94%B2&library_recall_phase=direction&direction_source=saved_blueprint&tools=0","ctx":"服务端装配文本"}
+PASS  C3b defer 装配：带 library_recall_phase=defer 且不带 direction
+PASS  C3c 相同方向+相同阶段的并发装配只发一次请求（in-flight 去重）  — ["/ai_context?chapter_id=601&direction=%E6%96%B9%E5%90%91%E4%B9%99&library_recall_phase=direction&tools=0"]
+PASS  C3d 不同方向/阶段各发各的请求（不互相顶掉或误命中）  — ["/ai_context?chapter_id=601&direction=%E6%96%B9%E5%90%91%E4%B8%99&library_recall_phase=direction&tools=0","/ai_context?chapter_id=601&direction=%E6%96%B9%E5%90%91%E4%B8%81&library_recall_phase=direction&tools=0"]
+PASS  C3e 本章已有蓝图也照样先出蓝图：入口一律 defer + 显式跳过上一版蓝图层（不再有 saved_blueprint 捷径）  — {"aiCalls":["/ai_context?chapter_id=601&library_recall_phase=defer&omit_layers=blueprint%2Cscene%2Cmemory%2Cevents%2Cforeshadows%2Crecall&stage=draft&tools=0","/ai_context?chapter_id=601&direction=%E9%9B%A8%E5%A4%9C%E6%91%8A%E7%89%8C+%E6%97%A7%E8%B4%A6%E8%A2%AB%E7%BF%BB%E5%87%BA+%E5%AF%B9%E5%B3%99+%E4%B8%BB%E8%A7%92%E5%8A%A8%E6%91%87+%E9%97%A8%E5%A4%96%E6%9C%89%E4%BA%BA&library_recall_phase=direction&direction_source=confirmed_blueprint&omit_layers=scene%2Cmemory%2Cevents%2Cforeshadows%2Crecall&stage=draft&tools=0"],"err":"","toasts":["章节蓝图已保存","质检修略：本次质检未完成（channel_unavailable），本次未做质检核对（可在审稿页按清单人工/分段审）"]}
+PASS  C3e2 已有 blueprint_json 时蓝图轮照样跑（模型被问一次新蓝图）且新蓝图走确认框  — {"blueprintPrompts":1,"confirmCalls":1}
+PASS  C3f 该路径照常走到结果弹窗（流程完整：蓝图 → 确认 → 成文）  — {"resultOpened":1,"applyCalls":0,"errModal":false,"writeErr":"","modal":"","toasts":["章节蓝图已保存","质检修略：本次质检未完成（channel_unavailable），本次未做质检核对（可在审稿页按清单人工/分段审）"]}
+PASS  P-BP-1 已保存蓝图逐条渲染（带上限口径），每条带「生成 / 查看 / 删除」，别的章的蓝图不出现  — <div class="recovery-bar"><span class="recovery-item bp-item"> 已保存蓝图 1/2（最新） · 觉醒日一整天
+        <span class="muted" style="font-size:12px">21:31:21</span>
+        <button class="btn small" data-action="bp-generate" data-id="21" title="按这份蓝图生成正文：先打开蓝图确认框（可改），点「按此蓝图成文」后才开始生成">生成</button>
+        <button class="btn small se
+PASS  P-BP-2 蓝图轮显示成「蓝图」且不给「取回结果并应用」（成文任务照常可应用）  — <div class="recovery-bar"><span class="recovery-item bp-item"> 已保存蓝图 1/2（最新） · 觉醒日一整天
+        <span class="muted" style="font-size:12px">21:31:21</span>
+        <button class="btn small" data-action="bp-generate" data-id="21" title="按这份蓝图生成正文：先打开蓝图确认框（可改），点「按此蓝图成文」后才开始生成">生成</button>
+        <button class="btn small se
+PASS  P-BP-3 已完成的蓝图轮不再进「结果待应用」列表，跑着的蓝图轮仍保留（能停止）  — ["job-prose-1","job-run-bp"]
+PASS  P-BP-4 「删除」走 DELETE /novel/chapter_blueprints（带 chapter_id + blueprint_id），并照服务端返回的真值重画  — {"calls":[["/novel/chapter_blueprints","DELETE"]],"bps":[20],"msgs":["已删除这一份蓝图（正文未改动）"]}
+PASS  P-BP-5 服务端拒绝删除时如实报错，本地列表保留原样  — {"bps":1,"msgs":["删除失败：API not found"]}
+PASS  P-BP-6 点「生成」先进入蓝图确认框（拿到的是那份已保存蓝图），且**不**再向模型要蓝图  — {"confirmGoal":"觉醒日一整天","blueprintPrompts":0,"genErr":""}
+PASS  P-BP-7 按一份已不存在的蓝图生成：只提示、不发请求、不开确认框  — {"calls":[],"msgs":["这份蓝图已经不在了（可能已被删除）：刷新后再试"]}
+PASS  P-OMIT-1 「重写本章」标记随规划轮的慢通道任务下发（含旧蓝图与"前面发生过什么"那一组）  — [{"env":{"NOVEL_OMIT_LAYERS":"blueprint,scene,memory,events,foreshadows,recall"},"head":"你是资深中文网络小说创作助手。你"},{"env":{"NOVEL_OMIT_LAYERS":"scene,memory,events,foreshadows,recall"},"head":"你是资深中文网络小说创作助手。请"}]
+PASS  P-OMIT-2 规划轮装配 omit 全套、成文轮装配少 blueprint（新蓝图必须可见）  — {"ctxCalls":["/ai_context?chapter_id=610&library_recall_phase=defer&omit_layers=blueprint,scene,memory,events,foreshadows,recall&stage","/ai_context?chapter_id=610&direction=雨夜摊牌+旧账+对峙+主角动摇+门外有人&library_recall_phase=direction&direction_source=confirmed_blue"]}
+PASS  T6-1 编辑规则页独立渲染（三档 / 能力 / 扫描 / 保存）
+PASS  T6-2 导入后重建页独立渲染（有真实内容，不是空壳）
+PASS  T6-3 五组独立页面各自只发自己的请求（切一页不连带读取其余四页）  — rules:miss=-;leak=- | style:miss=-;leak=- | story-state:miss=-;leak=- | branch:miss=-;leak=- | rebuild:miss=-;leak=-
+PASS  T6-3b 时态引擎设置是独立视图：读 temporal/backfill/impact/repair，且不连带读编辑规则/样文/沙盘/导入重建  — miss=-;leak=-
+PASS  T6-3c 故事状态页只保留摘要与「⚙ 时态引擎设置」入口，不再堆时态/影响/重建/回填长列表  — 
+    <div class="page-head">
+      <div>
+        <h1 class="page-title"> 故事状态与读者披露 <span class="help-dot" data-help="dis
+PASS  T6-4 旧键 st 兼容：创作上下文仍可用，且不再自动加载编辑规则/样文/故事状态/沙盘/重建
+PASS  T6-5 面板两次读取都带 work_id/chapter_id（章节面板 + 本章提案组）
+PASS  T6-6 面板渲染后端时态字段：出场角色 / 截至本章状态 / 状态变化 / 关系 / 剧情线 / 事件  — 
+    <div class="row" style="align-items:center;gap:8px;flex-wrap:wrap">
+      <b>—— 本章状态 ——</b>
+      <span class="chip
+PASS  T6-7 过去章节不显示未来状态（第 7 章不出现第 8 章才发生的战死）
+PASS  T6-6b 面板表头含章节 / 章前章后 / 世界线 / 提交 / 有效性 / 可信前缀
+PASS  T6-6c 状态变化带原文证据与「定位」入口（不是只有结论）
+PASS  T6-6d 证据「定位」在正文里找到引文后滚动到该段（不是只有按钮没有行为）
+PASS  T6-6e 找不到证据时给出诚实提示（不假装跳转成功）  — 当前正文里没有找到这段证据（正文可能已被修改或尚未加载）
+PASS  T6-8 面板在正文编辑区之外（editor-content / editor-status 之后），不进入正文字数与导出
+PASS  T6-9 「全部故事状态」档带 full=1 重新取数，并渲染完整状态条目（域 + 值）  — [{"chapterId":7,"boundary":"after","full":true}]
+PASS  T6-10 一次确认本章提案 = POST /novel/state/proposal-groups/:id/apply（无事件子集，整体确认）
+PASS  T6-11 切章后面板请求本章（chapter_id=8）并显示该章状态（战死），不沿用上一章  — [{"chapterId":8,"boundary":"after","full":false}]
+PASS  T6-11b 迟到响应被请求序号拦下：慢的第 7 章响应不覆盖已切换到的第 8 章面板  — 
+    <div class="row" style="align-items:center;gap:8px;flex-wrap:wrap">
+      <b>—— 本章状态 
+PASS  T6-12 影响区展示后端报告：需要复核 / 保留原文 / 隐性因果证据（前提 + 原文引文 + 资源依赖）
+PASS  T6-13 「分析影响」真实 POST（refresh=true）；分析阶段不产生任何正文写请求
+PASS  T6-14 重建必须先签发一次性审批：POST /novel/approvals(op=repair_run_start) → POST /repair/start(带 approval_id)
+PASS  T6-15 运行中按章显示逐章进度；未就绪不出现「应用候选」按钮（只出现取消）
+PASS  T6-16 就绪后出现「应用候选（需一次性审批）」按钮；保留章与修订章分开显示，候选预览按钮只挂在有候选的章
+PASS  T6-17 候选预览读只读 /novel/state/revision（不是本地编造），并与当前正文逐段 diff
+PASS  T6-18 应用候选：签发 repair_run_apply 一次性审批 → POST /repair/apply（带 approval_id，正文切换由服务端原子完成）
+PASS  T7-1 故事状态页渲染引擎卡与存量重建卡（真实迁移 / 预算 / 逐章状态字段，不是占位文案）  — <div class="ts-head">
+  <div class="ts-head-main">
+    <h1 class="page-title"> 时态引擎设置</h1>
+    <div class="page-sub">表与索引齐备｜引擎未开启｜自动分析关</div
+PASS  T7-1b 页面真实请求 /novel/state/temporal 与 /novel/state/backfill（都带 work_id）  — /api/novel/state/temporal?work_id=1 | /api/novel/state/impact?work_id=1 | /api/novel/state/repair?work_id=1 | /api/novel/state/backfill?work_id=1 | /api/novel/state/impact?work_id=1&run_id=run-impact-1
+PASS  T7-2 三个开关分离：引擎 / 自动分析 / 逐章重建各自独立按钮，自动分析与重建在引擎未开启时不可点
+PASS  T7-3 首次启用只 PUT temporal_enabled=true（不连带开启其它开关），并展示服务端 enable_scope（待重建 2 章 / 预计 2 次调用）  — [{"work_id":1,"temporal_enabled":true}] | 已启用：待重建 2 章，预计 2 次模型调用（保存后自动分析仍未开启）
+PASS  T7-4 自动分析 / 逐章重建是独立开关：各自单独 PUT 自己的 flag（不重发引擎开关）  — [{"work_id":1,"temporal_enabled":true},{"work_id":1,"auto_analysis_enabled":true},{"work_id":1,"repair_enabled":true}]
+PASS  T7-5 迁移缺表/缺索引时禁止开启（按钮禁用 + 明确警示，不吞错误继续跑）
+PASS  T7-6 「冻结并生成抽取请求」真实 POST step（无 result、不调用模型），界面给出「复制抽取请求」与「记录本机结果」入口  — [{"work_id":1,"chapter_id":8,"provider":"author_ui"}] | <div class="ts-head">
+  <div class="ts-head-main">
+    <h1 class="page-title"> 时态引擎设置</h1>
+    <div class="page-sub">表与索
+PASS  T7-6b 生成抽取请求不产生任何正文写入（没有 chapters 的 PUT/PATCH）
+PASS  T7-7 「记录本机结果」走本机管线（生产等价 runPipelineStage）：解析 JSON 后 POST step（带 result）→ 候选 pending_confirm，未写正式状态  — 你是长篇小说的"状态记账员"。只输出 JSON。
+
+章节：8（第二章）
+章前状态（权威来源）：...
+请输出 JSON。
+PASS  T7-8 「确认本章」真实 POST confirm（作者动作）；可信前缀提示来自服务端返回  — 「第二章」已确认：可信前缀前进（截至第 2 章）
+PASS  T7-8b 跳章确认被服务端 409 拒绝时如实报错（不假装成功）  — 确认失败：本章没有待确认提案（先跑 backfill step 记录抽取结果）
+PASS  T7-9 「扫描旧字段建立候选」真实 POST bootstrap/plan；候选列表显示来源与值，并提供 开篇/拒绝/转章节 三种决定  — [{"action":"plan"}]
+PASS  T7-9b 「拒绝」真实 POST decide(decision=reject)：不写任何状态（以服务端返回为准）
+PASS  T7-9c 「转为该章提案」带 effective=chapter + 作者指定 chapter_id（生效章由作者决定）
+PASS  T7-10 引擎接口失败时显示读取失败与原因（不冒充"未开启"，也不显示推测内容）
+PASS  T7-11 章末面板未启用空态指向「故事状态与披露」页开启（与 T7 开关卡闭环）
+PASS  F3-1 正文即将被覆盖且这一章有未落盘的旧内容 → 弹出「旧内容是否保存？」  — 107
+PASS  F3-2 弹窗只给是/否两个出口，且遮罩不关（误触关闭等于把选择丢掉）  — {"protected":true,"html":"\n     \n       \n         \n           旧内容是否保存？ \n           ✕ \n         \n          "}
+PASS  F3-3 弹窗文案区分"旧那一版怎么处理"与"要不要继续"（不问是否继续）
+PASS  F3-4 选「是」：旧内容经白名单消毒路径存进本章历史版本，且真的落到服务端  — {"verdictYes":"save","posts":1,"sanitizeCalls":1,"body":{"chapter_id":107,"title":"第107章","summary":"s","content":"<p>作者手里的旧稿</p>"}}
+PASS  F3-5 选「是」之后它从本地待保存队列撤下（否则自动重试会把新正文倒回旧稿）
+PASS  F3-6 选「否」：不为这一版额外留档（不发 /chapter_versions），队列照样撤下  — {"verdictNo":"discard","posts":0}
+PASS  F3-7 ✕ 关掉弹窗不会让这次写入永远挂着：默认按「是」收口并保存旧内容  — {"verdictClose":"save","posts":1}
+PASS  F3-8 这一章没有未落盘内容时不弹窗、不问任何问题
+PASS  F3-9 「替换当前正文」在写入前先问过「旧内容是否保存？」（按目标章）  — [107]
+PASS  F3-10 采纳把带类型的提案引用交给服务端（event:71 / memory:71，不再只有裸 id）  — ["event:71","memory:71"]
+PASS  F3-11 护栏拦下时如实告知（正文已写入 + 缺哪些实体），不谎报"整次失败"  — ["正文已写入；有 1 条长期记忆提案未通过零损失护栏（已保留待处理，可修正后再采纳）：实体覆盖率 56% 低于下限 100%（丢失 7/16）：夜鸦、陈牧野"]
+PASS  F3-12 没有被拦提案时不发任何提示（阴性对照，不误报护栏）
+PASS  F3-13 提案复选框带 data-proposal-ref（event:7 / memory:9），裸 id 仅作兼容保留  — ["event:7","memory:9"]
+PASS  118a 事实锁：把 1738 单点改成 1736 → 该条补丁不进差异稿  — ["fact_lock_conflict"]
+PASS  118b 事实锁：拦下的理由**并列两处位置**（不是只给一个错误码）  — 改前第 1 段「1738」→ 改后章内已无此编号
+PASS  118c 事实锁：没有人物卡名字时判据静默（宁可漏，也不猜主人）
+PASS  118d 事实锁：只压缩描写、不动编号的补丁照常放行
+PASS  118e 事实锁：底稿自带的矛盾不把无关补丁一起拦死（门禁不得变成不可用状态）
+PASS  118f 跨段整句重复：同一句出现在 3 段 → 报（相邻窗口 2 段抓不到它）
+PASS  118g 跨段整句重复：只重复一次（2 段）→ 不报（避开合法复沓）
+PASS  118h 转场桥：删掉「镜头拉到场地外面」→ 外景失去来源 → 报告（不拦）
+PASS  118i 转场桥：转场句还在时 → 不报（阴性对照）
+PASS  118j 转场桥：修后核验（整章重写兜底路径）也能报出这段断裂  — ["scene_bridge"]
+PASS  118k 润色提示词带上编辑保护规则（此前这条通道一条保护规则都没有）  — 你是资深中文网络小说润色编辑。请在不改变原意和剧情的前提下，优化语句通顺度、节奏感和表现力。只输出润色后的正文，不要输出
+PASS  118l 修稿（补丁式）提示词带上编辑保护规则
+PASS  118m 修稿（整章重写兜底路径）提示词带上编辑保护规则
+PASS  118n 取不到规则目录时如实写明"本轮未取到规则正文"（不假装有规则）  — 的正文，不要输出解释。
+
+【编辑保护规则】本轮未取到规则正文（服务端未提供目录）：按最小改动原则处理，不确定就保留原文。
+PASS  118o 启动流程里预先取回编辑规则目录（润色不依赖作者先打开设置页）  — loadEditRules(true) 出现在 src
+PASS  119f 召回去重开关发出 PUT /novel/semantic 且带 dedup_recall（此前界面上够不到这一档）  — [{"dedup_recall":true},{"dedup_recall":false}]
+PASS  119g 自动压缩开关发出 PUT /novel/memory_auto_compress（它计费，作者必须能显式开关）  — {"url":"/api/novel/memory_auto_compress","method":"PUT","body":{"enabled":true}}
+PASS  119h 资产索引：开关与重建都从界面可达（重建必须带 work_id）  — [{"url":"/api/novel/novel_index","method":"PUT","body":{"enabled":true}},{"url":"/api/novel/novel_index/rebuild?work_id=2","method":"POST","body":null}]
+PASS  119i 资料索引：开关与重建都从界面可达  — [{"url":"/api/novel/library/index/enabled","method":"PUT","body":{"enabled":true}},{"url":"/api/novel/library/index/rebuild","method":"POST","body":null}]
+PASS  119j 索引那一行同时给出开关 / 重建按钮 / 分层 / 版本；未建时如实写"未建"  —  <div class="ref-group-title">检索索引（派生数据 · 默认关闭 · 开启后需重建一次）</div> <div class="row" style="gap:10px;flex-wrap:wrap"> <labe
+PASS  119k 自动压缩那一行带费用提示与上次作业状态（失败要能看见，而不是只能翻日志）  —  <div class="row" style="gap:8px;align-items:center"> <label class="row" style="display:inline-flex;gap:6px" title="开启后：
+PASS  116E-a（E01-A）没有可唯一定位的引用 → 0 次修稿调用（K1：不再退回整章可编辑）  — {"harness":0}
+PASS  116E-b 拒绝时说实话并保留作者出口（整章重写仍是显式动作）  —  按段修改没有产出可用补丁（正文未被改动） ✕ 勾选的 1 条问题里没有一条能在正文里**唯一、逐字**地定位到原句（涉及：1）：按&quot;越权不可通过&quot;的纪律，本次
+PASS  116E-c（E02）报告 10 项只勾第 3/7 项 → 选择记录写稳定编号 3/7（不重编成 1/2）  — ["3","7"]
+PASS  116E-d（E02）review_id 从审稿报告带到选择记录（旧写法从已清空的 pendingReview 读，恒为 undefined）  — 4242
+PASS  116E-e（E02/E05）补丁请求里的编号也是稳定编号 3/7，且只列本次选中问题  — 【本次选择的稳定编号（dispositions 必须逐个回答）】
+3/7
+
+【当
+PASS  116E-f（E05）计划把两条问题都登记成授权跨度，授权表按稳定编号给出  — ["3","7"]
+PASS  116E-g（E05）只读上下文只含热点所在段落，未授权段落不作为跨度下发  — 【相关段落（只读上下文，不是可改范围）】下面的文字只用于判断前后文与人物动作。可改范围**只有上面【本次授权范围】里登记的跨度**：patch 的 span_id 与 origin
+PASS  116E-m（E01-B 续，2026-10-10 现场事故）计划在手时提示词里只有一套 span_id：原生 `span_id｜原文` 目录不再下发  — {"idCatalogue":false,"pipeId":false}
+PASS  116E-h（E05）修稿提示词不夹带诊断阈值/逐项评分（rewrite 不再次自由审评全文）
+PASS  S04-1a 未传 plan → 不再下发"整章跨度"目录（只下发收窄后的相关段落，或明确不授权）  — {"wholeChapter":false}
+PASS  S04-1b 未传计划且无任何可定位热点时 → 明确说"没有任何被授权的可编辑跨度"（不沉默、不整章放行）  — plan=null
+PASS  S04-1c（阴性对照）显式 allowCatalogueWithoutPlan:true 时恢复旧语义：不再强制"没有任何可编辑跨度"这条路  — {"noScope":false}
+PASS  S04-2a（闭环回归）advisories 必须渲染出来，不能只躺在数据层  — {"rendered":"<div class=\"ref-group-title\">建议核对（1 处，非结论）</div><div class=\"","len":211}
+PASS  S04-2b（闭环回归）advisories 的措辞是"建议核对"，不得像 conflicts 那样指控"互相矛盾"  — <div class="ref-group-title">建议核对（1 处，非结论）</div><div class="redline-scan">以下只是字面上的话题重叠，本工具不据此判定报告矛盾；确认不抵触就无需处理。</div><di
+PASS  S04-2c（阴性对照）既无 conflicts 也无 advisories 时不得凭空出现该区块  — ""
+PASS  S04-2d（回读闭环）把整个报告对象传进来（consistency 嵌在 report 上）时同样必须渲染出来  — {"viaReport":211,"viaConsistency":211}
+PASS  V118-06u 引文没有逐字出处时必须渲染「引文归属」区块并点名那句引文  —  引文归属（1 处对不上原文）  只核验**用引号表示逐字原文**的地方；不带引号的概括与文学分析不参与核验，不会因此被要求附原话。   引号内容「你就不能配合一下气氛」在这份正文里**没有逐字出处*
+PASS  V118-08u（阴性对照）逐字命中的引文不得被列进"对不上原文"（不误报合法引文）  —  引文归属（1 处对不上原文）  只核验**用引号表示逐字原文**的地方；不带引号的概括与文学分析不参与核验，不会因此被要求附原话。   引号内容「你就不能配合一下气氛」在这份正文里**没有逐字出处**（可能是转述、也可能是虚构引用）。请删除引号改成概括，或核对后补上真实原话。 
+PASS  V118-09u 绝对局限措辞必须渲染「优点需加限定」并给出正文反例  —  优点需加限定（1 处）  这些优点本身可能成立，需要改的只是那个绝对断言。   优点「林清雪只给动作，完全没有内心独白。」用了绝对措辞，而正文里有反例： 他从小觉得人应该是这样。  建议限定为它真正覆盖的范围（例如"动作有效，另有少量自我
+PASS  V118-09v 该区块只提示加限定，不得声称要删掉优点或删正文  —  优点需加限定（1 处）  这些优点本身可能成立，需要改的只是那个绝对断言。   优点「林清雪只给动作，完全没有内心独白。」用了绝对措辞，而正文里有反例： 他从小觉得人应该是这样。  建议限定为它真正覆盖的范围（例如"动作有效，另有少量自我
+PASS  V118-09w（阴性对照）无引文问题且无待限定项时不得凭空出现这两个区块  — ""
+PASS  V118-12u 语义未跑 + 旧证据仍在 → 结论标签是"部分解决"，不是"已解决"  — ["结论：部分解决（旧证据仍在）"]
+PASS  V118-12u2 语义未跑 + 旧证据已消失 → 结论标签是"待语义复核"，不是"已解决"  — ["结论：待语义复核（语义未运行，不得当作解决）"]
+PASS  V118-12v（反例）语义层明确通过且旧证据已不在时，才允许结论标签为"已解决"  — ["结论：已解决（语义层通过）"]
+PASS  116E-i（E05-B）预算键绑定"章号|快照|勾选集合"：同一个键只领一份额度  — 302|302@fnv1a:d40bbb51:34|3,7
+PASS  116E-j（E05-B）刷新后重建预算读到已用次数（不能重新领一次格式重试额度）  — {"first":true,"used":1,"remaining":0}
+PASS  116E-k（E05-B）换勾选集合就是新任务：应当领新额度（不因旧预算残留被误拒）  — {"used_before_take":0}
+PASS  116E-l（E01-B）分段修稿：整章编译的授权表在**片**底稿上仍精确生效（命名空间不同也认对位置）  — "第二段：他把伞收了。\n\n第三段：雨还在下。"
+PASS  116E-m（E01-B）分段修稿：同名的整章 span_id 指向片内另一句 → 仍被拒（授权不因分片放宽）  — 补丁未能定位到本片段落（该片将标为失败并可续跑）
+PASS  QC-0 质量闭环三模块随页面加载（UMD，先于 app.js）  — {"findings":true,"verifier":true,"closure":true}
+PASS  QC-1 审稿提示词索取 findings/evidence/role/acceptance，并保留旧 issues 兼容  — findings 规则：每条问题一个稳定 id（同一份报告内唯一）；evidence[].quote 必须逐字来自正文，
+PASS  QC-2 结构化 findings → v2 计划：只给 candidate_edit 发可写热点，reference 留作只读证据  — {"schema":2,"hotspots":["折过一折"]}
+PASS  QC-3 授权表走 v2：authorized_targets 与 authorized 指向同一张表，scope_complete=true  — {"keys":["schema_version","plan_hash","selection_hash","snapshot_id","base_hash","authorized","authorized_targets","authorized_span_count","target_count","issue_count","references","protected","context_only","scope_complete"],"complete":true}
+PASS  QC-4 语义未运行 → 覆盖表显示"待语义复核/待语义复验"，不出现肯定性"已解决"标签  — <div class="ref-group-title">问题覆盖（每个已选问题的处置；补丁条数 ≠ 解决的问题数）</div><div class="review-item"><b>#R-1</b> · 已改（候选里） <span class="chip">结论：待语义复核（语义未运行，不得当作解决）</span> <span class="chip">逐条验收：待语义复验</span><div
+PASS  QC-5 只有语义层明确通过时才显示"已解决"  — <div class="ref-group-title">问题覆盖（每个已选问题的处置；补丁条数 ≠ 解决的问题数）</div><div class="review-item"><b>#R-1</b> · 已改（候选里） <span class="chip">结论：已解决（语义层通过）</span> <span cla
+PASS  QC-6 没有语义结论时 toast 说"局部补丁 + 未复验"，并明确不能当作已修好  — 本次应用 2 个局部补丁（已选 2 条；语义验收模块未加载，未做复验，不能当作已修好）
+PASS  QC-7 有语义结论时分别给出"独立核验通过 / 待处理"计数  — 本次应用 2 个局部补丁；已选 2 条，独立核验通过 1 项，待处理 1 项（其中 1 项待语义复验）
+PASS  QC-8 语义待复验时差异预览给出"独立语义复验"按钮（作者显式触发付费）  — 
+      <button class="btn secondary" data-close-modal>放弃修改</button>
+      <button class="btn secondary" data-action="diff-semantic-verify">运行独立语义复验（一次付费调用）</button>
+      <button class="btn secondary" data-action="quality-audit-revision" data-chapter="107"> 逐项终验（独立审计）</button>
+      <button class="btn" data-action="diff-merge">合并到正文</button>
+PASS  QC-9 闭环报告渲染进差异预览（真实计数 + 候选/入库分离）  — 
+      <div class="muted mb-8"><span class="diff-add-inline">绿色</span>=修稿新增/改写，<span class="diff-del-inline">红色</span>=旧
+PASS  QC-10 本轮没有"已按清单改好"这类把补丁数当修复数的文案  —  修稿差异预览（应用 1 个局部补丁）
+PASS  QC-11 自动二次复修默认开启（可用 localStorage 关闭），轮次上限 2
+PASS  QC-12 自动复修提示词写明轮次/失败原因/定向提示，并要求不扩大范围  — 自动定向复修】
+上一轮这些条目没有通过独立验收（语义/确定性判定未通过）。只针对它们重写补丁，**不要扩大范围**：
+- issue R-1｜原因 SEMANT
+PASS  QC-13 自动复修摘要同时给出补丁数、语义通过与未解决数（不宣称全部修好）  — 自动定向复修 1 轮：应用 2 个补丁；复修后语义通过 1 / 未解决 1
+PASS  QC-14 被成本门/预算挡住时如实说明原因（不静默跳过）  — 自动复修未执行：费用无法可靠核价
+PASS  QC-15 自动复修接线在源码里存在，且候选仍走差异预览（不自动写库）
+PASS  QC-16 自动复修补丁按 issue 合并回原候选（两处都生效）  — {"ok":true,"text":"开头折过两折，结尾下雨。","applied":[{"issue_ids":["R-2"],"span_id":"p1s1~0","op":"replace","original":"有雨","replacement":"下雨","start":9,"end":11},{"issue_ids":["R-1"],"span_id":"p1s1~0","op":"replace","original":"折过一折","replacement":"折过两折","start":2,"end":6}]}
+PASS  QC-17 覆盖表按 issue 替换，未回答的条目标 unaccounted（不伪装已处理）  — [{"issue_id":"R-2","status":"patched"},{"issue_id":"R-1","status":"patched"}]
+PASS  QC-18 对照视图叠加在审稿报告上，关闭后回到报告（不再整块清空）  — {"top":"\n    <div class=\"modal-backdrop\" data-mo","after":"\n    <div class=\"modal-backdrop\" data-mo"}
+PASS  QC-19 底稿为空时按"审稿快照 → 当前正文"恢复，只有都取不到才拒绝  — {"fromReview":{"text":"AI 看过的正文","source":"review_base_text"},"fromChapter":{"text":"<p>当前章节正文。</p>","source":"chapter"}}
+PASS  QC-20 正文书写区有高度下限、章末状态面板限高滚动（不再挤掉写作区）  — editor min-height / chapter-state max-height
+PASS  QC-21 修稿走到统一终审出口（单请求路径也在跑 revision-finalize），且 8 项都有结论  — {"rows":["B01:AWAITING_SEMANTIC","B02:AWAITING_SEMANTIC","B03:UNRESOLVED","B04:AWAITING_SEMANTIC","B05:AWAITING_SEMANTIC","B06:AWAITING_SEMANTIC","B07:UNRESOLVED","B08:UNRESOLVED"]}
+PASS  QC-22 补丁真的应用了 5 个，但"应用了几个补丁"不等于"修好了几条"  — {"total":8,"verified":0,"unresolved":3,"awaiting_semantic":5,"partial":0,"canon_conflict":0,"semantic_not_run":8,"patch_applied":5,"wrong_target":0,"coverage_complete":false,"coverage_missing":0,"coverage_pending":5}
+PASS  QC-23 语义未跑时，客观没消除的项已被确定性层判失败（B03/B07/B08）  — [["B03","ANCHOR_NOT_EDITED"],["B07","REQUIRED_TEXT_MISSING"],["B08","TARGET_LENGTH_MISSED"]]
+PASS  QC-24 结果进了独立审稿工作区（一级视图），不再是"更大的弹窗"  — 
+  <div class="review-ws" data-stage="AWAITING_SEMANTIC">
+    <header class="rw-
+PASS  QC-25 工作区顶部一行统计：已选 8 / 已应用 5 补丁 / 待复验 3，且**不出现**"已验证 N"  — 已选 8 · 已应用 5 补丁 · 未通过 3 · 待复验 5
+PASS  QC-26 底栏在"未跑语义"时只给复验入口；合并只能来自显式"跳过复验"次按钮（danger + 悬停后果）  — {"mergeButtons":1}
+PASS  QC-27 逐项语义复验后：5 项通过、3 项未通过，状态是"部分完成"而不是"完成"  — {"total":8,"verified":5,"unresolved":3,"awaiting_semantic":0,"partial":0,"canon_conflict":0,"semantic_not_run":0,"patch_applied":5,"wrong_target":0,"coverage_complete":true,"coverage_missing":0,"coverage_pending":0}
+PASS  QC-28 界面明确显示"5 通过、3 待处理"，不存在任何"已全部修好"的肯定性文案  — 已选 8 · 已验证 5 · 未通过 3
+PASS  QC-29 底栏的合并按钮明写剩余未通过数（部分合并必须让人看见风险）
+PASS  QC-30 闭环回执按 v3 写入：带 run 记录、覆盖完备性与逐项原因码（8 条）  — {"receipts":2,"v":3}
+PASS  QC-31 定向复修被真实调用过（有界：模型不改就停止，不无限重试）  — ["revision","revision_auto_repair","revision_semantic_verify","revision_auto_repair"]
+PASS  QC-32 作者点合并 → POST /novel/adopt，内容就是候选稿（不是原文、不是模型原文）  — {"adopts":1,"chars":242,"err":""}
+PASS  QC-33 审稿工作区是"顶部一行 + 三栏 + 底栏"的独立视图，右侧详情是**覆盖式**（不挤压正文）  — review-ws / rw-drawer / rw-body / rw-foot
+PASS  QC-34 时态设置页分组用原生 details，且新增样式里没有 zoom / transform:scale 压内容  — ts-group / no-zoom（仅新增段）
+PASS  QC-35 写作台布局没有被审稿/时态视图改动（列宽与编辑器高度仍是原来那一套）  — writing-layout / editor-content
+FAIL  QC-36 版本声明是 1.3.1（从 1.3.0 增量升级，不回退）  — 1.3.2
+PASS  QC-37 既有能力没有被"升级"顺手改回去（逐项在源码里仍成立）  — []
+PASS  QC-38 补全轮模块随页面加载（时间线/词条强弱/运行记录/趋势/档案/洞察）  — {"TL":true,"CS":true,"RS":true,"QT":true,"QP":true,"QI":true}
+PASS  QC-39 时间线接入：时序矛盾在"模型说已修好"时仍判 UNRESOLVED（SHIFT_GAP_CONFLICT）  — {"final":"UNRESOLVED","code":"DIFF_MISMATCH"}
+PASS  QC-40 词条强弱接线：命中硬约束 + canon_conflict → 走 CANON_CONFLICT（无需调用方手工注入）  — {"final":"CANON_CONFLICT","canon":{"strength":"hard","basis":"pinned","reason":"词条被作者钉住（is_pinned=1）：属于不可随意改动的核心设定","entry_id":5,"entry_title":"等级体系"}}
+PASS  QC-41 费用三栏分开，且"已扣费未知"不被显示成 ¥0.00  — 预计上界：≤ ¥0.37 · 已授权：¥2.00 · 已扣费：未知（不当作 0）
+PASS  QC-42 作品级档案影响验收（min_chars 从档案补进 acceptance 并判失败）  — {"final":"UNRESOLVED","code":"TARGET_LENGTH_MISSED"}
+PASS  QC-43 有本地运行记录时，写作台给出"可恢复"入口（并说明它不是已合并）  — <span class="rcs-item tone-wait">上次修稿运行未提交（14:32:48）· 可恢复</span>
+          <button class="btn small secondary" data-acti
+PASS  QC-44 清除记录后入口消失（不留幽灵按钮）
+PASS  QC-45 质量洞察与趋势遵守样本守卫（不足时明说，不给成功率/方向）  — {"stats":"运行 1 次 · 有结论 1 条 · 通过 1 · 样本不足，不给成功率","trend":"只有 2 个样本（少于 5）：只列明细，不给趋势结论"}
+PASS  QC-46 待复验档位把"跳过复验直接合并"画成真实按钮，并挂上悬停后果（data-help + title 都指向同一份文案）
+PASS  QC-47 复验进行中：工作区自己画出进度条（不确定进度 + 已用时间），且按钮全灰、文案改"正在复验…"  — {"disabled":3,"progress":true}
+PASS  QC-48 跳过复验后合并：档位变成"已合并 · 未做语义复验"，不再给合并按钮，但**还能补跑复验**  — data-stage="PERSISTED_UNVERIFIED"
+PASS  QC-49 存档槽位不混淆：未复验候选只进 unverified、已复验候选只进 verified；摘要不吹成齐全  — {"unv":["base","unverified"],"ver":["base","verified"]}
+PASS  QC-50 有存档才画"查看/回退"入口，且点了落到历史版本（没有存档时不给空按钮）  — {"with":true,"without":false}
+PASS  QC-53 「相关段落」只排当前问题命中的段落并高亮（不再与「差异」逐字相同）  — {"context":1,"diff":2}
+PASS  QC-54 「差异」里命中的那一段也被高亮（点问题要看得出落在哪一段）  — {"hit":1}
+PASS  QC-55 轮次已用尽（零结论）时仍画出作者确认合并入口，并在悬停文案里说清"跳过什么"  — 轮次已用尽时必须仍能作者确认合并（否则只剩导出/返回）
+PASS  QC-56 工作区行透传子条件结果与外部资料状态，且外部项归入"需作者决定"而不是失败重试  — {"conds":1,"ext":true,"author":true}
+PASS  QC-57 子条件摘要说得清"待外部核验"与"未达成子条件"，且不把它写成通过  — 外部资料：待核验（角色卡/词条/时点），不能靠改正文凑；未达成子条件 1 条：q6-action
+PASS  QC-58 详情抽屉真的渲染这段摘要（接线存在，不是只有函数没人调）
+PASS  QC-60 工作区行带上审计子条件，并写明"审计原判被降级"（不各自画一套）  — {"checks":2,"line":"审计子条件 1/2 通过（未达成：hero_relief_visible）；审计原判 PASS，按子条件降为 PARTIAL"}
+PASS  QC-61 没跑过审计就保持空（不得画成"全部通过"）
+PASS  QC-64 一条梯子同时含独立复核与逐项验收（不再是两套各自出现的标签）  — ✓ 审稿与选择  →  · 独立复核（未做 · 可选）  →  ✓ 生成修稿候选  →  ▶ 逐项验收（存在未通过项）  →  ▶ 审阅与合并
+PASS  QC-65 复核四态分档：未做 / 进行中 / 待主机校验 / 已复核 / 未通过 各是各的  — ["独立复核（未做 · 可选）","独立复核（进行中）","独立复核（结果待主机校验）","独立复核（已复核）","独立复核（未通过）"]
+PASS  QC-66 没跑独立复核时"当前步骤"指向逐项验收（可选步骤不能把箭头指到没做的事上）  — {"none":"verify","host":"verify"}
+PASS  QC-67 存档结论按 hash 归属：同一份=适用，历史候选=不继承，没存过=不存在  — {"same":"这份就是当前候选（逐条通过 4/6）：验收结论适用于它","hist":"历史候选（逐条通过 4/6）：它的结论只属于 h1，「不继承」给当前候选"}
+PASS  QC-62 候选与正式正文的版本关系三态可陈述（同版 / 预览后更新过 / 已合并）  — ["正文：与打开预览时同一版","正文：在打开预览之后更新","正文：这份候选已经合并进",""]
+PASS  QC-63 工作区模型真的从审计结果取子条件（空子条件的条目被跳过，不做无意义占位）  — [{"issue_id":"R-0004","verdict":"PARTIAL","verdict_declared":"PASS","verdict_derived":true,"acceptance_checks":[{"key":"hero_relief_visible","kind":"soft","status":"FAIL"}]}]
+PASS  QC-59 只勾 4 条时分母是 4（未勾的两条不进统计，也不被算成漏修）  — {"c":{"selected":4,"verified":1,"unresolved":1,"pending":1,"partial":1,"canon":0,"patched":0},"ident":{"total":4,"pass":1,"fail":2,"unverified":1,"blocked":0,"unknown":0,"balanced":true,"covered":4}}
+PASS  QC-51 app.js 用到的每个前端模块都在 index.html 里真的有 script 标签（缺了会静默少功能）  — {"missing":[],"checked":19}
+PASS  QC-52 存档真的写进历史版本：审稿前原文 + 对应候选各一条，标题带槽位标记；同一内容重复调用不再写  — {"titles":["修稿存档 · 审稿前原文","修稿存档 · 候选（未语义复验）","修稿存档 · 候选（已语义复验）"],"first":2,"again":0,"verified":1}
+PASS  MG-01 门禁四态：一致→OK；正文变过→BASE_STALE；读不到→BASE_UNREADABLE；候选变了→VERIFICATION_STALE；重算未复验→NEEDS_REVERIFY  — ["OK","BASE_STALE","BASE_UNREADABLE","VERIFICATION_STALE","NEEDS_REVERIFY"]
+PASS  MG-02 普通合并的请求体不含 force_ack/base_conflict（覆盖必须显式声明，不能被顺手带上）
+PASS  MG-03 明确覆盖必须同时带 force_ack 与 base_conflict，未通过条目去重后随请求上报  — {"force":{"content_hash":"h-now","candidate_hash":"c1","force_ack":"confirmed-by-author","base_conflict":"BASE_CHANGED_SINCE_PREVIEW"},"ids":["R-0005","R-0006"]}
+PASS  MG-04 重放：锚点都在→得到新候选；锚点错位→ANCHOR_MISMATCH 且列出对不上的 issue，不返回半成品文本  — {"ok":{"ok":true,"text":"乙X丁","applied":2},"bad":{"ok":false,"reason":"ANCHOR_MISMATCH","failed":[{"issue":"R-0006","reason":"ANCHOR_MISMATCH"}],"applied":1}}
+PASS  MG-05 未通过条目台账只认「明确通过」，partial/unresolved/awaiting 全部算欠账
+PASS  MG-06 基线变过时普通合并只弹冲突框，绝不发 adopt（一个字节都不写）  — {"dialog":true,"calls":["/chapters/9901"]}
+PASS  MG-07 被拒绝的合并不消费候选（作者还能再点一次/看差异）
+PASS  MG-08 明确覆盖的 adopt 请求带 mode=explicit_force + force_ack + base_conflict，且仍带刚读到的基线（CAS 不放弃）  — {"work_id":9900,"chapter_id":9901,"content":"<p>候选：旧稿上的修稿结果</p>","legacy_proposal_ids":[],"legacy_proposal_refs":[],"operation_key":"merge-9901-p0test","adopt_kind":"review_merge","mode":"explicit_force","expected":{"content_hash":"HASH-NOW-1","candidate_hash":"39e7a147-11","force_ack":"confirmed-by-author","base_conflict":"BASE_CHANGED_SINCE_PREVIEW"},"unresolved_issue_ids":["R-0005","R-0006"]}
+PASS  MG-09 覆盖写入成功后候选才被消费（失败路径见 MG-10）
+PASS  MG-10 adopt 被拒时既不抛穿也不清候选、不刷新界面（正文未被改动是事实，候选仍可重试）
+PASS  AD-P16 费用上限填到 cap+1 → 金额级确认块当场出现（#ocbv-budget-ack-block 不再 hidden）  — hidden=false amount=3 listeners=1
+PASS  AD-P17 勾选金额级确认后改动金额 → 勾选立即失效（checked 回到 false）  — checked=false amount=4
+PASS  AD-P18 金额改回生效上限内 → 确认块收起且勾选清空  — hidden=true checked=false
+PASS  AD-P19 新前端三个入口仍在：占位确认勾选 / 按剧情线生成章节计划 / >40 章只读表（且紧凑模式不发 chapters）  — {"ack":true,"plan":true,"table":true,"compact":true}
+PASS  AD-P20 确认返回 PLACEHOLDER_CHAPTERS_NOT_ACKED → 错误提示里出现「去剧情步骤」跳转按钮  — 
+      <div class="ocbv-shell">
+        <header class="ocbv-head">
+          <div>
+            <div class="ocbv-kicker">NOVEL STUDIO · AUTOPILOT</div>
+            <h1>一键成书</h1>
+            <p class="ocbv-sub">一次设置、一次授权，逐章完成：上下文 → 蓝图 → 正文 → 质检 → 提案 → 提交。所有硬门禁与预算边界都不跳过。</p>
+          </div>
+          <div class="ocbv-head-actions">
+            <button class="btn small secondary" data-ocbv="home">← 返
+PASS  AD-P21 点跳转按钮真的切到剧情步骤（stepIndex=4），并且过期错误提示被清掉  — {"before":7,"after":4,"notice":null}
+PASS  AD-P22 已有作品预检项全部带「去补齐」按钮（事件时间线也在内），标签与设置位置对得上  — 
+      <div class="ocbv-shell">
+        <header class="ocbv-head">
+          <div>
+            <div class="ocbv-kicker">NOVEL STUDIO · AUTOPILOT</div>
+            <h1>一键成书</h1>
+            <p class="ocbv-sub">一次设置、一次授权，逐章完成：上下文 → 蓝图 → 正文 → 质检 → 提案 → 提交。所有硬门禁与预算边界都不跳过。</p>
+          </div>
+          
+PASS  AD-P23 点「去补齐：角色与关系」真的调用主界面跳转桥（workId + characters），不再静默无反应  — [[7,"characters"]]
+PASS  AD-P24 视图每个设置目标都被 app.js 的跳转桥接管（不会点了没反应）  — {"bridge":true,"notHandled":[]}
+PASS  AD-P25 已有作品占位提示带「去细纲填写本章目标」按钮（不是没有跳转）  — 
+      <div class="ocbv-shell">
+        <header class="ocbv-head">
+          <div>
+            <div class="ocbv-kicker">NOVEL STUDIO · AUTOPILOT</div>
+            <h1>一键成书</h1>
+            <p class="ocbv-sub">一次设置、一次授权，逐章完成：上下文 → 蓝图 → 正文 → 质检 → 提案 → 提交。所有硬门禁与预算边界都不跳过。</p>
+          </div>
+          <div class="ocbv-head-actions">
+            <button class="btn small secondary" data-ocbv="home">← 返
+PASS  AD-P26 点「去细纲填写本章目标」调到主界面细纲（workId + detail）  — [[57,"detail"]]
+PASS  AD-P27 勾选占位确认后点最终确认 → 请求体真的带 accept_placeholder_chapters:true（不再 409）  — [{"confirmed":true,"consent_hash":"h","accept_warnings":false,"accept_unpriced":false,"accept_placeholder_chapters":true}]
+PASS  AD-P28 恢复/重试的 SSE 用服务端 latest_seq 续传（不从第 1 章的历史事件重放）  — /api/one-click-book/runs/run-live/events?last_event_id=500
+PASS  AD-P29 重放里的旧事件被忽略：当前章/已完成章数/进度不倒退到第 1 章  — {"ch":203,"pct":30,"n":1}
+PASS  AD-P30 新事件正常推进（seq 501 当前章 204 / 40%）  — {"ch":204,"pct":40}
+PASS  AD-P31 批量删除章节入口与确认按钮存在（大纲页/写作台 + 弹窗）
+PASS  AD-P32 批量删除弹窗列出全部章节（含勾选框/全选/范围）  — 
+      <div class="muted mb-8" style="font-size:12px">勾选要删除的章节。删除会连同正文、细纲/蓝图、历史版本与章节契约一起删除，<b>不可恢复</b>。</div>
+      <div class="row mb-8" style="gap:8px;align-items:center;flex-wrap:wrap">
+        <bu
+PASS  AD-P33 批量删除真的逐个 DELETE、当前章被删后清空并刷新数据、提示删除数  — {"deleted":2,"calls":[["/chapters/11","DELETE"],["/chapters/12","DELETE"]],"current":null,"toasts":[{"msg":"已删除 2 章","kind":"success"}]}
+
+=== 1 FAILURES ===

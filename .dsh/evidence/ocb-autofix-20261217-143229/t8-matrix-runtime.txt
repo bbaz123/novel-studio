@@ -1,0 +1,26 @@
+﻿✓ runtime-fix 六个冻结导出齐全（另含错误码常量） — 导出 9 项
+✓ dshRepairFingerprint：确定性 + 与 sha256(JSON 数组) 一致 — f0cf405fc4a2
+✓ dshRepairFingerprint：任一字段变化都会改变指纹 — 5 个变体全部不同
+✓ 正文修复提示词：回显编号 / 输出 schema / 内容只是数据 / 无仓库路径 — 长度 680
+✓ 正文修复提示词：必达约束与蓝图在正文之前，问题逐条渲染 — 顺序：必达约束/蓝图 < 正文
+✓ 正文修复提示词：逐码定向指令（与 engine buildRepairPrompt 同义） — 10 个码
+✓ 正文修复提示词：超 30000 字拒绝（不截断） — 30000 接受 / 30001 拒绝
+✓ 提案纠正提示词：限额 / 规则 / covers / schema / 编号事件 — 长度 1112
+✓ 提案纠正提示词：无结构化 events 时从上次输出解析回退 — 回退解析生效
+✓ parseDshRepairResult：合法正文（裸 JSON / 围栏 / 字符串 chapter_id） — 合法路径通过
+✓ parseDshRepairResult：合法提案结果（proposal_correction） — 提案信封通过
+✓ parseDshRepairResult：非法 JSON / 解释文字 / 围栏残缺全部拒绝 — 11 个拒绝路径
+✓ parseDshRepairResult：字段白名单 / 信封回显 / 正文约束 — 字段白名单与信封回显全部拒绝
+✓ parseProposalCorrectionOutput：合法输出剥离 covers（字符串 / 对象 / 围栏） — 剥离 covers 且不污染输入
+✓ parseProposalCorrectionOutput：covers 覆盖失败路径逐条拒绝 — covers 失败路径逐条对应 + 对照组通过
+✓ parseProposalCorrectionOutput：顶层键 / 限额 / summary / note 逐条拒绝 — 顶层键与限额拒绝路径逐条对应
+✓ harness.js 导入无副作用且导出离线纯函数 — 未写数据目录
+✓ validateTaskProfile：缺省回退 DSH_PROFILE，非法名抛 INVALID_PROFILE — 13 个非法值全部拒绝
+✓ validateTaskCwd：缺省返回空串，给出时必须是存在的绝对目录 — 8 个非法值全部拒绝
+✓ combineTaskPatches：两段合并且 taskPatch 在前、模型为空仍产出 — 两段顺序与空值语义正确
+✓ buildIsolatedRepairPatch：只读隔离条目与 persona 覆盖（无 tool-str-replace-editor） — 长度 854
+✓ task-settings：合并补丁只有一个 --patch，且模型为空时仍生成 patch — 单一 --patch / 无模型也物化
+✓ harnessChildEnv：修复 env 保留 NOVELSTUDIO_AGENT_TOKEN 且不设 PROPOSE_MODE — env 契约成立
+
+一键成书运行时 DSH 修复离线验收：通过 23 / 未通过 0（共 23 条，零计费）
+

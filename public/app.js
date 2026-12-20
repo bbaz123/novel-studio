@@ -181,6 +181,14 @@ const state = {
   pendingAIFinal: null,
   // R03：结果弹窗里勾选的提案必须在**关弹窗前**固化（旧实现关窗后才读 DOM → 永远读到空集合）
   pendingProposalSelection: null,
+  // 2026-12-19（AI 设定修改）：结果弹窗里的设定决策 / 「按我的设定重新成书」请求，同样在关弹窗前固化。
+  // 与 pendingProposalSelection 分开：设定决策要随 adopt 原子提交，或交给 revise 生成新变更集。
+  pendingCanonSelection: null,
+  pendingCanonRevise: null,
+  // 蓝图确认框的可选/额外字段（new_foreshadow、side_touches 与模型多输出的字段）：确认时原样保留。
+  pendingBlueprintExtras: null,
+  // 本次写作进行中的草稿设定变更（供质检/修复提示词引用；写作收尾时清空）。
+  activeCanonDraft: null,
   pendingGenResult: null,
   genSelected: [],
   genSubmit: null,
@@ -207,6 +215,9 @@ const state = {
   libraryImportResult: null,
   termsCache: new Map(),
   charsCache: new Map(),
+  // 2026-12-19（CR-13 前端部分）：角色删除走归档（archived=1，可恢复）。角色页默认只列活跃角色，
+  // 作者显式切到「显示已归档」时才展示归档角色（带「已归档」标记 + 恢复入口）。
+  showArchivedCharacters: false,
   // 生成稿草稿 / 上次审稿 / 未收尾长任务：按章节缓存，供编辑器顶部「取回」条使用。
   chapterDraft: null,
   chapterReview: null,
@@ -248,6 +259,60 @@ function goView(view) {
     state.view = view;
   }
 }
+
+/**
+ * 一键成书向导的「去补齐」跳转桥。
+ *
+ * 为什么需要它：one-click-book-view.js 是独立脚本，看不到这里的 state/goView；
+ * 已有作品向导只有 work/preflight/style/automation/confirm 五步，预检项里的
+ * 角色/设定/大纲/故事状态根本不是向导步骤——旧的 gotoStepByName 找不到就静默不做任何事。
+ * 这里统一做「切作品 + 切视图/页签 + 渲染」，视图层只认目标 key。
+ *
+ * target 由 public/one-click-book-view.js 的 SETTING_TITLES 解释；
+ * 返回 false 表示目标不认识（调用方给出提示），其余情况都切走并返回 true。
+ */
+window.NovelStudioOpenSetting = async function (workId, target) {
+  const key = String(target || '');
+  const settingsTabs = { outline: 'outline', detail: 'detail', terms: 'terms', characters: 'characters', memory: 'memory' };
+  const aiTabs = { st: 'st', 'story-state': 'story-state', ai: 'ai', style: 'style', rules: 'rules' };
+  if (!settingsTabs[key] && !aiTabs[key] && !['work-info', 'temporal-settings', 'writing', 'works'].includes(key)) return false;
+  if (!(await ensureSavedBeforeNavigation())) return false;
+  if (key === 'works') {
+    state.workId = null; state.loadedWorkId = null; state.work = null;
+    state.view = 'works';
+    await render();
+    return true;
+  }
+  const wid = Number(workId) || state.workId;
+  if (!wid) return false;
+  if (state.workId !== wid) {
+    state.workId = wid;
+    state.loadedWorkId = null;
+    state.currentChapterId = null;
+    state.currentPlotlineId = null;
+    state.currentTermId = null;
+    state.currentCharacterId = null;
+  }
+  if (settingsTabs[key]) {
+    state.settingsTab = settingsTabs[key];
+    state.view = 'settings';
+  } else if (aiTabs[key]) {
+    state.aiTab = aiTabs[key];
+    state.view = 'ai-board';
+  } else if (key === 'temporal-settings') {
+    state.view = 'temporal-settings';
+  } else if (key === 'writing') {
+    state.view = 'writing';
+  } else {
+    // work-info：作品基础信息在总览页的「编辑信息」弹窗里。
+    state.view = 'overview';
+  }
+  await render();
+  if (key === 'work-info' && state.work) {
+    try { openWorkModal(state.work); } catch (_) { /* 弹窗失败不影响已跳到的总览页 */ }
+  }
+  return true;
+};
 
 // ---------- helpers ----------
 // 前端 → 服务端统一日志上报（/api/logs，fire-and-forget，绝不影响业务逻辑）。
@@ -866,6 +931,15 @@ function closeModal() {
     const resolve = state.pendingToolbarAIWrite;
     state.pendingToolbarAIWrite = null;
     resolve(null);
+  }
+  // 2026-12-18 实测缺陷：蓝图确认框的等待 Promise 以前漏在 closeModal 之外。作者点 ✕ / 「取消」
+  // 关掉弹窗后 showBlueprintConfirm 永不 resolve → performToolbarAIWrite 永远挂在 await 上，
+  // aiWritePipelineRunning 永不释放、进度卡也没了；再点「AI 写作」只得到"请点进度卡上的停止"
+  // 却根本没有卡片可点。关窗＝放弃这次写作：这里必须 resolve(null)（与其余 pending* 同口径）。
+  if (state.pendingBlueprint) {
+    const resolve = state.pendingBlueprint;
+    state.pendingBlueprint = null;
+    try { resolve(null); } catch (_) { /* 收口失败不影响关弹窗 */ }
   }
   // N6：这两个此前漏在 closeModal 之外——取消后残留闭包（pendingAIApply 还攥着已脱离文档的 editor）。
   // 所有 pending* 都必须在同一个边界收口，否则"某条路径忘了清"就变成长期泄漏。
@@ -3086,6 +3160,7 @@ async function renderOverview(content) {
         <button class="btn secondary" data-action="export-work-txt" title="整书导出为 TXT">导出 TXT</button>
         <button class="btn secondary" data-action="export-work-md" title="整书导出为 Markdown">导出 MD</button>
         <button class="btn secondary" data-action="batch-generate">批量生成</button>
+        <button class="btn secondary" data-action="open-genre-settings" title="题材边界、世界模式与手感（玩梗/闲笔等）">题材与手感</button>
         <button class="btn secondary" data-action="edit-work" data-id="${workId}">编辑信息</button>
         <button class="btn danger" data-action="delete-work" data-id="${workId}">删除作品</button>
         <button class="btn" data-action="new-chapter">＋ 新建章节</button>
@@ -3686,6 +3761,7 @@ async function renderOutline(content) {
 
         <section class="bible-sec" id="bible-volumes">
           <div class="bible-sec-head"><span class="k">06</span><h2>卷章结构</h2><span class="grow"></span>
+            <button class="btn small danger" data-action="batch-delete-chapters">批量删除章节</button>
             <button class="btn small secondary" data-action="new-volume">＋ 新建卷</button>
             <button class="btn small" data-action="new-chapter">＋ 新建章节/场景</button>
           </div>
@@ -3768,6 +3844,32 @@ async function saveChapterDetail(chapterId) {
   return saved;
 }
 
+/**
+ * 「故事设计 → 大纲」里存的故事基石（works.outline_json）：核心概念 / 主题 / 三幕结构 / 冲突。
+ * 为什么单独喂给细纲生成：服务端装配器（/ai_context → assembled）包含设定、角色、世界观、词条、
+ * 剧情线、卷章、前文、记忆、事件、伏笔与文风，但**不含 outline_json 这份故事基石**；
+ * 只靠 assembled 会漏掉"一句话故事/主题/三幕节拍/内外冲突"——那正是大纲的骨架。
+ */
+function buildStoryBibleBlock() {
+  const o = parseOutlineJson(state.work);
+  const parts = [];
+  if (o.concept.trim()) parts.push(`核心概念（一句话故事）：${o.concept.trim()}`);
+  if (o.theme.trim()) parts.push(`主题：${o.theme.trim()}`);
+  const acts = o.acts.map((a) => {
+    const beats = (a.beats || []).map((b) => `${b.name ? `${b.name}：` : ''}${b.text || ''}`).filter((s) => s.trim());
+    return `${a.label}（${a.pct}）${beats.length ? `：${beats.join('；')}` : '（未填写节拍）'}`;
+  }).filter((s) => s.trim());
+  if (acts.length) parts.push(`三幕结构：\n${acts.join('\n')}`);
+  const cf = o.conflict || {};
+  const conflictLines = [
+    cf.external && cf.external.trim() ? `外部冲突：${cf.external.trim()}` : '',
+    cf.internal && cf.internal.trim() ? `内部冲突：${cf.internal.trim()}` : '',
+    cf.interwoven && cf.interwoven.trim() ? `交织：${cf.interwoven.trim()}` : ''
+  ].filter(Boolean);
+  if (conflictLines.length) parts.push(`冲突：\n${conflictLines.join('\n')}`);
+  return parts.join('\n');
+}
+
 async function aiFillChapterDetail(chapterId) {
   const chapter = state.chapters.find((c) => c.id === Number(chapterId));
   if (!chapter) return;
@@ -3775,10 +3877,53 @@ async function aiFillChapterDetail(chapterId) {
   const btn = document.querySelector('[data-action="ai-fill-detail"]');
   if (btn) { btn.disabled = true; btn.textContent = '生成中…'; }
   try {
-    await loadAIContext({ stage: 'draft' });
+    // 2026-12-18 修复（作者报障"AI 生成细纲不看本小说的大纲和设定"）：
+    // 旧实现虽然 await loadAIContext(...) 取了上下文，但**结果直接被丢掉**，发给模型的只有
+    // 章节标题、chapter.summary 与现有细纲 JSON；而且 loadAIContext 默认按写作台当前章
+    // （state.currentChapterId）装配，细纲页选中的章节（state.detailChapterId）可能完全不是同一章。
+    // 现在：① 按细纲页选中的章节装配上下文；② 把服务端装配的整份上下文（设定/角色/世界观/词条/
+    // 剧情线/卷章/前文/记忆/事件/伏笔/文风）与本作故事基石（核心概念/主题/三幕/冲突）、
+    // 邻章摘要一起发给模型，让细纲服从已有大纲与设定；③ 仍然只把模型返回的 8 个细纲字段填回表单。
+    const ctx = await loadAIContext({ stage: 'draft', chapterId: Number(chapter.id) });
+    const contextText = aiContextBlock(ctx);
+    const bibleText = buildStoryBibleBlock();
+    const ordered = (state.chapters || []).slice()
+      .filter((c) => !c.parent_id)
+      .sort((a, b) => (Number(a.position) || 0) - (Number(b.position) || 0) || Number(a.id) - Number(b.id));
+    const idx = ordered.findIndex((c) => Number(c.id) === Number(chapter.id));
+    const ordinal = (c, fallback) => Number(c.position) || fallback;
+    const neighborText = (k) => {
+      const c = ordered[idx + k];
+      if (!c) return '';
+      const dd = parseDetailJson(c);
+      const lines = [`第 ${ordinal(c, idx + k + 1)} 章《${c.title || ''}》`];
+      if (c.summary) lines.push(`大纲摘要：${c.summary}`);
+      if (dd.core_event) lines.push(`细纲核心事件：${dd.core_event}`);
+      if (dd.hook) lines.push(`章末钩子：${dd.hook}`);
+      return `${k < 0 ? '上一章' : '下一章'}：${lines.join('；')}`;
+    };
+    const volume = (Array.isArray(state.volumes) ? state.volumes : []).find((v) => v.id === chapter.volume_id);
+    const promptLines = [
+      '请依据下面这部小说已有的设定、大纲与章节信息，为指定章节补全/生成细纲（施工图）。',
+      '要求：不得写入设定与大纲里不存在的角色、地点或事实；不要写正文；不得提前实现后续章节才发生的情节。',
+      '只返回一个 JSON 对象（所有字段都是字符串）：{"core_event":"","goal":"","conflict":"","turn":"","reveal":"","foreshadow":"","emotion":"","hook":""}',
+      '',
+      '【本作大纲 · 故事基石（核心概念/主题/三幕/冲突）】',
+      bibleText || '（作者尚未填写，请以设定与剧情线为准）',
+      '',
+      '【本作设定与上下文（服务端装配：角色/世界观/词条/红线/剧情线/卷章/前文/长期记忆/事件/伏笔/文风）】',
+      contextText || '（本次未能取到装配上下文：只能依据下面的章节信息）',
+      '',
+      '【目标章节】',
+      `第 ${ordinal(chapter, idx + 1)} 章《${chapter.title || ''}》${volume ? `（所属卷：${volume.title || ''}）` : ''}`,
+      `章节大纲摘要：${chapter.summary || '无'}`,
+      neighborText(-1),
+      neighborText(1),
+      `现有细纲（可在此基础上补全）：${JSON.stringify(d).slice(0, 1600)}`
+    ].filter((x) => x !== '');
     const messages = [
       { role: 'system', content: '你是小说大纲策划助手。只输出一个 JSON 对象，不要 Markdown 代码块，不要任何解释。' },
-      { role: 'user', content: `请为下面这一章补全细纲，返回 JSON（所有字段都是字符串）：{"core_event":"","goal":"","conflict":"","turn":"","reveal":"","foreshadow":"","emotion":"","hook":""}\n\n章节标题：${chapter.title}\n现有大纲摘要：${chapter.summary || '无'}\n现有细纲：${JSON.stringify(d).slice(0, 1200)}` }
+      { role: 'user', content: promptLines.join('\n') }
     ];
     const reply = await runHarnessFromMessages(messages, { model: policyModel('fast'), action: 'outline' });
     const start = reply.indexOf('{');
@@ -4476,7 +4621,9 @@ async function renderWriting(content) {
           <button class="btn small ${state.editorLayout === 'three' ? '' : 'secondary'}" data-action="set-layout" data-layout="three">三栏</button>
         </div>
         <button class="btn small secondary" data-action="focus-mode">专注模式</button>
+        <button class="btn small secondary" data-action="open-genre-settings" title="题材边界、世界模式与手感（玩梗/闲笔等）">题材与手感</button>
         <button class="btn secondary" data-action="go-view" data-view="outline">大纲</button>
+        <button class="btn secondary" data-action="batch-delete-chapters">批量删除章节</button>
         <button class="btn" data-action="new-chapter">＋ 新章节</button>
       </div>
     </div>
@@ -5477,6 +5624,30 @@ async function renderForeshadowTab(list) {
   list.innerHTML = html;
 }
 
+// 红线类型显示名（2026-12-19：新增 format = AI 味格式；旧 word/phrase/regex 兼容）。
+function redlineKindLabel(kind) {
+  const k = String(kind || 'phrase');
+  if (k === 'word') return '慎用词';
+  if (k === 'regex') return '句式模式';
+  if (k === 'format') return 'AI 味格式';
+  return '慎用句式';
+}
+
+// 红线来源显示文本：优先 source，其次 source_url / source_refs / sources（G1 返回来源明细对象数组）。
+// 没有则空串（不显示、不显示 undefined）；sources 对象优先显示短链 url / title / id。
+function redlineSourceOf(r = {}) {
+  const s = r && typeof r === 'object' ? r : {};
+  const textOf = (v) => {
+    if (v === undefined || v === null) return '';
+    if (typeof v === 'string') return v.trim();
+    if (typeof v === 'number') return String(v);
+    if (Array.isArray(v)) return v.map(textOf).filter(Boolean).join('、');
+    if (typeof v === 'object') return String(v.url || v.href || v.title || v.id || v.label || v.ref || '').trim();
+    return '';
+  };
+  return textOf(s.source) || textOf(s.source_url) || textOf(s.source_ref) || textOf(s.source_refs) || textOf(s.sources) || '';
+}
+
 // 参考面板「红线」页签：当前生效的风格契约 + 管理入口。
 async function renderRedlineTab(list) {
   list.innerHTML = '<div class="muted" style="padding:4px 2px">加载中…</div>';
@@ -5491,14 +5662,18 @@ async function renderRedlineTab(list) {
   let html = '<div class="muted" style="padding:4px 2px">写作时必须避开的词句（反 AI 腔）</div>';
   if (!rows.length) html += '<div class="muted" style="padding:2px 4px">当前未启用任何红线规则</div>';
   for (const r of rows) {
-    const kindName = r.kind === 'regex' ? '句式模式' : r.kind === 'word' ? '慎用词' : '慎用句式';
+    const kindName = redlineKindLabel(r.kind);
     const exceptions = (r.exceptions || []).length
       ? `<div class="ref-desc muted">豁免：${esc((r.exceptions || []).join('、'))}</div>`
       : '';
+    const source = redlineSourceOf(r);
+    // 来源有则显示（短链/说明）；没有就不渲染这一行（避免出现 "来源：" 空行或 undefined）。
+    const sourceHtml = source ? `<div class="ref-desc muted">来源：${esc(source)}</div>` : '';
     html += `
       <div class="reference-item">
         <div class="ref-title">[${kindName}] ${esc(r.pattern)}${r.note ? `（${esc(r.note)}）` : ''}</div>
         ${exceptions}
+        ${sourceHtml}
       </div>`;
   }
   html += `<div class="row mt-8"><button class="btn small grow" data-action="redline-manage"> 管理红线</button></div>`;
@@ -5506,19 +5681,34 @@ async function renderRedlineTab(list) {
 }
 
 // 红线管理弹窗：编辑当前生效清单（保存为本作品级红线，覆盖全局默认）。
+// 2026-12-19：kind 支持 format（AI 味格式，pattern 为 format:<id>），并保留/显示来源与 API 返回的其它字段。
 function redlineRowHtml(r = {}) {
-  const kindOpts = ['word', 'phrase', 'regex'].map((k) =>
-    `<option value="${k}" ${(r.kind || 'phrase') === k ? 'selected' : ''}>${k === 'word' ? '慎用词' : k === 'phrase' ? '慎用句式' : '句式模式'}</option>`).join('');
+  const kind = r.kind || 'phrase';
+  const kindOpts = ['word', 'phrase', 'regex', 'format'].map((k) =>
+    `<option value="${k}" ${kind === k ? 'selected' : ''}>${redlineKindLabel(k)}</option>`).join('');
+  // 原始行整份塞进 data 属性：界面没有单独编辑的字段（id/source_refs/source_url 等）在保存时原样带回，
+  // 否则"打开管理弹窗点保存"会把服务端下发的新字段清掉（历史事故的高发形状）。
+  let rawJson = '{}';
+  try { rawJson = JSON.stringify(r || {}); } catch (_) { rawJson = '{}'; }
+  // 2026-12-19（P3-10）：source 输入框只回显/提交**作者自己填的** source（服务端已持久化）；
+  // 目录派生的来源（source_refs/sources）只放在 placeholder 提示里——旧实现把派生来源写进 value，
+  // 一保存就被当成用户自定义 source 回写，覆盖来源归属。
+  const userSource = String((r && r.source) || '').trim();
+  const derivedSource = redlineSourceOf({ ...(r || {}), source: '' });
+  const sourcePlaceholder = derivedSource
+    ? `来源 / 说明链接（留空则沿用目录来源：${derivedSource.slice(0, 80)}）`
+    : '来源 / 说明链接（可选）';
   return `
-    <div class="redline-row" data-redline-row>
+    <div class="redline-row" data-redline-row data-r-raw="${esc(rawJson)}">
       <div class="row">
         <select data-r-kind>${kindOpts}</select>
         <label class="muted nowrap"><input type="checkbox" data-r-enabled ${r.enabled === false ? '' : 'checked'}> 启用</label>
         <button class="btn small secondary" data-action="redline-del-row">删除</button>
       </div>
-      <input data-r-pattern placeholder="词 / 句式 / 正则模式" value="${esc(r.pattern || '')}">
+      <input data-r-pattern placeholder="词 / 句式 / 正则模式 / format:<id>" value="${esc(r.pattern || '')}">
       <input data-r-note placeholder="说明（可选）" value="${esc(r.note || '')}">
       <input data-r-exceptions placeholder="豁免词（逗号分隔，如：眼眸,回眸,眸色）" value="${esc((r.exceptions || []).join(','))}">
+      <input data-r-source placeholder="${esc(sourcePlaceholder)}" value="${esc(userSource)}">
     </div>`;
 }
 
@@ -5547,13 +5737,28 @@ async function openRedlineManager() {
 function collectRedlineRows() {
   const box = $('#redline-rows');
   if (!box) return [];
-  return [...box.querySelectorAll('[data-redline-row]')].map((row) => ({
-    kind: row.querySelector('[data-r-kind]').value,
-    pattern: row.querySelector('[data-r-pattern]').value.trim(),
-    note: row.querySelector('[data-r-note]').value.trim(),
-    exceptions: row.querySelector('[data-r-exceptions]').value.split(/[,，、\s]+/).map((s) => s.trim()).filter(Boolean),
-    enabled: row.querySelector('[data-r-enabled]').checked
-  })).filter((r) => r.pattern);
+  return [...box.querySelectorAll('[data-redline-row]')].map((row) => {
+    let preserved = {};
+    try {
+      const raw = row.dataset && row.dataset.rRaw;
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) preserved = parsed;
+      }
+    } catch (_) { preserved = {}; }
+    const sourceVal = String(row.querySelector('[data-r-source]')?.value || '').trim();
+    const out = {
+      ...preserved,
+      kind: row.querySelector('[data-r-kind]').value,
+      pattern: row.querySelector('[data-r-pattern]').value.trim(),
+      note: row.querySelector('[data-r-note]').value.trim(),
+      exceptions: row.querySelector('[data-r-exceptions]').value.split(/[,，、\s]+/).map((s) => s.trim()).filter(Boolean),
+      enabled: row.querySelector('[data-r-enabled]').checked
+    };
+    if (sourceVal) out.source = sourceVal;
+    else delete out.source;
+    return out;
+  }).filter((r) => r.pattern);
 }
 
 async function saveRedlines() {
@@ -6565,7 +6770,12 @@ async function openTermDetail(termId) {
 // ---------- characters view ----------
 async function renderCharacters(content) {
   const characters = state.characters;
+  // 2026-12-19（CR-13 前端部分）：角色删除 = 归档（archived=1，可恢复）。默认只列活跃角色；
+  // 作者点「显示已归档」时才展开归档角色（带「已归档」标记 + 恢复入口）。
+  const isArchived = (c) => Number(c && c.archived) === 1;
+  const archivedCharacters = characters.filter(isArchived);
   const selected = state.currentCharacterId ? characters.find((c) => c.id === state.currentCharacterId) || null : null;
+  const visibleCharacters = characters.filter((c) => !isArchived(c) || state.showArchivedCharacters || (selected && selected.id === c.id));
   const relations = state.relations.filter((r) => selected && (r.from_character_id === selected.id || r.to_character_id === selected.id));
   // F-28：预建 (plotline_id,character_id)→记录 Map，渲染剧情线级状态时 O(1) 查询。
   const pcByKey = new Map();
@@ -6577,17 +6787,18 @@ async function renderCharacters(content) {
         <div class="row mb-8">
           <b>角色</b>
           <div class="grow"></div>
+          ${archivedCharacters.length ? `<button class="btn small secondary" data-action="toggle-archived-characters" title="归档角色可恢复；默认不显示">${state.showArchivedCharacters ? '隐藏已归档' : `显示已归档（${archivedCharacters.length}）`}</button>` : ''}
           <button class="btn small secondary" data-action="ai-gen-characters-new" title="AI 生成角色（完整档案，可一次生成多个）"> AI</button>
           <button class="btn small secondary" data-action="open-character-arcs" title="人物弧里程碑（只读 + 增删）"> 人物弧</button>
           <button class="btn small" data-action="new-character">＋</button>
         </div>
         <input id="character-search" placeholder="搜索角色..." class="mb-8">
         <div id="character-list">
-          ${characters.map((c) => `
-            <div class="character-card ${selected && selected.id === c.id ? 'active' : ''}" data-action="select-character" data-id="${c.id}">
+          ${visibleCharacters.map((c) => `
+            <div class="character-card ${selected && selected.id === c.id ? 'active' : ''}${isArchived(c) ? ' archived' : ''}" data-action="select-character" data-id="${c.id}">
               <span class="avatar" style="background:${esc(c.avatar_color || '#8b5cf6')}">${esc((c.name || '?').slice(0, 1))}</span>
               <div class="grow">
-                <div><b>${esc(c.name)}</b></div>
+                <div><b>${esc(c.name)}</b>${isArchived(c) ? ' <span class="chip warn">已归档</span>' : ''}</div>
                 <div class="muted" style="font-size:12px">${esc(c.identity || '')}</div>
               </div>
             </div>
@@ -6598,12 +6809,15 @@ async function renderCharacters(content) {
         ${selected ? `
           <div class="row mb-12">
             <h3 style="margin:0">${esc(selected.name)}</h3>
+            ${isArchived(selected) ? '<span class="chip warn">已归档</span>' : ''}
             <div class="grow"></div>
+            ${isArchived(selected) ? `<button class="btn small" data-action="restore-character" data-id="${selected.id}" title="恢复归档角色：恢复后重新进入活跃角色与出场候选">恢复角色</button>` : ''}
             <button class="btn secondary small" data-action="edit-character" data-id="${selected.id}">编辑档案</button>
             <button class="btn secondary small" data-action="char-status-events" data-id="${selected.id}" title="查看该角色相关事件，一键同步为当前状态"> 状态事件</button>
             <button class="btn small" data-action="add-relation">＋ 关系</button>
             <button class="btn small danger" data-action="delete-character" data-id="${selected.id}">删除</button>
           </div>
+          ${isArchived(selected) ? '<div class="redline-scan warn">该角色已归档：不再进入活跃角色、出场候选与 AI 上下文；归档不是物理删除，可随时点「恢复角色」。</div>' : ''}
           <div class="grid cols-2 mb-12">
             <div class="card"><div class="muted">身份</div><div>${esc(selected.identity || '未填写')}</div></div>
             <div class="card"><div class="muted">当前状态</div><div>${esc(selected.status || '未填写')}</div></div>
@@ -10070,16 +10284,26 @@ function buildAIWriteQualityPrompt(article, blueprint, opts = {}) {
         blueprint.references && `需要回扣的设定/伏笔：${blueprint.references}`
       ].filter(Boolean).join('\n') + beatLines
     : `（无蓝图）${beatLines}`;
+  // 2026-12-19（契约 §7）：硬伤口径改为"与本次草稿正典/题材边界冲突"；
+  // 题材内新增角色/地点/设定不再算硬伤（AI 拥有设定修改权，会自动入设定库）。
+  // 草稿正典优先取调用方传入，其次取本次写作进行中登记的 activeCanonDraft（分段修复路径也能读到）。
+  const canonSet = opts.canonChangeSet || (state.activeCanonDraft && state.activeCanonDraft.changeSet) || null;
+  const canonChanges = opts.canonChanges || (state.activeCanonDraft && state.activeCanonDraft.changes) || null;
+  const canonBlock = canonChangeBlockText(canonSet, canonChanges);
+  const genreBlock = aiContextGenreBlockText();
   const prompt = [
     '你是严格的小说质检员。请核对下面这篇刚生成的章节正文，输出 JSON 对象（不要 Markdown 代码块）：',
     '{"verdict":"pass 或 issues 或 unknown","issues":["硬伤描述，逐条可执行"],"deferred":[{"type":"possible_foreshadowing","text":"疑似伏笔或暂未解释的异常（引用正文具体位置）","recheck_within_chapters":5}],"coverage":{"story_state":true,"space":true,"timeline":true,"world_rules":true,"chapter_boundary":true,"style_structure":true}}',
     'deferred 是“待后续核验”通道：疑似伏笔、未知等级、暂未解释的异常、可能故意留下的缺口，一律写进 deferred，不要写进 issues，也不要为了给出结论而判成硬伤。deferred 不计入 verdict——它有内容时 verdict 仍可以是 pass；拿不准“是伏笔还是假神秘”时同样放这里，不要建议删除。',
     'verdict 三态，必须如实：pass=已经检查且所查范围内没有发现硬伤；issues=找到有证据的硬伤（issues 必须非空）；unknown=无法判断、覆盖不全或证据不足（issues 可为空）。拿不准时写 unknown，不要为了给出结论而臆造硬伤，也不要在未完成检查时写 pass。',
     '若【本章蓝图】列出“必需情节点”，请额外输出 "beats":[{"id":"B01","status":"met|missing|unclear","evidence":"引用正文具体文字"}]；每条必需情节点都要有一行，缺证据写 unclear，不得默认 met。',
-    '只标记真正的硬伤：与本章蓝图要点明显不符/重要情节点遗漏、与最近事件或未闭合伏笔冲突、角色状态矛盾、大段 AI 腔模板句（万能比喻、「不是X。是Y。」式短语判断、连续三短句总结、为呼应而呼应）、提前消费未来章内容（大纲中标注【未来章·禁止写入】或后续章节摘要的内容）、新增未登记的具名角色/地点/妖兽、场景缺少空间与身体动作。轻微瑕疵不判 issues。',
+    '只标记真正的硬伤：与本章蓝图要点明显不符/重要情节点遗漏、与本次草稿正典或题材边界冲突（题材边界内新增角色/地点/设定不算硬伤，它们会自动入设定库）、与最近事件或未闭合伏笔冲突、角色状态矛盾、大段 AI 腔模板句（万能比喻、「不是X。是Y。」式短语判断、连续三短句总结、为呼应而呼应）、提前消费未来章内容（大纲中标注【未来章·禁止写入】或后续章节摘要的内容）、场景缺少空间与身体动作。轻微瑕疵不判 issues。不要把有功能的闲笔、玩梗、搞笑、腹黑、支线触点、未闭合伏笔当作硬伤或低质量冗余。',
+    `题材边界（唯一内容硬门禁）：${GENRE_BOUNDARY_CORE_TEXT}`,
+    ...(genreBlock ? [genreBlock] : []),
     '',
     '【本章蓝图 · 写作必须遵守】',
     bpText,
+    ...(canonBlock ? ['', canonBlock] : []),
     '',
     '【当前小说上下文】',
     aiContextBlock() || '无',
@@ -10093,7 +10317,7 @@ function buildAIWriteQualityPrompt(article, blueprint, opts = {}) {
   return prompt;
 }
 
-async function verifyAIDraft(blueprint, article, targetWords) {
+async function verifyAIDraft(blueprint, article, targetWords, opts = {}) {
   const text = String(article || '');
   // 质检是只读判断：超过单请求安全上限时显式跳过（带原因），不把半章当整章核对。
   const plan = longTextPlanFor('quality_gate', text, { blueprint });
@@ -10103,7 +10327,7 @@ async function verifyAIDraft(blueprint, article, targetWords) {
   if (plan.mode === 'segmented') {
     return { pass: false, verdict: 'unknown', skipped: true, reason: 'over_single_request_limit', plan };
   }
-  const prompt = buildAIWriteQualityPrompt(text, blueprint);
+  const prompt = buildAIWriteQualityPrompt(text, blueprint, opts);
   const reply = await directAIWrite([{ role: 'user', content: prompt }], {
     model: policyModel('fast'),
     // 质检要读 1.2 万字正文再出结论，1500 的总额度连思考都不够 —— 思考吃光就返回空，
@@ -10140,8 +10364,10 @@ async function verifyAIDraft(blueprint, article, targetWords) {
     const beats = Array.isArray(strict.beats)
       ? strict.beats.map((b) => ({ id: String(b.id || ''), status: String(b.status || ''), evidence: String(b.evidence || '') }))
       : [];
-    // 与正文相关的阻断词仍按原口径标注（供调用侧决定是否停止写入），但**不**改变三态结论。
-    const blocked = issues.some((x) => /未来章|禁止写入|未登记|具名角色|具名地点|妖兽/.test(x));
+    // 与正文相关的阻断词标注（供调用侧决定是否停止写入），但**不**改变三态结论。
+    // 2026-12-19：不再把"未登记具名角色/地点/妖兽"当阻断（题材内 AI 全权、自动入设定库），
+    // 只保留章界（未来章/禁止写入）与题材边界/草稿正典冲突。
+    const blocked = issues.some((x) => /未来章|禁止写入|提前消费|后续章|题材边界|草稿正典|越界/.test(x));
     const verdict = strict.status === 'pass' ? 'pass' : (strict.status === 'fail' ? 'issues' : 'unknown');
     return {
       pass: strict.status === 'pass', verdict, issues, deferred, beats, skipped: false, blocked,
@@ -10191,15 +10417,26 @@ function buildAIWriteRepairPrompt(article, issues, blueprint, targetWords, opts 
         blueprint.references && `需要回扣的设定/伏笔：${blueprint.references}`
       ].filter(Boolean).join('\n')
     : '（无）';
+  const canonSet = opts.canonChangeSet || (state.activeCanonDraft && state.activeCanonDraft.changeSet) || null;
+  const canonChanges = opts.canonChanges || (state.activeCanonDraft && state.activeCanonDraft.changes) || null;
+  const canonBlock = canonChangeBlockText(canonSet, canonChanges);
+  const genreBlock = aiContextGenreBlockText();
   return [
     '请修复下面这篇章节正文中质检发现的硬伤，输出修复后的完整正文（不要输出【成文】等前缀，不要解释）。',
     `整章正文以纯文本计不少于 ${targetWords} 字；修复时其余内容尽量保持原样，不要推倒重写。`,
+    // 2026-12-19（契约 §7）：修稿不得新增事实/设定（新增设定由成文后的"AI 设定提取"另行记录）；
+    // 有功能的闲笔/玩梗/腹黑/支线触点/未闭合伏笔不得当低价值冗余删掉。
+    '修稿只修下面列出的问题：不得新增正文与设定里没有的事实或设定，不得提前写后续章内容。'
+      + '不要把有功能的闲笔、玩梗、搞笑、腹黑、支线触点、未闭合伏笔当成低质量冗余删掉；拿不准就保留。',
+    `题材边界（唯一内容硬门禁）：${GENRE_BOUNDARY_CORE_TEXT}`,
+    ...(genreBlock ? [genreBlock] : []),
     '',
     '【质检发现的硬伤】',
     (issues || []).map((x, i) => `${i + 1}. ${x}`).join('\n') || '（无）',
     '',
     '【本章蓝图 · 写作必须遵守】',
     bpText,
+    ...(canonBlock ? ['', canonBlock] : []),
     '',
     '【当前小说上下文】',
     aiContextBlock() || '无',
@@ -10576,6 +10813,77 @@ async function savePipelineToWork() {
 }
 
 // ---------- modals / forms ----------
+// ── 题材与手感设置（2026-12-19 契约 §3/§7）：GET /novel/genre_contract → 保存 PUT ──
+// 最小可用入口：作品总览页与写作台工具栏各有一个「题材与手感」按钮；保存后刷新 AI 上下文。
+const GENRE_WORLD_MODES = [
+  ['', '自动推断（未设置）'],
+  ['realistic', '现实（无超自然/系统/异能）'],
+  ['low_fantasy', '低幻想'],
+  ['high_fantasy', '高幻想']
+];
+const GENRE_TONE_KEYS = [['humor', '幽默'], ['meme', '玩梗'], ['teasing', '吐槽/腹黑'], ['slack', '闲笔松弛']];
+const GENRE_TONE_VALUES = [['off', '关闭'], ['light', '轻度'], ['medium', '中等'], ['high', '较高']];
+
+function genreToneOptionsHtml(selected = 'light') {
+  const cur = ['off', 'light', 'medium', 'high'].includes(String(selected)) ? String(selected) : 'light';
+  return GENRE_TONE_VALUES.map(([v, label]) => `<option value="${v}" ${cur === v ? 'selected' : ''}>${label}（${v}）</option>`).join('');
+}
+
+async function openGenreSettingsModal() {
+  const workId = state.workId || state.work?.id;
+  if (!workId) { toast('请先进入一部作品', 'error'); return; }
+  let data;
+  try {
+    data = await api(`/novel/genre_contract?work_id=${workId}`);
+  } catch (e) {
+    toast('读取题材设定失败：' + e.message, 'error');
+    return;
+  }
+  const contract = (data && data.contract) || {};
+  const tone = contract.tone && typeof contract.tone === 'object' ? contract.tone : {};
+  const worldOpts = GENRE_WORLD_MODES.map(([v, label]) => `<option value="${v}" ${String(contract.world_mode || '') === v ? 'selected' : ''}>${label}${v ? `（${v}）` : ''}</option>`).join('');
+  const feedback = Array.isArray(data && data.feedback) ? data.feedback : [];
+  const blockText = contract.block ? String(contract.block) : '';
+  openModal({
+    title: '题材与手感设置',
+    body: `
+      <div class="muted mb-8">题材边界是唯一内容硬门禁；题材内 AI 可自由修改设定、角色、伏笔并自动入设定库。此处保存后会刷新写作上下文。</div>
+      <div class="form-grid">
+        <div class="field full"><label>题材（文本或预设 id，例如 xuanhuan / urban / mystery / romance / history / comedy / general）</label><input id="genre-contract-genre" value="${esc(contract.genre || '')}" placeholder="留空表示按作品推断"></div>
+        <div class="field"><label>世界模式</label><select id="genre-contract-world-mode">${worldOpts}</select></div>
+        <div class="field"><label>来源</label><input value="${esc(contract.source || '')}" disabled></div>
+        ${GENRE_TONE_KEYS.map(([k, label]) => `<div class="field"><label>${label}（${k}）</label><select id="genre-contract-tone-${k}">${genreToneOptionsHtml(tone[k])}</select></div>`).join('')}
+      </div>
+      ${blockText ? `<div class="mt-8"><b>当前题材边界块</b><pre style="white-space:pre-wrap;font-size:12px;max-height:140px;overflow:auto">${esc(blockText)}</pre></div>` : ''}
+      ${feedback.length ? `<div class="muted mt-8">最近 ${feedback.length} 条设定反馈会随上下文进入写作提示词。</div>` : ''}`,
+    footer: `<button class="btn secondary" data-close-modal>取消</button><button class="btn" data-action="save-genre-settings">保存题材与手感</button>`
+  });
+}
+
+async function saveGenreSettings() {
+  const workId = state.workId || state.work?.id;
+  if (!workId) { toast('请先进入一部作品', 'error'); return; }
+  const body = {
+    work_id: workId,
+    genre: String($('#genre-contract-genre')?.value || '').trim(),
+    world_mode: String($('#genre-contract-world-mode')?.value || '').trim(),
+    tone: {}
+  };
+  for (const [k] of GENRE_TONE_KEYS) body.tone[k] = String($(`#genre-contract-tone-${k}`)?.value || 'light');
+  try {
+    await api('/novel/genre_contract', { method: 'PUT', body });
+  } catch (e) {
+    toast('保存题材设定失败：' + e.message, 'error');
+    return;
+  }
+  closeModal();
+  toast('题材与手感已保存', 'success');
+  // 保存后刷新上下文：服务端会把新的 genre_contract / narrative_blocks / canon_feedback 随 /ai_context 下发。
+  try {
+    if (state.currentChapterId) await loadAIContext({ stage: 'draft' });
+  } catch (_) { /* 刷新失败不阻断：下次装配自然会重新取 */ }
+}
+
 function openWorkModal(work = null) {
   const structOpts = ['', '三幕结构', '起承转合', '英雄之旅', '网文式升级流'];
   const povOpts = ['', '第一人称', '第三人称有限视角', '第三人称全知视角', '多视角切换'];
@@ -10659,6 +10967,76 @@ function openChapterModal(chapter = null, defaults = {}) {
       </div>`,
     footer: `<button class="btn secondary" data-close-modal>取消</button><button class="btn" data-action="save-chapter" data-id="${chapter?.id || ''}">保存</button>`
   });
+}
+
+/**
+ * 批量删除章节：勾选 / 全选 / 按章号范围选中 → 确认后逐个 DELETE（复用单章删除通道，
+ * 章节的正文、细纲/蓝图、历史版本、契约等随现有外键级联一并删除）。
+ */
+function openBatchDeleteChaptersModal() {
+  if (!state.workId) return toast('请先进入一部作品', 'error');
+  const ordered = [...(state.chapters || [])].sort((a, b) => (Number(a.position) || 0) - (Number(b.position) || 0) || Number(a.id) - Number(b.id));
+  if (!ordered.length) return toast('当前作品没有章节可删除', 'info');
+  openModal({
+    title: '批量删除章节',
+    large: true,
+    body: `
+      <div class="muted mb-8" style="font-size:12px">勾选要删除的章节。删除会连同正文、细纲/蓝图、历史版本与章节契约一起删除，<b>不可恢复</b>。</div>
+      <div class="row mb-8" style="gap:8px;align-items:center;flex-wrap:wrap">
+        <button class="btn small secondary" data-action="batch-del-select-all">全选</button>
+        <button class="btn small secondary" data-action="batch-del-clear">清空</button>
+        <span>按章号范围：</span>
+        <input id="batch-del-from" type="number" min="1" max="${ordered.length}" placeholder="起" style="width:76px">
+        <span>-</span>
+        <input id="batch-del-to" type="number" min="1" max="${ordered.length}" placeholder="止" style="width:76px">
+        <button class="btn small secondary" data-action="batch-del-select-range">选中范围</button>
+        <span class="grow"></span>
+        <span class="muted" id="batch-del-count">已选 0 章</span>
+      </div>
+      <div id="batch-del-list" style="max-height:52vh;overflow:auto;border:1px solid var(--border,#d8d8de);border-radius:8px;padding:4px 8px">
+        ${ordered.map((c, i) => `
+          <label class="row" style="display:flex;gap:8px;padding:5px 4px;align-items:center;border-bottom:1px solid var(--border,#eee)">
+            <input type="checkbox" class="batch-del-check" data-id="${Number(c.id)}" data-index="${i + 1}">
+            <span class="grow">${i + 1}. ${esc(c.title || '（未命名）')}</span>
+            <span class="muted" style="font-size:12px">${chapterWordCount(c)} 字</span>
+          </label>`).join('')}
+      </div>`,
+    footer: `<button class="btn secondary" data-close-modal>取消</button><button class="btn danger" data-action="batch-delete-confirm">删除所选章节</button>`
+  });
+  updateBatchDeleteCount();
+}
+
+function batchDeleteCheckedIds() {
+  return $$('.batch-del-check:checked').map((el) => Number(el.dataset.id)).filter((n) => n > 0);
+}
+
+function updateBatchDeleteCount() {
+  const el = $('#batch-del-count');
+  if (el) el.textContent = `已选 ${batchDeleteCheckedIds().length} 章`;
+}
+
+async function batchDeleteSelectedChapters(ids) {
+  const list = (Array.isArray(ids) ? ids : []).map(Number).filter((n) => n > 0);
+  if (!list.length) { toast('请先勾选要删除的章节', 'error'); return 0; }
+  const titles = new Map((state.chapters || []).map((c) => [Number(c.id), c.title || '']));
+  const preview = list.slice(0, 3).map((id) => `「${titles.get(id) || id}」`).join('、');
+  if (!confirm(`确定删除选中的 ${list.length} 章？${list.length > 3 ? `（${preview} 等）` : `（${preview}）`}\n删除后不可恢复（正文、细纲/蓝图、历史版本一并删除）。`)) return 0;
+  if (!(await ensureSavedBeforeNavigation())) return 0;
+  let ok = 0;
+  const failed = [];
+  for (const id of list) {
+    try {
+      await api(`/chapters/${id}`, { method: 'DELETE' });
+      ok += 1;
+      if (Number(state.currentChapterId) === id) state.currentChapterId = null;
+    } catch (e) { failed.push({ id, error: e.message }); }
+  }
+  closeModal();
+  await loadWorkData(true);
+  await render();
+  if (failed.length) toast(`已删除 ${ok} 章，${failed.length} 章失败：${failed[0].error}`, 'error');
+  else toast(`已删除 ${ok} 章`, 'success');
+  return ok;
 }
 
 function openCategoryModal() {
@@ -10755,7 +11133,8 @@ async function openCharStatusEvents(characterId) {
 }
 
 function openRelationModal(characterId) {
-  const others = state.characters.filter((c) => c.id !== characterId);
+  // 2026-12-19（CR-13 前端）：已归档角色不再作为新关系的目标候选（活跃角色照常）。
+  const others = state.characters.filter((c) => c.id !== characterId && Number(c && c.archived) !== 1);
   openModal({
     title: '添加人物关系',
     body: `
@@ -10843,12 +11222,17 @@ function openApiConfigModal(config = null) {
 //     相同阶段+方向的并发请求共用一个 in-flight Promise，不同方向/阶段各有各的键。
 let aiContextInflight = null; // 同一 (workId:chapterId:phase:directionHash) 的并发请求复用
 async function loadAIContext(options = {}) {
-  const chapterId = state.currentChapterId;
+  // 2026-12-18：支持按指定章节取上下文（细纲页选中的章节不一定等于写作台当前章 currentChapterId）。
+  // 不传 chapterId 时行为与原来完全一致；传了别的章时只返回结果、不写回 state.aiContext（避免把
+  // 写作台的缓存换成另一章的上下文）。
+  const explicitChapterId = Number(options.chapterId) || 0;
+  const chapterId = explicitChapterId || state.currentChapterId;
   const workId = state.workId || state.work?.id || 0;
   if (!chapterId) {
-    state.aiContext = null;
+    if (!explicitChapterId) state.aiContext = null;
     return null;
   }
+  const keepInState = chapterId === Number(state.currentChapterId);
   const direction = normalizeWritingDirectionText(options.direction || '');
   const libraryRecallPhase = ['default', 'defer', 'direction'].includes(options.libraryRecallPhase)
     ? options.libraryRecallPhase
@@ -10884,9 +11268,10 @@ async function loadAIContext(options = {}) {
     return `${path}?${qs.toString()}`;
   };
   const promise = (async () => {
+    let ctx = null;
     try {
-      let ctx = await api(queryOf('/ai_context'));
-      if (!fresh()) return state.aiContext;
+      ctx = await api(queryOf('/ai_context'));
+      if (keepInState && !fresh()) return state.aiContext;
       // P2 契约：提示词正文只应来自服务端 assembled。旧接口若未返回 assembled，
       // 回退到唯一装配器 /novel/context，避免前端再次启用无预算的旧拼装。
       if (ctx && !(typeof ctx.assembled === 'string' && ctx.assembled) && workId) {
@@ -10902,11 +11287,12 @@ async function loadAIContext(options = {}) {
           ctx = assembledCtx || ctx;
         } catch (_) { /* 回退失败时保留 /ai_context 的结构化字段供界面预览 */ }
       }
-      if (fresh()) state.aiContext = ctx;
+      if (keepInState && fresh()) state.aiContext = ctx;
     } catch (_) {
-      if (fresh()) state.aiContext = null;
+      if (keepInState && fresh()) state.aiContext = null;
+      ctx = null;
     }
-    return state.aiContext;
+    return keepInState ? state.aiContext : ctx;
   })();
   aiContextInflight = { key, promise };
   try {
@@ -10959,7 +11345,9 @@ function askAIInstruction(title, placeholder) {
 
 // 把 AI 上下文格式化成可读文本，注入到 AI 消息中。
 function aiContextBlock() {
-  const ctx = state.aiContext;
+  // 保持无参签名（host-contract 契约测试按 `function aiContextBlock()` 核对"只返回服务端 assembled"）；
+  // 需要指定上下文时用 arguments[0] 传入（2026-12-18 的调用点 aiContextBlock(ctx) 仍可用）。
+  const ctx = arguments.length ? arguments[0] : state.aiContext;
   if (!ctx) return '';
   // P2：提示词文本改由服务端**唯一装配器**产出（分层预算 + 裁剪清单 + 溢出标记）。
   // 旧前端拼装没有预算，且历史上会绕过服务端装配器喂入约 7.4 万字；
@@ -11203,8 +11591,14 @@ function longTextKindMeta(kind, opts) {
     case 'review':
       return {
         label: '审稿', tier: 'quality', job: true, reports: true,
-        probe: (text) => [{ role: 'user', content: buildAIReviewPrompt(text, o.redlineScanText || '', o.continuityGuardText || '', o.targetWords || 0) }],
-        prompt: (text, seg) => buildAIReviewPrompt(text, o.redlineScanText || '', o.continuityGuardText || '', o.targetWords || 0, seg ? { segment: seg } : {}),
+        // 2026-12-19（CR-06）：分段审稿同样带上本次草稿正典（含作者决策）。
+        probe: (text) => [{ role: 'user', content: buildAIReviewPrompt(text, o.redlineScanText || '', o.continuityGuardText || '', o.targetWords || 0, {
+          canonChangeSet: o.canonChangeSet || null, canonChanges: o.canonChanges || null, canonDecisions: o.canonDecisions || [],
+        }) }],
+        prompt: (text, seg) => buildAIReviewPrompt(text, o.redlineScanText || '', o.continuityGuardText || '', o.targetWords || 0, {
+          ...(seg ? { segment: seg } : {}),
+          canonChangeSet: o.canonChangeSet || null, canonChanges: o.canonChanges || null, canonDecisions: o.canonDecisions || [],
+        }),
         parse: (seg, raw) => {
           const parsed = parseReviewText(raw);
           if (!parsed.report) throw new Error('审稿 JSON 解析失败（该片将标为失败并可续跑）');
@@ -11228,11 +11622,13 @@ function longTextKindMeta(kind, opts) {
         label: '修稿（按段）', tier: 'quality', job: true,
         probe: (text) => [{ role: 'user', content: buildAIRevisionPatchPrompt(text, o.issues || [], {
           snapshot: o.snapshot || revisionSnapshotFor(text, o.chapterId), chapterId: o.chapterId, issueIds: o.issueIds, plan: planFor(text),
+          canonChangeSet: o.canonChangeSet || null, canonChanges: o.canonChanges || null, canonDecisions: o.canonDecisions || [],
         }) }],
         prompt: (text, seg) => buildAIRevisionPatchPrompt(text, o.issues || [], {
           ...(seg ? { segment: seg } : {}),
           snapshot: o.snapshot || revisionSnapshotFor(text, o.chapterId), chapterId: o.chapterId,
           issueIds: o.issueIds, plan: planFor(text),
+          canonChangeSet: o.canonChangeSet || null, canonChanges: o.canonChanges || null, canonDecisions: o.canonDecisions || [],
         }),
         parse: (seg, raw) => {
           // 单请求路径（未分段）没有 segment：底稿是整篇正文（o.text 为调用方传入的待修文本）。
@@ -11290,8 +11686,13 @@ function longTextKindMeta(kind, opts) {
     case 'revision_full':
       return {
         label: '修稿（整片重写）', tier: 'quality', job: true,
-        probe: (text) => [{ role: 'user', content: buildAIRevisionPrompt(text, o.issues || []) }],
-        prompt: (text, seg) => buildAIRevisionPrompt(text, o.issues || [], seg ? { segment: seg } : {}),
+        probe: (text) => [{ role: 'user', content: buildAIRevisionPrompt(text, o.issues || [], {
+          canonChangeSet: o.canonChangeSet || null, canonChanges: o.canonChanges || null, canonDecisions: o.canonDecisions || [],
+        }) }],
+        prompt: (text, seg) => buildAIRevisionPrompt(text, o.issues || [], {
+          ...(seg ? { segment: seg } : {}),
+          canonChangeSet: o.canonChangeSet || null, canonChanges: o.canonChanges || null, canonDecisions: o.canonDecisions || [],
+        }),
         parse: (seg, raw) => {
           const finalText = parseAIWritingOutput(raw).finalText || '';
           if (!finalText.trim()) throw new Error('修稿结果为空（该片将标为失败并可续跑）');
@@ -11627,12 +12028,15 @@ const AI_WRITING_CLARIFY_PROMPT = `请你在回答前先向我提问
 // 真源在服务端 `ai/writing/policy.mjs`，经 GET /api/ai/writing-policy 下发。
 // 浏览器脚本无法 import 模块、且本仓库没有构建步骤，因此这里保留**同文兜底**；
 // frontend-test.mjs 有断言逐条比对两侧文本，只改一侧会直接测试失败（防漂移）。
-const WRITING_POLICY_FALLBACK_VERSION = '2026-10-08.2';
+const WRITING_POLICY_FALLBACK_VERSION = '2026-12-19.1';
 const WRITING_POLICY_FALLBACK_RULES = [
   { id: 'length_is_advisory', type: 'preference', scopes: ['blueprint', 'draft', 'expand', 'rewrite'], priority: 70, text: '目标字数是范围参考，不是配额。篇幅不足但剧情已经完整时，允许按已成立的章尾收笔，不要为凑字数强行往下续写。' },
   // 2026-10-08（作者明确要求）：允许 AI 带一点人工作者的坏习惯（与 ai/writing/policy.mjs 同文，P0-4b 逐条比对）。
-  { id: 'allow_human_slack', type: 'preference', scopes: ['draft', 'expand'], priority: 58, text: '允许保留人类作者会有的松弛：可以有一小段不推进剧情、只是过场或闲聊的内容；人物可以把已经表达过的立场再说一遍（真人会重复自己）；一段对话不必每句都承担信息。但这不是"必须注水"——**不要**为了凑这种效果刻意加水，也不要把每一段都拉长；松弛与紧凑的差别正是真人写作的节奏波动。判断标准是"这一段读起来像有人写的，还是像按功能清单填的"。' },
-  { id: 'protect_human_slack', type: 'preference', scopes: ['rewrite'], priority: 66, text: '修稿时不要把人味当冗余删掉：一段没有推进剧情但读起来自然的过场与闲聊、人物重复说过一次的立场、与主线无关的一句寒暄，可能正是这一章的节奏来源。只有当你**能指出**它前后已经用同样力道表达过同一件事、且删掉不影响读者理解时，才作为"低价值重复证据"处理；拿不准就保留。' },
+  { id: 'allow_human_slack', type: 'preference', scopes: ['draft', 'expand'], priority: 58, text: '允许保留人类作者会有的松弛与有功能的闲笔：日常过场、闲笔、斗嘴、生活细节、情绪缓冲、支线小事件都可以出现，不设字数或次数配额；人物可以把已经表达过的立场再说一遍（真人会重复自己）；一段对话不必每句都承担信息。玩梗、搞笑、腹黑按角色口吻与题材时代来写（古代/正剧不乱塞现代网络梗，穿越/现代设定除外），不解释笑话、不 OOC，腹黑靠对话与后果体现。但这不是"必须注水"——**不要**为了凑这种效果刻意加水、复述已经写完的内容，也不要把每一段都拉长；松弛与紧凑的差别正是真人写作的节奏波动。判断标准是"这一段读起来像有人写的，还是像按功能清单填的"。' },
+  { id: 'protect_human_slack', type: 'preference', scopes: ['rewrite'], priority: 66, text: '修稿时不要把人味当冗余删掉：一段没有推进剧情但读起来自然的过场、闲聊、斗嘴或生活细节，人物重复说过一次的立场、一句寒暄、有功能的玩梗/搞笑/腹黑对白、支线触点、尚未闭合的伏笔，都可能正是这一章的节奏来源与后续钩子。只有当你**能指出**它前后已经用同样力道表达过同一件事、且删掉不影响读者理解时，才作为"低价值重复证据"处理；不要把有功能的闲笔、玩梗、搞笑、腹黑、支线触点、未闭合伏笔当成低质量、离题或低价值重复删掉；拿不准就保留。' },
+  { id: 'allow_subplot_touches', type: 'preference', scopes: ['blueprint', 'draft', 'expand'], priority: 56, text: '主支线可以交织：每章可带可选的支线触点或日常闲笔落点（0–1 个即可，不设配额，也不强制每章都碰支线）；支线触点要自然、有功能，不能抢掉主线推进与章末钩子。' },
+  { id: 'allow_meme_teasing', type: 'preference', scopes: ['draft', 'expand'], priority: 54, text: '允许有功能地写玩梗、搞笑与腹黑：符合角色口吻与题材时代（古代/正剧不乱塞现代网络梗，穿越/现代设定除外），不解释笑话、不 OOC；腹黑靠对话与后果体现，不靠叙述者点破。不设次数或字数配额，也不要为了搞笑牺牲主线推进。' },
+  { id: 'allow_optional_foreshadow', type: 'preference', scopes: ['blueprint', 'draft'], priority: 53, text: '伏笔自然埋设：本章可按剧情自然埋 0–2 条有证据、将来可回收的伏笔，不强制每章埋；未闭合的伏笔先保留，不当作问题，也不要在章内急着全部解释清楚。' },
   { id: 'scene_count_no_quota', type: 'preference', scopes: ['blueprint', 'draft'], priority: 65, text: '场面数量按剧情需要决定：可以只有一个值得展开的场面，也可以有多个；不要靠增加场景或情节点凑字数，也不要把篇幅平均分配给每个场面。' },
   { id: 'avoid_repeated_full_mechanism', type: 'preference', scopes: ['draft', 'rewrite', 'expand'], priority: 60, text: '同一机制已经完整展示过后，再次出现时优先写差异、结果或人物反应，不要自动完整复现一遍。' },
   // 2026-10-08（第五批，与 ai/writing/policy.mjs 同文）：叙事结构层三条。
@@ -11647,7 +12051,7 @@ const WRITING_POLICY_FALLBACK_RULES = [
   { id: 'protect_high_identity', type: 'preference', scopes: ['rewrite'], priority: 68, text: '修稿只做最小改动：优先删除或合并低价值的重复证据、去掉含义已由动作或对白表达之后的总结句，不要全文重写；承担多项功能、有辨识度的人物选择与对白（例如从安慰自然转到“饭吃了没有”）保持原样，不要润色成更完整、更煽情或更工整的版本。' },
   { id: 'diag_state_regression', type: 'diagnostic', scopes: ['verify_fact'], priority: 80, text: '已完成的任务/移动/持有物，是否在没有任何新事件的情况下回退成"未完成"？' },
   { id: 'diag_space_gap', type: 'diagnostic', scopes: ['verify_fact'], priority: 60, text: '人物是否从一个地点直接出现在另一个地点而缺少必要过渡？当前视点是否看得见所描写的东西？' },
-  { id: 'diag_world_boundary', type: 'diagnostic', scopes: ['verify_fact'], priority: 55, text: '新出现的等级/术语/制度，与既有设定是"冲突"还是"未知"？没有明确闭集证据时只标记待核对，不要自行补设定。' },
+  { id: 'diag_world_boundary', type: 'diagnostic', scopes: ['verify_fact'], priority: 55, text: '新出现的等级/术语/制度/角色/设定，与本次草稿正典或既有设定是"冲突"还是"未知/可补全"？题材边界内允许补全并由 AI 自动入设定库，不要自行判为硬冲突；只有明确越过题材边界、或与当前草稿正典/既有事实直接矛盾时，才标记为需要核对的问题。' },
   { id: 'diag_repeated_mechanism', type: 'diagnostic', scopes: ['verify_style'], priority: 60, text: '同一种流程是否被完整复现第二次，而新增信息主要来自人物反应？' },
   { id: 'diag_over_explanation', type: 'diagnostic', scopes: ['verify_style'], priority: 55, text: '含义已经由动作/对白/结果表达之后，是否又补了一句总结或解释？' },
   { id: 'diag_crowd_rotation', type: 'diagnostic', scopes: ['verify_style'], priority: 50, text: '是否存在连续多段只承担布景任务、不改变任何人物路线或信息的匿名群众反应？' },
@@ -11763,6 +12167,427 @@ const WRITING_DISCIPLINE_REVIEW = [
   + '"原文是哪一句 / 伤害了哪种阅读效果 / 为什么它不是有意手法（反证）"；给不出反证的就放 deferred，不要报成问题。'
 ].join('\n');
 
+// ══════════════════════════════════════════════════════════════════════════════
+// 题材边界 / 叙事手感 / 草稿设定变更（2026-12-19：AI 设定修改协议，见契约 §0/§2/§7）
+//   · 这些数据由服务端以顶层字段随 /ai_context（或 /novel/context）下发：
+//       genre_contract: {genre, world_mode, tone, source, inferred, allowed, forbidden, block}
+//       narrative_blocks: {genre, rhythm, threads, foreshadow}
+//       canon_feedback: string[]（或反馈对象数组）
+//     前端只把服务端下发的文本原样拼进提示词（不重算判据、不另写第二份红线/题材词表）；
+//     服务端字段缺失时才退回最小硬门禁说明，保证提示词在旧服务端下也不会缺失核心口径。
+// ══════════════════════════════════════════════════════════════════════════════
+const GENRE_BOUNDARY_CORE_TEXT = '题材边界是唯一内容硬门禁：不得越过作品所属题材与世界模式，也不得修改题材边界本身。'
+  + '在题材边界内，AI 拥有修改/新增/删除设定、角色状态、角色增减、关系、知识、剧情线、伏笔、事件与记忆的全部创作权；'
+  + '新增与改动会自动进入设定库并保留可回滚记录。';
+
+// 服务端没下发 narrative_blocks 时的最小兜底（内容与 ai/narrative/rhythm.mjs 契约 §5 同口径，不设配额）。
+const DEFAULT_NARRATIVE_GUIDE_TEXT = [
+  '允许有功能的“水”（日常过场、闲笔、斗嘴、生活细节、情绪缓冲、支线小事件），不设字数或次数配额；反对复述与注水。',
+  '玩梗/搞笑/腹黑：按角色口吻与题材时代来（古代/正剧不乱塞现代网络梗，穿越/现代设定除外）；不解释笑话、不 OOC；腹黑靠对话与后果。',
+  '每章仍要有主推进/变化/章末钩子；主支线可交织，可带可选的支线触点或闲笔；不强制每章碰支线。',
+  '自埋伏笔：自然埋 0–2 条、有证据、可回收；不强制每章埋；未闭合伏笔先保留。',
+  '修稿/审稿不得把有功能的闲笔、玩梗、支线触点、未闭合伏笔当低价值冗余删掉。'
+].join('\n');
+
+function aiContextGenreContract(ctx = state.aiContext) {
+  const c = ctx && ctx.genre_contract;
+  return c && typeof c === 'object' ? c : null;
+}
+
+function aiContextGenreBlockText(ctx = state.aiContext) {
+  const c = aiContextGenreContract(ctx);
+  if (!c) return '';
+  const parts = [];
+  if (c.block) parts.push(String(c.block));
+  const meta = [];
+  if (c.genre) meta.push(`题材：${String(c.genre)}`);
+  if (c.world_mode) meta.push(`世界模式：${String(c.world_mode)}`);
+  if (c.source) meta.push(`来源：${String(c.source)}`);
+  if (meta.length) parts.push(meta.join('；'));
+  const allowed = Array.isArray(c.allowed) ? c.allowed.filter(Boolean) : [];
+  const forbidden = Array.isArray(c.forbidden) ? c.forbidden.filter(Boolean) : [];
+  if (allowed.length) parts.push(`允许/鼓励：${allowed.join('、')}`);
+  if (forbidden.length) parts.push(`禁止越界：${forbidden.join('、')}`);
+  return parts.join('\n').trim();
+}
+
+function aiContextNarrativeBlocks(ctx = state.aiContext) {
+  const nb = ctx && ctx.narrative_blocks;
+  return nb && typeof nb === 'object' ? nb : null;
+}
+
+function aiContextNarrativeBlockText(ctx = state.aiContext) {
+  const nb = aiContextNarrativeBlocks(ctx);
+  if (!nb) return '';
+  // 2026-12-19（CR-20）：服务端把题材契约块同时放在 genre_contract.block 与 narrative_blocks.genre；
+  // 调用方已单独拼过 aiContextGenreBlockText() 时，narrative.genre 会把它原样再拼一遍（重复约 600+ 字）。
+  // 两者都有时只保留题材块这一份；旧服务端只下发 narrative_blocks.genre 时仍用它兜底。
+  const genreAlreadyShown = !!aiContextGenreBlockText(ctx);
+  const labels = [['genre', '题材'], ['rhythm', '叙事手感'], ['threads', '多线/支线'], ['foreshadow', '伏笔']];
+  return labels
+    .map(([k, label]) => {
+      if (k === 'genre' && genreAlreadyShown) return '';
+      return nb[k] ? `【${label}】\n${String(nb[k])}` : '';
+    })
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+// 反馈统一成可读行：服务端 /ai_context 的 canon_feedback 是文本数组；
+// revise 接口返回的 feedback 是对象数组（字段见契约 §3）。两种都接受，只保留最近 20 条。
+function canonFeedbackLines(ctx = state.aiContext, extra = null) {
+  const raw = [];
+  if (ctx && Array.isArray(ctx.canon_feedback)) raw.push(...ctx.canon_feedback);
+  if (Array.isArray(extra)) raw.push(...extra);
+  const lines = [];
+  for (const f of raw) {
+    if (!f) continue;
+    if (typeof f === 'string') {
+      const t = f.trim();
+      if (t) lines.push(t);
+      continue;
+    }
+    if (typeof f === 'object') {
+      const action = f.action === 'reject' ? '拒绝' : f.action === 'edit' ? '编辑' : f.action === 'note' ? '备注' : String(f.action || '');
+      const aiValue = f.ai_value !== undefined ? f.ai_value : f.ai_value_json;
+      const authorValue = f.author_value !== undefined ? f.author_value : f.author_value_json;
+      const valueText = (v) => {
+        if (v === undefined || v === null || v === '') return '';
+        if (typeof v === 'string') {
+          try { const p = JSON.parse(v); return canonValueText(p); } catch (_) { return v; }
+        }
+        return canonValueText(v);
+      };
+      const pieces = [
+        action,
+        f.target ? String(f.target) : '',
+        f.author_note ? `作者意见：${String(f.author_note)}` : '',
+        authorValue ? `作者改为：${valueText(authorValue)}` : '',
+        aiValue && !authorValue ? `AI 原值：${valueText(aiValue)}` : ''
+      ].filter(Boolean);
+      if (pieces.length) lines.push(pieces.join('；'));
+    }
+  }
+  return [...new Set(lines)].slice(-20);
+}
+
+const CANON_OP_LABELS = { add: '新增', update: '修改', remove: '删除/归档', resolve: '回收' };
+const CANON_TARGET_LABELS = {
+  character: '角色', character_relation: '角色关系', character_knowledge: '角色认知',
+  world_entry: '世界观词条', term: '设定词条', plotline: '剧情线', foreshadow: '伏笔',
+  story_event: '事件', story_memory: '长期记忆'
+};
+
+/** 解析服务端 change item 的 *_json 字段（可能是字符串或对象）；解析不出返回空对象。 */
+function canonJsonField(item, primaryKey, fallbackKey = '') {
+  if (!item || typeof item !== 'object') return {};
+  let raw = item[primaryKey];
+  if ((raw === undefined || raw === null || raw === '') && fallbackKey) raw = item[fallbackKey];
+  if (raw && typeof raw === 'object') return raw;
+  if (typeof raw === 'string' && raw.trim()) {
+    try { const p = JSON.parse(raw); return p && typeof p === 'object' ? p : {}; } catch (_) { return {}; }
+  }
+  return {};
+}
+
+function canonItemBefore(item) { return canonJsonField(item, 'before_json', 'before'); }
+function canonItemAfter(item) { return canonJsonField(item, 'after_json', 'after'); }
+function canonItemLookup(item) { return canonJsonField(item, 'lookup_json', 'lookup'); }
+
+/** 一条设定变更的"对象名称"：优先 after 里的名称字段，其次 lookup，再退回 id。 */
+function canonItemName(item) {
+  const after = canonItemAfter(item);
+  const lookup = canonItemLookup(item);
+  const direct = String((item && item.name) || after.name || after.title || after.summary
+    || lookup.name || lookup.character || '').trim();
+  if (direct) return direct;
+  if (lookup.from || lookup.to) return `${lookup.from || '?'} → ${lookup.to || '?'}`;
+  const n = item && (item.target_id || item.id);
+  return n ? `#${n}` : '（未命名）';
+}
+
+/** 把 before/after 的 JSON 压成一行可读文本（UI 展示用；编辑时仍用原始 JSON）。 */
+function canonValueText(value) {
+  if (value === undefined || value === null || value === '') return '（无）';
+  if (typeof value === 'string') return value.length > 320 ? `${value.slice(0, 317)}…` : value;
+  if (typeof value !== 'object') return String(value);
+  if (Array.isArray(value)) {
+    const t = value.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join('、');
+    return t.length > 320 ? `${t.slice(0, 317)}…` : t;
+  }
+  const keys = ['name', 'title', 'summary', 'content', 'status', 'relation', 'description', 'state', 'fact_key', 'note',
+    'identity', 'aliases', 'kind', 'position', 'resolved', 'resolves_event_id', 'delta', 'tags', 'keywords', 'priority', 'is_pinned',
+    'appearance', 'personality', 'background', 'from', 'to', 'character'];
+  const picked = [];
+  for (const k of keys) {
+    const v = value[k];
+    if (v === undefined || v === null || v === '') continue;
+    picked.push(`${k}: ${typeof v === 'string' ? v : JSON.stringify(v)}`);
+  }
+  const base = picked.length ? picked.join('；') : JSON.stringify(value);
+  return base.length > 320 ? `${base.slice(0, 317)}…` : base;
+}
+
+/** change set 的 items 或（服务端尚未建集时的）原始 changes 统一成展示/提示词用的条目。 */
+function canonItemsOf(changeSet, fallbackChanges = null) {
+  if (changeSet && Array.isArray(changeSet.items) && changeSet.items.length) {
+    return changeSet.items.map((it, i) => ({
+      id: Number(it.id) || 0,
+      seq: Number.isFinite(Number(it.seq)) ? Number(it.seq) : i,
+      op: String(it.op || ''),
+      target: String(it.target || ''),
+      name: canonItemName(it),
+      before: canonItemBefore(it),
+      after: canonItemAfter(it),
+      lookup: canonItemLookup(it),
+      reason: String(it.reason || ''),
+      evidence: String(it.evidence || ''),
+      author_action: String(it.author_action || ''),
+      author_value: canonJsonField(it, 'author_value_json', 'author_value'),
+      author_note: String(it.author_note || '')
+    }));
+  }
+  if (Array.isArray(fallbackChanges) && fallbackChanges.length) {
+    return fallbackChanges.map((c, i) => {
+      const item = c && typeof c === 'object' ? c : {};
+      const pseudo = { after: item.data && typeof item.data === 'object' ? item.data : {}, lookup: item.lookup || {} };
+      return {
+        id: 0, seq: i, op: String(item.op || ''), target: String(item.target || ''),
+        name: canonItemName({ ...pseudo, name: item.name, target_id: item.id }),
+        before: {}, after: pseudo.after, lookup: pseudo.lookup,
+        reason: String(item.reason || ''), evidence: String(item.evidence || ''),
+        author_action: '', author_value: {}, author_note: ''
+      };
+    });
+  }
+  return [];
+}
+
+/** 作者决策动作的中文标签（接受/拒绝/编辑后接受/接受并备注）。 */
+function canonDecisionLabel(action) {
+  const a = String(action || '');
+  return a === 'reject' ? '拒绝' : a === 'edit' ? '编辑后接受' : a === 'note' ? '接受并备注' : a === 'accept' ? '接受' : a;
+}
+
+/**
+ * 把结果弹窗里收集的作者决策压成提示词行。
+ * 为什么必须写进草稿正典块：changeSet.items 是 AI 原始草案；作者的编辑值/拒绝/备注在
+ * 「按我的设定重新成书」或合并采纳之前只存在于决策数组里。审稿/修稿只看 items 会把作者
+ * 改过的设定当成"与草稿正典冲突"，或按旧值把正文改回去。
+ */
+function canonDecisionLines(items, decisions) {
+  const byId = new Map((Array.isArray(items) ? items : []).map((it) => [Number(it.id), it]));
+  const out = [];
+  for (const d of Array.isArray(decisions) ? decisions : []) {
+    if (!d || typeof d !== 'object') continue;
+    const it = byId.get(Number(d.item_id));
+    if (!it) continue;
+    const action = String(d.action || 'accept');
+    const note = String(d.note || '').trim();
+    const edited = action === 'edit' && d.value !== undefined ? `：作者改为 ${canonValueText(d.value)}` : '';
+    out.push(`- ${canonDecisionLabel(action)}｜${it.name}${edited}${note ? `｜作者备注：${note}` : ''}`);
+  }
+  return out;
+}
+
+/**
+ * 成文/审稿/修稿提示词里的"本次草稿设定变更"块（草稿正典，与上下文旧设定冲突时以此为准）。
+ * opts.usage：write（默认，成文提示词）/ review（审稿）/ revise（修稿）。
+ * decisions：结果弹窗收集的作者决策（CR-06）；items 上已存的 author_note 也一并输出（CR-28）。
+ */
+function canonChangeBlockText(changeSet, fallbackChanges = null, decisions = null, opts = {}) {
+  const items = canonItemsOf(changeSet, fallbackChanges);
+  if (!items.length) return '';
+  const usage = String((opts && opts.usage) || 'write');
+  const summary = String((changeSet && changeSet.summary) || '').trim();
+  const heading = usage === 'review'
+    ? '【本次草稿设定变更（草稿正典，审稿以此为准；与上下文旧设定冲突时以本块为准）】'
+    : usage === 'revise'
+      ? '【本次草稿设定变更（草稿正典，修稿以此为准；与上下文旧设定冲突时以本块为准）】'
+      : '【本次草稿设定变更（草稿正典，按此写；与上下文旧设定冲突时以本块为准）】';
+  const intro = usage === 'review'
+    ? '下面是本次草稿正典（AI 设定修改草稿 + 作者决定）。审稿必须以本块为准：正文按草稿正典写的设定不算冲突；'
+      + '与【当前小说上下文】旧设定不一致时以本块为准，不要报成“与既有设定冲突”。'
+    : usage === 'revise'
+      ? '下面是本次草稿正典（AI 设定修改草稿 + 作者决定）。修稿以本次草稿正典为准：正文按草稿正典写的设定必须保留，'
+        + '不得因为旧上下文与本块不同就把正文改回旧设定；也不得新增草稿正典没有的设定。'
+      : '下面是 AI 在成文前确定、已由作者审阅的设定修改草稿（草稿态，尚未写入设定库）。正文必须按它来写；'
+        + '若它与【当前小说上下文】里的旧设定冲突，一律以本块为准。';
+  const lines = [heading, intro];
+  if (summary) lines.push(`概述：${summary}`);
+  items.slice(0, 60).forEach((it, i) => {
+    const opLabel = CANON_OP_LABELS[it.op] || it.op || '修改';
+    const targetLabel = CANON_TARGET_LABELS[it.target] || it.target || '设定';
+    const beforeText = it.before && Object.keys(it.before).length ? `（原：${canonValueText(it.before)}）` : '';
+    const authorNote = String(it.author_note || '').trim();
+    lines.push(`${i + 1}. [${opLabel}｜${targetLabel}] ${it.name}：${canonValueText(it.after)}${beforeText}`
+      + `${it.reason ? `｜原因：${it.reason}` : ''}${it.evidence ? `｜依据：${it.evidence}` : ''}`
+      + `${authorNote ? `｜作者备注：${authorNote}` : ''}`);
+  });
+  if (items.length > 60) lines.push(`…等共 ${items.length} 项（其余按同一口径执行）`);
+  const decisionLines = canonDecisionLines(items, decisions);
+  if (decisionLines.length) {
+    lines.push('', '【作者对本次草稿设定修改的决定（按此审阅/修改；拒绝项不作为草稿正典）】', ...decisionLines);
+  }
+  lines.push(usage === 'review'
+    ? '本块是草稿正典：审稿以它为准，不要因为旧上下文与本块不同就报成设定冲突。'
+    : usage === 'revise'
+      ? '本块是草稿正典：修稿以它为准，与旧上下文冲突时不得改回旧设定。'
+      : '本块是草稿正典：正文照此写，不要因为旧上下文与本块不同就停下询问。');
+  return lines.join('\n');
+}
+
+/** 从审稿 info 取出本次随审稿/合并保留的设定决策（没有则 null/[]）。 */
+function canonReviewSelectionOf(info) {
+  const obj = info && typeof info === 'object' ? info : {};
+  const set = obj.canonChangeSet && typeof obj.canonChangeSet === 'object' ? obj.canonChangeSet : null;
+  const id = Number(set && set.id) || Number(obj.canonChangeSetId) || 0;
+  return {
+    canonChangeSetId: id > 0 ? id : null,
+    canonDecisions: Array.isArray(obj.canonDecisions) ? obj.canonDecisions : []
+  };
+}
+
+/**
+ * 清理不再使用的草稿变更集（fire-and-forget；失败不影响主流程）。
+ * 用于：结果弹窗取消/关闭、重新生成、写作管线异常/取消时——旧实现从不调用 discard，
+ * draft 变更集在库里无限累积（CR-29）。审稿/采纳失败/修订失败路径不清理（保留草稿与重试入口）。
+ */
+function discardCanonDraftSet(changeSetId) {
+  const id = Number(changeSetId) || 0;
+  if (!id) return;
+  try {
+    Promise.resolve(api(`/novel/canon/change-sets/${id}/discard`, { method: 'POST' }))
+      .catch(() => { /* 清理失败不阻断主流程：草稿留在库里，可下次清理 */ });
+  } catch (_) { /* 同步异常同样不阻断 */ }
+}
+
+const CANON_CHANGE_PROTOCOL_TEXT = [
+  '输出协议（只输出一个 JSON 对象；不要 Markdown 代码块，不要输出 JSON 之外的任何解释文字）：',
+  '{"summary":"本次设定修改概述（可为空字符串）","changes":[{',
+  '  "op":"add|update|remove|resolve",',
+  '  "target":"character|character_relation|character_knowledge|world_entry|term|plotline|foreshadow|story_event|story_memory",',
+  '  "id":12,',
+  '  "name":"用于按名称查找；character/world_entry/term/plotline 的 id 可省略",',
+  '  "lookup":{"from":"A","to":"B","relation":"朋友","character":"A","fact_key":"..."},',
+  '  "data":{},',
+  '  "reason":"为什么改",',
+  '  "evidence":"正文依据/引文"',
+  '}]}',
+  '字段口径：',
+  '- op=resolve 仅用于 foreshadow（把伏笔置为已回收，可带 data.resolves_event_id）；',
+  '- character: data 可含 name, aliases, identity, appearance, personality, background, status, tags, mes_example, system_prompt；op=remove 表示归档该角色（不是物理删除，可恢复）；',
+  '- character_relation: 用 lookup.from/lookup.to 定位角色；data 可含 relation, description；',
+  '- character_knowledge: 用 lookup.character 定位角色；data 可含 fact_key, state(known|unknown|suspected|false_belief), note, learned_chapter_index；',
+  '- world_entry: data 可含 title, content, keywords, priority, is_pinned；update/remove 用 id 或 name（按 title 查找）；',
+  '- term: data 可含 title, content, tags；update/remove 用 id 或 name；',
+  '- plotline: data 可含 title, kind(main|side), summary, position；update/remove 用 id 或 name；',
+  '- foreshadow: add 用 data.summary（或 name）；update/resolve/remove 用 id 或按 summary 匹配；remove 表示废弃该伏笔；',
+  '- story_event: add 用 data.kind/summary/payload/resolves_event_id；update/remove 用 id；',
+  '- story_memory: op=add|update，data.summary（或 data.delta 追加）；',
+  '- changes 可以为空数组（本次不需要任何设定修改时输出 []）；没有把握的条目不要编造。'
+].join('\n');
+
+/**
+ * 成文前/成文后的"AI 设定修改"提示词（契约 §2/§7）。
+ * phase='pre'：依据已确认蓝图 + 用户请求 + 上下文/叙事块/反馈，判断需要哪些设定修改（草稿态）；
+ * phase='post'：只从正文中提取**实际发生**的新增/修改（角色状态、伏笔、事件、记忆等）。
+ */
+function buildAICanonChangePrompt({ phase = 'pre', initial = '', blueprint = null, article = '', changeSet = null, fallbackChanges = null, feedback = null } = {}) {
+  const ctx = state.aiContext;
+  const genreText = aiContextGenreBlockText(ctx);
+  const narrativeText = aiContextNarrativeBlockText(ctx);
+  const feedbackLines = canonFeedbackLines(ctx, feedback);
+  const bpText = blueprint
+    ? [
+        blueprint.scene_goal && `场景目标：${blueprint.scene_goal}`,
+        blueprint.plot_points && `情节点：\n${blueprint.plot_points}`,
+        blueprint.conflicts && `冲突与转折：${blueprint.conflicts}`,
+        blueprint.character_changes && `出场角色状态变化：${blueprint.character_changes}`,
+        blueprint.hook && `下一章钩子：${blueprint.hook}`,
+        blueprint.references && `需要回扣的设定/伏笔：${blueprint.references}`,
+        blueprint.new_foreshadow && `计划埋下的新伏笔：${blueprint.new_foreshadow}`,
+        blueprint.side_touches && `支线触点/闲笔：${blueprint.side_touches}`
+      ].filter(Boolean).join('\n')
+    : '';
+  const lines = [];
+  lines.push(phase === 'post'
+    ? '你是小说设定管理员（成文后设定提取）。请阅读下面刚写好的章节正文，提取正文里**实际发生**的设定新增与修改，供作者审阅。'
+    : '你是小说设定管理员（成文前设定修改判断）。请根据已确认的章节蓝图、作者请求与当前设定，判断为了把这一章写对，需要先做哪些设定修改（草稿态）。这是设定修改判断，不是写正文。');
+  lines.push('');
+  lines.push('【权限口径（已由作者批准）】');
+  lines.push(GENRE_BOUNDARY_CORE_TEXT);
+  lines.push('题材边界是唯一硬门禁；题材内你可以自由新增/修改/删除/回收以下全部对象，不必请求确认，草稿会先给作者审阅。');
+  lines.push('');
+  lines.push('【题材边界】');
+  lines.push(genreText || '（服务端未提供题材契约：按作品题材与上下文判断，但不得越过题材边界。）');
+  lines.push('');
+  if (narrativeText) {
+    lines.push('【叙事手感 / 多线 / 伏笔】');
+    lines.push(narrativeText);
+    lines.push('');
+  }
+  if (feedbackLines.length) {
+    lines.push('【作者此前的反馈（按此避免重犯）】');
+    feedbackLines.forEach((l) => lines.push(`- ${l}`));
+    lines.push('');
+  }
+  lines.push('【当前小说上下文】');
+  lines.push(aiContextBlock() || '无');
+  lines.push('');
+  if (phase === 'post') {
+    const draftBlock = canonChangeBlockText(changeSet, fallbackChanges);
+    if (draftBlock) { lines.push(draftBlock); lines.push(''); }
+    lines.push('【本章正文（只记录正文里真的发生了的事）】');
+    lines.push(String(article || ''));
+    lines.push('');
+    lines.push('提取要求：');
+    lines.push('- 只记录正文里**实际发生/实际写出**的设定变化：新角色/新地点/新词条/新设定、角色状态与关系变化、角色认知变化、剧情线推进、伏笔埋下或回收、关键事件、需要并入长期记忆的进展；');
+    lines.push('- 正文没有真的发生的、只是蓝图上计划但没写出来的，不要记；没有变化就输出 changes: []；');
+    lines.push('- 已经在本章草稿设定变更中、且正文没有进一步改变的同一条，不要重复记录；若正文改变了它，照实记录 update/resolve；');
+  } else {
+    lines.push('【已确认的本章蓝图】');
+    lines.push(bpText || '（未提供蓝图，按作者请求判断）');
+    lines.push('');
+    lines.push('【作者最初请求】');
+    lines.push(String(initial || '（未提供）'));
+    lines.push('');
+    lines.push('判断要求：');
+    lines.push('- 判断为了落实已确认蓝图与作者请求，设定库中哪些设定、角色卡状态、角色增减、关系、知识边界、剧情线、伏笔、事件、记忆需要先修改/新增/删除/回收；');
+    lines.push('- 蓝图里出现的新角色、新地点、新设定、新伏笔，只要在题材边界内，就可以直接 add 或 update（草稿），不要因为"未登记"而留空；');
+    lines.push('- 与既有设定冲突时，以"题材边界 + 已确认蓝图 + 作者请求"为准，在 changes 里写清 update/remove 的依据；');
+    lines.push('- 本次不需要改动就输出 changes: []。');
+  }
+  lines.push('');
+  lines.push(CANON_CHANGE_PROTOCOL_TEXT);
+  lines.push('');
+  lines.push('再次强调：只输出一个 JSON 对象（{"summary":...,"changes":[...]}），不要输出任何 JSON 之外的文字。');
+  return lines.join('\n');
+}
+
+/**
+ * 解析 AI 设定修改输出（纯函数）：必须是一个 JSON 对象且带 changes 数组。
+ * 解析失败返回 {ok:false, summary:'', changes:[], error}——调用方据此降级为空 changes 并提示；
+ * 绝不把解析失败当成"没有修改"而不提示（契约 §7 要求 UI/toast 如实说明）。
+ */
+function parseCanonChangeOutput(text) {
+  const raw = String(text == null ? '' : text).trim();
+  if (!raw) return { ok: false, summary: '', changes: [], error: 'empty' };
+  let parsed = null;
+  if (typeof extractJSONFromText === 'function') parsed = extractJSONFromText(raw);
+  if (!parsed) {
+    // 有些模型会把 JSON 包在 ```json 代码块里：extractJSONFromText 已能处理花括号；这里兜底直接尝试整段解析。
+    try { parsed = JSON.parse(raw); } catch (_) { parsed = null; }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, summary: '', changes: [], error: 'not_json_object', raw_head: raw.slice(0, 120) };
+  }
+  if (!Array.isArray(parsed.changes)) {
+    return { ok: false, summary: String(parsed.summary || ''), changes: [], error: 'missing_changes', raw_head: raw.slice(0, 120) };
+  }
+  return { ok: true, summary: String(parsed.summary || ''), changes: parsed.changes.filter((c) => c && typeof c === 'object'), error: '' };
+}
+
 function buildAIWritingBlueprintPrompt(initial, history, targetWords, auto = false) {
   const lines = [];
   lines.push(`你是资深中文网络小说创作助手。你熟悉网文爽点、节奏、人物塑造和世界观设定。`);
@@ -11775,6 +12600,24 @@ function buildAIWritingBlueprintPrompt(initial, history, targetWords, auto = fal
   lines.push(WRITING_DISCIPLINE);
   lines.push(BLUEPRINT_EXTRA_DISCIPLINE);
   lines.push(``);
+  lines.push(`【题材边界（唯一内容硬门禁）】`);
+  lines.push(GENRE_BOUNDARY_CORE_TEXT);
+  {
+    const genreTextBp = aiContextGenreBlockText();
+    if (genreTextBp) lines.push(genreTextBp);
+  }
+  lines.push(``);
+  lines.push(`【叙事手感 / 多线 / 伏笔（只给允许性，不设配额）】`);
+  lines.push(aiContextNarrativeBlockText() || DEFAULT_NARRATIVE_GUIDE_TEXT);
+  {
+    const feedbackLinesBp = canonFeedbackLines();
+    if (feedbackLinesBp.length) {
+      lines.push(``);
+      lines.push(`【作者此前的反馈（按此避免重犯）】`);
+      feedbackLinesBp.forEach((l) => lines.push(`- ${l}`));
+    }
+  }
+  lines.push(``);
   lines.push(`对话输出规则：
 - ${auto ? '直接输出，不需要提问。' : '如果还需要了解我的需求，第一行必须严格是【提问】，随后只输出一个问题，不要输出其他内容。'}
 - 第一行必须严格是【蓝图】，随后只输出一个 JSON 对象（不要 Markdown 代码块、不要解释），字段如下：
@@ -11784,7 +12627,9 @@ function buildAIWritingBlueprintPrompt(initial, history, targetWords, auto = fal
   "conflicts": "冲突与转折",
   "character_changes": "出场角色状态变化",
   "hook": "下一章钩子（收尾悬念）",
-  "references": "本章确实必须回扣的既有设定/伏笔（最多 1～2 条；没有就留空字符串）。这不是呼应清单：不要罗列所有还能再出现的意象、数字或口头禅"
+  "references": "本章确实必须回扣的既有设定/伏笔（最多 1～2 条；没有就留空字符串）。这不是呼应清单：不要罗列所有还能再出现的意象、数字或口头禅",
+  "new_foreshadow": "可选：本章计划自然埋下的新伏笔（0～2 条，一条一行；没有就留空字符串）",
+  "side_touches": "可选：本章可带的支线触点或日常闲笔落点（0～1 个；没有就留空字符串）"
 }
 - ${auto ? '直接输出【蓝图】。' : '每轮最多只能问一个问题。'}`);
   lines.push(``);
@@ -11796,8 +12641,10 @@ function buildAIWritingBlueprintPrompt(initial, history, targetWords, auto = fal
   // 把第 7 章的转学动机、第 10 章的测试题材、第 46～50 章的身份曝光线索提前消费掉了。
   lines.push(`章节边界（硬约束，必须遵守）：`);
   lines.push(`- 本章只允许写"本章摘要 + 本蓝图情节点"覆盖的内容。`);
-  lines.push(`- 不得为后续章节做动机前置；不得提前释放后续章节的悬念、身份曝光类线索或设定升级（例如妖兽阶位、组织介入、城市危机等级）。`);
-  lines.push(`- 不得引入未登记的具名角色/地点/妖兽。确需新名字时，只能写进 references 并标注"待作者确认的提案"，不得直接写进情节点。`);
+  lines.push(`- 不得为后续章节做动机前置；不得提前写后续章目标，也不得提前释放后续章节的悬念、身份曝光类线索或设定升级。`);
+  // 2026-12-19（契约 §0）：题材内 AI 全权——蓝图里可以自由补全新角色/地点/设定/伏笔，
+  // 它们随后会走"AI 设定修改"草稿并由作者审阅；旧的"未登记不许写"禁令已移除。
+  lines.push(`- 题材边界内可自由补全新角色、新地点、新设定、新伏笔（之后会自动进入设定库草稿，由作者审阅）；不要因为"未登记"而省略，也不得越过题材边界。`);
   lines.push(`- 大纲里标注【未来章·禁止写入】的条目只用于规划与避免矛盾，正文不得提前消费其中任何一条。`);
   // 2026-10-02：回扣从"越多越好"改成"能少则少"——第三章蓝图的 references 列了 6 条回扣，
   // 成文时被逐条兑现，读起来像"作者在检查前文元素有没有被再次利用"。
@@ -11824,7 +12671,11 @@ function buildAIWritingBlueprintPrompt(initial, history, targetWords, auto = fal
 }
 
 // 按确认后的蓝图生成整章正文。
-function buildAIWritingProsePrompt(initial, blueprint, targetWords) {
+// opts（可选）：
+//   · canonChangeSet —— 本次 AI 设定修改草稿（成文前创建；与上下文旧设定冲突时以它为准）；
+//   · canonChanges   —— 服务端尚未返回 change_set 时的原始 changes（同样作为草稿正典提示词）；
+//   · canonFeedback  —— revise 接口返回的作者反馈（附加在 canon_feedback 之后）。
+function buildAIWritingProsePrompt(initial, blueprint, targetWords, opts = {}) {
   const bpText = blueprint
     ? [
         blueprint.scene_goal && `场景目标：${blueprint.scene_goal}`,
@@ -11832,9 +12683,17 @@ function buildAIWritingProsePrompt(initial, blueprint, targetWords) {
         blueprint.conflicts && `冲突与转折：${blueprint.conflicts}`,
         blueprint.character_changes && `出场角色状态变化：${blueprint.character_changes}`,
         blueprint.hook && `下一章钩子：${blueprint.hook}`,
-        blueprint.references && `需要回扣的设定/伏笔：${blueprint.references}`
+        blueprint.references && `需要回扣的设定/伏笔：${blueprint.references}`,
+        blueprint.new_foreshadow && `计划埋下的新伏笔：${blueprint.new_foreshadow}`,
+        blueprint.side_touches && `支线触点/闲笔（可选）：${blueprint.side_touches}`
       ].filter(Boolean).join('\n')
     : '';
+  const ctx = state.aiContext;
+  const genreText = aiContextGenreBlockText(ctx);
+  const narrativeText = aiContextNarrativeBlockText(ctx) || DEFAULT_NARRATIVE_GUIDE_TEXT;
+  const canonBlock = canonChangeBlockText(opts.canonChangeSet, opts.canonChanges);
+  const feedbackLines = canonFeedbackLines(ctx, opts.canonFeedback);
+  const feedbackText = feedbackLines.length ? feedbackLines.map((l) => `- ${l}`).join('\n') : '';
   return [
     `你是资深中文网络小说创作助手。请根据已确认的章节蓝图，输出本章完整正文。`,
     // 2026-09-18：**成文轮此前漏了内联写作纪律**（蓝图轮 5643 / 审稿轮 6104 都有，只有成文轮没有）。
@@ -11844,12 +12703,24 @@ function buildAIWritingProsePrompt(initial, blueprint, targetWords) {
     // 只在蓝图轮与审稿轮成立。这里补上，两条通道才真正同源（同一份常量，不另写一份）。
     WRITING_DISCIPLINE,
     ``,
+    `【题材边界（唯一内容硬门禁）】`,
+    GENRE_BOUNDARY_CORE_TEXT,
+    ...(genreText ? [genreText] : []),
+    ``,
+    `【叙事手感 / 多线 / 伏笔】`,
+    narrativeText,
+    ``,
     `【本章蓝图 · 写作必须遵守】`,
     bpText || '（未提供蓝图，按用户需求自由成文）',
     ``,
+    ...(canonBlock ? [canonBlock, ``] : []),
+    // 2026-12-19（契约 §7）：作者拒绝/编辑 AI 设定修改后「按我的设定重新成书」时，
+    // 把作者反馈原样带进下一轮成文（服务端 revise 返回的 feedback 或 /ai_context 的 canon_feedback）。
+    ...(feedbackText ? [`【作者对 AI 设定修改的反馈（按此调整并重新成书）】`, feedbackText, ``] : []),
     // 2026-09-21：删掉“推进情节”。它是越界许可证——第 5 章只有一条摘要事件，目标 4000 字的
     // 压力加上这句授权，模型就去借第 7 章的转学动机与第 46～50 章的身份曝光钩子来填篇幅。
-    // 缺料只允许在已有情节点内部补细节，不允许新增情节。
+    // 2026-12-19：题材内 AI 全权后，允许补全新角色/地点/设定（会自动入设定库），
+    // 只保留章界与"不得为凑字数重复水内容"的限制。
     `【篇幅要求（重要）】整章正文以纯文本计约 ${targetWords} 字（区间 ${Math.max(2000, targetWords - 1000)}～${targetWords + 1000} 字，只作区间参考，不设配额）。`,
     // 2026-10-08（第五批，P0 根因）：这一句原先写的是"把蓝图里的场面写完整：**每个场面必须有**
     // 明确地点、出场人物、身体动作和冲突/转折，再在场面内部补环境、动作、心理、对话与节奏"。
@@ -11863,16 +12734,16 @@ function buildAIWritingProsePrompt(initial, blueprint, targetWords) {
     `- 同类流程第二次出现时：不重新完整解释规则，不重新完整演示过程，优先写**结果、差异与人物反应**。`,
     `- 只有当第二次出现带来新规则、新异常、新人物关系或新风险时，才重新展开过程。`,
     `- 同一类机制**第一次**出现要写足（读者需要那一次）；不要为了"避免重复"把首次展示也压掉。`,
-    `- **不得为凑字数新增场景或情节点**，不得引入后续章节的动机、悬念或身份曝光线索，不得新增未登记的具名角色/地点/妖兽；不要提前收尾，也不要注水。`,
+    `- **不得为凑字数新增场景或情节点**，不得引入后续章节才会发生的动机、悬念或身份曝光线索（不得提前写后续章目标），不得提前收尾，也不得为凑字数重复水内容；题材边界内的新角色、新地点、新设定可以自由补全（会自动进入设定库草稿），不要因为"未登记"而停下或省略。`,
     // 篇幅/场面等偏好来自统一写作策略源（ai/writing/policy.mjs），不再硬编码在提示词里。
     ...writingPolicyLines('draft'),
     ``,
-    `【章节边界（硬约束）】只写"本章摘要 + 本章蓝图"覆盖的内容。大纲里标注【未来章·禁止写入】的条目只用于避免矛盾，正文不得提前消费其中任何一条。`,
+    `【章节边界（硬约束）】只写"本章摘要 + 本章蓝图 + 本次草稿设定变更"覆盖的内容。大纲里标注【未来章·禁止写入】的条目只用于避免矛盾，正文不得提前消费其中任何一条。`,
     ``,
     `【本章自检（写完后逐项自查，未通过就改）】`,
-    `① 对手/妖兽的阶位必须与本章摘要一致；本章内不得无依据升级对手强度。`,
+    `① 对手/角色的强度与阶位必须与本章蓝图及本次草稿正典一致；本章内不得无依据升级对手强度。`,
     `② 系统按本章剧情需要出场，不设次数配额；每次发言都应带来新信息或改变人物处境，纯播报式【】不要占多数。`,
-    `③ 若出现未登记的具名角色/地点/妖兽，先停下并报告作者，不要直接写进正文。`,
+    `③ 题材边界内允许新增角色/地点/设定/伏笔（之后会自动入设定库），不必停下询问；但不得越过题材边界，也不得提前消费后续章内容。`,
     ``,
     `【当前小说上下文】`,
     aiContextBlock() || '无',
@@ -12029,6 +12900,11 @@ function parseBlueprintJSON(text) {
   const body = start >= 0 ? s.slice(start) : s;
   const salvaged = {};
   for (const key of BLUEPRINT_FIELDS) {
+    const val = salvageJSONString(body, key);
+    if (val) salvaged[key] = val;
+  }
+  // 可选字段同样按字段抢救（2026-12-19：new_foreshadow / side_touches 若模型输出则保留）。
+  for (const key of ['new_foreshadow', 'side_touches']) {
     const val = salvageJSONString(body, key);
     if (val) salvaged[key] = val;
   }
@@ -12391,7 +13267,8 @@ function redlineScanSummaryHtml(scan) {
     return '<div class="redline-scan ok"> 红线自检通过：本次成文未命中反 AI 腔词句</div>';
   }
   const samples = (scan.hits || []).slice(0, 3)
-    .map((h) => `<span class="chip warn">${esc(h.pattern)} ×${h.count}</span>`).join(' ');
+    // 新 kind=format 的命中要带类型前缀，且字段缺失时退回'—'（不出现 undefined）。
+    .map((h) => `<span class="chip warn">${h && h.kind === 'format' ? 'AI 味格式 ' : ''}${esc((h && (h.pattern || h.note)) || '—')} ×${Number(h && h.count) || 0}</span>`).join(' ');
   return `<div class="redline-scan warn"> 红线自检命中 ${scan.total} 处反 AI 腔词句：${samples || '—'}。已提示模型规避，如需改写可在预览中手动调整。</div>`;
 }
 
@@ -12608,8 +13485,113 @@ function aiEvalContextSize() {
   return ctx && typeof ctx.assembled === 'string' ? ctx.assembled.length : 0;
 }
 
+// ── AI 设定修改审阅面板（2026-12-19，契约 §7）─────────────────────────────────
+// 只有 change_set 真的带 items 时才渲染逐条面板（空变更集不显示空面板）；
+// 但设定判断/提取降级时仍给出如实提示，避免"没看到面板"被误解成"没有设定变化"。
+function canonChangeSetPanelHtml(changeSet, meta = {}) {
+  const cs = changeSet && typeof changeSet === 'object' ? changeSet : null;
+  const items = cs && Array.isArray(cs.items) ? cs.items : [];
+  const notes = [];
+  if (meta.canonJudgeDegraded) notes.push('本次未能判断设定修改（成文前的设定修改判断未返回有效 JSON，已按空变更继续成文）。');
+  if (meta.canonExtractDegraded) notes.push('成文后的设定提取未完成：正文里实际新增/修改的设定未记入本次变更清单，可在采纳后手动调整设定库。');
+  const notesHtml = notes.length
+    ? `<div class="redline-scan warn">${notes.map((t) => `<div>${esc(t)}</div>`).join('')}</div>`
+    : '';
+  if (!cs || !items.length) return notesHtml;
+  const rows = items.map((it, idx) => {
+    const itemId = Number(it && it.id) || 0;
+    const opLabel = CANON_OP_LABELS[String((it && it.op) || '')] || String((it && it.op) || '修改');
+    const targetLabel = CANON_TARGET_LABELS[String((it && it.target) || '')] || String((it && it.target) || '设定');
+    const name = canonItemName(it);
+    const before = canonItemBefore(it);
+    const after = canonItemAfter(it);
+    const afterJson = (() => { try { return JSON.stringify(after); } catch (_) { return '{}'; } })();
+    const rawAction = ['accept', 'reject', 'edit'].includes(String(it && it.author_action || '')) ? String(it.author_action) : 'accept';
+    // CR-10：remove 项在服务端不能通过 edit 变成“保留/改写”（会 400 EDIT_NOT_SUPPORTED）；
+    // 界面不提供“编辑后接受”，要保留对象请明确选择“拒绝”。
+    const canEditItem = String((it && it.op) || '') !== 'remove';
+    const action = canEditItem ? rawAction : (rawAction === 'edit' ? 'accept' : rawAction);
+    const editVal = it && it.author_value_json
+      ? (typeof it.author_value_json === 'string' ? it.author_value_json : JSON.stringify(it.author_value_json))
+      : afterJson;
+    const noteVal = String((it && it.author_note) || '');
+    const evidence = String((it && it.evidence) || '').slice(0, 400);
+    return `<div class="canon-item" data-canon-item data-item-id="${itemId}" data-seq="${Number.isFinite(Number(it && it.seq)) ? Number(it.seq) : idx}">
+      <div class="row" style="gap:6px;align-items:center;flex-wrap:wrap">
+        <span class="chip">${esc(opLabel)}</span>
+        <span class="chip">${esc(targetLabel)}</span>
+        <b class="grow">${esc(name)}</b>
+        <select data-canon-action title="对这条设定修改的处理">
+          <option value="accept" ${action === 'accept' ? 'selected' : ''}>接受</option>
+          <option value="reject" ${action === 'reject' ? 'selected' : ''}>拒绝</option>
+          ${canEditItem ? `<option value="edit" ${action === 'edit' ? 'selected' : ''}>编辑后接受</option>` : ''}
+        </select>
+      </div>
+      <div class="muted" style="font-size:12px;margin-top:4px">修改前：${esc(canonValueText(before))}</div>
+      <div style="font-size:12px;margin-top:2px">修改后：${esc(canonValueText(after))}</div>
+      ${it && it.reason ? `<div class="muted" style="font-size:12px;margin-top:2px">原因：${esc(String(it.reason))}</div>` : ''}
+      ${evidence ? `<div class="muted" style="font-size:12px;margin-top:2px">依据：${esc(evidence)}</div>` : ''}
+      <textarea data-canon-value rows="2" placeholder="${canEditItem ? '编辑时生效：修改后的 after JSON' : '删除项不支持编辑；要保留请选择「拒绝」'}" style="margin-top:4px" ${canEditItem ? '' : 'disabled'}>${esc(editVal)}</textarea>
+      <input data-canon-note placeholder="作者备注（可选，会记入设定反馈）" value="${esc(noteVal)}">
+    </div>`;
+  }).join('');
+  const summary = String(cs.summary || '').trim();
+  return `<div class="canon-change-panel" id="canon-change-panel">
+    ${notesHtml}
+    <div class="proposal-head">AI 设定修改（${items.length} 项）<span class="muted" style="font-weight:400"> · 草稿态，尚未写入设定库；默认全部接受</span></div>
+    ${summary ? `<div class="muted mb-8">概述：${esc(summary)}</div>` : ''}
+    <div class="muted mb-8">逐条选择接受/拒绝/编辑并填写备注：点下方「替换当前正文/选中」「追加到文末」「插入光标处」即<b>接受并采纳正文</b>（正文与设定变更由服务端原子提交）；或点「按我的设定重新成书」让 AI 按你的拒绝/编辑/备注重写正文。</div>
+    ${rows}
+    ${Number(cs.id) > 0 ? `<div class="field mt-8"><label>重新成书备注（可选，汇总给 AI 的修改要求）</label><input id="canon-revise-note" placeholder="例如：主角不换身份，删掉第 2 条，其余照改"></div>` : ''}
+  </div>`;
+}
+
+/**
+ * 收集结果弹窗里的设定修改决策（必须在 closeModal 之前调用）。
+ * 返回 {ok, changeSetId, decisions, error}；编辑项的值要求是合法 JSON（失败时不关弹窗、不丢作者输入）。
+ */
+function captureCanonSelection() {
+  const info = state.pendingAIArticle || {};
+  const cs = info.canonChangeSet && typeof info.canonChangeSet === 'object' ? info.canonChangeSet : null;
+  const items = cs && Array.isArray(cs.items) ? cs.items.filter((it) => it && Number(it.id) > 0) : [];
+  if (!cs || !items.length) return { ok: true, changeSetId: (cs && Number(cs.id)) || null, decisions: [] };
+  const rows = (typeof document !== 'undefined' && document.querySelectorAll)
+    ? [...document.querySelectorAll('[data-canon-item]')]
+    : [];
+  if (!rows.length) {
+    // 无逐条控件可读（测试桩环境）：按产品默认值"全部接受"提交，而不是伪造拒绝。
+    return { ok: true, changeSetId: Number(cs.id) || null, decisions: items.map((it) => ({ item_id: Number(it.id), action: 'accept' })) };
+  }
+  const decisions = [];
+  for (const row of rows) {
+    const itemId = Number(row.dataset && row.dataset.itemId);
+    if (!itemId) continue;
+    const actionEl = row.querySelector ? row.querySelector('[data-canon-action]') : null;
+    const action = ['accept', 'reject', 'edit'].includes(String(actionEl && actionEl.value)) ? String(actionEl.value) : 'accept';
+    const noteEl = row.querySelector ? row.querySelector('[data-canon-note]') : null;
+    const note = String((noteEl && noteEl.value) || '').trim();
+    // 2026-12-19（CR-28）：后端只在 reject/edit/note 时写 setting_feedback（accept 的备注只落 item 不进反馈）。
+    // 面板写明"会记入设定反馈"，所以「接受 + 备注」必须改发 action:'note'——
+    // 后端对 note 的语义就是照常应用 + 写反馈（revise 也会把它带进新集与 feedback）。
+    const effectiveAction = action === 'accept' && note ? 'note' : action;
+    const d = { item_id: itemId, action: effectiveAction };
+    if (effectiveAction === 'edit') {
+      const valEl = row.querySelector ? row.querySelector('[data-canon-value]') : null;
+      const raw = String((valEl && valEl.value) || '').trim();
+      let parsed;
+      try { parsed = raw ? JSON.parse(raw) : {}; }
+      catch (_) { return { ok: false, changeSetId: Number(cs.id) || null, decisions: [], error: `第 ${itemId} 项的“修改后 JSON”不是合法 JSON，请修正后再提交` }; }
+      d.value = parsed;
+    }
+    if (note) d.note = note;
+    decisions.push(d);
+  }
+  return { ok: true, changeSetId: Number(cs.id) || null, decisions };
+}
+
 function showAIWritingResult(article, scan, proposals, targetWords, jobId, meta = {}) {
   return new Promise((resolve) => {
+    const canonChangeSet = meta.canonChangeSet && typeof meta.canonChangeSet === 'object' ? meta.canonChangeSet : null;
     // 先落草稿再开弹窗：这版稿子此前只活在弹窗 state 里，
     // 用户点「先审稿再应用」或「取消」关闭弹窗就等于静默销毁（2026-09-14 真实事故）。
     // 落库后可在章节里「取回上一版生成稿」，关闭弹窗不再是丢失。
@@ -12624,11 +13606,13 @@ function showAIWritingResult(article, scan, proposals, targetWords, jobId, meta 
     const draftKey = `c${draftChapterId || 0}-${Date.now().toString(36)}`;
     const draftLen = String(article || '').length;
     const evalBase = { work_id: state.workId || null, chapter_id: draftChapterId || null, draft_key: draftKey };
-    recordAIEval({
-      ...evalBase, action: 'generate',
-      channel: meta.channel || '', model: meta.model || '',
-      chars_in: aiEvalContextSize(), chars_out: draftLen, ms: Number(meta.ms) || 0
-    });
+    // meta.reopen（修订失败后重开同一份结果弹窗）：不是新一次生成，不再重复记 generate 埋点/耗时日志/落草稿。
+    if (!meta.reopen) {
+      recordAIEval({
+        ...evalBase, action: 'generate',
+        channel: meta.channel || '', model: meta.model || '',
+        chars_in: aiEvalContextSize(), chars_out: draftLen, ms: Number(meta.ms) || 0
+      });
     //  分轮耗时账（口径 A）：只记数字与枚举，不记正文（与埋点表同一条纪律）。
     // 口径 B（交付时间）不需要新增代码 —— 上面那条埋点的 draft_key 会和随后的
     // adopt 行配上，两个 created_at 相减就是"点了生成到采纳"的真实交付时间。
@@ -12650,8 +13634,9 @@ function showAIWritingResult(article, scan, proposals, targetWords, jobId, meta 
         }
       });
     }
+    }
 
-    if (draftChapterId && String(article || '').trim()) {
+    if (!meta.reopen && draftChapterId && String(article || '').trim()) {
       // 草稿落库是异步兜底，但**恢复条要跟着刷新**（2026-10-02 事故：草稿早在库里，
       // 界面却要手动刷新整页才显示"有未应用的生成稿"——render() 里的拉取有"每章只拉一次"闸门）。
       // 落库失败不影响主流程；恢复条刷新失败同样只影响提示。
@@ -12665,23 +13650,37 @@ function showAIWritingResult(article, scan, proposals, targetWords, jobId, meta 
     state.pendingAIFinal = (action) => {
       // 采纳 / 丢弃信号：三个「应用到正文」的动作算采纳；重新生成算丢弃。
       // 「先审稿再应用」不在此列——它会走审稿闭环，本次生成暂无结论（不计入采纳率分子）。
+      // 2026-12-19（P3-13）：非采纳动作单列 channel——旧实现把「按我的设定重新成书」「先审稿再应用」
+      // 都记成 discard/closed，事后无法区分"作者要重写/去审稿"和"作者关窗放弃"。
       const adopted = action === 'insert' || action === 'replace' || action === 'append';
+      const channel = adopted
+        ? action
+        : (action === 'regenerate' ? 'regenerate'
+          : action === 'revise_canon' ? 'revise_canon'
+            : action === 'review' ? 'review' : 'closed');
       recordAIEval({
         ...evalBase,
         action: adopted ? 'adopt' : 'discard',
-        channel: adopted ? action : (action === 'regenerate' ? 'regenerate' : 'closed'),
+        channel,
         chars_out: draftLen
       });
       resolve(action);
     };
     // chapterId 一起带上：随后可能的「先审稿再应用」→ 审稿 → 按清单修稿 → 差异合并，
     // 全链路都按这一章归属；否则作者在慢任务期间切章，修订稿会被合并进别的章。
-    state.pendingAIArticle = { article, scan, proposals, targetWords, chapterId: draftChapterId };
+    state.pendingAIArticle = { article, scan, proposals, targetWords, chapterId: draftChapterId, canonChangeSet };
     state.pendingAIProposals = Array.isArray(proposals) && proposals.length
       ? { workId: state.workId || state.work?.id || null, proposals }
       : null;
-    // 新一轮结果 = 新一次勾选：清掉上一轮可能的暂存，避免"上一轮勾的提案"被本轮采纳。
+    // 新一轮结果 = 新一次勾选/设定决策：清掉上一轮可能的暂存，避免"上一轮的决定"被本轮采纳。
     state.pendingProposalSelection = null;
+    state.pendingCanonSelection = null;
+    state.pendingCanonRevise = null;
+    const canonItemsCount = canonChangeSet && Array.isArray(canonChangeSet.items) ? canonChangeSet.items.length : 0;
+    // P3-13：第 6 轮（已达上限）不再提供「按我的设定重新成书」——旧实现点了之后先 revise 建新 draft
+    // 再被上限拦下（新集从未展示、旧集已 superseded）。达上限时只允许采纳/审稿/重新生成。
+    const canonReviseLimitReached = !!meta.canonReviseLimitReached;
+    const canReviseCanon = !!(canonChangeSet && Number(canonChangeSet.id) > 0 && canonItemsCount > 0) && !canonReviseLimitReached;
     openModal({
       title: 'AI 写作结果',
       body: `
@@ -12690,12 +13689,15 @@ function showAIWritingResult(article, scan, proposals, targetWords, jobId, meta 
         ${articleLengthHint(article, targetWords, meta.lengthStatus)}
         ${deferredNoteHtml(meta.deferred)}
         ${redlineScanSummaryHtml(scan)}
+        ${canonChangeSetPanelHtml(canonChangeSet, meta)}
         <div id="continuity-guard-slot"></div>
         ${proposalsSummaryHtml(proposals)}
         <div class="muted mt-8">请选择如何应用到正文：</div>`,
       footer: `
         <button class="btn secondary" data-close-modal>取消</button>
         <button class="btn secondary" data-action="ai-writing-review"> 先审稿再应用</button>
+        ${canReviseCanon ? '<button class="btn secondary" data-action="ai-writing-revise-canon">按我的设定重新成书</button>' : ''}
+        ${canonReviseLimitReached && canonItemsCount > 0 ? '<span class="muted" style="font-size:12px;align-self:center">已达 6 轮重新成书上限：本轮不再提供「按我的设定重新成书」，可直接采纳或审稿</span>' : ''}
         <button class="btn secondary" data-action="ai-writing-regenerate">重新生成</button>
         <button class="btn secondary" data-action="ai-writing-replace">替换当前正文/选中</button>
         <button class="btn secondary" data-action="ai-writing-append">追加到文末</button>
@@ -12770,12 +13772,16 @@ function buildRedlineScanText(scan) {
   const total = Number(scan && scan.total) || 0;
   if (!(total > 0) || !hits.length) return '零命中（这篇正文没有触发任何红线词句）';
   return `命中 ${total} 处：` + hits.slice(0, 12)
-    .map((h) => `${h.pattern || h.note || '(未命名红线)'}×${h.count}`)
+    // 2026-12-19：format 类型要标出"AI 味格式"，且 pattern/note 都缺失时给占位（不出现 undefined）。
+    .map((h) => `${h && h.kind === 'format' ? 'AI 味格式 ' : ''}${(h && (h.pattern || h.note)) || '(未命名红线)'}×${Number(h && h.count) || 0}`)
     .join('、');
 }
 
 function buildAIReviewPrompt(article, redlineScanText = '', continuityGuardText = '', targetWords = 0, opts = {}) {
   const segment = opts.segment || null;
+  // 2026-12-19（CR-06）：审稿必须对照「本次草稿正典」（含作者决策）——否则正文按草稿正典改了设定，
+  // 审稿模型只看到旧上下文，会把正确改动报成"与既有设定冲突"。
+  const canonBlock = canonChangeBlockText(opts.canonChangeSet || null, opts.canonChanges || null, opts.canonDecisions || null, { usage: 'review' });
   return [
     '你是严格的中文网络小说审稿编辑。请审读下面这篇章节正文，并对照小说上下文，输出 JSON 对象（不要 Markdown 代码块）：',
     '{"summary":"总评（两三句）",',
@@ -12818,7 +13824,10 @@ function buildAIReviewPrompt(article, redlineScanText = '', continuityGuardText 
       + 'acceptance.must_contain：修后正文里必须出现的字面（如纪年锚点 "3751"、单号 "0731"、系统台词的关键半句）；'
       + 'acceptance.min_chars：蓝图规定的**硬性**字数下限（只是"建议篇幅/软目标"时不要写，留给作者签收）。',
     'issues 与 findings 同序对应（旧界面只读 issues）；拿不到逐字引文时宁可少报一条 finding，也不要编造引文。',
-    'issues 覆盖：剧情逻辑/与既有设定冲突/人物言行一致/AI 腔与模板句/节奏与钩子/篇幅；strengths 1-3 条。',
+    // 2026-12-19（契约 §7）：硬伤口径变更 + 保护有功能的闲笔/玩梗/支线触点/未闭合伏笔。
+    '硬伤口径（2026-12-19）：题材边界是唯一内容硬门禁——题材内新增角色/地点/设定/伏笔不算硬伤（AI 拥有设定修改权，它们会自动入设定库），不要报成“未登记实体”；真正要报的是与本次草稿正典或题材边界冲突、与本章蓝图要点明显不符、角色状态矛盾、提前写后续章内容。',
+    '审稿时保护有功能的闲笔、玩梗、搞笑、腹黑、支线触点与未闭合伏笔：不要把它们当成低质量、离题或低价值重复报成问题（见写作策略源 protect_human_slack）；只有能指出它前后已用同样力道表达过同一件事、且删掉不影响读者理解时，才作为可删的低价值重复。',
+    'issues 覆盖：剧情逻辑/与本次草稿正典或题材边界冲突/越过题材边界/人物言行一致/AI 腔与模板句/节奏与钩子/篇幅；strengths 1-3 条。',
     'deferred 是“待后续核验”通道：疑似伏笔、未知等级、暂未解释的异常、可能故意留下的缺口，写进 deferred，不要写进 issues；判不出“是伏笔还是假神秘”时也放这里，不要擅自判成问题、更不要建议删除。deferred 不会进入修稿清单。',
     // 叙述诊断项来自统一写作策略源（ai/writing/policy.mjs）。它们是**疑点提示**，不是正文禁令：
     // 只有能引用正文具体位置、且属于上面 issues 覆盖范围的问题才写进 issues。
@@ -12853,6 +13862,14 @@ function buildAIReviewPrompt(article, redlineScanText = '', continuityGuardText 
       '要求：上面每一条都当作**已知事实**看待——你确认成立的，写进 issues 并指出它在正文的位置；'
       + '你判断不成立的（例如字面统计与"有效出场"的差异），不必写进 issues，但要在 summary 里用一句话说明为什么。'] : []),
     '',
+    // 2026-12-19：审稿用的题材边界 / 叙事口径 / 作者反馈（服务端下发；缺失则只保留核心硬门禁句）。
+    '【题材边界（唯一内容硬门禁）】',
+    GENRE_BOUNDARY_CORE_TEXT,
+    ...(aiContextGenreBlockText() ? [aiContextGenreBlockText()] : []),
+    ...(aiContextNarrativeBlockText() ? ['', '【叙事手感 / 多线 / 伏笔（只作参考口径，不设配额）】', aiContextNarrativeBlockText()] : []),
+    ...(canonFeedbackLines().length ? ['', '【作者此前的反馈】', ...canonFeedbackLines().map((l) => `- ${l}`)] : []),
+    ...(canonBlock ? ['', canonBlock] : []),
+    '',
     '【当前小说上下文】',
     aiContextBlock() || '无',
     '',
@@ -12871,15 +13888,24 @@ function buildAIReviewPrompt(article, redlineScanText = '', continuityGuardText 
 function buildAIRevisionPrompt(article, issues, opts = {}) {
   const segment = opts.segment || null;
   const list = (issues || []).map((x, i) => `${i + 1}. ${x}`).join('\n') || '（无）';
+  // 2026-12-19（CR-06）：带草稿正典（含作者决策）时注入正典块并改用"以草稿正典为准"口径；
+  // 没有草稿正典的旧路径（历史审稿/人工修稿）文案保持不变。
+  const canonBlock = canonChangeBlockText(opts.canonChangeSet || null, opts.canonChanges || null, opts.canonDecisions || null, { usage: 'revise' });
+  const noNewFactLine = canonBlock
+    ? '修稿以本次草稿正典为准：不得新增草稿正典没有的设定或事实，也不得因为旧上下文与本块不同就把正文改回旧设定；有功能的闲笔、玩梗、搞笑、腹黑、支线触点、未闭合伏笔不得当低价值冗余删掉。'
+    : '修稿不得新增正文与设定里没有的事实或设定；有功能的闲笔、玩梗、搞笑、腹黑、支线触点、未闭合伏笔不得当低价值冗余删掉。';
   return [
     '你是资深中文网络小说修稿编辑。请按下面的“作者确认的问题清单”逐条修改正文；清单之外的内容尽量保持原样，不要擅自大改。',
     '只做最小改动：优先删除或合并低价值的重复证据、去掉含义已由动作或对白表达之后的总结句；高辨识度段落（人物独特的应答方式、从安慰自然转到日常关心的对白等）保持原样，不要改写成更完整、更煽情或更工整的版本。',
+    // 2026-12-19（契约 §7）：修稿不得新增事实/设定；保护有功能的闲笔、玩梗、腹黑、支线触点、未闭合伏笔。
+    noNewFactLine,
     '',
     protectionRuleBlock(),
     '',
     '【作者确认的问题清单】',
     list,
     '',
+    ...(canonBlock ? [canonBlock, ''] : []),
     '【当前小说上下文】',
     aiContextBlock() || '无',
     '',
@@ -13000,9 +14026,16 @@ async function runArticleReview(info) {
     const reviewTargetWords = resolveTargetWords(reviewChapterId);
     // R08：整章审稿不再截断到 12000 字。超限按片审、合并报告（每条问题带片号），
     // 覆盖清单不通过就不出报告（缺片/解析失败可见、可续跑）。
+    // 2026-12-19（CR-06）：本次草稿正典（含作者决策）随审稿一路传入提示词（单请求与分段共用同一份）。
+    const canonPromptOpts = {
+      canonChangeSet: info && info.canonChangeSet || null,
+      canonChanges: info && info.canonChanges || null,
+      canonDecisions: info && Array.isArray(info.canonDecisions) ? info.canonDecisions : [],
+    };
     const reviewRun = await longTextRunTask('review', {
       text: info.article, chapterId: reviewChapterId, targetWords: reviewTargetWords,
       redlineScanText, continuityGuardText, singleRunByCaller: true,
+      ...canonPromptOpts,
       currentText: () => (Number(state.currentChapterId) === Number(reviewChapterId)
         ? longTextLiveEditorText(info.article)
         : info.article),
@@ -13041,7 +14074,7 @@ async function runArticleReview(info) {
       return;
     }
     const reviewData = await runHarnessJob(
-      { ...jobBase, prompt: buildAIReviewPrompt(info.article, redlineScanText, continuityGuardText, reviewTargetWords), kind: 'review', stage: 'AI 审稿' },
+      { ...jobBase, prompt: buildAIReviewPrompt(info.article, redlineScanText, continuityGuardText, reviewTargetWords, canonPromptOpts), kind: 'review', stage: 'AI 审稿' },
       'AI 审稿 · 正在通读全文并生成审稿报告…'
     );
     const rawOutput = String(reviewData.output || '');
@@ -13658,6 +14691,13 @@ async function refineByChecklist() {  const { info, review, confirmedOverride, c
   // 章号跟着**审稿那一章**走（info.chapterId 由 runArticleReview 写入）：
   // 修稿跑几分钟，期间切章不该改变这次修稿的归属。
   const revisionChapterId = Number(info && info.chapterId) || Number(state.currentChapterId) || null;
+  // 2026-12-19（CR-06）：本次审稿/修稿对应的草稿正典（含作者决策），单请求、分段、整片重写、自动复修共用。
+  const canonPromptOpts = {
+    canonChangeSet: info && info.canonChangeSet || null,
+    canonChanges: info && info.canonChanges || null,
+    canonDecisions: info && Array.isArray(info.canonDecisions) ? info.canonDecisions : [],
+  };
+  const canonSelection = canonReviewSelectionOf(info);
   // ── E01-A/B：在**付费调用之前**把授权范围编译出来 ─────────────────────────────
   // 计划与授权表必须在分段之前算好：分段路径的模型调用发生在 longTextRunTask 内部，
   // 若等到"拿到结果再校验"，钱已经花了、越权面也已经下发过。
@@ -13732,6 +14772,7 @@ async function refineByChecklist() {  const { info, review, confirmedOverride, c
       issueIds: selectedIssueIds, plan: revisionPlan, authorization, snapshot: revisionSnapshot,
       // §4：逐字引用同样一次算好（来自结构化审稿），分段与整章共用同一份。
       issueQuotes: revisionIssueQuotesForRun,
+      ...canonPromptOpts,
       currentText: () => (Number(state.currentChapterId) === Number(revisionChapterId)
         ? longTextLiveEditorText(info.article)
         : info.article),
@@ -13850,12 +14891,14 @@ async function refineByChecklist() {  const { info, review, confirmedOverride, c
         finalize: finalized,
         selectedIssueIds: selectedIssueIds.slice(),
         notice: `整章分 ${segPlans.length} 片改稿：语义层尚未运行，任何一条都还不能算"已修好"`,
+        ...canonSelection,
       };
       state.pendingRevisionClosure = {
         article: info.article, review, plan: revisionPlan, findings: revisionPlanFindings,
         patched: segPatched, chapterId: revisionChapterId, selectedIssueIds, diffArgs, snapshot: revisionSnapshot,
         semantic, closure, finalized, autoRepair: null, semanticRuns: 0,
         reviewId, mode: 'segmented',
+        canonChangeSet: canonPromptOpts.canonChangeSet, canonDecisions: canonPromptOpts.canonDecisions,
         // 复验后要重算同一个出口，否则分段候选会被当成单请求候选重算（结论会不一致）。
         segments, segmentCoverage, mergeComplete: mergedOk,
         authorization, protected_spans: extraProtected,
@@ -13895,7 +14938,7 @@ async function refineByChecklist() {  const { info, review, confirmedOverride, c
         ...jobBase,
         prompt: buildAIRevisionPatchPrompt(info.article, confirmed, {
           snapshot: revisionSnapshot, chapterId: revisionChapterId, plan: revisionPlan,
-          authorization, issueIds: selectedIssueIds, ...extra,
+          authorization, issueIds: selectedIssueIds, ...canonPromptOpts, ...extra,
         }),
         kind: 'revision', stage: extra.formatErrors ? 'AI 修稿（格式重试）' : 'AI 修稿',
         plan_hash: revisionPlan ? revisionPlan.plan_hash : undefined,
@@ -13965,6 +15008,7 @@ async function refineByChecklist() {  const { info, review, confirmedOverride, c
           authorization, snapshot: revisionSnapshot, chapterId: revisionChapterId,
           selectedIssueIds, review, jobBase, applyOpts,
           invariants: { must_keep: [] }, protectedSpans: extraProtected,
+          canonChangeSet: canonPromptOpts.canonChangeSet, canonDecisions: canonPromptOpts.canonDecisions,
         });
         if (autoRepair && autoRepair.rounds.some((r) => r.status === 'applied')) {
           finalPatched = autoRepair.patched;
@@ -14013,6 +15057,7 @@ async function refineByChecklist() {  const { info, review, confirmedOverride, c
         finalize: finalized,
         selectedIssueIds: selectedIssueIds.slice(),
         notice: autoNotice,
+        ...canonSelection,
       };
       // 语义复验按钮要能拿回这一轮的候选与授权（弹窗关掉后 DOM 就没了，必须在这里固化）。
       state.pendingRevisionClosure = {
@@ -14022,6 +15067,7 @@ async function refineByChecklist() {  const { info, review, confirmedOverride, c
         reviewId, mode: 'single',
         authorization, protected_spans: extraProtected,
         semanticByIssue: null,
+        canonChangeSet: canonPromptOpts.canonChangeSet, canonDecisions: canonPromptOpts.canonDecisions,
       };
       persistRevisionRun(state.pendingRevisionClosure, finalized, revisionChapterId, autoRepair);
       await postRevisionClosureReceipt(revisionChapterId, closure, semantic, finalized);
@@ -14098,7 +15144,11 @@ async function refineByFullRewrite(payload) {
   if (el) { el.hidden = false; el.textContent = 'AI 修稿（整章重写）· 正在按确认清单修改…'; }
   try {
     const fullData = await runHarnessJob(
-      { ...jobBase, prompt: buildAIRevisionPrompt(info.article, confirmed), kind: 'revision', stage: 'AI 修稿（整章）' },
+      { ...jobBase, prompt: buildAIRevisionPrompt(info.article, confirmed, {
+        canonChangeSet: info && info.canonChangeSet || null,
+        canonChanges: info && info.canonChanges || null,
+        canonDecisions: info && Array.isArray(info.canonDecisions) ? info.canonDecisions : [],
+      }), kind: 'revision', stage: 'AI 修稿（整章）' },
       'AI 修稿 · 正在按确认清单修改…'
     );
     const revised = parseAIWritingOutput(fullData.output || '').finalText || '';
@@ -14106,6 +15156,7 @@ async function refineByFullRewrite(payload) {
     showReviewDiff(info.article, revised, {
       checklist: confirmed.length, chapterId: revisionChapterId, baseFingerprint: info.baseChapterFingerprint || null,
       findings: patchSafetyVerify(info.article, revised, patchSafetyOptions(revisionChapterId)),
+      ...canonReviewSelectionOf(info),
     });
     markJobApplied(fullData && fullData.job_id);
   } catch (e) {
@@ -14123,6 +15174,11 @@ async function refineByFullRewrite(payload) {
 // （见 refineByChecklist 与 showRevisionUnresolved；整章重写只能由作者主动触发）。
 function buildAIRevisionPatchPrompt(article, issues, opts = {}) {
   const segment = opts.segment || null;
+  // 2026-12-19（CR-06）：补丁修稿同样注入草稿正典（含作者决策）；无草稿正典的旧路径文案不变。
+  const canonBlock = canonChangeBlockText(opts.canonChangeSet || null, opts.canonChanges || null, opts.canonDecisions || null, { usage: 'revise' });
+  const noNewFactLine = canonBlock
+    ? '修稿以本次草稿正典为准：不得新增草稿正典没有的设定或事实，也不得因为旧上下文与本块不同就把正文改回旧设定；有功能的闲笔、玩梗、搞笑、腹黑、支线触点、未闭合伏笔不得当低价值冗余删掉。'
+    : '修稿不得新增正文与设定里没有的事实或设定；有功能的闲笔、玩梗、搞笑、腹黑、支线触点、未闭合伏笔不得当低价值冗余删掉。';
   // E02：清单与编号一律用**稳定编号**（报告里的原始序号 / 结构化 finding.id），
   // 不是"当前勾选的第几个" —— 只勾第 3、7 项时，模型被要求回答的必须是 3 和 7，
   // 否则事后无法把这次补丁对回原审稿里的那一条（K5）。
@@ -14188,6 +15244,8 @@ function buildAIRevisionPatchPrompt(article, issues, opts = {}) {
     : [];
   return [
     '你是资深中文网络小说修稿编辑。**只修改下面「作者确认的问题清单」涉及的跨度**，其它跨度一个字都不要动、也不要输出。',
+    // 2026-12-19（契约 §7）：修稿不得新增事实/设定；保护有功能的闲笔、玩梗、腹黑、支线触点、未闭合伏笔。
+    noNewFactLine,
     ...formatRetry,
     ...autoRepairBlock,
     '',
@@ -14199,6 +15257,7 @@ function buildAIRevisionPatchPrompt(article, issues, opts = {}) {
     '【本次选择的稳定编号（dispositions 必须逐个回答）】',
     issueIds || '（无）',
     '',
+    ...(canonBlock ? [canonBlock, ''] : []),
     '【当前小说上下文】',
     aiContextBlock() || '无',
     '',
@@ -14757,7 +15816,7 @@ function mergeRepairSemantic(prior, deterministic, repairIds) {
  *   · 每轮应用后重新跑安全门禁（组合核验）与逐条确定性验收，而不是沿用上一轮结论；
  *   · 仍失败的条目如实留在覆盖表；候选稿始终只是候选，写回仍需作者批准。
  */
-async function runRevisionAutoRepair({ article, patched, semantic, plan, findings, authorization, snapshot, chapterId, selectedIssueIds, review, jobBase, applyOpts, invariants, protectedSpans, maxRounds, budgetCents }) {
+async function runRevisionAutoRepair({ article, patched, semantic, plan, findings, authorization, snapshot, chapterId, selectedIssueIds, review, jobBase, applyOpts, invariants, protectedSpans, maxRounds, budgetCents, canonChangeSet = null, canonDecisions = null }) {
   const CL = (typeof globalThis !== 'undefined' && globalThis.NovelRevisionClosure) || null;
   const RP = revisionPatchEngine();
   if (!CL || !RP || !patched || !semantic || !Array.isArray(semantic.issues)) return null;
@@ -14787,6 +15846,7 @@ async function runRevisionAutoRepair({ article, patched, semantic, plan, finding
         round: round + 1,
         failures: failing.map((i) => ({ issue_id: i.issue_id, reason_code: i.reason_code, reason: i.reason, hint: i.repair_hint })),
       },
+      canonChangeSet: canonChangeSet || null, canonDecisions: Array.isArray(canonDecisions) ? canonDecisions : [],
     });
     const estimateCents = CL.estimateRevisionCostCents({ promptChars: prompt.length, maxOutputTokens: 2048 });
     const verdict = CL.planAutoRepair({
@@ -15750,7 +16810,7 @@ function unresolvedIssueIdsOf(closure, finalize) {
  * 两条路径都必须先把合并所需的东西固化好；否则"在工作区里点合并"会找不到 pendingReviewDiff，
  * 作者看到的就是一个点了没反应的按钮。
  */
-function primePendingReviewDiff(oldText, newText, { chapterId = null, proposalIds = null, proposalRefs = null, baseFingerprint = null, patches = [], coverage = [], verification = null, closure = null, finalize = null, verifiedHash = '' } = {}) {
+function primePendingReviewDiff(oldText, newText, { chapterId = null, proposalIds = null, proposalRefs = null, baseFingerprint = null, patches = [], coverage = [], verification = null, closure = null, finalize = null, verifiedHash = '', canonChangeSetId = null, canonDecisions = null, unresolvedIssueIds = null } = {}) {
   const targetChapterId = Number(chapterId) || Number(state.currentChapterId) || null;
   // R03：整次采纳要用到的两样东西，都在**预览打开时**固化：
   //   · proposalRefs / proposalIds —— 结果弹窗里勾选的入账提案（弹窗关掉后 DOM 就没了）。
@@ -15768,11 +16828,41 @@ function primePendingReviewDiff(oldText, newText, { chapterId = null, proposalId
       proposalIds: pickedIds.length ? pickedIds : proposalIdsOfRefs(pickedRefs),
     };
   })();
+  // 2026-12-19：结果弹窗 →「先审稿再应用」→ 修稿 → 合并这条路同样要带上设定修改决策。
+  // 新决策在 ai-writing-review 点击时固化到 state.pendingCanonSelection；后续同一预览重建时
+  // （撤销/复验）沿用 pendingReviewDiff 里已存的同一章决策，避免被第二次 prime 清成空。
+  const prevDiff = state.pendingReviewDiff;
+  const canonInfo = (() => {
+    // 2026-12-19（CR-27）：显式传入的设定决策优先（「撤销一处」等重建预览时 closeModal 已清掉
+    // pendingReviewDiff，只能靠调用方把 canonChangeSetId/canonDecisions 透传回来）。
+    if (Number(canonChangeSetId) > 0) {
+      return {
+        changeSetId: Number(canonChangeSetId),
+        decisions: Array.isArray(canonDecisions) ? canonDecisions : [],
+      };
+    }
+    if (state.pendingCanonSelection && typeof state.pendingCanonSelection === 'object') {
+      const sel = state.pendingCanonSelection;
+      // 选中记录带了章号时只认同一章：避免作者放弃某次审稿后，残留决策被另一章的差异预览捡走。
+      const selChapter = Number(sel.chapterId) || 0;
+      if (!selChapter || selChapter === Number(targetChapterId)) {
+        const id = Number(sel.changeSetId) > 0 ? Number(sel.changeSetId) : null;
+        return { changeSetId: id, decisions: Array.isArray(sel.decisions) ? sel.decisions : [] };
+      }
+    }
+    if (prevDiff && Number(prevDiff.chapterId) === Number(targetChapterId) && Number(prevDiff.canonChangeSetId) > 0) {
+      return { changeSetId: Number(prevDiff.canonChangeSetId), decisions: Array.isArray(prevDiff.canonDecisions) ? prevDiff.canonDecisions : [] };
+    }
+    return { changeSetId: null, decisions: [] };
+  })();
+  state.pendingCanonSelection = null;
   // R02.3（语义已于 2026-10-06 修订）：绑定**生成这份差异时的原文指纹**。
   //  它现在只用于**观测/告知**（"这一章正文在预览之后变过吗"），**不再是合并的拦阻条件** ——
   // 作者点「合并到正文」就必须写进正文（见 mergeReviewDiff 的长注释）。
   state.pendingReviewDiff = {
     newText, chapterId: targetChapterId,
+    canonChangeSetId: canonInfo.changeSetId,
+    canonDecisions: canonInfo.decisions,
     // E06：把"本次改了什么"一起存下来，供「撤销这一处」在**同一个预览**里重建候选。
     oldText: String(oldText || ''),
     patches: Array.isArray(patches) ? patches.map((p) => ({ ...p })) : [],
@@ -15795,18 +16885,19 @@ function primePendingReviewDiff(oldText, newText, { chapterId = null, proposalId
       return String((row && row.updated_at) || '');
     })(),
     // 未通过条目随合并请求一起上报：合并部分候选 ≠ 这些条目已修复。
-    unresolvedIssueIds: unresolvedIssueIdsOf(closure, finalize),
+    // 重建预览（撤销一处/重算候选）时 closure/finalize 可能不在手边，允许调用方显式透传。
+    unresolvedIssueIds: Array.isArray(unresolvedIssueIds) ? unresolvedIssueIds.slice() : unresolvedIssueIdsOf(closure, finalize),
   };
   // 勾选集合已转存进 pendingReviewDiff（本次差异预览的一部分）；清掉暂存，避免串到下一次操作。
   state.pendingProposalSelection = null;
   return state.pendingReviewDiff;
 }
 
-function showReviewDiff(oldText, newText, { checklist = null, applied = null, notes = [], notice = '', chapterId = null, proposalIds = null, proposalRefs = null, baseFingerprint = null, blocked = [], findings = [], coverage = [], issueCoverage = [], patches = [], verification = null, targetWords = null, semantic = null, closure = null, finalize = null, verifiedHash = '' } = {}) {
+function showReviewDiff(oldText, newText, { checklist = null, applied = null, notes = [], notice = '', chapterId = null, proposalIds = null, proposalRefs = null, baseFingerprint = null, blocked = [], findings = [], coverage = [], issueCoverage = [], patches = [], verification = null, targetWords = null, semantic = null, closure = null, finalize = null, verifiedHash = '', canonChangeSetId = null, canonDecisions = null, unresolvedIssueIds = null } = {}) {
   //  绑定"这份修稿属于哪一章"。差异预览开着的期间作者可能已经切了章，
   // 而旧实现按"当前打开的章"合并 —— 会把 A 章的修稿稿整篇写进 B 章（B 章原文只剩历史版本）。
   const targetChapterId = Number(chapterId) || Number(state.currentChapterId) || null;
-  primePendingReviewDiff(oldText, newText, { chapterId: targetChapterId, proposalIds, proposalRefs, baseFingerprint, patches, coverage, verification, closure, finalize, verifiedHash });
+  primePendingReviewDiff(oldText, newText, { chapterId: targetChapterId, proposalIds, proposalRefs, baseFingerprint, patches, coverage, verification, closure, finalize, verifiedHash, canonChangeSetId, canonDecisions, unresolvedIssueIds });
   const viewingOther = Boolean(targetChapterId) && Number(state.currentChapterId) !== targetChapterId;
   // E03（§7.1）：篇幅口径与缺口必须**在同一处**如实呈现 —— 改动条数不能证明篇幅问题已解决。
   // 这里只说"这次授权改了多少字、离目标还差多少"，**不**因此扩大任何修改范围（越权面不在这里放开）。
@@ -16029,6 +17120,7 @@ async function applyRevisionRepairAndRecheck(ctx, jobBase, overrides = {}) {
     invariants: { must_keep: [] }, protectedSpans: Array.isArray(ctx.protected_spans) ? ctx.protected_spans : [],
     maxRounds: overrides.maxRounds,
     budgetCents: budgetLeft,
+    canonChangeSet: ctx.canonChangeSet || null, canonDecisions: Array.isArray(ctx.canonDecisions) ? ctx.canonDecisions : [],
   });
   if (!(autoRepair && autoRepair.rounds.some((r) => r.status === 'applied'))) {
     return { finalPatched, finalSemantic, autoRepair, recheckNote, recheckRan, plan, authorization };
@@ -16565,6 +17657,7 @@ function openReviewWorkspace(diffArgs, opts = {}) {
     baseFingerprint: diffArgs.baseFingerprint, patches: diffArgs.patches, coverage: diffArgs.coverage,
     verification: diffArgs.verification,
     closure: diffArgs.closure, finalize: diffArgs.finalize, verifiedHash: diffArgs.verifiedHash,
+    canonChangeSetId: diffArgs.canonChangeSetId, canonDecisions: diffArgs.canonDecisions,
   });
   // 同一章的再次进入要恢复上次的 Issue/筛选/差异模式/滚动锚点（方案 §2.1）；
   // 换章则重置 UI 选择，避免把上一章的 activeId 套到新章。
@@ -17285,6 +18378,10 @@ async function rebaseMergeOnCurrentText(targetChapterId, gate) {
     verification: { verified: false, note: '基于当前正文重放的候选，需重新复验' },
     notice: '已按当前正文重放改动（重放成功）。这份候选还没有复验结论，需要重新复验后再合并。',
     closure: pending.closure, finalize: pending.finalize, verifiedHash: '',
+    // 重放同样要保留本次设定决策与入账提案选择（重建预览不应丢字段）。
+    proposalIds: pending.proposalIds, proposalRefs: pending.proposalRefs,
+    canonChangeSetId: pending.canonChangeSetId, canonDecisions: pending.canonDecisions,
+    unresolvedIssueIds: Array.isArray(pending.unresolvedIssueIds) ? pending.unresolvedIssueIds.slice() : [],
   });
   // 重放出来的是一份**新**候选：旧验收标记必须清掉（verifiedHash 已传空），
   // 并且显式要求复验，否则下一次点合并会以"没有候选一致性证据"的口径放行。
@@ -17294,7 +18391,7 @@ async function rebaseMergeOnCurrentText(targetChapterId, gate) {
 
 async function mergeReviewDiff(opts = {}) {
   const pending = state.pendingReviewDiff;
-  const { newText, chapterId, baseFingerprint, proposalIds, proposalRefs, operationKey } = pending || {};
+  const { newText, chapterId, baseFingerprint, proposalIds, proposalRefs, operationKey, canonChangeSetId, canonDecisions } = pending || {};
   // forceMode = 作者在冲突框里点了「明确覆盖」之后的那一次重入。它只跳过"普通合并"的判断，
   // 不跳过 CAS（请求里仍带刚读到的基线），也不跳过留痕。
   const forceMode = opts.forceMode === true;
@@ -17405,6 +18502,11 @@ async function mergeReviewDiff(opts = {}) {
       expected: payload.expected,
       unresolved_issue_ids: payload.unresolved_issue_ids,
     };
+    // 2026-12-19：审稿合并路径同样携带设定修改决策（没有时字段不出现，旧 body 形状不变）。
+    if (Number(canonChangeSetId) > 0) {
+      adoptBody.canon_change_set_id = Number(canonChangeSetId);
+      adoptBody.canon_decisions = Array.isArray(canonDecisions) ? canonDecisions : [];
+    }
     const adoptOnce = () => api('/novel/adopt', { method: 'POST', body: adoptBody });
     let res;
     try {
@@ -18064,7 +19166,10 @@ async function handleAdoptFailure(e, chapterId, contextText) {
  * 返回 { adopted, draftAppliedId, guardFailed }；抛出的错误带 .status 供调用方区分冲突与普通失败。
  */
 async function adoptEditorContentImpl(options = {}) {
-  const { targetChapterId, html, selectionIds = [], selectionRefs = [], forceContentHash = '', adoptKind = 'ai_result' } = options;
+  const {
+    targetChapterId, html, selectionIds = [], selectionRefs = [], forceContentHash = '', adoptKind = 'ai_result',
+    canonChangeSetId = null, canonDecisions = null
+  } = options;
   const opKey = `aw-${targetChapterId || 0}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   // 1) 先落本页待保存的内容（只等待落盘，**不弹任何提示**）。
   //  这里刻意用 flushEditorSaves 而不是 flushSave（2026-10-02 晚）：采纳/合并这条路的正文
@@ -18079,21 +19184,25 @@ async function adoptEditorContentImpl(options = {}) {
   const expected = {};
   if (baseline && baseline.content_hash) expected.content_hash = baseline.content_hash;
   else if (baseline && baseline.updated_at) expected.updated_at = baseline.updated_at;
-  const res = await api('/novel/adopt', {
-    method: 'POST',
-    body: {
-      work_id: state.workId || state.work?.id || null,
-      chapter_id: targetChapterId,
-      content: html,
-      legacy_proposal_ids: Array.isArray(selectionIds) ? selectionIds : [],
-      // 带来源类型的引用才是权威形式（见 proposalRefOf）：裸 id 在两表同号时，
-      // 服务端会把作者没勾的那几条一起卷进来。
-      legacy_proposal_refs: Array.isArray(selectionRefs) ? selectionRefs : [],
-      operation_key: opKey,
-      adopt_kind: adoptKind,
-      expected,
-    }
-  });
+  const adoptBody = {
+    work_id: state.workId || state.work?.id || null,
+    chapter_id: targetChapterId,
+    content: html,
+    legacy_proposal_ids: Array.isArray(selectionIds) ? selectionIds : [],
+    // 带来源类型的引用才是权威形式（见 proposalRefOf）：裸 id 在两表同号时，
+    // 服务端会把作者没勾的那几条一起卷进来。
+    legacy_proposal_refs: Array.isArray(selectionRefs) ? selectionRefs : [],
+    operation_key: opKey,
+    adopt_kind: adoptKind,
+    expected,
+  };
+  // 2026-12-19（契约 §3/§7）：有 AI 设定修改草稿时，正文与该 change set 在 adopt 事务内原子应用。
+  // 未携带时 body 与旧行为完全一致（旧调用点零变化）。operation_key 每次调用重新生成（opKey 见上）。
+  if (Number(canonChangeSetId) > 0) {
+    adoptBody.canon_change_set_id = Number(canonChangeSetId);
+    adoptBody.canon_decisions = Array.isArray(canonDecisions) ? canonDecisions : [];
+  }
+  const res = await api('/novel/adopt', { method: 'POST', body: adoptBody });
   await afterAdoptApplied(targetChapterId, html, res && res.adopt ? String(res.adopt.chapter_updated_at || '') : '');
   // 服务端没带回版本标记时（老服务端/异常回包）**补读一次**：采纳已经把正文与 updated_at
   // 都推进了，本地若还停在旧标记，下一次编辑保存必然 409 —— 而"冲突的另一方"就是本人刚做的采纳。
@@ -18136,6 +19245,13 @@ async function applyAIWritingArticle(mode, article, chapterId = null) {
   // 用 /novel/adopt 一次提交（正文 + 本次勾选提案 + 历史版本 + 投影 outbox），成功后才取消定时保存。
   const selection = state.pendingProposalSelection;
   state.pendingProposalSelection = null;
+  // 2026-12-19：结果弹窗里收集的设定决策同样随本次采纳原子提交（没有设定变更时为空）。
+  // 2026-12-19（CR-29）：不在这里就清空——采纳失败（409 先不写/普通失败）时把这组决策还原保留，
+  // 作者之后还能带着同一组设定决策重试；只有真的采纳成功才消费掉它。
+  const canonSelection = state.pendingCanonSelection;
+  const clearCanonSelection = () => { if (state.pendingCanonSelection === canonSelection) state.pendingCanonSelection = null; };
+  const canonChangeSetId = canonSelection && Number(canonSelection.changeSetId) > 0 ? Number(canonSelection.changeSetId) : null;
+  const canonDecisions = canonSelection && Array.isArray(canonSelection.decisions) ? canonSelection.decisions : [];
   const targetChapterId = Number(chapterId) || Number(state.currentChapterId) || null;
   const beforeHtml = editor.innerHTML;
   const selectionIds = (selection && Array.isArray(selection.ids)) ? selection.ids : [];
@@ -18149,7 +19265,7 @@ async function applyAIWritingArticle(mode, article, chapterId = null) {
     await settleOldContentBeforeOverwrite(targetChapterId).catch(() => '');
   }
   const adoptEditorContent = async (forceContentHash = '') => {
-    return adoptEditorContentImpl({ targetChapterId, html: editor.innerHTML, selectionIds, selectionRefs, forceContentHash });
+    return adoptEditorContentImpl({ targetChapterId, html: editor.innerHTML, selectionIds, selectionRefs, forceContentHash, canonChangeSetId, canonDecisions });
   };
   // 采纳失败收敛到一处：409 由作者在确认框里决定（覆盖 / 先不写），其余如实报错。
   // 无论哪种结局都要刷新恢复条：服务端此时可能已经有一份新草稿（这条路径此前完全不刷新，
@@ -18162,6 +19278,7 @@ async function applyAIWritingArticle(mode, article, chapterId = null) {
         const again = await adoptEditorContent(baseline && baseline.content_hash ? baseline.content_hash : '');
         toast(again.adopted ? `已按你的选择覆盖服务端版本，并采纳 ${again.adopted} 条提案` : '已按你的选择覆盖服务端版本', 'success');
         reportLegacyGuardFailures(again.guardFailed);
+        clearCanonSelection();
         return again;
       } catch (e2) {
         toast('覆盖仍未成功（正文没有被改动）：' + e2.message, 'error');
@@ -18169,6 +19286,8 @@ async function applyAIWritingArticle(mode, article, chapterId = null) {
     }
     // 先不写 / 覆盖失败：保留编辑器现状，让作者看得到"还有一份未应用的生成稿"。
     editor.innerHTML = beforeHtml;
+    // 采纳失败保留这份设定决策（CR-29：adopt 失败后决策不丢，草稿变更集也保持 draft 可重试）。
+    if (canonSelection && canonChangeSetId) state.pendingCanonSelection = canonSelection;
     await refreshChapterRecovery(targetChapterId).catch(() => { /* 辅助提示失败不影响写作 */ });
     return null;
   };
@@ -18178,6 +19297,7 @@ async function applyAIWritingArticle(mode, article, chapterId = null) {
       const { adopted, guardFailed } = await adoptEditorContent();
       toast(adopted ? `已插入 AI 写作内容，并采纳 ${adopted} 条提案` : '已插入 AI 写作内容', 'success');
       reportLegacyGuardFailures(guardFailed);
+      clearCanonSelection();
     } catch (e) {
       await settleAdoptFailure(e);
     }
@@ -18188,6 +19308,7 @@ async function applyAIWritingArticle(mode, article, chapterId = null) {
       const { adopted, guardFailed } = await adoptEditorContent();
       if (adopted) toast(`已采纳 ${adopted} 条提案`, 'success');
       reportLegacyGuardFailures(guardFailed);
+      clearCanonSelection();
     } catch (e) {
       await settleAdoptFailure(e);
     }
@@ -18198,6 +19319,7 @@ async function applyAIWritingArticle(mode, article, chapterId = null) {
       const { adopted, guardFailed } = await adoptEditorContent();
       toast(adopted ? `已追加 AI 写作内容，并采纳 ${adopted} 条提案` : '已追加 AI 写作内容', 'success');
       reportLegacyGuardFailures(guardFailed);
+      clearCanonSelection();
     } catch (e) {
       await settleAdoptFailure(e);
     }
@@ -18263,7 +19385,7 @@ async function generateFromSavedBlueprint(id) {
     return;
   }
   if (state.aiWritePipelineRunning) {
-    toast('本次写作还在进行中：请等它结束，或先点进度卡上的「停止」', 'error');
+    toast('本次写作还在进行中：请等它结束，或点页面顶部的「停止本次写作」结束它', 'error');
     return;
   }
   // requirement 传 null：方向由这份蓝图本身承担（与"作者刚确认蓝图"那条路径同一语义）。
@@ -18315,6 +19437,14 @@ function showBlueprintConfirm(blueprint) {
   return new Promise((resolve) => {
     state.pendingBlueprint = resolve;
     const b = blueprint || {};
+    // 2026-12-19：模型可选输出的 new_foreshadow / side_touches 与其它额外字段在确认时保留，
+    // 不因确认框只认识六个字段而丢失（契约 §7 "若模型输出则保留"）。
+    const known = new Set(['scene_goal', 'plot_points', 'conflicts', 'character_changes', 'hook', 'references', 'target_words', 'new_foreshadow', 'side_touches']);
+    const extras = {};
+    for (const [k, v] of Object.entries(b)) {
+      if (!known.has(k) && v !== undefined && v !== null && v !== '') extras[k] = v;
+    }
+    state.pendingBlueprintExtras = extras;
     openModal({
       title: ' 章节蓝图 · 请确认或修改',
       body: `
@@ -18327,6 +19457,8 @@ function showBlueprintConfirm(blueprint) {
           <div class="field full"><label>出场角色状态变化</label><textarea id="bp-char-changes" rows="3">${esc(b.character_changes || '')}</textarea></div>
           <div class="field full"><label>下一章钩子</label><textarea id="bp-hook" rows="2">${esc(b.hook || '')}</textarea></div>
           <div class="field full"><label>参考设定（需要回扣的设定/伏笔）</label><textarea id="bp-references" rows="2">${esc(b.references || '')}</textarea></div>
+          <div class="field full"><label>新伏笔（可选，0～2 条，一条一行）</label><textarea id="bp-new-foreshadow" rows="2" placeholder="没有就留空；不强制每章埋">${esc(b.new_foreshadow || '')}</textarea></div>
+          <div class="field full"><label>支线触点 / 闲笔（可选）</label><textarea id="bp-side-touches" rows="2" placeholder="没有就留空；不设配额">${esc(b.side_touches || '')}</textarea></div>
           <div class="field"><label>目标字数</label><input id="bp-target-words" type="number" min="500" max="20000" step="100" value="${Number(b.target_words) || resolveTargetWords()}"></div>
         </div>`,
       footer: `
@@ -18406,6 +19538,29 @@ function reportClientLogSafe(payload) {
 }
 
 /**
+ * 写作管线的「停止本次写作」入口（2026-12-18）。
+ *
+ * 为什么不能只靠进度卡上的「停止」：
+ *   · 管线并非每秒都有可取消的进度卡（等蓝图确认弹窗、上下文装配切卡、直连非流式请求期间卡片
+ *     可能没有取消句柄）；
+ *   · 更致命的实测缺陷：蓝图确认弹窗被 ✕/取消 关闭时 closeModal() 以前没 resolve pendingBlueprint，
+ *     管线挂死、aiWritePipelineRunning 永不释放，进度卡也没有了——再点「AI 写作」只得到
+ *     "请点进度卡上的停止"，但根本没有卡片可点（作者截图报障）。
+ * 现在写作期间在页面顶部常驻「停止本次写作」条（#ai-write-stop-bar），不依赖进度卡是否还在：
+ * 点它会把等待中的弹窗 Promise 收口为取消、取消当前流式/慢通道任务，并在每个阶段边界抛出
+ * cancelled 错误让整条管线走 finally 释放互斥。
+ */
+let cancelActiveWritePipeline = null;
+function showWriteStopBar() {
+  const el = document.getElementById('ai-write-stop-bar');
+  if (el) el.hidden = false;
+}
+function hideWriteStopBar() {
+  const el = document.getElementById('ai-write-stop-bar');
+  if (el) el.hidden = true;
+}
+
+/**
  * 本条写作管线。
  *
  * @param requirement 作者在需求框里写的方向（可空）。
@@ -18430,10 +19585,39 @@ async function performToolbarAIWrite(requirement, opts = {}) {
       message: '[AI] 写作入口被拒：上一次写作仍在进行中（管线互斥）',
       context: { work_id: state.workId || null, chapter_id: Number(state.currentChapterId) || null }
     });
-    toast('本次写作还在进行中，请等它结束或先点进度卡上的「停止」', 'error');
+    toast('本次写作还在进行中：请等它结束，或点页面顶部的「停止本次写作」结束它', 'error');
     return;
   }
   state.aiWritePipelineRunning = true;
+  // 整个管线的取消令牌 + 常驻停止条（见 cancelActiveWritePipeline 的说明）。
+  const writeCancelToken = { cancelled: false };
+  // 2026-12-19（CR-32）：重新生成不能直接递归调用本函数（入口互斥此刻仍为 true，内层会立即被拒）——
+  // 记为标志，待 finally 释放互斥/停止条之后再发起新一轮。
+  let regenerateAfterFinish = false;
+  // 2026-12-19（CR-29）：本次管线创建/沿用的 draft 变更集 id；取消/重新生成/异常收尾时清理，
+  // 交给审稿/采纳时置 0；修订/adopt 失败保留草稿作为重试入口（不清理）。
+  let openCanonDraftId = 0;
+  const throwIfWriteCancelled = () => {
+    if (!writeCancelToken.cancelled) return;
+    const err = new Error('本次写作已取消');
+    err.cancelled = true;
+    throw err;
+  };
+  cancelActiveWritePipeline = () => {
+    writeCancelToken.cancelled = true;
+    // 等待中的弹窗（蓝图确认 / 提问 / 结果选择…）一律收口为取消：closeModal 会把各 pending*
+    // resolve(null)（含本日补上的 pendingBlueprint），否则管线会永远挂在那个 await 上。
+    // 2026-12-19（CR-04）：结果弹窗的等待句柄是 pendingAIFinal——此前漏在这里，
+    // 点停止时关不掉弹窗、Promise 不收口、finally 不释放互斥，已取消稿还能被点「替换」采纳。
+    if (state.pendingBlueprint || state.pendingAIQuestion || state.pendingAIInstruction
+      || state.pendingGenResult || state.pendingAIApply || state.pendingToolbarAIWrite
+      || state.pendingAIFinal) {
+      try { closeModal(); } catch (_) { /* 收口失败不阻断取消 */ }
+    }
+    // 当前进度卡上的取消动作（流式中止、慢通道作业取消等）。
+    try { if (currentProgressCard && typeof currentProgressCard.runCancel === 'function') currentProgressCard.runCancel(); } catch (_) { /* 单个取消失败不阻断管线收口 */ }
+  };
+  showWriteStopBar();
   // 本次写作的章节标题（`buildWritingDirectionFromBlueprint` 的兜底文案要用它）：
   // 在**入口**读一次，之后切章也不影响这一轮（与 writeChapterId 同一个理由）。
   const currentChapterTitle = (state.chapters || []).find((c) => Number(c.id) === Number(state.currentChapterId))?.title || '';
@@ -18451,6 +19635,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
   await withContextProgress(
     () => loadAIContext({ libraryRecallPhase: 'defer', omitLayers: REWRITE_OMIT_LAYERS, stage: 'draft' }),
     'AI 写作（0/3 准备）· 正在装配上下文（资料召回 + 分层装配，通常 10–30 秒）…');
+  throwIfWriteCancelled();
   const btn = $('[data-action="toolbar-ai-write"]');
   if (btn) btn.disabled = true;
   // 运行追踪：记录本次写作是被取消还是正常结束，用于收尾时的操作状态。
@@ -18488,6 +19673,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
     // 阶段 A：澄清 → 章节蓝图
     // 每一次写作都从这里开始：不再有"沿用已保存蓝图"的分支（2026-10-04）。
     while (maxTurns-- > 0) {
+      throwIfWriteCancelled();
       let jobMeta = null;
       let parsed;
       // 「按已保存蓝图生成正文」：蓝图已经定好了，这一轮**不再向模型要蓝图**
@@ -18547,6 +19733,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
         );
         raw = jobMeta.output || '';
       }
+      throwIfWriteCancelled();
       if (!usePreseeded && !raw.trim()) {
         // N-02：把原始输出挂到错误上，供错误弹窗回显（此前失败只有瞬态 toast，用户看不到任何原因）。
         const err = new Error('AI 没有返回内容');
@@ -18584,6 +19771,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
         // 每一次都让作者确认：这正是"先出蓝图"的意义 —— 他能改、能重规划、也能跳过。
         const confirmed = await showBlueprintConfirm(parsed.blueprint);
         if (confirmed === null) return; // 作者取消
+        throwIfWriteCancelled();
         let blueprintSaved = false;
         if (!confirmed.skip && state.currentChapterId) {
           try {
@@ -18628,7 +19816,90 @@ async function performToolbarAIWrite(requirement, opts = {}) {
           } catch (_) { /* 方向刷新失败不阻断写作：使用已取得正典上下文，资料层视为暂时不可用 */ }
           timing.round('context', Date.now() - ctxStartedAt, { via: 'assembler' });
         }
-        const prosePrompt = buildAIWritingProsePrompt(initial, blueprintForProse, target);
+        throwIfWriteCancelled();
+
+        // ── 2026-12-19（契约 §7）：手动 AI 写作链路的「AI 设定修改」───────────────────
+        // 顺序：蓝图确认 → ①成文前设定修改判断（AI 草稿）→ 创建 change set → ②成文（按草稿正典写）
+        // → 既有质检/修复 → ③成文后设定提取并追加 → 结果弹窗（逐条审阅）。
+        // 判断/提取失败都不阻断成文，但必须如实提示（降级为空 changes）。
+        const canonDraft = { changeSet: null, planChanges: null, summary: '', judgeDegraded: false, extractDegraded: false, feedback: [] };
+        const canonDirectOpts = () => ({
+          model: policyModel('fast'),
+          maxTokens: withThinkingHeadroom(4096),
+          reasoningEffort: 'low',
+          temperature: 0.2
+        });
+        const runCanonDirect = async (prompt) => {
+          try {
+            return await directAIWrite([{ role: 'user', content: prompt }], canonDirectOpts());
+          } catch (e) {
+            reportClientLog({ level: 'warn', kind: 'canon_ai_failed', message: `[设定修改] 直连调用失败：${e.message}` });
+            return null;
+          }
+        };
+        // ① 成文前：AI 设定修改判断（草稿态，不直接改设定库）
+        {
+          const prePrompt = buildAICanonChangePrompt({ phase: 'pre', initial, blueprint: blueprintForProse });
+          const preReply = await runCanonDirect(prePrompt);
+          const parsedPre = parseCanonChangeOutput(preReply);
+          if (!parsedPre.ok) {
+            canonDraft.judgeDegraded = true;
+            reportClientLog({
+              level: 'warn', kind: 'canon_pre_judge_degraded',
+              message: `[设定修改] 成文前设定修改判断未获得有效 JSON（${parsedPre.error || 'unknown'}），本次按空变更继续成文`,
+              context: { work_id: state.workId || null, chapter_id: writeChapterId, chars: String(preReply || '').length }
+            });
+            toast('本次未能判断设定修改：AI 未返回有效的设定修改 JSON，将按现有设定继续成文', 'info');
+          } else {
+            canonDraft.planChanges = parsedPre.changes;
+            canonDraft.summary = parsedPre.summary;
+          }
+        }
+        throwIfWriteCancelled();
+        // 创建 manual draft change set（空 changes 也允许；创建失败不阻断写作，草稿变更仍会进成文提示词）
+        if (!canonDraft.judgeDegraded) {
+          try {
+            const created = await api('/novel/canon/change-sets', {
+              method: 'POST',
+              body: {
+                work_id: state.workId || state.work?.id || null,
+                chapter_id: writeChapterId || undefined,
+                mode: 'manual',
+                summary: canonDraft.summary || '',
+                changes: Array.isArray(canonDraft.planChanges) ? canonDraft.planChanges : []
+              }
+            });
+            if (created && created.change_set) {
+              canonDraft.changeSet = created.change_set;
+              openCanonDraftId = Number(created.change_set.id) || 0;
+            } else {
+              reportClientLog({ level: 'warn', kind: 'canon_change_set_create_empty', message: '[设定修改] 创建 change set 未返回 change_set（服务端可能尚未支持），本次不展示设定修改面板' });
+            }
+          } catch (e) {
+            // 建集失败（包括服务端因题材边界/校验拒绝变更）：不能再把这份未通过校验的 changes 当作草稿正典
+            // 喂进成文提示词——否则成文会按越界/非法设定写下去。降级为按现有设定与题材边界成文。
+            canonDraft.planChanges = null;
+            reportClientLog({ level: 'warn', kind: 'canon_change_set_create_failed', message: `[设定修改] 创建 change set 失败（不阻断成文，已丢弃草稿变更）：${e.message}` });
+            toast('设定修改草稿未能保存到设定库（不影响成文）：' + e.message, 'info');
+          }
+        }
+        throwIfWriteCancelled();
+        // ②-③ 循环：成文 → 质检/修复 → 成文后设定提取 → 结果弹窗；「按我的设定重新成书」进入下一轮。
+        // 上限 6 轮，避免服务端/模型异常时无限循环；达上限时如实提示并保留当前草稿。
+        const MAX_CANON_ROUNDS = 6;
+        for (let canonRound = 0; canonRound < MAX_CANON_ROUNDS; canonRound += 1) {
+        throwIfWriteCancelled();
+        // 本次草稿正典：change_set（revise 后是新 items）或原始 planChanges（建集失败时仍可用于成文）
+        const draftForPrompt = canonDraft.changeSet
+          ? { changeSet: canonDraft.changeSet, changes: null }
+          : { changeSet: null, changes: canonDraft.planChanges };
+        state.activeCanonDraft = { changeSet: draftForPrompt.changeSet, changes: draftForPrompt.changes };
+        const canonPromptOpts = {
+          canonChangeSet: draftForPrompt.changeSet,
+          canonChanges: draftForPrompt.changes,
+          canonFeedback: canonDraft.feedback
+        };
+        const prosePrompt = buildAIWritingProsePrompt(initial, blueprintForProse, target, canonPromptOpts);
         // 阶段 B（2/3）：按蓝图成文——质量优先模式：直连流式（快，正文逐字可见）+ flash 质检轮（保质量）。
         // 直连不可用或质检发现硬伤时自动回退 harness 精写内核。
         let proseData = null;
@@ -18663,6 +19934,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
             'AI 写作（2/3 成文）· 精写内核生成中（这一步最慢，通常 2–6 分钟）…'
           );
         }
+        throwIfWriteCancelled();
         let article = parseAIWritingOutput(proseData.text ?? proseData.output ?? '').finalText || '';
         //  成文轮如实记账：TTFT 只有流式直连测得出来，慢通道记 null（不假装有数）。
         // token 明细（缓存命中 / 思考占比）同样只有流式直连才有 usage；慢通道拿不到就不编。
@@ -18721,7 +19993,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
           const verifyCard = showAITaskProgress('AI 写作（2/3 质检）· 正在核对蓝图达成与一致性…');
           let verifiedHash = '';
           try {
-            verdict = await verifyAIDraft(blueprintForProse, article, target);
+            verdict = await verifyAIDraft(blueprintForProse, article, target, { canonChangeSet: draftForPrompt.changeSet, canonChanges: draftForPrompt.changes });
           } finally {
             verifyCard.close();
           }
@@ -18754,6 +20026,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
             const repairRun = await longTextRunTask('repair_full', {
               text: article, chapterId: writeChapterId, issues: verdict.issues,
               blueprint: blueprintForProse, targetWords: target, singleRunByCaller: true,
+              canonChangeSet: draftForPrompt.changeSet, canonChanges: draftForPrompt.changes,
               currentText: () => longTextLiveEditorText(article)
             });
             if (repairRun.mode === 'segmented') {
@@ -18765,7 +20038,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
             } else {
             //  质检不合格 → 精写内核返工：这是「一次成文没写对」的真实代价，必须单独记一笔
             proseData = await runHarnessJob(
-              { ...jobBase, prompt: buildAIWriteRepairPrompt(article, verdict.issues, blueprintForProse, target) },
+              { ...jobBase, prompt: buildAIWriteRepairPrompt(article, verdict.issues, blueprintForProse, target, { canonChangeSet: draftForPrompt.changeSet, canonChanges: draftForPrompt.changes }) },
               'AI 写作（2/3 成文）· 精写内核修复硬伤中…'
             );
             }
@@ -18778,7 +20051,8 @@ async function performToolbarAIWrite(requirement, opts = {}) {
               needsLedger = false; // 修复走 harness：内核已做一致性/红线自检并提交入账提案
               blockedDraft = false;
             } else if (blockedDraft) {
-              toast('检测到章节边界或未登记实体硬伤，且自动修复未返回正文：已停止写入，请人工修改后重试。', 'error');
+              // 2026-12-19：硬伤口径改为章界/题材边界/草稿正典（不再有"未登记实体硬伤"这一口径）。
+              toast('检测到章节边界、题材边界或草稿正典硬伤，且自动修复未返回正文：已停止写入，请人工修改后重试。', 'error');
               return;
             }
           }
@@ -18788,7 +20062,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
           if (contentHashOf(article) !== verifiedHash) {
             const reverifyCard = showAITaskProgress('AI 写作（2/3 质检）· 修复后复验…');
             try {
-              verdict = await verifyAIDraft(blueprintForProse, article, target);
+              verdict = await verifyAIDraft(blueprintForProse, article, target, { canonChangeSet: draftForPrompt.changeSet, canonChanges: draftForPrompt.changes });
             } finally {
               reverifyCard.close();
             }
@@ -18810,6 +20084,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
         // 继续追加——这是 AI 味最直接的来源之一，也会把已经成立的章尾（沉默/动作/悬而未决的
         // 对白）继续写下去。真实"漏写必要情节"由上面的质检 issues 表达并走修复；篇幅短但剧情
         // 完整时保留短稿，只提示作者，不自动续写。
+        throwIfWriteCancelled();
         const lengthStatus = classifyChapterLength(article, target, verdict, (proseData && proseData.generation) || null);
         const WQ = writingQualityModule();
         const blueprintStatus = WQ && typeof WQ.blueprintStatusOf === 'function'
@@ -18847,6 +20122,63 @@ async function performToolbarAIWrite(requirement, opts = {}) {
           });
           proseData.scan = { enabled: true, total: fullScan.total || 0, hits: fullScan.hits || [] };
         } catch (_) { /* 扫描失败不阻塞交付 */ }
+        // ③ 成文后设定提取：只记录正文里真的发生的变化，追加到同一 change set（PATCH append_changes）。
+        // 失败不阻断正文交付，但如实提示（作者要知道"正文里新增的设定没自动记进草稿"）。
+        {
+          const postPrompt = buildAICanonChangePrompt({
+            phase: 'post', article,
+            changeSet: canonDraft.changeSet,
+            fallbackChanges: canonDraft.changeSet ? null : canonDraft.planChanges
+          });
+          const postReply = await runCanonDirect(postPrompt);
+          const parsedPost = parseCanonChangeOutput(postReply);
+          if (!parsedPost.ok) {
+            canonDraft.extractDegraded = true;
+            reportClientLog({
+              level: 'warn', kind: 'canon_post_extract_degraded',
+              message: `[设定修改] 成文后设定提取未获得有效 JSON（${parsedPost.error || 'unknown'}），正文已生成但未追加设定变更`,
+              context: { work_id: state.workId || null, chapter_id: writeChapterId, chars: String(postReply || '').length }
+            });
+            toast('成文后设定提取未能完成：正文已生成，但新增/修改的设定未写入设定修改草稿（可在采纳后手动调整）', 'info');
+          } else if (parsedPost.changes.length) {
+            const csId = Number(canonDraft.changeSet && canonDraft.changeSet.id) || 0;
+            if (csId) {
+              try {
+                const patched = await api(`/novel/canon/change-sets/${csId}`, {
+                  method: 'PATCH',
+                  body: { append_changes: parsedPost.changes, summary: parsedPost.summary || canonDraft.changeSet.summary || '' }
+                });
+                if (patched && patched.change_set) {
+                  canonDraft.changeSet = patched.change_set;
+                  openCanonDraftId = Number(patched.change_set.id) || openCanonDraftId;
+                }
+                else reportClientLog({ level: 'warn', kind: 'canon_change_set_patch_empty', message: '[设定修改] PATCH 追加设定变更未返回 change_set（服务端可能尚未支持），保留原变更集展示' });
+              } catch (e) {
+                canonDraft.extractDegraded = true;
+                reportClientLog({ level: 'warn', kind: 'canon_change_set_patch_failed', message: `[设定修改] 追加成文后设定提取失败（不阻断交付）：${e.message}` });
+                toast('成文后设定变更追加失败（不影响正文）：' + e.message, 'info');
+              }
+            } else if (!canonDraft.judgeDegraded) {
+              // 建集失败但提取出了变化：按全部变化补建一次 change set（仍失败则不展示面板，不伪造 id）。
+              try {
+                const allChanges = [...(Array.isArray(canonDraft.planChanges) ? canonDraft.planChanges : []), ...parsedPost.changes];
+                const created = await api('/novel/canon/change-sets', {
+                  method: 'POST',
+                  body: {
+                    work_id: state.workId || state.work?.id || null, chapter_id: writeChapterId || undefined,
+                    mode: 'manual', summary: parsedPost.summary || canonDraft.summary || '', changes: allChanges
+                  }
+                });
+                if (created && created.change_set) {
+                  canonDraft.changeSet = created.change_set;
+                  openCanonDraftId = Number(created.change_set.id) || 0;
+                }
+              } catch (e) {
+                reportClientLog({ level: 'warn', kind: 'canon_change_set_recreate_failed', message: `[设定修改] 补建 change set 失败（不阻断交付）：${e.message}` });
+              }
+            }
+          }
+        }
         //  收口：把这一轮的真实通道/模型/耗时交给埋点（口径 A 的终点就在这里）。
         // 此前这三项从来没被传进来过，于是 ai_eval_events 里 ms 恒为 0、channel/model 恒为空串 ——
         // 测量口径失效，"提速有没有生效"就永远无法被证明。
@@ -18854,37 +20186,122 @@ async function performToolbarAIWrite(requirement, opts = {}) {
         state.lastAIWriteContext = {
           article, target, chapterId: writeChapterId, blueprint: blueprintForProse,
           lengthStatus, blueprintStatus,
+          canonChangeSet: canonDraft.changeSet,
           missingBeatIds: (blueprintStatus && Array.isArray(blueprintStatus.unresolved)) ? blueprintStatus.unresolved.map((x) => (typeof x === 'string' ? x : x && x.id)).filter(Boolean) : [],
           generation: (proseData && proseData.generation) || null,
           reason: (verdict && verdict.reason) || '',
         };
-        const mode = await showAIWritingResult(article, proseData.scan, proseData.proposals, target, proseData && proseData.job_id, {
-          chapterId: writeChapterId,
-          channel: proseRoute,
-          model: policyModel('fast'),
-          ms: writeTiming.total_ms,
-          timing: writeTiming,
-          lengthStatus,
-          blueprintStatus,
-          deferred: (verdict && verdict.deferred) || []
-        });
-        if (mode === null) {
-          // 作者自己关掉了结果弹窗：不是失败，但**必须留痕**——否则日志里这次写作就等于
-          // "消失了"，事后无法区分"他没看"和"系统没给"（2026-10-04 静默失败排查）。
-          reportClientLogSafe({
-            level: 'info', kind: 'ai_write_result_closed',
-            message: '[AI] 结果弹窗被关闭，未写入正文（作者自己关的）',
-            context: { work_id: state.workId || null, chapter_id: writeChapterId, chars: String(article || raw || '').length }
-          });
+        throwIfWriteCancelled();
+        // 结果弹窗处理：正常采纳/审稿/重新生成，以及「按我的设定重新成书」+ 修订失败/达上限后**重开同一弹窗**
+        // （CR-29：旧实现修订失败直接 return，弹窗已关、草稿与决策都无入口；P3-13：旧实现达上限前先 revise，
+        //   新集从未展示、旧集已 superseded）。
+        let advanceCanonRound = false;
+        for (let resultAttempt = 0; resultAttempt < 6; resultAttempt += 1) {
+          // 修订失败/达上限后重开前同样检查取消：停止条取消后不得再开结果弹窗（CR-04）。
+          throwIfWriteCancelled();
+          const resultMeta = {
+            chapterId: writeChapterId,
+            channel: proseRoute,
+            model: policyModel('fast'),
+            ms: writeTiming.total_ms,
+            timing: writeTiming,
+            lengthStatus,
+            blueprintStatus,
+            deferred: (verdict && verdict.deferred) || [],
+            canonChangeSet: canonDraft.changeSet,
+            canonJudgeDegraded: canonDraft.judgeDegraded,
+            canonExtractDegraded: canonDraft.extractDegraded,
+            // 第 6 轮（canonRound === MAX_CANON_ROUNDS - 1）已达上限：不再展示「按我的设定重新成书」。
+            canonReviseLimitReached: canonRound >= MAX_CANON_ROUNDS - 1,
+          };
+          // 修订失败/达上限后重开的是同一份结果：不再重复记 generate 埋点/落草稿（meta.reopen）。
+          if (resultAttempt > 0) resultMeta.reopen = true;
+          const mode = await showAIWritingResult(article, proseData.scan, proseData.proposals, target, proseData && proseData.job_id, resultMeta);
+          // 2026-12-19（CR-04）：停止条取消后不得继续 apply / revise —— 结果 Promise 返回后立刻检查，
+          // 命中则走 cancelled 分支（catch 落草稿、finally 释放互斥并清理未使用的 draft 变更集）。
+          throwIfWriteCancelled();
+          if (mode === null) {
+            // 未采纳就关窗/取消：草稿变更集不再有人用 → 清理（CR-29）。
+            discardCanonDraftSet(openCanonDraftId);
+            openCanonDraftId = 0;
+            // 作者自己关掉了结果弹窗：不是失败，但**必须留痕**——否则日志里这次写作就等于
+            // "消失了"，事后无法区分"他没看"和"系统没给"（2026-10-04 静默失败排查）。
+            reportClientLogSafe({
+              level: 'info', kind: 'ai_write_result_closed',
+              message: '[AI] 结果弹窗被关闭，未写入正文（作者自己关的）',
+              context: { work_id: state.workId || null, chapter_id: writeChapterId, chars: String(article || raw || '').length }
+            });
+            return;
+          }
+          if (mode === 'review') {
+            // 先审稿再应用：草稿变更集随审稿→合并保留，这里不清理；返回后 finally 释放互斥与停止条（CR-05）。
+            openCanonDraftId = 0;
+            return;
+          }
+          if (mode === 'regenerate') {
+            // 重新生成从蓝图起走全新一轮并新建变更集：旧 draft 清理；新一轮等 finally 释放后再发起（CR-32）。
+            discardCanonDraftSet(openCanonDraftId);
+            openCanonDraftId = 0;
+            regenerateAfterFinish = true;
+            return;
+          }
+          if (mode === 'revise_canon') {
+            // 「按我的设定重新成书」：收集的拒绝/编辑/备注交给 revise 生成新 change_set，
+            // 再用新 items + 作者反馈重新成文——不重走蓝图确认；旧稿按既有草稿保存机制保留。
+            const reviseReq = state.pendingCanonRevise;
+            state.pendingCanonRevise = null;
+            state.pendingCanonSelection = null;
+            const csId = Number((reviseReq && reviseReq.changeSetId) || (canonDraft.changeSet && canonDraft.changeSet.id)) || 0;
+            if (!reviseReq || !csId) {
+              toast('按我的设定重新成书失败：当前没有可修订的设定变更集（当前结果仍可采纳或审稿）', 'error');
+              continue; // 重开结果弹窗，保留当前草稿与重试入口
+            }
+            if (canonRound >= MAX_CANON_ROUNDS - 1) {
+              // P3-13：已达 6 轮上限时不再调用 revise（旧实现先建新 draft 再被上限拦下，旧集已 superseded）。
+              toast('按你的设定反复重新成书已达上限（6 轮）：未再修订设定草稿，当前结果仍可采纳或审稿', 'error');
+              continue; // 重开结果弹窗（此时不再提供「按我的设定重新成书」）
+            }
+            let revised = null;
+            try {
+              revised = await api(`/novel/canon/change-sets/${csId}/revise`, {
+                method: 'POST',
+                body: { decisions: Array.isArray(reviseReq.decisions) ? reviseReq.decisions : [], note: reviseReq.note || '' }
+              });
+            } catch (e) {
+              toast('按我的设定重新成书失败：' + e.message + '（当前草稿仍在，可重试）', 'error');
+              continue; // 重开结果弹窗：作者可调整后重试，或改用采纳/审稿（CR-29 重试入口）
+            }
+            const newSet = revised && revised.change_set;
+            if (!newSet || !Array.isArray(newSet.items)) {
+              toast('按我的设定重新成书失败：服务端未返回新的设定变更草稿（当前草稿仍在，可重试）', 'error');
+              continue; // 同上
+            }
+            canonDraft.changeSet = newSet;
+            canonDraft.planChanges = null;
+            canonDraft.feedback = Array.isArray(revised.feedback) ? revised.feedback : [];
+            canonDraft.extractDegraded = false;
+            canonDraft.summary = String(newSet.summary || canonDraft.summary || '');
+            openCanonDraftId = Number(newSet.id) || 0;
+            advanceCanonRound = true;
+            break;
+          }
+          await applyAIWritingArticle(mode, article, writeChapterId);
+          if (needsLedger) scheduleLedgerProposalJob(article); // 不阻塞交付，后台整理提案
+          // adopt 失败时 applyAIWritingArticle 会把 pendingCanonSelection 还原（保留重试入口，CR-29）：
+          // 此时草稿保留不清理；成功时服务端已随事务应用，也不需要清理。
+          openCanonDraftId = 0;
           return;
         }
-        if (mode === 'regenerate') return performToolbarAIWrite(requirement);
-        await applyAIWritingArticle(mode, article, writeChapterId);
-        if (needsLedger) scheduleLedgerProposalJob(article); // 不阻塞交付，后台整理提案
+        if (advanceCanonRound) continue; // 用新 change_set / 反馈进入下一轮成文
+        toast('按你的设定重新成书未完成：已多次重开结果弹窗仍未成功，已停止；当前草稿设定仍保留', 'error');
+        return;
+        } // end for (canonRound)
+        toast('按你的设定反复重新成书已达上限（6 轮）：已停止，未改动本章正文；当前草稿保留，可稍后重试或调整后采纳', 'error');
         return;
       }
 
       if (parsed.finalText) {
+        throwIfWriteCancelled();
         // 模型跳过蓝图直接给了正文（降级路径，兼容旧行为）
         // 但"跳过蓝图"不等于"跳过校验"：这条路径同样可能收到规划/蓝图（2026-10-01 事故
         // 就是从这里进了章节正文）。此处只拦不重试——蓝图轮还没走过确认，重生成一次更划算的是
@@ -18903,13 +20320,19 @@ async function performToolbarAIWrite(requirement, opts = {}) {
           ms: writeTiming.total_ms,
           timing: writeTiming
         });
+        // 2026-12-19（CR-04）：取消后不得继续 apply —— 结果 Promise 返回后立刻检查取消令牌。
+        throwIfWriteCancelled();
         if (mode === null) return;
-        if (mode === 'regenerate') return performToolbarAIWrite(requirement);
+        // 2026-12-19（CR-05）：审稿已由 ai-writing-review 分支启动；这里直接返回让 finally 释放互斥与停止条。
+        if (mode === 'review') return;
+        // 2026-12-19（CR-32）：待 finally 释放互斥/停止条后再发起新一轮（旧实现在互斥仍为 true 时递归，内层被拒）。
+        if (mode === 'regenerate') { regenerateAfterFinish = true; return; }
         await applyAIWritingArticle(mode, parsed.finalText, writeChapterId);
         return;
       }
 
       if (parsed.question) {
+        throwIfWriteCancelled();
         //  提问轮的**产出是一句问句，不是稿子**：问句已经被下面这个弹窗展示给作者了，
         // 这一轮任务就算交付完毕 —— 必须立刻标记已应用，否则它会一直挂在恢复条上显示
         // 「AI 写作：已完成，结果待应用 · 产出 144 字符」+「取回结果并应用」，
@@ -18927,6 +20350,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
       }
 
       // 兜底：按最终结果处理
+      throwIfWriteCancelled();
       const writeTiming = timing.summary();
       const mode = await showAIWritingResult(raw, jobMeta && jobMeta.scan, jobMeta && jobMeta.proposals, targetWords, jobMeta && jobMeta.job_id, {
         chapterId: writeChapterId,
@@ -18935,8 +20359,13 @@ async function performToolbarAIWrite(requirement, opts = {}) {
         ms: writeTiming.total_ms,
         timing: writeTiming
       });
+      // 2026-12-19（CR-04）：取消后不得继续 apply —— 结果 Promise 返回后立刻检查取消令牌。
+      throwIfWriteCancelled();
       if (mode === null) return;
-      if (mode === 'regenerate') return performToolbarAIWrite(requirement);
+      // 2026-12-19（CR-05）：审稿已由 ai-writing-review 分支启动；这里直接返回让 finally 释放互斥与停止条。
+      if (mode === 'review') return;
+      // 2026-12-19（CR-32）：待 finally 释放互斥/停止条后再发起新一轮。
+      if (mode === 'regenerate') { regenerateAfterFinish = true; return; }
       await applyAIWritingArticle(mode, raw, writeChapterId);
       return;
     }
@@ -19007,10 +20436,25 @@ async function performToolbarAIWrite(requirement, opts = {}) {
     }
   } finally {
     if (btn) btn.disabled = false;
+    // 2026-12-19（CR-29）：异常/取消收尾时，本次创建且尚未交给审稿或采纳的 draft 变更集要清理，
+    // 否则 setting_change_sets/items 随每次失败累积（正常取消/重新生成路径已在上面清理并置 0）。
+    if (openCanonDraftId) {
+      discardCanonDraftSet(openCanonDraftId);
+      openCanonDraftId = 0;
+    }
+    state.activeCanonDraft = null; // 本次写作的草稿设定变更只在本轮内有效，不泄漏到下一次调用
     state.aiWritePipelineRunning = false; // 入口互斥的释放点（只由本函数置位，见 state 里的说明）
+    cancelActiveWritePipeline = null;
+    hideWriteStopBar();
     // 运行追踪：整条「AI 写本章」管线（蓝图→成文→质检→补足）收尾时，
     // 才把长流程操作关闭——阶段函数内不 flush，否则多阶段管线会被切碎成多条操作。
     if (typeof traceFlushLong === 'function') traceFlushLong(traceWriteCancelled ? 'cancelled' : 'done');
+    // 2026-12-19（CR-32）：「重新生成」等互斥与停止条都释放之后再发起新一轮；
+    // 旧实现直接递归调用本函数，内层入口看到 aiWritePipelineRunning 仍为 true 就拒绝并 toast。
+    if (regenerateAfterFinish) {
+      regenerateAfterFinish = false;
+      try { await performToolbarAIWrite(requirement); } catch (_) { /* 新一轮自己会报告失败 */ }
+    }
   }
 }
 
@@ -19245,6 +20689,9 @@ async function refineLongTextFull(info, review, confirmedIssues) {
   try {
     const run = await longTextRunTask('revision_full', {
       text: info.article, chapterId: revisionChapterId, issues: confirmed,
+      canonChangeSet: info && info.canonChangeSet || null,
+      canonChanges: info && info.canonChanges || null,
+      canonDecisions: info && Array.isArray(info.canonDecisions) ? info.canonDecisions : [],
       currentText: () => (Number(state.currentChapterId) === Number(revisionChapterId)
         ? longTextLiveEditorText(info.article)
         : info.article),
@@ -19258,14 +20705,14 @@ async function refineLongTextFull(info, review, confirmedIssues) {
     if (run.mode === 'single') {
       const revised = String(run.merged || '');
       if (!revised.trim()) throw new Error('修稿结果为空');
-      showReviewDiff(info.article, revised, { checklist: confirmed.length, chapterId: revisionChapterId, baseFingerprint: info.baseChapterFingerprint || null, findings: patchSafetyVerify(info.article, revised, patchSafetyOptions(revisionChapterId)) });
+      showReviewDiff(info.article, revised, { checklist: confirmed.length, chapterId: revisionChapterId, baseFingerprint: info.baseChapterFingerprint || null, findings: patchSafetyVerify(info.article, revised, patchSafetyOptions(revisionChapterId)), ...canonReviewSelectionOf(info) });
       return;
     }
     if (!run.merged) {
       showLongTextIncomplete('修稿（整片重写）', run, () => refineLongTextFull(info, review, confirmed));
       return;
     }
-    showReviewDiff(info.article, run.merged, { checklist: confirmed.length, chapterId: revisionChapterId, baseFingerprint: info.baseChapterFingerprint || null, findings: patchSafetyVerify(info.article, run.merged, patchSafetyOptions(revisionChapterId)) });
+    showReviewDiff(info.article, run.merged, { checklist: confirmed.length, chapterId: revisionChapterId, baseFingerprint: info.baseChapterFingerprint || null, findings: patchSafetyVerify(info.article, run.merged, patchSafetyOptions(revisionChapterId)), ...canonReviewSelectionOf(info) });
     toast(`整章分 ${run.plan.segments.length} 片重写完成（覆盖清单通过）`, 'success');
     longTextClearRun();
   } catch (e) {
@@ -19387,6 +20834,9 @@ function buildAIOutlineMessages() {
 当前章节/场景：${chapter.title || ''}
 大纲摘要：${chapter.summary || '无'}
 当前正文梗概：${content.slice(0, 2000) || '无'}
+
+本作大纲 · 故事基石（核心概念/主题/三幕/冲突）：
+${buildStoryBibleBlock() || '（未填写）'}
 
 相关设定：${terms.map((t) => `【${t.title}】${(t.content || '').slice(0, 120)}`).join('\n') || '无'}
 角色：${chars.map((c) => `${c.name}（${c.identity || ''}）`).join('、') || '无'}
@@ -20465,6 +21915,20 @@ async function handleAction(action, actionEl, e) {
         break;
       }
 
+      case 'ai-write-stop': {
+        // 页面顶部常驻的「停止本次写作」：不依赖进度卡是否还在（等蓝图确认/上下文装配/卡片被替换时也能停）。
+        if (typeof cancelActiveWritePipeline === 'function') {
+          cancelActiveWritePipeline();
+          toast('正在停止本次写作…', 'info');
+        } else {
+          // 没有登记在跑的写作管线（理论不该出现）：至少把残留的进度卡/任务取消掉，避免互斥卡死。
+          try { if (currentProgressCard && typeof currentProgressCard.runCancel === 'function') currentProgressCard.runCancel(); } catch (_) {}
+          hideWriteStopBar();
+          toast('当前没有正在进行的写作', 'info');
+        }
+        break;
+      }
+
       case 'back-works':
         if (!(await ensureSavedBeforeNavigation())) break;
         state.workId = null;
@@ -20689,6 +22153,15 @@ async function handleAction(action, actionEl, e) {
         openWorkModal(work);
         break;
       }
+
+      // 2026-12-19：题材与手感设置（GET/PUT /novel/genre_contract）。
+      case 'open-genre-settings':
+        await openGenreSettingsModal();
+        break;
+
+      case 'save-genre-settings':
+        await saveGenreSettings();
+        break;
 
       case 'save-work': {
         const modal = $('.modal');
@@ -20916,6 +22389,39 @@ async function handleAction(action, actionEl, e) {
         break;
       }
 
+      case 'batch-delete-chapters':
+        openBatchDeleteChaptersModal();
+        break;
+
+      case 'batch-del-select-all':
+        $$('.batch-del-check').forEach((el) => { el.checked = true; });
+        updateBatchDeleteCount();
+        break;
+
+      case 'batch-del-clear':
+        $$('.batch-del-check').forEach((el) => { el.checked = false; });
+        updateBatchDeleteCount();
+        break;
+
+      case 'batch-del-select-range': {
+        const from = Math.max(1, Number(($('#batch-del-from') || {}).value) || 1);
+        const to = Math.max(from, Number(($('#batch-del-to') || {}).value) || from);
+        let hit = 0;
+        $$('.batch-del-check').forEach((el) => {
+          const idx = Number(el.dataset.index) || 0;
+          const selected = idx >= from && idx <= to;
+          el.checked = selected;
+          if (selected) hit += 1;
+        });
+        updateBatchDeleteCount();
+        if (!hit) toast(`章号范围 ${from}-${to} 内没有章节`, 'warn');
+        break;
+      }
+
+      case 'batch-delete-confirm':
+        await batchDeleteSelectedChapters(batchDeleteCheckedIds());
+        break;
+
       case 'save-chapter': {
         const modal = $('.modal');
         const data = collectModalData(modal);
@@ -21095,28 +22601,38 @@ async function handleAction(action, actionEl, e) {
       }
 
       case 'ai-writing-insert': {
+        // 2026-12-19：设定修改决策必须在关弹窗前收集（关窗后 DOM 被清空）；编辑值非法时不关窗。
+        const canonSel = captureCanonSelection();
+        if (!canonSel.ok) { toast(canonSel.error || '设定修改的编辑值不是合法 JSON，请修正后再提交', 'error'); break; }
         const resolve = state.pendingAIFinal;
         state.pendingAIFinal = null;
         // R03：勾选集合必须在 closeModal() 之前固化（关窗后 DOM 已被清空）
         state.pendingProposalSelection = captureProposalSelection();
+        state.pendingCanonSelection = canonSel;
         closeModal();
         if (resolve) resolve('insert');
         break;
       }
 
       case 'ai-writing-replace': {
+        const canonSel = captureCanonSelection();
+        if (!canonSel.ok) { toast(canonSel.error || '设定修改的编辑值不是合法 JSON，请修正后再提交', 'error'); break; }
         const resolve = state.pendingAIFinal;
         state.pendingAIFinal = null;
         state.pendingProposalSelection = captureProposalSelection();
+        state.pendingCanonSelection = canonSel;
         closeModal();
         if (resolve) resolve('replace');
         break;
       }
 
       case 'ai-writing-append': {
+        const canonSel = captureCanonSelection();
+        if (!canonSel.ok) { toast(canonSel.error || '设定修改的编辑值不是合法 JSON，请修正后再提交', 'error'); break; }
         const resolve = state.pendingAIFinal;
         state.pendingAIFinal = null;
         state.pendingProposalSelection = captureProposalSelection();
+        state.pendingCanonSelection = canonSel;
         closeModal();
         if (resolve) resolve('append');
         break;
@@ -21125,19 +22641,51 @@ async function handleAction(action, actionEl, e) {
       case 'ai-writing-regenerate': {
         const resolve = state.pendingAIFinal;
         state.pendingAIFinal = null;
+        state.pendingCanonSelection = null;
+        state.pendingCanonRevise = null;
         closeModal();
         if (resolve) resolve('regenerate');
         break;
       }
 
+      case 'ai-writing-revise-canon': {
+        // 按我的设定重新成书：收集拒绝/编辑/备注 → 由管线调 revise 生成新 change_set → 重新成文（不重走蓝图确认）。
+        const canonSel = captureCanonSelection();
+        if (!canonSel.ok) { toast(canonSel.error || '设定修改的编辑值不是合法 JSON，请修正后再提交', 'error'); break; }
+        const info = state.pendingAIArticle || {};
+        const csId = Number(canonSel.changeSetId) || Number(info.canonChangeSet && info.canonChangeSet.id) || 0;
+        if (!csId) { toast('当前没有可修订的设定变更草稿（本次未创建设定变更集）', 'error'); break; }
+        const noteEl = $('#canon-revise-note');
+        const reviseNote = String((noteEl && noteEl.value) || '').trim();
+        const resolve = state.pendingAIFinal;
+        state.pendingAIFinal = null;
+        state.pendingProposalSelection = captureProposalSelection();
+        state.pendingCanonSelection = canonSel;
+        state.pendingCanonRevise = { changeSetId: csId, decisions: canonSel.decisions, note: reviseNote };
+        closeModal();
+        if (resolve) resolve('revise_canon');
+        break;
+      }
+
       case 'ai-writing-review': {
+        const canonSel = captureCanonSelection();
+        if (!canonSel.ok) { toast(canonSel.error || '设定修改的编辑值不是合法 JSON，请修正后再提交', 'error'); break; }
         // 草稿链标记：这份审稿/修稿的"原文"是 AI 写作草稿，不是章节正文（合并闸门要以正文为基准）。
-        const info = state.pendingAIArticle ? { ...state.pendingAIArticle, fromDraft: true } : null;
+        // 2026-12-19（CR-05/CR-06）：设定决策一起带进审稿 info（审稿/修稿 prompt 要用），
+        // 并且必须把结果弹窗的等待 Promise 收口为 'review'——旧实现只清空句柄不 resolve，
+        // 导致 await showAIWritingResult 永不返回、finally 不执行、互斥与停止条永久泄漏。
+        const info = state.pendingAIArticle
+          ? { ...state.pendingAIArticle, fromDraft: true, canonDecisions: Array.isArray(canonSel.decisions) ? canonSel.decisions : [] }
+          : null;
+        const resolve = state.pendingAIFinal;
         state.pendingAIFinal = null;
         state.pendingAIArticle = null;
         // 先审稿再应用：勾选集合要活着穿过 审稿 → 清单 → 修稿 → 差异合并，最后随合并在同一事务里采纳
         state.pendingProposalSelection = captureProposalSelection();
+        // 选中记录带章号：只有同一章的差异预览才允许沿用这份决策（避免放弃审稿后被另一章捡走）。
+        state.pendingCanonSelection = { ...canonSel, chapterId: Number(info && info.chapterId) || null };
         closeModal();
+        if (resolve) resolve('review');
         if (info) runArticleReview(info);
         break;
       }
@@ -21363,6 +22911,11 @@ async function handleAction(action, actionEl, e) {
         showReviewDiff(pending.oldText || '', rebuilt.text, {
           chapterId: pending.chapterId, baseFingerprint: pending.baseFingerprint,
           applied: patchesLeft.length, patches: patchesLeft, coverage, verification,
+          // 2026-12-19（CR-27）：closeModal 会清掉 pendingReviewDiff，重建预览时显式透传本次设定决策
+          // 与入账提案选择——否则合并采纳不带 canon，正文按草稿设定写、设定库仍为旧。
+          canonChangeSetId: pending.canonChangeSetId, canonDecisions: pending.canonDecisions,
+          proposalIds: pending.proposalIds, proposalRefs: pending.proposalRefs,
+          unresolvedIssueIds: Array.isArray(pending.unresolvedIssueIds) ? pending.unresolvedIssueIds.slice() : [],
           // 用单独的 notice：`notes` 在预览里是"没能自动定位"的警告位，把成功提示塞进去会谎报。
           notice: '已按你的撤销重建候选：这一处不会再写进正文',
         });
@@ -21384,6 +22937,17 @@ async function handleAction(action, actionEl, e) {
           references: $('#bp-references')?.value?.trim() || '',
           target_words: Number($('#bp-target-words')?.value) || resolveTargetWords()
         };
+        // 可选字段（AI 输出则保留；作者可编辑）。空值不写入，避免把旧蓝图撑出空字段。
+        const bpNewForeshadow = $('#bp-new-foreshadow')?.value?.trim() || '';
+        const bpSideTouches = $('#bp-side-touches')?.value?.trim() || '';
+        if (bpNewForeshadow) bp.new_foreshadow = bpNewForeshadow;
+        if (bpSideTouches) bp.side_touches = bpSideTouches;
+        if (state.pendingBlueprintExtras && typeof state.pendingBlueprintExtras === 'object') {
+          for (const [k, v] of Object.entries(state.pendingBlueprintExtras)) {
+            if (!(k in bp) && v !== undefined && v !== null && v !== '') bp[k] = v;
+          }
+        }
+        state.pendingBlueprintExtras = null;
         //  只校验六个文本字段：target_words 有默认值（2000），永远为真，
         // 把它算进 `Object.values(bp).some(...)` 会让这道校验被永久短路 ——
         // 六个字段全空也能通过（2026-09-14 事故后此校验曾被这样写废）。
@@ -21403,6 +22967,7 @@ async function handleAction(action, actionEl, e) {
       case 'blueprint-skip-prose': {
         const resolve = state.pendingBlueprint;
         state.pendingBlueprint = null;
+        state.pendingBlueprintExtras = null;
         closeModal();
         if (resolve) resolve({ skip: true });
         break;
@@ -21701,6 +23266,29 @@ async function handleAction(action, actionEl, e) {
         state.currentCharacterId = Number(actionEl.dataset.id);
         await render();
         break;
+
+      case 'toggle-archived-characters':
+        state.showArchivedCharacters = !state.showArchivedCharacters;
+        await render();
+        break;
+
+      case 'restore-character': {
+        // 2026-12-19（CR-13）：归档角色恢复入口（archived=1 → 0）。通用 PUT 只更新传入字段，
+        // 不会清掉角色档案的其它列；服务端返回整行后同步本地缓存。
+        const id = Number(actionEl.dataset.id);
+        if (!id) break;
+        try {
+          const saved = await api(`/characters/${id}`, { method: 'PUT', body: { archived: 0 } });
+          upsertState('characters', saved && saved.id ? saved : { ...(state.characters.find((c) => Number(c.id) === id) || {}), id, archived: 0 });
+          if (saved && saved.id) state.charsCache.set(saved.id, saved);
+          state.characters.sort((a, b) => (a.name || '').localeCompare(b.name || '', 'zh-CN'));
+          toast('已恢复角色：' + String((saved && saved.name) || ''), 'success');
+          await render();
+        } catch (e) {
+          toast('恢复角色失败：' + e.message, 'error');
+        }
+        break;
+      }
 
       case 'edit-character':
         openCharacterModal(state.characters.find((c) => c.id === Number(actionEl.dataset.id)));
@@ -22918,6 +24506,12 @@ const debouncedSearch = debounce(async () => {
 }, 300);
 
 document.addEventListener('change', async (e) => {
+  // 2026-12-19（P3-13）：批量删除弹窗里**单独勾选**某章时也要刷新「已选 N 章」——
+  // 旧实现只在全选/清空/范围选时刷新计数，勾选框变化后文案停在旧数字（删除本身按 :checked 取值不受影响）。
+  if (e.target && typeof e.target.matches === 'function' && e.target.matches('.batch-del-check')) {
+    updateBatchDeleteCount();
+    return;
+  }
   if (e.target.matches('[data-action="semantic-toggle"]')) {
     try {
       await api('/novel/semantic', { method: 'PUT', body: { enabled: e.target.checked } });
@@ -23037,13 +24631,15 @@ document.addEventListener('input', (e) => {
   }
   if (e.target.id === 'character-search') {
     const q = e.target.value.trim().toLowerCase();
-    const items = state.characters.filter((c) => !q || c.name.toLowerCase().includes(q) || (c.identity || '').toLowerCase().includes(q) || (c.personality || '').toLowerCase().includes(q));
+    // 与 renderCharacters 保持同一过滤口径：默认不列归档角色（除非开启了「显示已归档」）。
+    const items = state.characters.filter((c) => (state.showArchivedCharacters || Number(c.archived) !== 1)
+      && (!q || c.name.toLowerCase().includes(q) || (c.identity || '').toLowerCase().includes(q) || (c.personality || '').toLowerCase().includes(q)));
     const list = $('#character-list');
     if (list) {
       list.innerHTML = items.map((c) => `
-        <div class="character-card ${state.currentCharacterId === c.id ? 'active' : ''}" data-action="select-character" data-id="${c.id}">
+        <div class="character-card ${state.currentCharacterId === c.id ? 'active' : ''}${Number(c.archived) === 1 ? ' archived' : ''}" data-action="select-character" data-id="${c.id}">
           <span class="avatar" style="background:${esc(c.avatar_color || '#8b5cf6')}">${esc((c.name || '?').slice(0, 1))}</span>
-          <div class="grow"><div><b>${esc(c.name)}</b></div><div class="muted" style="font-size:12px">${esc(c.identity || '')}</div></div>
+          <div class="grow"><div><b>${esc(c.name)}</b>${Number(c.archived) === 1 ? ' <span class="chip warn">已归档</span>' : ''}</div><div class="muted" style="font-size:12px">${esc(c.identity || '')}</div></div>
         </div>`).join('') || '<div class="muted">无匹配角色</div>';
     }
   }

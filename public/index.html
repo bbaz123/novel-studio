@@ -98,6 +98,13 @@
   <div id="toast-root"></div>
   <div id="tooltip" class="tooltip" hidden></div>
   <div id="ai-task-progress" class="ai-task-progress" hidden></div>
+  <!-- 写作管线常驻的「停止本次写作」条（2026-12-18）：不依赖进度卡是否还在——
+       等蓝图确认弹窗、上下文装配切卡、直连请求期间都能一键结束整条写作管线。 -->
+  <div id="ai-write-stop-bar" class="ai-write-stop-bar" hidden>
+    <span class="ai-write-stop-dot" aria-hidden="true"></span>
+    <span>AI 写作进行中…</span>
+    <button class="btn small danger" data-action="ai-write-stop">停止本次写作</button>
+  </div>
   <script src="/patch-safety.js"></script>
   <!-- 补丁协议 v2（E01）：必须在 app.js 之前加载。
        缺了它**不会**退回旧格式路径（新提示词只索取 span 级补丁，旧抢救分支救不了 v2 载荷）：

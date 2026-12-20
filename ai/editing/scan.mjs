@@ -300,6 +300,18 @@ const STORY_SHAPE = {
   povActiveRatioLine: 0.35,
 };
 
+/**
+ * story-shape 能力产出的 rule_id 清单（供服务端「单次扫描同时服务编辑诊断与叙事诊断」时
+ * 从用户可见 findings 中剔除未启用的 story-shape 结果；改 scanStoryShape 的 rule_id 时
+ * 必须同步这里）。
+ */
+export const STORY_SHAPE_RULE_IDS = Object.freeze([
+  'deterministic:timeline-density',
+  'deterministic:process-shape-repeat',
+  'deterministic:crowd-function-repeat',
+  'deterministic:camera-outside-media',
+]);
+
 const TIMELINE = {
   period: STORY_SHAPE.periodRe,
   clock: STORY_SHAPE.clockRe,

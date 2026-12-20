@@ -102,7 +102,7 @@ pnpm dsh --profile novel "Reply with the single word: ok"
 
 ## 工具一览
 
-当前工具面 **26 个**（权威清单 = `plugin.json` 的 `tools` 字段，由 `.p1-baseline/verify-plugin-tools.mjs` 与 `test-host-contract.mjs` 双向核对）：
+当前工具面 **28 个**（权威清单 = `plugin.json` 的 `tools` 字段，由 `.p1-baseline/verify-plugin-tools.mjs` 与 `test-host-contract.mjs` 双向核对）：
 
 | 工具 | 作用 |
 | --- | --- |
@@ -114,6 +114,7 @@ pnpm dsh --profile novel "Reply with the single word: ok"
 | `novel_foreshadow_update` | 标记伏笔状态（resolved/dropped/open，可回链回收事件） |
 | `novel_consistency` | 成文后一致性核对：未闭合伏笔/出场角色状态/最近事件 vs 正文（蓝图为核对锚点） |
 | `novel_scan` | 确定性反 AI 腔红线扫描（可跳过引号内对话） |
+| `novel_ai_flavor` | AI 味检测与改写复核（只读、零模型调用）：`action=detect` 汇总红线词句 + 作者已启用的确定性编辑诊断 + 与能力开关无关的结构测量 + 语义复核清单；`action=revise` 对照原稿/改写稿给出减少/新增/残留项、结构差值、数字/编号变化。**不写正文/状态**，写回仍走作者审批 + `novel_chapter_save` |
 | `novel_style_contract` | 读取写作红线清单 |
 | `novel_event_add` | 事件/伏笔/状态变化入账（伏笔状态与回收、幂等去重；headless 先落提案） |
 | `novel_memory_read` | 读取完整长期记忆摘要（上下文里的该层按预算截断到 2200 字） |
@@ -132,6 +133,19 @@ pnpm dsh --profile novel "Reply with the single word: ok"
 | `novel_write_pipeline` | 写作编排层（推荐主入口）：一次调用完成状态读取 → 写前预检 → 唯一上下文 → 写作简报；正文仍由模型创作 |
 | `novel_branch` | 剧情分支沙盘：给出 2–5 个**互异**候选方向（核心行动 / 冲突 / 人物选择 / 节拍 / 后果 / 关系伏笔 / 风险 / 必要铺垫 / 与作者意图关系）并读回列表、单条视图与九维比较；**采纳 / 丢弃 / 取消 / 重开是作者动作，模型侧一律 403** |
 | `novel_library` | 检索**共享资料库**（跨作品写作参考资料）并按 id 读回原文窗口；资料不是本书事实，引用须标注「参考资料」。上下文的「参考资料」层被预算截断时用它查回 |
+
+## 插件 0.18.0 更新：AI 味检测与改写复核（2026-12-16）
+
+- **新增只读工具 `novel_ai_flavor`**（`offline / 0 计费`）：`action=detect` 把三块**已有**的确定性结果合成一个报告——
+  红线词句（`POST /api/novel/scan` 同源）、作者已启用的确定性编辑诊断（`scanEditing`，含段落/摘录/建议）、
+  与能力开关无关的叙事结构测量（`narrativeStyleDiagnosis`），并附**语义复核清单**（过度解释/否定式解释/
+  角色声音同化/信息饱和/功能重复/细节功能密度/疑似伏笔 deferred），清单条目通过 `policy_rule_id` 挂回
+  `ai/writing/policy.mjs` 的单一策略源。
+- **`action=revise` 改写复核**：模型自行改写后传入原稿与 `revised_text`，服务端重新跑检测并给出
+  前后条数、减少/新增/残留项、结构测量差值、**数字/编号锁**（缺了/多了/次数变了——只报事实，不自动拒绝）。
+  **只读**：不改正文、不写状态、不建审批；写回仍走作者一次性审批 + `novel_chapter_save`。
+- **不新增判据、不新增配额**：只整理既有判据结果；作者编辑能力开关仍只由作者控制（请求体不能覆盖 abilities）。
+- **新增端点**：`POST /api/novel/ai_flavor`（宿主契约 1.24.0 附加式扩展）；工具数 27→28，端点声明 76→77。
 
 ## 关键机制
 
@@ -178,10 +192,12 @@ pnpm dsh --profile novel "Reply with the single word: ok"
   **作者在工坊界面手改长期记忆不带该标记，不受影响**。
 - **多关键词加权检索**：`/api/search` 支持多关键词 AND 匹配、名称/标题加权排序、片段定位；
   前端高亮命中关键词并按类型分组展示。
-- **红线扫描与风格契约**：默认 28 条反 AI 腔红线，作品级可覆盖（`PUT /api/novel/redlines`）；
+- **红线扫描与风格契约**：默认目录 158 条（legacy 28 条 + 有来源 130 条；按 kind+pattern 去重后生效 151 条），
+  含 word/phrase/regex/format（AI 味格式）四类，作品级可覆盖（`PUT /api/novel/redlines`）；
   扫描支持 `skip_dialogue`（引号内台词不计）与**整词豁免**（每条红线可配豁免词，
-  如「眸 → 豁免 眼眸/回眸/眸色」）；作品可配置**正向风格要求**随红线一起进入写作上下文；
-  写作页参考面板「红线」页签可查看清单并**界面化管理**（增删改/启用/豁免词）。
+  如「眸 → 豁免 眼眸/回眸/眸色」）；目录来源可回查（`sources`/`source_refs`），作者自定义来源说明会持久化；
+  作品可配置**正向风格要求**随红线一起进入写作上下文；写作页参考面板「红线」页签可查看清单并
+  **界面化管理**（增删改/启用/豁免词/来源）；作者自定义 regex 保存前做灾难性回溯静态检查。
 - **记忆版本管理**：长期记忆每次保存/回滚自动留版本快照；「长期记忆 → 🕘 历史版本」
   可查看列表、**一键回滚**、**与当前摘要做差异预览**（红色=旧有、绿色=新增）。
 - **幂等与保留**：事件按 `dedup_key` 去重；记忆版本每作品保留最近 200 个，超限自动剪除；
@@ -237,13 +253,13 @@ pnpm dsh --profile novel "Reply with the single word: ok"
 - **新增工具 `novel_branch`**（0.13.0 起）：剧情分支沙盘只提候选与读回（open / submit / list / view / compare）；
   **采纳 / 丢弃 / 取消 / 重开不在工具面内**，模型侧调这些端点一律 403
 - **工具面演进**：0.9.0 的 15 个 → 1.1.0 追加 8 个（故事状态内核）→ 1.3.0 `novel_approvals` →
-  1.9.0 `novel_branch` → 1.11.0 `novel_library`，现共 **26 个**；`engineEndpoints` 声明 **75 条**
+  1.9.0 `novel_branch` → 1.11.0 `novel_library` → 0.18.0 `novel_ai_flavor`，现共 **28 个**；`engineEndpoints` 声明 **77 条**
 - **对账口径**：`plugin.json` / `package.json` / `novel-tools.mjs` 的 `PLUGIN_VERSION` **三处必须一致**，
   由 `.p1-baseline/verify-plugin-tools.mjs` 与 `test-host-contract.mjs` 双向核对（含"契约里每条端点在 `server.js` 里真的存在"）
 
 ## 插件 0.9.0 更新：按 P0–P6 重构后的内核**完全适配** + AI 能力结合（2026-09-18）
 
-> 版本号有两套，别混：**插件版本**在 `plugin.json`（当前 **0.16.0**，三处必须同步——`plugin.json` /
+> 版本号有两套，别混：**插件版本**在 `plugin.json`（当前 **0.18.0**，三处必须同步——`plugin.json` /
 > `package.json` / `novel-tools.mjs` 的 `PLUGIN_VERSION`）；下面各节标题里的 `v0.9.3` / `v0.8.0`
 > 是**工坊本体版本**（根 `package.json`），讲的是服务端能力。
 

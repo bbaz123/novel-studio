@@ -1,0 +1,44 @@
+﻿✓ E1 新作品向导：名称为空时停留在第一步（不建作品、不调用 AI） — 400 INVALID_STEP / 0 作品 / 0 调用
+✓ E2 逐步填写向导并持久化（刷新可恢复） — 7 步写入 + 重新读取一致
+✓ E2b 费用上限超过当前上限：400 BUDGET_ACK_REQUIRED（不再静默按上限保存） — cap=2；填 12 → 400 BUDGET_ACK_REQUIRED；填回 2 → 200 无提示
+✓ E2c 费用上限改在 AI 设置页：GET/PUT /api/novel/ocb-budget 保存即生效（不用重启） — GET 默认 2/100 → 5 类 400 → PUT 10 立即生效（向导同步）→ clear 回落 2
+✓ E2d 向导当场放大：金额级确认（budget_ack_cny）才放行，且 run 预算 = 确认金额 — 无确认 400 → 错金额 400 → 超硬顶 400 → 等额确认 200（ack+at 落库）→ 缩回清空 → 估算 hash 稳定
+✓ E3 预检 + 估算 + 最终确认（确认后才建 run） — run-62c6a65d30de / work#1 / P50 ¥0.11236
+✓ E4 逐章执行：真实调用 fake provider，按章提交（非离线 compose） — 6 次调用 / 2/2 章 / context_id 已记录
+✓ E5 预览只把已提交章节当正式内容 — 2 章 / 890 字 / 1 卷
+✓ E6 SSE：事件含进度/用量，不含 API Key / reasoning_content — 19568 字节事件流 / 密钥与推理内容均未出现
+✓ E7 导出：作者显式选择 + 结构校验 + sha256 落账（PDF 不支持时如实登记） — 4 格式 / PDF 不支持已登记 / 247dde52bac4…
+✓ E8 完成页数据：token/费用/未知原因/价格表版本 — 6 次 / 720+360 tokens / ¥0.002304 / 价格表 builtin-2026-11-15
+✓ E9 幂等：同一向导重复确认不重复建 run — reused=true / 1 条 run
+✓ E10 安全：作者通道拒绝模型调用、跨源写拒绝、响应不含密钥 — 模型通道 403 / 跨源 403 / 两处响应无密钥 / 无 double-send
+✓ E16 独立界面资源：侧栏入口 + 经典脚本（非 ESM）+ 样式 — 入口 + 脚本 + 样式均 200 且为经典脚本
+✓ E11 旧离线端点继续可用（不回归） — GET status/artifacts 均 200
+✓ E12 已有作品：预检出阻塞 → 补齐 → AI 候选确认后才入正典 — BLOCK→补齐→候选待确认→确认后 +1 世界设定；复查 WARN；预运行调用 1 次
+✓ E13 已有作品：警告需显式接受，确认后逐章成书到完成页 — run-23efde60fda8 / 1 章提交 / 正式库正文 494 字符 / 必达区块只注入 1 次
+✓ E17 已有作品未跑预检不能直接确认（服务端强制，不依赖前端） — 409 PREFLIGHT_REQUIRED
+✓ E18 已有作品：预检后改文风/策略不得把预检作废（否则向导永远确认不了） — 预检跨 style/automation 保留
+✓ E19 复验回执闸：无回执 409 → 回执 verdict 必须 VERIFIED_CANDIDATE → 同一候选可合并（P2-06/R2-06） — 409 REVISION_NOT_VERIFIED → 坏 verdict 400 → 回执 → 200
+✓ E20 手工写作必达闸：短契约通过；超限/超长 409（P1-04） — 短契约 200 且两条都在；40×600 / 单条 601 均 409
+✓ E14 已有正文默认不被覆盖（跳过且不计费） — 0 可运行章 → 409 NO_RUNNABLE_CHAPTERS
+✓ H1 按剧情线生成章节计划（伪 provider，一次块覆盖 4 章，零计费）+ 续跑只补缺 — 4 章 1 次调用 / 缺口补 1 次 / 全齐 0 次（提示词带章号与剧情线，未写正典）
+✓ H1b 作者手写的本章情节不被 force=false 补缺覆盖（按章补缺，不是按块重发） — 第 3 章三字段与 source=author 原样保留；第 4 章补齐并标 model；1 次调用
+✓ H2 章节计划的两道上限：块数 >24 → 400；全失败 502、部分失败 200 且保留已成功块 — 25 块 → 400 PLAN_TOO_MANY_CALLS（0 调用）；全失败 502 不落数据；单块失败 200 留错并续跑补齐
+✓ H3 没有本章目标不许静默开跑：409 PLACEHOLDER_CHAPTERS_NOT_ACKED → 勾选 → 201 且 run.plan 带 goal — 有目标 → 201 且 run.plan 带 goal+plotline_id；无目标 → 409（3 章/示例章号）→ 勾选 → 201（consent 留痕）
+✓ H3b 已有作品：细纲/章节契约里的本章目标算数，确认后进 run.plan — 细纲目标算数（2 章缺 1）→ 未确认 409 → 确认后 run.plan 带 goal
+✓ H5 大纲层逐字节冻结基线：不传 chapterPlan 时输出与 HEAD 版本完全相同（sha256） — outline sha256=b59bf34bf90a… 与 HEAD 一致
+✓ H6 补缺口径按章：大作品只补少数章不被整本块数 400；无事可做 200+0 块；单会话 24 次后 429 — 只缺 12 章 → 200/1 次；无事可做 → 200/0 块；累计 24 次后 429
+✓ H4 大纲层按章收窄：只给本章所属剧情线摘要 + ±1 章；不传计划时仍走旧渲染 — 收窄：支线A 摘要 + 主线仅标题 + ±1 章 + 其余计数；旧路径仍给全部摘要
+✓ E15 导出 hash 被篡改后拒绝导出 — 409 EXPORT_HASH_MISMATCH
+✓ T5-E1 估算：propose 开启时 max 调用数每章 +1（提案纠正）、max 费用加一次提案形态、uncertainty 说明 DSH 费用未知 — max 调用数 4→6；提案形态 15500 微元 ×2 已计入 MAX；uncertainty 已含 DSH 费用未知
+✓ T5-P1 10 条状态提案全部落库不截断（提示词 0–10、refs=10、宿主不再 slice 8、preview auto_fix 默认对象） — 10 条全部落库；prompt 0–10；preview.auto_fix 默认对象；auto_fix_log 为数组
+✓ T5-P2 11 条事件 → 一轮纠正（DSH 不可用回退模型）covers 校验通过后落库 10 条 — 11→10 条合并落库；corrections=1；DSH 不可用回退模型；auto_fix_log 含纠正记录
+✓ T5-P3 summary 超 500 字 → 宿主/引擎抛 STATE_PROPOSAL_TOO_LARGE → 纠正为短摘要后落库 — summary 501 → 纠正后落库；corrections=1
+✓ T5-P4 note 超 300 字 → 宿主/引擎抛 STATE_PROPOSAL_TOO_LARGE → 纠正为短备注后落库 — note 301 → 纠正后落库；payload.note 为短备注
+✓ T5-P5 纠正后仍超限 → BLOCKED（message 含「首次 11 条，上限 10，纠正 1 次后仍超限」），绝不裁剪 — BLOCKED STATE_PROPOSAL_TOO_LARGE；step FAILED；落库 0 条；preview 默认值正确
+✓ T5-P6 作者重试：事件文案更新、PROSE_GENERATION/STATE_PROPOSALS 修复与纠正计数重置 — retry 文案已更新；PROSE 计数清零；STATE_PROPOSALS 再纠正 1 次（corrections=1 / dsh_repair_attempts=1）；落库 0 条
+✓ T5-A1 未授权自动修复（auto_repair=false）：提案超限不发起任何纠正调用，直接 BLOCKED — auto_repair=false：仅 1 次抽取，无纠正/DSH 调用，BLOCKED 且 0 提案落库
+✓ T5-C1 旧运行兼容：COMMIT 明细无 auto_fix 字段时 preview 给 null / 空串 / 空数组 — 旧运行章节：auto_fix=null / quality_exception="" / style_exception_codes=[]
+✓ T5-L1 自动修复记录：auto_fix_log 只收相关决策、四字段白名单、最多 100 条、不含 prompt/正文/密钥 — 仅收修复/纠正/例外决策；字段白名单；上限 100 保留最近记录；无 prompt/正文/密钥
+
+一键成书 AI HTTP 端到端：通过 41 / 未通过 0（共 41 条，零计费）
+

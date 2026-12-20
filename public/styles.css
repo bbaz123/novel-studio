@@ -752,6 +752,8 @@ textarea { resize: vertical; }
 .character-card { display: flex; align-items: center; gap: 10px; padding: 9px 11px; border-radius: 10px; cursor: pointer; transition: background .12s; }
 .character-card:hover { background: var(--bg-hover); }
 .character-card.active { background: color-mix(in srgb, var(--primary) 16%, transparent); color: var(--text); }
+/* 2026-12-19（CR-13）：已归档角色默认隐藏，展开后以弱化样式 + 「已归档」标记展示，可点「恢复角色」。 */
+.character-card.archived { opacity: .62; }
 .avatar {
   width: 36px; height: 36px; border-radius: 50%;
   display: inline-flex; align-items: center; justify-content: center;
@@ -1175,6 +1177,35 @@ textarea { resize: vertical; }
 /* display:flex 会覆盖 HTML hidden 属性（浏览器默认 display:none），必须显式补回，
    否则进度卡在无任务时也会常驻右下角（与 .ai-create-section[hidden] 同理）。 */
 .ai-task-progress[hidden] { display: none; }
+/* 写作管线常驻「停止本次写作」条：放在顶部居中，任何视图/卡片被替换时都看得见、点得到 */
+.ai-write-stop-bar {
+  position: fixed;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 360;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  background: rgba(22, 26, 40, .97);
+  backdrop-filter: blur(12px);
+  border: 1px solid var(--border-strong, #2c2f31);
+  border-left: 3px solid var(--danger, #e5484d);
+  border-radius: 999px;
+  box-shadow: var(--shadow);
+  font-size: 13px;
+  color: var(--text, #e7ece9);
+}
+.ai-write-stop-bar[hidden] { display: none; }
+.ai-write-stop-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--danger, #e5484d);
+  animation: aiWriteStopPulse 1.2s ease-in-out infinite;
+}
+@keyframes aiWriteStopPulse { 0%, 100% { opacity: .35; } 50% { opacity: 1; } }
 .ai-progress-head {
   display: flex;
   align-items: center;

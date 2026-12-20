@@ -107,6 +107,19 @@ function parseJson(text, fallback) {
   }
 }
 
+function eventRowDto(row) {
+  return {
+    seq: Number(row.seq),
+    event_id: row.event_id,
+    run_id: row.run_id,
+    type: row.type,
+    status: row.status,
+    stage: row.stage,
+    payload: parseJson(row.payload_json, {}),
+    created_at: row.created_at,
+  }
+}
+
 function publicRun(row) {
   if (!row) return null
   return {
@@ -497,16 +510,23 @@ export class AutopilotStore {
     const rows = this.db.prepare(`
       SELECT * FROM ocb_events WHERE run_id = ? AND seq >= ? ORDER BY seq ASC LIMIT ?
     `).all(String(runId), Math.max(0, Number(sinceSeq) || 0), Math.max(1, Math.min(2000, Number(limit) || 500)))
-    return rows.map((row) => ({
-      seq: Number(row.seq),
-      event_id: row.event_id,
-      run_id: row.run_id,
-      type: row.type,
-      status: row.status,
-      stage: row.stage,
-      payload: parseJson(row.payload_json, {}),
-      created_at: row.created_at,
-    }))
+    return rows.map(eventRowDto)
+  }
+
+  /**
+   * 最新 N 条事件（按 seq 升序返回）。
+   *
+   * GET /runs/:id 给界面看、并让前端算 SSE 续传游标（last_event_id）要用**最近**的事件：
+   * 长运行的事件绝大多数是正文 delta，最早的 200 条全在第 1 章附近；前端把 maxSeq 算成
+   * 第 1 章的事件号后，重连带 ?last_event_id= 就会从第 1 章开始重放，把进度/当前章拨回开头
+   * （重试后看起来像"从第 1 章重新开始"）。所以这里倒序取最新 N 条再反转回升序。
+   */
+  listRecentEvents(runId, limit = 200) {
+    const n = Math.max(1, Math.min(2000, Number(limit) || 200))
+    const rows = this.db.prepare(
+      'SELECT * FROM ocb_events WHERE run_id = ? ORDER BY seq DESC LIMIT ?',
+    ).all(String(runId), n)
+    return rows.reverse().map(eventRowDto)
   }
 
   latestEventSeq(runId) {

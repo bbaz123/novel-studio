@@ -305,6 +305,37 @@ export function insertAuthorIntent(db, workId, text) {
   return 1
 }
 
+/** works 表现有列名集合；旧库/旧测试临时 schema 可能还没有 G1 追加的题材列。 */
+function worksColumns(db) {
+  try {
+    return new Set((db.prepare('PRAGMA table_info(works)').all() || []).map((r) => String(r?.name || '')))
+  } catch {
+    return new Set()
+  }
+}
+
+/**
+ * 把向导题材写入 works.genre / genre_source='wizard'（列存在且题材非空时才写）。
+ *
+ * 为什么按列探测而不是直接写：G1 的迁移与 OCB 适配并行落地，旧库与旧测试的临时 schema
+ * 还没有这些列；写死列名会让旧 schema 直接抛 SQLITE_ERROR，整次建书失败。
+ * 题材为空时不改 genre_source：留给 G1 的推断按既有信息决定来源，不冒充"作者在向导里选了题材"。
+ */
+export function writeWizardGenre(db, workId, genre) {
+  const id = Number(workId) || 0
+  const text = s(genre, 80).trim()
+  if (!id || !text) return 0
+  const cols = worksColumns(db)
+  if (!cols.has('genre')) return 0
+  const fields = ['genre = ?']
+  const args = [text]
+  if (cols.has('genre_source')) fields.push("genre_source = 'wizard'")
+  if (cols.has('updated_at')) { fields.push('updated_at = ?'); args.push(nowIso()) }
+  args.push(id)
+  const info = db.prepare(`UPDATE works SET ${fields.join(', ')} WHERE id = ?`).run(...args)
+  return Number(info.changes) || 0
+}
+
 /**
  * 新建作品：一次写入作品 + 卷 + 章骨架 + 设定 + 角色 + 剧情线 + 契约 + 红线 + 样文。
  * @returns {{work_id:number, volume_ids:number[], chapter_ids:number[], counts:object}}
@@ -316,10 +347,15 @@ export function provisionNewWork({ db, data }) {
   const at = nowIso()
   const wordsAvg = Math.round(((Number(b.words_min) || 1800) + (Number(b.words_max) || 2600)) / 2)
   const description = [w.premise, w.goal].filter(Boolean).join('\n\n')
+  const genre = s(w.genre, 80).trim()
+  // 题材落库：G1 迁移加列后把向导 genre 与来源一并写入（world_mode/tone_json 留空由 G1 推断）。
+  const cols = worksColumns(db)
+  const hasGenre = cols.has('genre')
+  const hasGenreSource = cols.has('genre_source')
   const info = db.prepare(`
     INSERT INTO works (title, description, author_note, default_chapter_words, total_chapters,
-      story_structure, narrative_pov, style_positive, ov_uri, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
+      story_structure, narrative_pov, style_positive, ov_uri, created_at, updated_at${hasGenre ? ', genre' : ''}${hasGenreSource ? ', genre_source' : ''})
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?${hasGenre ? ', ?' : ''}${hasGenreSource ? ', ?' : ''})
   `).run(
     s(w.title, 120).trim() || '未命名作品',
     s(description, 4000),
@@ -332,6 +368,8 @@ export function provisionNewWork({ db, data }) {
     s(b.pov, 80),
     s(style.style_positive, 4000),
     at, at,
+    ...(hasGenre ? [genre] : []),
+    ...(hasGenreSource ? [genre ? 'wizard' : ''] : []),
   )
   const workId = Number(info.lastInsertRowid)
   const volumeIds = insertVolumes(db, workId, { count: Math.max(1, Number(b.volumes) || 1) })

@@ -94,7 +94,8 @@ suite('nsdsh/tool-capabilities', [
     assert.ok(mutating.length > 0, '应当存在会发写请求的工具');
     const wronglyReadOnly = mutating.filter((n) => C.capabilityOf(n) === C.CAPABILITY.READ_ONLY
       // 允许的例外：POST 只用于传复杂查询参数、服务端不落正式状态的分析类工具
-      && !['novel_consistency', 'novel_scan', 'novel_preflight', 'novel_validate', 'novel_review'].includes(n));
+      // （novel_ai_flavor：POST /api/novel/ai_flavor 只读检测/复核，不写正文/状态；由 test-ai-flavor 的 B17 证明）
+      && !['novel_consistency', 'novel_scan', 'novel_ai_flavor', 'novel_preflight', 'novel_validate', 'novel_review'].includes(n));
     assert.deepEqual(wronglyReadOnly, [], `这些工具会发写请求却被标成 read_only：${wronglyReadOnly.join(', ')}`);
   }],
 ]);

@@ -168,7 +168,7 @@ export function buildCompressionPrompt(input = {}) {
   const characterPromptText = compactEntityLinesWithinBudget(input.characterText || '', ENTITY_BUDGET);
   const worldPromptText = compactEntityLinesWithinBudget(input.worldText || '', ENTITY_BUDGET);
 
-  return `你是一位小说长期记忆压缩器。请根据以下作品内容，生成一段不超过 800 字的中文长期记忆摘要，记录已经发生的重要剧情、伏笔、角色当前状态、世界设定关键信息，方便后续 AI 写作保持一致。\n\n作品名：${work.title}\n简介：${work.description}\n\n章节（前为全部章节摘要，后为最近章节尾部）：\n${chapterPromptText}\n\n已出场角色（**只允许提到这些角色，不要引入任何未在此列的角色**）：\n${characterPromptText}\n\n世界观：\n${worldPromptText}\n\n请只输出压缩后的记忆摘要。`;
+  return `你是一位小说长期记忆压缩器。请根据以下作品内容，生成一段不超过 800 字的中文长期记忆摘要，记录已经发生的重要剧情、伏笔、角色当前状态、世界设定关键信息，方便后续 AI 写作保持一致。\n\n作品名：${work.title}\n简介：${work.description}\n\n章节（前为全部章节摘要，后为最近章节尾部）：\n${chapterPromptText}\n\n已出场/设定库角色（以当前设定库与角色表为准；新角色如已入设定库可以提及；除此之外不要引入任何未在此列的角色，即设定库之外未登记的角色）：\n${characterPromptText}\n\n世界观：\n${worldPromptText}\n\n请只输出压缩后的记忆摘要。`;
 }
 
 export default buildCompressionPrompt;

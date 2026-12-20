@@ -274,6 +274,7 @@ export const CHECKS = [
   { name: 'OV 召回来源边界（HTTP 隔离实例 + 本地 OV stub：跨书/未来章/候选/rebuild 范围证明）', cmd: ['.p1-baseline/test-ov-recall-boundary.mjs'], why: '召回内容进上下文前必须证明来源，破坏性操作必须证明范围' },
   { name: '运行时上下文贡献记录（隔离实例 + OV stub：结构可审计/来源感知去重/默认行为不变）', cmd: ['.p1-baseline/test-context-contributions.mjs'], why: '最终请求里有什么、为什么有、占多少必须可核对' },
   { name: '编辑规则（隔离实例：规则进请求/关闭不进/题材门控/模型侧只读/确定性扫描）', cmd: ['.p1-baseline/test-editing-rules.mjs'], why: '三档编辑与七项能力必须有真实请求证据，不能只看开关' },
+  { name: 'AI 味检测与改写复核（离线纯函数 + 隔离实例 + 插件桩，零计费）', cmd: ['.p1-baseline/test-ai-flavor.mjs'], why: 'novel_ai_flavor 只读不改正文：检测汇总既有判据、作者能力开关不可被请求体覆盖、改写复核报减少/新增/残留与数字锁' },
   { name: '叙事结构判据（真实两版正文：正例 / 负例 / 静默姿态）', cmd: ['.p1-baseline/probe-story-shape-20261008.mjs'], why: '叙事结构判据必须在作者真实语料上取证：正例要响、负例与静默姿态要不响，三类缺一不可（只跑负例证明不了规则是活的）' },
   { name: '修稿安全门禁事实锁（正例 / 负例 / 门禁姿态）', cmd: ['.p1-baseline/probe-fact-lock-20261008.mjs'], why: '编号撞号与单点改名必须硬拦，同时不得误拦合法补丁（底稿自带矛盾不拦、无人物卡时判据静默）' },
   { name: '第四批确定性判据（作者真实两版正文）', cmd: ['.p1-baseline/probe-scan-round4-20261008.mjs'], why: '跨 ≥3 段重复 / 编号冲突 / 百分比合计 / 转场桥不得在真实文本上误报或漏报' },
@@ -327,6 +328,15 @@ export const CHECKS = [
   // 两条都是零计费、无外部依赖。
   { name: '一键成书 AI 模式（离线：价格/账本/引擎/预算/断点恢复，零计费）', cmd: ['scripts/test-one-click-book-ai.mjs'], why: '"AI 模式"不能拿离线 compose 冒充：必须证明逐章调用、质量门禁、预算与断点都不重复付费' },
   { name: '一键成书 AI 模式 HTTP 端到端（隔离实例 + 伪 provider：向导/逐章/SSE/用量/导出/安全，零计费）', cmd: ['scripts/test-one-click-book-ai-http.mjs'], why: '复用现有 callAIStream/buildNovelContext 的真实接线只有走 HTTP 才能证明；同时验证作者通道/跨源拒绝与导出 hash 门禁' },
+  // 运行时 DSH 修复的纯函数层与 harness 隔离选项（2026-12-17）：不 spawn 真实 dsh、零计费。
+  { name: '一键成书运行时 DSH 修复通道（离线 fake：runtime-fix 解析/提示词/指纹 + harness 隔离选项，零计费）', cmd: ['scripts/test-one-click-book-runtime-fix.mjs'], why: 'DSH 修复提示词/字段白名单与信封回显/covers 不重不漏/指纹幂等与只读隔离补丁必须是可离线复现的判据；真实 dsh 子进程不在离线 CI 发起' },
+  // 2026-12-19 题材内自由发挥 + 设定/伏笔自动入典 + 网文手感 + 检索来源红线：
+  // 五条都是零模型、临时数据目录；ci-offline-checks 自身也负责隔离真实 data/。
+  { name: '题材边界 / 统一设定变更集 / 手动与一键成书自动入典 / 回滚（离线 + 隔离 HTTP，零计费）', cmd: ['scripts/test-canon-core.mjs'], why: '题材是唯一内容硬门禁；题材内 AI 全权修改设定、角色、伏笔必须经统一变更集原子生效、可回滚；旧请求与旧实验兼容' },
+  { name: '独立验收：题材内全权 + 手动审阅重生成 + 一键成书 + 叙事手感 + 来源红线（隔离实例 + 假模型，零计费）', cmd: ['scripts/test-canon-boundary.mjs'], why: 'G5 独立端到端验收：协议/事务/断点恢复/来源审计/旧库升级不能只靠实现组自证' },
+  { name: '叙事手感 / 多线织入 / 自埋伏笔核心（离线纯函数，零计费）', cmd: ['scripts/test-narrative-core.mjs'], why: '有功能的闲笔/玩梗/腹黑/支线触点不设配额、不强制每章；支线不泄露后续章目标；自埋伏笔 0–2 条去重' },
+  { name: 'AI 味红线来源目录（全网取证：每条规则可回查来源摘录 + 正负例，零计费）', cmd: ['scripts/test-ai-flavor-redlines.mjs'], why: '新增红线只认检索结果；无来源/摘录不命中/格式函数错误必须红' },
+  { name: '红线目录扫描接入与旧库迁移（新库 seed/旧库只追加/format 扫描/来源字段/紧凑契约，零计费）', cmd: ['scripts/test-redline-scan.mjs'], why: '红线扫描与写作契约同源；旧库升级不得覆盖作者自定义/作品级覆盖/关闭项' },
   // v1.2.0（2026-10-18）P01–P16 修复的回归总入口：每项修复一个分套件，任一失败即非零退出。
   { name: 'v1.2.0 修复回归（P01–P16：权限边界/原子性/入口安全/启动就绪/outbox/fencing/AI 隐私/输入校验，零计费）', cmd: ['.p1-baseline/test-1018-hardening.mjs'], why: '方案 §P01–P16 的验收断言必须可离线复现：失败请求零副作用、未授权模型操作 0 次成功、旧 attempt 不覆盖新结果、追踪不落正文' },
   // v1.2.1（2026-10-18）审稿质量闭环：finding.v2 / 多热点授权 / 逐条语义验收 / 闭环状态 / 回执与插件只读工具。

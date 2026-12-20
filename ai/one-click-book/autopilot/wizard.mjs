@@ -663,16 +663,20 @@ export function estimateRun({ chapters, wordsPerChapter = 2000, model, priceTabl
   ]
   const priced = shapesInPlay.every((shape) => price(shape).status === 'known')
 
+  // 提案纠正（事件/memory/summary/note 超限时的一轮有界纠正）：只在 MAX 里预留 1 次提案形态调用。
+  // P50/P90 是正常路径（提案不超限），保持原口径；把纠正算进 P50 会让"正常能跑完"的估算偏高。
+  // auto_repair=false 时引擎明确不发起任何纠正调用（engine 超限分支直接 BLOCKED），估算不得多算一次调用/费用。
+  const proposalCorrectionCalls = propose && a.auto_repair ? 1 : 0
   const baseCallsPerChapter = 2 + (propose ? 1 : 0) + (review ? 1 : 0)
   const p50CallsPerChapter = baseCallsPerChapter + (repairsMax > 0 ? 0.15 : 0)
   const p90CallsPerChapter = baseCallsPerChapter + (repairsMax > 0 ? 0.6 : 0) + (review ? 0.2 : 0)
-  const maxCallsPerChapter = baseCallsPerChapter + repairsMax + (review ? Math.min(2, repairsMax) : 0)
+  const maxCallsPerChapter = baseCallsPerChapter + proposalCorrectionCalls + repairsMax + (review ? Math.min(2, repairsMax) : 0)
 
   const callsP50 = Math.ceil(chapterCount * p50CallsPerChapter)
   const callsP90 = Math.ceil(chapterCount * p90CallsPerChapter)
   const callsMax = Math.ceil(chapterCount * maxCallsPerChapter)
 
-  const perChapterCost = (repairs) => {
+  const perChapterCost = (repairs, proposalCorrections = 0) => {
     let total = 0n
     const add = (shape) => {
       const c = costOf(shape)
@@ -683,6 +687,7 @@ export function estimateRun({ chapters, wordsPerChapter = 2000, model, priceTabl
     if (!add(CALL_SHAPES.blueprint)) return null
     if (!add(proseShape)) return null
     if (propose && !add(CALL_SHAPES.proposals)) return null
+    for (let i = 0; i < proposalCorrections; i += 1) if (!add(CALL_SHAPES.proposals)) return null
     if (review && !add(CALL_SHAPES.review)) return null
     for (let i = 0; i < repairs; i += 1) if (!add(CALL_SHAPES.repair)) return null
     return total
@@ -693,7 +698,7 @@ export function estimateRun({ chapters, wordsPerChapter = 2000, model, priceTabl
     const base = perChapterCost(0)
     const p50RepairCost = repairsMax > 0 ? perChapterCost(1) : base
     const p90RepairCost = repairsMax > 0 ? perChapterCost(Math.min(repairsMax, 1)) : base
-    const maxRepairCost = perChapterCost(repairsMax)
+    const maxRepairCost = perChapterCost(repairsMax, proposalCorrectionCalls)
     if (base !== null && p50RepairCost !== null && p90RepairCost !== null && maxRepairCost !== null) {
       // 用"每章期望 = base + 触发概率 × 单次修复增量"计算，避免把小数章节四舍五入成整章。
       const repairDelta50 = p50RepairCost - base
@@ -732,6 +737,8 @@ export function estimateRun({ chapters, wordsPerChapter = 2000, model, priceTabl
     uncertainty: [
       '上下文实际长度取决于装配预算与作品规模（本估算按满预算上界）',
       '重试与自动修复的触发次数取决于质量闸门结果',
+      // 自动修复/提案纠正可能走本地 DSH 子进程：宿主不回传 usage，无法按价格表估算，只能提前告知未知。
+      '自动修复/提案纠正可能调用本地 DSH 子进程，usage 不可得、实际费用未知',
       priced ? '实际费用以 provider 返回的 usage 为准' : '当前价格表没有该模型价格：费用未知，不能当成 0',
     ],
     generated_at: new Date().toISOString(),

@@ -22,6 +22,16 @@
   }
   const NEW_STEPS = ['name', 'basis', 'world', 'cast', 'plot', 'style', 'automation', 'confirm']
   const EXISTING_STEPS = ['work', 'preflight', 'style', 'automation', 'confirm']
+  // 已有作品向导没有 角色/设定/大纲 等步骤：预检项的 jump 指向主界面的设置位置，
+  // 由 app.js 的 window.NovelStudioOpenSetting(workId, target) 切作品 + 切视图/页签。
+  const SETTING_TITLES = {
+    'work-info': '作品信息', outline: '剧情线与大纲', detail: '细纲', terms: '设定库（题材/分类）',
+    characters: '角色与关系', memory: '长期记忆', st: '创作上下文', 'story-state': '故事状态与披露',
+    'temporal-settings': '时态引擎设置', ai: 'AI 设置', writing: '写作台', works: '我的作品',
+  }
+  // 旧版预检保存下来的 jump 值（向导步骤名）在已有作品模式下没有对应步骤，按目标位置兜底。
+  const LEGACY_SETTING_ALIAS = { cast: 'characters', plot: 'outline', world: 'st', basis: 'work-info' }
+  function jumpTitle(name) { return STEP_TITLES[name] || SETTING_TITLES[name] || name }
   const STAGES = [
     ['CHAPTER_CONTEXT', '上下文'], ['CHAPTER_PREFLIGHT', '预检'], ['BLUEPRINT', '蓝图'],
     ['PROSE_GENERATION', '正文'], ['REDLINE_SCAN', '红线'], ['CONTINUITY_CHECK', '连续性'],
@@ -54,6 +64,9 @@
     // 服务端 400 时作者刚填的费用金额草稿：保存失败后要把它留在输入框里，
     // 否则"填 10 元 → 要求金额确认 → 表单被打回 2 元"会让作者连数字都要重新敲。
     budgetDraft: null,
+    // 「自动修复记录」默认收起：长跑会积累上百条决策摘要，全量铺开会把运行页拉得很长；
+    // 收起状态放 S（视图每次 renderAll 会整块替换 innerHTML，原生 <details> 的展开态会被重置）。
+    autoFixOpen: false,
   }
   let root = null
   let boundRoot = null
@@ -100,10 +113,20 @@
     if (renderTimer) { clearTimeout(renderTimer); renderTimer = null }
   }
 
-  function notice(text, kind) { S.notice = text ? { text, kind: kind || 'info' } : null }
+  function notice(text, kind, action) { S.notice = text ? { text, kind: kind || 'info', action: action || null } : null }
+  // 占位章节（PLACEHOLDER_CHAPTERS_NOT_ACKED）的「去补齐」跳转：
+  // 新作品向导有「剧情」步骤（plot）可生成章节计划；已有作品向导没有剧情步骤，
+  // 本章目标写在主界面「故事设计 → 细纲」里，就跳到细纲（detail）。
+  function placeholderJumpAction() {
+    if (!S.wizard) return null
+    const steps = stepsOf()
+    if (steps.includes('plot')) return { label: '去剧情步骤生成章节计划', ocbv: 'goto-step-name', stepName: 'plot' }
+    return { label: '去细纲填写本章目标', ocbv: 'goto-step-name', stepName: 'detail' }
+  }
   function fail(e) {
     S.error = { message: e && e.message ? e.message : String(e), code: e && e.code ? e.code : '' }
-    notice(S.error.message + (S.error.code ? `（${S.error.code}）` : ''), 'error')
+    notice(S.error.message + (S.error.code ? `（${S.error.code}）` : ''), 'error',
+      S.error.code === 'PLACEHOLDER_CHAPTERS_NOT_ACKED' ? placeholderJumpAction() : null)
   }
 
   // ── 启动 / 恢复 ─────────────────────────────────────────────────────────
@@ -192,7 +215,7 @@
             <span class="ocbv-chip" id="ocbv-pricing-chip">${esc(S.workOptions && S.workOptions.pricing ? '价格表 ' + S.workOptions.pricing.version : '')}</span>
           </div>
         </header>
-        ${S.notice ? `<div class="ocbv-notice ${esc(S.notice.kind)}">${esc(S.notice.text)}</div>` : ''}
+        ${S.notice ? `<div class="ocbv-notice ${esc(S.notice.kind)}">${esc(S.notice.text)}${S.notice.action ? ` <button class="btn small secondary" data-ocbv="${esc(S.notice.action.ocbv)}"${S.notice.action.stepName ? ` data-step-name="${esc(S.notice.action.stepName)}"` : ''}>${esc(S.notice.action.label)}</button>` : ''}</div>` : ''}
         <main class="ocbv-main">${body}</main>
       </div>`
     bindAll()
@@ -548,7 +571,9 @@
       </div>
       ${saveWarnings}
       ${fieldArea('ocbv-auto-notes', '备注（会写进运行记录）', a.notes, 2)}
+      <p class="ocbv-muted">题材内 AI 全权修改设定、角色、伏笔并自动入账（可回滚）；仅题材边界不可越过。</p>
       <p class="ocbv-muted">这些选择会形成服务端可验证的 run-scoped 授权（带 hash）；确认后浏览器再改也无效。</p>
+      <p class="ocbv-muted">自动修复与状态提案纠错可能调用本地 DSH 子进程，usage 不可得、实际费用未知；这类调用同样占用每章修复次数与调用次数上限，并受费用上限约束。</p>
       <p class="ocbv-muted">当前单次上限 ${esc(cap)} 元（来源：${esc(S.wizard && S.wizard.budget_cap_source_label || '默认值')}），硬上限 ${esc(hard)} 元：填超过当前上限的数字会要求「金额级确认」，改上限本身请到 AI 设置页。</p>`
   }
 
@@ -593,7 +618,7 @@
             <div class="ocbv-check-actions">
               ${i.fill && !String(i.fill.kind).startsWith('suggest_') ? `<button class="btn small secondary" data-ocbv="fill" data-action="${esc(i.fill.kind)}">${esc(i.fill.label)}</button>` : ''}
               ${i.fill && String(i.fill.kind).startsWith('suggest_') ? `<button class="btn small secondary" data-ocbv="suggest" data-kind="${esc(String(i.fill.kind).replace('suggest_', ''))}">${esc(i.fill.label)}</button>` : ''}
-              ${i.jump ? `<button class="btn small ghost" data-ocbv="goto-step-name" data-step-name="${esc(i.jump)}">去补齐：${esc(STEP_TITLES[i.jump] || i.jump)}</button>` : ''}
+              ${i.jump ? `<button class="btn small ghost" data-ocbv="goto-step-name" data-step-name="${esc(i.jump)}">去补齐：${esc(jumpTitle(i.jump))}</button>` : ''}
             </div>
           </div>`).join('')}</div>`
     }).join('')
@@ -642,9 +667,15 @@
         const ph = est.placeholder_chapters || null
         if (!ph || Number(ph.missing) <= 0) return ''
         const sample = (ph.sample || []).slice(0, 10).join('、')
-        return `<div class="ocbv-notice warn">${esc(ph.missing)} 章没有「本章目标」（共 ${esc(ph.total)} 章）：这些章会按占位章节浓缩。<label class="ocbv-check"><input type="checkbox" id="ocbv-accept-placeholder"> 我接受按占位章节浓缩${sample ? `（示例章号：${esc(sample)}）` : ''}</label></div>`
+        const jumpAction = placeholderJumpAction()
+        const jumpPlot = jumpAction
+          ? ` <button class="btn small secondary" data-ocbv="goto-step-name" data-step-name="${esc(jumpAction.stepName)}">${esc(jumpAction.label)}</button>`
+          : ''
+        return `<div class="ocbv-notice warn">${esc(ph.missing)} 章没有「本章目标」（共 ${esc(ph.total)} 章）：这些章会按占位章节浓缩。<label class="ocbv-check"><input type="checkbox" id="ocbv-accept-placeholder"> 我接受按占位章节浓缩${sample ? `（示例章号：${esc(sample)}）` : ''}</label>${jumpPlot}</div>`
       })()}
       ${S.preRunUsage && S.preRunUsage.calls > 0 ? `<div class="ocbv-notice info">向导阶段已发生 ${S.preRunUsage.calls} 次 AI 候选生成调用（${S.preRunUsage.actual_cost_cny === null ? '费用未知' : '¥' + S.preRunUsage.actual_cost_cny}），与下面的运行预估分开计。</div>` : ''}
+      <div class="ocbv-notice warn">自动修复/状态提案纠错可能调用本地 DSH 子进程，usage 不可得、实际费用未知；仍受费用上限与调用次数上限约束。</div>
+      <div class="ocbv-notice info">题材内 AI 全权修改设定、角色、伏笔并自动入账（可回滚）；仅题材边界不可越过（自动生效，无需逐章确认）。</div>
       ${(est.warnings || []).map((w) => `<div class="ocbv-notice warn">${esc(w)}</div>`).join('')}
       ${(S.stepWarnings || []).map((w) => `<div class="ocbv-notice warn">${esc(w)}</div>`).join('')}
       <div class="ocbv-notice info">只有点击「最终确认并开始成书」才会创建运行并开始付费生成。授权 hash：<code>${esc((est.consent_hash || '').slice(0, 16))}…</code></div>
@@ -660,6 +691,227 @@
    * 现在状态词由服务端步骤落库值决定：DONE→已核验，FAILED→发现冲突，UNKNOWN→尚未完成核验，
    * 其它（PENDING/RUNNING/SKIPPED）如实显示原值，绝不默认成"通过"。
    */
+  // 自动修复相关的稳定决策码前缀（与 service.runDetail 的 auto_fix_log 同一组过滤口径）。
+  // 旧响应没有 auto_fix_log 时从 detail.decisions 派生；只提取白名单字段，
+  // prompt / 正文 / 密钥等即使混进 decisions 也不会被渲染出来。
+  const AUTO_FIX_DECISION_PREFIXES = [
+    'QUALITY_ADVISORY_REPAIR_', 'QUALITY_REPAIR_', 'DSH_REPAIR_',
+    'STATE_PROPOSAL_CORRECTION_', 'STATE_PROPOSAL_UNDECLARED_FIELDS_',
+    'COMMIT_WITH_STYLE_EXCEPTION',
+  ]
+  function isAutoFixDecision(decision) {
+    const d = String(decision || '')
+    return AUTO_FIX_DECISION_PREFIXES.some((p) => d.indexOf(p) === 0)
+  }
+  function truncateText(s, max) {
+    const t = String(s === null || s === undefined ? '' : s)
+    return t.length > max ? `${t.slice(0, max)}…` : t
+  }
+  function normalizeAutoFixLogItem(item) {
+    if (!item || typeof item !== 'object') return null
+    const decision = String(item.decision || '')
+    if (!decision) return null
+    const chapterId = item.chapter_id === null || item.chapter_id === undefined || item.chapter_id === '' ? null : item.chapter_id
+    return { decision, chapter_id: chapterId, reason: String(item.reason || ''), created_at: String(item.created_at || '') }
+  }
+  function autoFixLogOf(detail) {
+    const source = detail || {}
+    const raw = Array.isArray(source.auto_fix_log) ? source.auto_fix_log : null
+    if (raw && raw.length) return raw.map(normalizeAutoFixLogItem).filter(Boolean)
+    const decisions = Array.isArray(source.decisions) ? source.decisions : []
+    const derived = decisions.filter((d) => d && isAutoFixDecision(d.decision)).map(normalizeAutoFixLogItem).filter(Boolean)
+    if (derived.length) return derived
+    return raw ? raw.map(normalizeAutoFixLogItem).filter(Boolean) : []
+  }
+  function renderAutoFixLogCard(detail) {
+    const rows = autoFixLogOf(detail)
+    const shown = rows.slice(0, 100)
+    const open = S.autoFixOpen === true
+    // 默认收起：只显示一行摘要 + 「展开」按钮；展开后才有「收起」按钮。
+    // 记录始终留在 DOM 里（收起时用 inline display:none，而不是不渲染）——
+    // 这样切屏/重渲染的瞬间状态不丢，也不会因为收起就让审计信息从响应里消失。
+    const toggle = shown.length
+      ? `<button class="btn small secondary" data-ocbv="toggle-autofix" aria-expanded="${open ? 'true' : 'false'}">${open ? '收起' : '展开'}自动修复记录（${shown.length} 条）</button>`
+      : ''
+    return `
+      <section class="ocbv-card">
+        <div class="ocbv-run-head">
+          <h3>自动修复记录</h3>
+          ${toggle}
+        </div>
+        ${shown.length ? `${open ? '' : `<p class="ocbv-muted">自动修复记录已收起（共 ${shown.length} 条）：点上面「展开」查看决策码 / 章节 / 原因，不含 prompt、正文或密钥。</p>`}<div class="ocbv-table"${open ? '' : ' style="display:none"'}>${shown.map((r) => `<div class="ocbv-export-row">
+          <code>${esc(r.decision)}</code>
+          <span>${r.chapter_id === null ? '章节 -' : `章节 ${esc(r.chapter_id)}`}</span>
+          <span class="ocbv-muted">${esc(truncateText(r.reason, 160))}${r.created_at ? ` · ${esc(r.created_at)}` : ''}</span>
+        </div>`).join('')}</div>` : '<p class="ocbv-muted">无自动修复记录</p>'}
+        <p class="ocbv-muted">只展示结构化决策摘要（决策码 / 章节 / 原因），不包含 prompt、正文或密钥。</p>
+      </section>`
+  }
+
+  // 质量门禁行的展示优先级（方案 §四.1 / CONTRACT §5）：
+  // 带风格例外 → 残留轻微项 → 已自动修复 → 通过；未提交且有失败码时一律不显示通过；
+  // 旧运行没有 auto_fix 字段时保持旧文案（已核验通过（N 条问题）），绝不写成"已自动修复"。
+  function qualityGateRowOf(step, run, commitStep, fallbackView) {
+    const runObj = run || {}
+    const qualityDetail = (step && step.detail) || {}
+    const issues = Array.isArray(qualityDetail.issues) ? qualityDetail.issues : null
+    const issuesCount = issues ? issues.length : 0
+    const legacyExtra = step && issues
+      ? `（${issuesCount} 条问题${qualityDetail.ok === false ? '，未全部通过' : ''}）`
+      : ''
+    const commitDone = !!(commitStep && commitStep.status === 'DONE')
+    const commitDetail = (commitStep && commitStep.detail) || {}
+    const autoFix = (commitDone && commitDetail.auto_fix && typeof commitDetail.auto_fix === 'object') ? commitDetail.auto_fix : null
+    // 兼容只写了风格例外字段、尚无 auto_fix 对象的新 COMMIT detail：带风格例外同样不能显示成通过。
+    const styleOnlyFlag = commitDone && (commitDetail.quality_exception === 'style_only'
+      || (Array.isArray(commitDetail.style_exception_codes) && commitDetail.style_exception_codes.filter(Boolean).length > 0))
+    if (autoFix || styleOnlyFlag) {
+      const af = autoFix || {}
+      const attempts = Number(af.attempts) || 0
+      const resolved = Array.isArray(af.resolved_codes) ? af.resolved_codes.filter(Boolean) : []
+      const remaining = Array.isArray(af.remaining_codes) ? af.remaining_codes.filter(Boolean) : []
+      const autoException = Array.isArray(af.exception_codes) ? af.exception_codes.filter(Boolean) : []
+      const styleCodes = Array.isArray(commitDetail.style_exception_codes) ? commitDetail.style_exception_codes.filter(Boolean) : []
+      const exceptionCodes = autoException.length ? autoException : styleCodes
+      if (exceptionCodes.length || commitDetail.quality_exception === 'style_only') {
+        const codeText = exceptionCodes.length ? exceptionCodes.join('、') : 'style_only'
+        return {
+          title: '质量检查', cls: 'pending',
+          label: `未完全修复·带风格例外提交（${codeText}）`,
+          note: `带风格例外提交：${codeText}${attempts > 0 ? ` · 修复尝试 ${attempts} 次` : ''}`,
+        }
+      }
+      if (remaining.length) {
+        // 2026-12-19（P3-06）：sourced-only 红线被排除在建议修复触发之外（attempts 可能为 0），
+        // 仍计入 remaining_codes 时不能写成「已尝试自动修复」——按 attempts 是否真的发生来措辞。
+        return {
+          title: '质量检查', cls: 'pending',
+          label: attempts > 0
+            ? `残留 ${remaining.length} 条轻微项（已尝试自动修复）`
+            : `残留 ${remaining.length} 条轻微项（未触发自动修复）`,
+          note: `残留码：${remaining.join('、')}${attempts > 0 ? ` · 修复 ${attempts} 次` : ' · 未触发自动修复（修复尝试 0 次）'}`,
+        }
+      }
+      if (attempts > 0 && resolved.length) {
+        return {
+          title: '质量检查', cls: 'pass',
+          label: `已自动修复 ${resolved.length} 条 / 修复 ${attempts} 次`,
+          note: `自动修复后通过${resolved.length ? `（已解决：${resolved.join('、')}）` : ''}${issuesCount ? ` · 残留问题 ${issuesCount} 条` : ''}`,
+        }
+      }
+      return {
+        title: '质量检查', cls: 'pass',
+        label: attempts > 0 ? '自动修复后通过' : '已核验通过',
+        note: `${attempts > 0 ? `自动修复后通过（修复 ${attempts} 次）` : ''}${legacyExtra}`,
+      }
+    }
+    const failureCode = String(runObj.failure_code || '')
+    const qualityStepFailed = !!(step && (step.status === 'FAILED' || (step.status === 'DONE' && qualityDetail.ok === false)))
+    if (qualityStepFailed) {
+      return {
+        title: '质量检查', cls: 'fail', label: '仍未通过（阻塞）',
+        note: `${String(qualityDetail.reason || '')}${legacyExtra}`,
+      }
+    }
+    if (!commitDone && failureCode !== '') {
+      // 2026-12-19（CR-31）：只有质量/修复阶段的失败码才把阻塞归因给质量门；
+      // 预算/提案/上下文等非质量阶段失败时，质量行必须回落（未开始/已通过），
+      // 并注明真实阻塞阶段——不能让作者以为要去重跑/修质量（旧实现一律显示「仍未通过（阻塞）」）。
+      if (/^(QUALITY_|REPAIR)/.test(failureCode)) {
+        return {
+          title: '质量检查', cls: 'fail', label: '仍未通过（阻塞）',
+          note: `运行阻塞于 ${failureCode}${qualityDetail.reason ? `：${String(qualityDetail.reason)}` : ''}${legacyExtra}`,
+        }
+      }
+      return {
+        title: '质量检查', label: fallbackView.label, cls: fallbackView.cls,
+        note: `运行阻塞于 ${failureCode}（${step ? '与质量检查无关' : '质量检查未完成'}）${fallbackView.reason ? `：${fallbackView.reason}` : ''}${legacyExtra}`,
+      }
+    }
+    return {
+      title: '质量检查', label: fallbackView.label, cls: fallbackView.cls,
+      note: `${fallbackView.reason}${legacyExtra}`,
+    }
+  }
+
+  // 状态提案行：DONE 展示合并前后条数与纠正次数；FAILED 展示错误码/原因与纠正尝试；
+  // 旧运行没有 STATE_PROPOSALS 步骤时，按 run.failure_code / failure_message 给出失败原因。
+  function stateProposalRowOf(propStep, run) {
+    const runObj = run || {}
+    if (!propStep) {
+      const code = String(runObj.failure_code || '')
+      if (code.indexOf('STATE_PROPOSAL_') === 0 || code.indexOf('PROPOSAL_') === 0) {
+        return {
+          title: '状态提案', label: `失败（${code}）`, cls: 'fail',
+          note: `失败原因：${truncateText(runObj.failure_message || '', 240)}`,
+        }
+      }
+      return null
+    }
+    const pd = propStep.detail || {}
+    if (propStep.status === 'FAILED') {
+      const errorCode = String(pd.error_code || '')
+      const reason = String(pd.reason || '')
+      const errText = String(pd.error || '')
+      const corrections = Number(pd.corrections) || (pd.proposal_correction_used ? 1 : 0)
+      const callsRaw = Number(pd.calls)
+      const calls = Number.isFinite(callsRaw) ? callsRaw : 0
+      const notes = []
+      if (reason) notes.push(`原因：${reason}`)
+      if (errText && errText !== reason) notes.push(truncateText(errText, 200))
+      if (pd.events_count !== undefined && pd.events_count !== null) {
+        notes.push(`实际 ${Number(pd.events_count) || 0} 条${pd.max_events !== undefined && pd.max_events !== null ? ` / 上限 ${Number(pd.max_events) || 0} 条` : ''}`)
+      }
+      notes.push(`纠正尝试 ${corrections} 次 / 调用 ${calls} 次`)
+      return {
+        title: '状态提案', label: `失败（${errorCode || '未知错误'}）`, cls: 'fail',
+        note: notes.join(' · '),
+      }
+    }
+    if (propStep.status === 'DONE') {
+      const pending = Array.isArray(pd.pending) ? pd.pending.length : 0
+      const authorized = Array.isArray(pd.authorized) ? pd.authorized.length : 0
+      const eventsCount = Number(pd.events_count) || 0
+      const canonCount = Number(pd.canon_changes_count) || 0
+      const notes = []
+      if (pd.events_count !== undefined && pd.events_count !== null) notes.push(`提案 ${eventsCount} 条`)
+      if (canonCount > 0) notes.push(`设定变更 ${canonCount} 条（题材内自动入账）`)
+      if (pd.before_events !== undefined && pd.before_events !== null && pd.after_events !== undefined && pd.after_events !== null) {
+        notes.push(`合并前 ${Number(pd.before_events) || 0} 条 → 合并后 ${Number(pd.after_events) || 0} 条`)
+      }
+      const corrections = Number(pd.corrections) || 0
+      if (corrections > 0 || pd.proposal_correction_used === true) {
+        const corrCalls = Number(pd.proposal_correction_calls)
+        notes.push(`纠正 ${corrections > 0 ? corrections : 1} 次${Number.isFinite(corrCalls) && corrCalls > 0 ? `（${corrCalls} 次调用）` : ''}`)
+      }
+      if (authorized > 0) notes.push('与正文同一事务提交')
+      return {
+        title: '状态提案',
+        label: pending ? `${pending} 条待作者确认` : (authorized ? `${authorized} 条随正文入账` : (eventsCount > 0 ? `${eventsCount} 条状态提案` : (canonCount > 0 ? `设定变更 ${canonCount} 条` : '没有新状态'))),
+        cls: pending ? 'pending' : 'pass',
+        note: notes.join(' · '),
+      }
+    }
+    const pending = Array.isArray(pd.pending) ? pd.pending.length : 0
+    const authorized = Array.isArray(pd.authorized) ? pd.authorized.length : 0
+    const label = propStep.status === 'SKIPPED' ? '已跳过（不算通过）'
+      : propStep.status === 'UNKNOWN' ? '尚未完成核验'
+        : pending ? `${pending} 条待作者确认` : (authorized ? `${authorized} 条随正文入账` : '进行中')
+    return { title: '状态提案', label, cls: 'pending', note: String(pd.reason || pd.skipped_reason || '') }
+  }
+
+  // 失败提示的可执行下一步：预算/次数类不给"修复后重试"；状态提案失败如实说明重试会重新抽取并计费。
+  function failureNextStepOf(run) {
+    const code = String((run && run.failure_code) || '')
+    if (['BUDGET_REACHED', 'BUDGET_EXCEEDED', 'API_CALL_LIMIT_REACHED', 'COST_UNVERIFIABLE'].includes(code)) {
+      return '这是预算/调用次数上限导致的阻塞：请到「自动托管策略」调整费用上限或 API 调用次数上限，或取消本次运行（直接重试不会提高上限）。'
+    }
+    if (code === 'STATE_PROPOSAL_TOO_LARGE' || code === 'STATE_PROPOSAL_INVALID' || code.indexOf('STATE_PROPOSAL_') === 0) {
+      return '重试会重新抽取状态提案并可能产生新的调用（会重新调用并计费）；请确认后再重试。'
+    }
+    return '已完成步骤不重跑；阻塞步骤重试可能产生新调用（会重新调用并计费）。'
+  }
+
   function gateRowsOf(detail) {
     const steps = Array.isArray(detail && detail.steps) ? detail.steps : []
     const run = (detail && detail.run) || {}
@@ -690,15 +942,17 @@
       return { label: view.label, cls: status, reason: String(step.detail?.reason || step.detail?.skipped_reason || '') }
     }
     const rows = []
+    const commitStep = ofStep('COMMIT')
     for (const [name, title, kind] of [
       ['CONTINUITY_CHECK', '连续性检查', 'tri'], ['QUALITY_CHECK', '质量检查', 'ok'], ['REDLINE_SCAN', '红线扫描', 'tri'],
     ]) {
       const step = ofStep(name)
       const v = gateLabel(step, kind)
-      const extra = name === 'QUALITY_CHECK' && step && Array.isArray(step.detail?.issues)
-        ? `（${step.detail.issues.length} 条问题${step.detail?.ok === false ? '，未全部通过' : ''}）`
-        : ''
-      rows.push({ title, label: v.label, cls: v.cls, note: `${v.reason}${extra}` })
+      if (name === 'QUALITY_CHECK') {
+        rows.push(qualityGateRowOf(step, run, commitStep, v))
+        continue
+      }
+      rows.push({ title, label: v.label, cls: v.cls, note: v.reason })
     }
     const ctxStep = ofStep('CONTEXT')
     if (ctxStep) {
@@ -710,15 +964,8 @@
       })
     }
     const propStep = ofStep('STATE_PROPOSALS')
-    if (propStep) {
-      const pending = Array.isArray(propStep.detail?.pending) ? propStep.detail.pending.length : 0
-      const authorized = Array.isArray(propStep.detail?.authorized) ? propStep.detail.authorized.length : 0
-      rows.push({
-        title: '状态提案', label: pending ? `${pending} 条待作者确认` : (authorized ? `${authorized} 条随正文入账` : '没有新状态'),
-        cls: pending ? 'pending' : 'pass', note: authorized ? '与正文同一事务提交' : '',
-      })
-    }
-    const commitStep = ofStep('COMMIT')
+    const propRow = stateProposalRowOf(propStep, run)
+    if (propRow) rows.push(propRow)
     if (commitStep && commitStep.status === 'DONE') {
       const applied = Array.isArray(commitStep.detail?.applied_proposals) ? commitStep.detail.applied_proposals.length : 0
       // 回执是"正文/状态/游标同事务"的唯一证据（ocb_commits）。旧版本提交没有 `receipt_key`，
@@ -733,6 +980,27 @@
           : '这次提交发生在回执改造之前（或走了旧路径）：无法证明正文与已授权状态同事务落地',
       })
     }
+    // 设定变更组（新链路）：从步骤明细收集 change_set_id / 条数；旧运行没有这些字段 → 不显示此行。
+    // 这里是"最小展示"：作者在运行详情里能看出本章有没有随正文自动入账的设定修改。
+    const canonIds = new Set()
+    let canonItems = 0
+    let canonCommitted = false
+    for (const s of steps) {
+      const rawId = s.detail?.change_set_id ?? s.detail?.canon_change_set_id
+      const id = Number(rawId) || 0
+      if (id > 0) canonIds.add(id)
+      const count = Number(s.detail?.canon_changes_count) || 0
+      if (count > 0) canonItems += count
+      if (s.step === 'COMMIT' && s.status === 'DONE' && Number(s.detail?.canon_change_set_id) > 0) canonCommitted = true
+    }
+    if (canonIds.size > 0 || canonItems > 0) {
+      rows.push({
+        title: '设定变更',
+        label: canonIds.size > 0 ? `随章入账 ${canonIds.size} 组` : `已登记 ${canonItems} 条`,
+        cls: canonCommitted ? 'pass' : 'pending',
+        note: '题材内 AI 全权修改设定、角色、伏笔并自动入账（可回滚）；仅题材边界不可越过',
+      })
+    }
     return rows
   }
 
@@ -742,7 +1010,7 @@
     return `
       <section class="ocbv-card">
         <h3>门禁与提交证据</h3>
-        <p class="ocbv-muted">状态来自服务端步骤记录：只有「已核验通过」才等于可以自动提交；「尚未完成核验」不算通过。</p>
+        <p class="ocbv-muted">状态来自服务端步骤记录：只有「已核验通过」才等于可以自动提交；「尚未完成核验」不算通过；「带风格例外提交」「残留轻微项」如实标出，不等于已完全修复。</p>
         <div class="ocbv-table">${rows.map((r) => `<div class="ocbv-export-row">
           <code>${esc(r.title)}</code>
           <span class="gate-${esc(r.cls)}">${esc(r.label)}</span>
@@ -802,7 +1070,7 @@
               <span>当前章：${esc(run.current_chapter_id ?? '-')}</span>
               <span>${esc(prog.current_step || '')}</span>
             </div>
-            ${run.failure_code ? `<div class="ocbv-notice bad">失败阶段：${esc(run.stage || '')} · 失败章节：${esc(run.current_chapter_id ?? '-')} · 原因 ${esc(run.failure_code)}：${esc(run.failure_message || '')}<br>下一步：修复后点「重试」（已完成步骤不会重复付费）。</div>` : ''}
+            ${run.failure_code ? `<div class="ocbv-notice bad">失败阶段：${esc(run.stage || '')} · 失败章节：${esc(run.current_chapter_id ?? '-')} · 原因 ${esc(run.failure_code)}：${esc(run.failure_message || '')}<br>下一步：${esc(failureNextStepOf(run))}</div>` : ''}
             ${run.status === 'PAUSED' ? '<div class="ocbv-notice warn">已暂停：在安全断点停止。点「恢复」继续。</div>' : ''}
           </section>
 
@@ -830,6 +1098,7 @@
 
         <div class="ocbv-run-col">
           ${renderGateSummary(d0)}
+          ${renderAutoFixLogCard(d0)}
 
           <section class="ocbv-card">
             <h3>用量与费用</h3>
@@ -869,11 +1138,63 @@
   }
 
   // ── 完成页 ─────────────────────────────────────────────────────────────
+  // 完成页章节项的自动修复状态：带风格例外 → 残留轻微项 → 已自动修复；
+  // 旧运行没有 auto_fix / quality_exception / style_exception_codes（或 T5 补的默认 null/''/[]）→ 不显示徽标、保持旧文案。
+  function chapterFixInfoOf(chapter) {
+    const c = chapter || {}
+    const af = (c.auto_fix && typeof c.auto_fix === 'object') ? c.auto_fix : null
+    const autoException = af && Array.isArray(af.exception_codes) ? af.exception_codes.filter(Boolean) : []
+    const styleCodes = Array.isArray(c.style_exception_codes) ? c.style_exception_codes.filter(Boolean) : []
+    const exceptionCodes = autoException.length ? autoException : styleCodes
+    const hasException = exceptionCodes.length > 0 || c.quality_exception === 'style_only'
+    const remaining = af && Array.isArray(af.remaining_codes) ? af.remaining_codes.filter(Boolean) : []
+    const resolved = af && Array.isArray(af.resolved_codes) ? af.resolved_codes.filter(Boolean) : []
+    const attempts = Number(af && af.attempts) || 0
+    const dshAttempts = Number(af && af.dsh_attempts) || 0
+    let status = ''
+    let label = ''
+    let cls = ''
+    if (hasException) {
+      status = 'exception'; cls = 'warn'
+      label = `带风格例外提交${exceptionCodes.length ? `（${exceptionCodes.join('、')}）` : ''}`
+    } else if (remaining.length) {
+      status = 'remaining'; cls = 'warn'
+      label = `残留 ${remaining.length} 条轻微项`
+    } else if (af && (attempts > 0 || resolved.length > 0 || dshAttempts > 0)) {
+      status = 'fixed'; cls = 'ok'
+      label = resolved.length && attempts > 0 ? `已自动修复 ${resolved.length} 条 / 修复 ${attempts} 次`
+        : resolved.length ? `已自动修复 ${resolved.length} 条`
+          : `已自动修复（修复 ${attempts} 次）`
+    }
+    return { af, attempts, resolved, remaining, exceptionCodes, hasException, status, label, cls }
+  }
+
   function renderComplete() {
     const preview = S.preview
     if (!preview) return '<section class="ocbv-card"><p class="ocbv-muted">正在加载预览…</p></section>'
-    const issues = preview.chapters.filter((c) => c.issues && c.issues.length)
+    // 结论卡只给计数是不够的：作者看到"2 章有残留问题"却点不到是哪两章、改什么。
+    // 章节级明细由 renderQualityIssues 单独成卡，这里只保留计数与章号索引。
+    const issueChapters = preview.chapters.filter((c) => Array.isArray(c.issues) && c.issues.length)
+    const issueTotal = issueChapters.reduce((n, c) => n + c.issues.length, 0)
+    const exceptionChapters = preview.chapters.filter((c) => chapterFixInfoOf(c).hasException)
+    const remainingOnlyChapters = preview.chapters.filter((c) => {
+      const info = chapterFixInfoOf(c)
+      return info.remaining.length > 0 && !info.hasException
+    })
+    const flaggedChapters = preview.chapters.filter((c) => {
+      const info = chapterFixInfoOf(c)
+      return (Array.isArray(c.issues) && c.issues.length > 0) || info.hasException || info.remaining.length > 0
+    })
+    // 带例外/残留时不得显示「全部通过」；旧运行（无 auto_fix 字段、无例外、无残留）仍按旧口径显示。
+    const conclusionParts = []
+    if (exceptionChapters.length) conclusionParts.push(`${exceptionChapters.length} 章带风格例外提交`)
+    if (issueChapters.length) conclusionParts.push(`${issueChapters.length} 章有残留问题`)
+    if (remainingOnlyChapters.length && !issueChapters.length) conclusionParts.push(`${remainingOnlyChapters.length} 章有残留轻微项`)
     const ok = preview.chapters.filter((c) => c.is_formal).length
+    // 没有任何已提交章节时不能写「全部通过」：多数是提交过的章节之后被删除（preview 里该章为 MISSING），
+    // 导出会 409 NO_COMMITTED_CHAPTERS。必须如实说"无已提交章节"并给可执行的恢复入口。
+    const conclusionText = conclusionParts.length ? conclusionParts.join('；') : (ok === 0 ? '无已提交章节' : '全部通过')
+    const hasMissingChapters = preview.chapters.some((c) => c.status === 'MISSING')
     const formats = S.exportResult ? S.exportResult.formats || [] : []
     const unsupported = S.exportResult ? S.exportResult.unsupported || [] : []
     const active = (S.run && S.run.status) || ''
@@ -888,21 +1209,28 @@
           <div class="ocbv-metric"><span>卷 / 章</span><strong>${preview.volumes.length} 卷 / ${preview.chapters.length} 章</strong></div>
           <div class="ocbv-metric"><span>已提交章节</span><strong>${ok}</strong></div>
           <div class="ocbv-metric"><span>总字数</span><strong>${preview.summary.chars.toLocaleString()}</strong></div>
-          <div class="ocbv-metric"><span>质检结论</span><strong>${issues.length === 0 ? '全部通过' : `${issues.length} 章有残留问题`}</strong></div>
+          <div class="ocbv-metric"><span>质检结论</span><strong>${esc(conclusionText)}</strong>${flaggedChapters.length ? `<span class="ocbv-muted">${flaggedChapters.map((c) => `第 ${c.index} 章`).join('、')}</span>` : ''}</div>
           <div class="ocbv-metric"><span>连续性 / 红线</span><strong>${S.run && S.run.failure_code ? esc(S.run.failure_code) : '未见硬冲突'}</strong></div>
-          <div class="ocbv-metric"><span>未解决问题</span><strong>${issues.reduce((n, c) => n + c.issues.length, 0)}</strong></div>
+          <div class="ocbv-metric"><span>未解决问题</span><strong>${issueTotal}</strong></div>
         </div>
         ${active === 'EXPORT_READY' ? '<div class="ocbv-notice info">运行已到导出准备。导出动作需要你在下面明确选择格式后才会执行。</div>' : ''}
+        ${ok === 0 ? `<div class="ocbv-notice bad">本次运行没有已提交章节${hasMissingChapters ? '（提交过的章节已不在作品库中，可能已被删除）' : ''}：不能导出空文件。${active === 'EXPORT_READY' ? '该运行仍占用着本作品的发起锁，先取消它才能重新发起新运行。 <button class="btn small secondary" data-ocbv="cancel-and-home">取消该运行并返回入口</button>' : ''}</div>` : ''}
       </section>
+
+      ${renderQualityIssues(preview.chapters)}
 
       <section class="ocbv-card">
         <h2>预览（只含已提交章节）</h2>
         <p class="ocbv-muted">${esc(preview.formal_notice || '')}</p>
-        ${preview.chapters.map((c) => `
+        ${preview.chapters.map((c) => {
+          const fixInfo = chapterFixInfoOf(c)
+          const fixBadge = fixInfo.label ? ` <span class="ocbv-status ${fixInfo.cls}">${esc(fixInfo.label)}</span>` : ''
+          return `
           <details class="ocbv-details" ${c.is_formal ? '' : 'disabled'}>
-            <summary>${c.index}. ${esc(c.title)} <span class="ocbv-status ${c.is_formal ? 'ok' : c.status === 'SKIPPED' ? 'warn' : 'bad'}">${c.is_formal ? '已提交' : c.status === 'SKIPPED' ? '跳过' : c.status === 'DRAFT_ONLY' ? '仅候选草稿' : '未生成'}</span> <span class="ocbv-muted">${c.chars} 字</span></summary>
+            <summary>${c.index}. ${esc(c.title)} <span class="ocbv-status ${c.is_formal ? 'ok' : c.status === 'SKIPPED' ? 'warn' : 'bad'}">${c.is_formal ? '已提交' : c.status === 'SKIPPED' ? '跳过' : c.status === 'DRAFT_ONLY' ? '仅候选草稿' : '未生成'}</span>${fixBadge} <span class="ocbv-muted">${c.chars} 字</span></summary>
             ${c.is_formal ? `<div class="ocbv-prose">${esc(c.content)}</div>` : `<p class="ocbv-muted">${esc(c.message || '没有可预览的正式正文')}</p>`}
-          </details>`).join('')}
+          </details>`
+        }).join('')}
       </section>
 
       <section class="ocbv-card">
@@ -918,11 +1246,90 @@
           <button class="btn primary" data-ocbv="export">按所选格式导出</button>
           <button class="btn secondary" data-ocbv="refresh-preview">刷新预览</button>
           <button class="btn secondary" data-ocbv="back-to-work">返回作品</button>
+          ${active === 'EXPORT_READY' ? '<button class="btn secondary" data-ocbv="cancel-and-home">取消该运行并返回入口</button>' : ''}
         </div>
         ${formats.length ? `<h3>已生成产物</h3><div class="ocbv-table">${formats.map((f) => `<div class="ocbv-export-row"><code>${esc(f.format || '')}</code><span>${esc(f.path || '')}</span><span class="ocbv-muted">sha256 ${esc((f.sha256 || '').slice(0, 16))}… · ${esc(f.bytes ?? '')} 字节</span></div>`).join('')}</div>` : ''}
         ${unsupported.length ? `<div class="ocbv-notice warn">${unsupported.map((u) => `不支持 ${esc(u.kind)}：缺少 ${esc(u.missing || '')}；${esc(u.why || u.reason || '')}`).join('<br>')}</div>` : ''}
         ${S.exportResult && S.exportResult.manifest_path ? `<p class="ocbv-muted">交付清单：<code>${esc(S.exportResult.manifest_path)}</code> · 交付 hash <code>${esc((S.exportResult.deliverable_hash || '').slice(0, 20))}…</code></p>` : ''}
       </section>`
+  }
+
+  // 完成页「哪章有问题」。质检判据的 message 本身就写着改法（"上限建议 1 次""应改为引入新问题/代价"），
+  // 所以这里不另起一套建议：原样列出判据文本，只额外标出严重度。major/critical 说明该章按门禁本不该
+  // 提交，必须让作者自己复核，不能和 minor 混成一句"不影响交付"。
+  function renderQualityIssues(chapters) {
+    const list = Array.isArray(chapters) ? chapters : []
+    const withIssues = list.filter((c) => Array.isArray(c.issues) && c.issues.length)
+    const fixFlagged = list.filter((c) => {
+      const info = chapterFixInfoOf(c)
+      return info.hasException || info.remaining.length > 0
+    })
+    if (!withIssues.length && !fixFlagged.length) {
+      // 没有任何已提交章节时不能说"已提交章节的质检全部通过"（0 章通过 = 没有结论）：
+      // 典型场景是提交过的章节之后被删除（MISSING），必须如实说无法给质检结论。
+      const formal = list.filter((c) => c && c.is_formal)
+      if (!formal.length) {
+        const missing = list.filter((c) => c && c.status === 'MISSING').length
+        return `<section class="ocbv-card">
+          <h2>残留问题与修改建议</h2>
+          <div class="ocbv-notice warn">本次运行没有已提交章节${missing ? `（${missing} 章已不在作品库中，可能已被删除）` : ''}：无法给出质检结论。</div>
+        </section>`
+      }
+      return `<section class="ocbv-card">
+        <h2>残留问题与修改建议</h2>
+        <div class="ocbv-notice success">本次运行没有残留问题：已提交章节的质检全部通过。</div>
+      </section>`
+    }
+    const sevOf = (issue) => String(issue.severity || 'unknown')
+    const clsOf = (sev) => (sev === 'major' || sev === 'critical' ? 'bad' : 'warn')
+    const total = withIssues.reduce((n, c) => n + c.issues.length, 0)
+    const hasBlocking = withIssues.some((c) => c.issues.some((i) => clsOf(sevOf(i)) === 'bad'))
+    const issueChapterHtml = withIssues.map((c) => {
+      const worst = c.issues.some((i) => clsOf(sevOf(i)) === 'bad') ? 'bad' : 'warn'
+      const info = chapterFixInfoOf(c)
+      const fixBadge = info.label ? ` <span class="ocbv-status ${info.cls}">${esc(info.label)}</span>` : ''
+      return `
+        <details class="ocbv-details" open>
+          <summary>${c.index}. ${esc(c.title)} <span class="ocbv-status ${worst}">${c.issues.length} 条</span>${fixBadge}${c.is_formal ? '' : ' <span class="ocbv-muted">（未提交）</span>'}</summary>
+          <div class="ocbv-table">${c.issues.map((i) => `<div class="ocbv-export-row">
+            <code>${esc(i.code || 'ISSUE')}</code>
+            <span>${esc(i.message || '')}</span>
+            <span class="ocbv-status ${clsOf(sevOf(i))}">${esc(sevOf(i))}</span>
+          </div>`).join('')}</div>
+        </details>`
+    }).join('')
+    // 有些章节没有 issues 明细，但 auto_fix.remaining_codes / exception_codes 如实标出了残留或例外，
+    // 也必须在这里展示，不能落进上面的「全部通过」文案。
+    const flaggedWithoutIssues = fixFlagged.filter((c) => !(Array.isArray(c.issues) && c.issues.length))
+    const fixOnlyHtml = flaggedWithoutIssues.map((c) => {
+      const info = chapterFixInfoOf(c)
+      const rows = []
+      if (info.hasException) {
+        rows.push(`<div class="ocbv-export-row"><code>EXCEPTION_CODES</code><span>${esc(info.exceptionCodes.length ? info.exceptionCodes.join('、') : 'style_only')}</span><span class="ocbv-status warn">带风格例外提交</span></div>`)
+      }
+      if (info.remaining.length) {
+        rows.push(`<div class="ocbv-export-row"><code>REMAINING_CODES</code><span>${esc(info.remaining.join('、'))}</span><span class="ocbv-status warn">残留 ${info.remaining.length} 条轻微项</span></div>`)
+      }
+      return `
+        <details class="ocbv-details" open>
+          <summary>${c.index}. ${esc(c.title)}${info.label ? ` <span class="ocbv-status ${info.cls}">${esc(info.label)}</span>` : ''}${c.is_formal ? '' : ' <span class="ocbv-muted">（未提交）</span>'}</summary>
+          <div class="ocbv-table">${rows.join('')}</div>
+        </details>`
+    }).join('')
+    const intro = withIssues.length
+      ? `${withIssues.length} 章共 ${total} 条。按章列出：左侧是判据代码，「问题」一栏是判据原文——括号里的上限/应改为就是修改方向，右侧是严重度。`
+      : `${flaggedWithoutIssues.length} 章没有 issues 明细，但自动修复状态带有残留轻微项或风格例外：如实列出，未完全修复不等于质检通过。`
+    const bottom = hasBlocking
+      ? '其中含 major/critical 级问题：该章按门禁本不该提交，请回作品页复核正文后再决定是否重跑。'
+      : (fixFlagged.length
+        ? '以上残留/例外如实列出：自动修复后仍存在的轻微项或风格例外仍属于未完全修复；要动手改就点下面「返回作品」，打开对应章节按上面的方向手改。'
+        : '以上都是 minor 级残留，不阻断交付；要动手改就点下面「返回作品」，打开对应章节按上面的方向手改。')
+    return `<section class="ocbv-card">
+      <h2>残留问题与修改建议</h2>
+      <p class="ocbv-muted">${intro}</p>
+      ${issueChapterHtml}${fixOnlyHtml}
+      <p class="ocbv-muted">${bottom}</p>
+    </section>`
   }
 
   // ── 事件绑定 ───────────────────────────────────────────────────────────
@@ -972,7 +1379,29 @@
     if (!el) return
     const action = el.getAttribute('data-ocbv')
     try {
-      if (action === 'home') { cleanup(); S.screen = 'landing'; S.run = null; S.detail = null; S.preview = null; S.exportResult = null; renderAll(); return }
+      if (action === 'home') { cleanup(); S.screen = 'landing'; S.run = null; S.detail = null; S.preview = null; S.exportResult = null; S.autoFixOpen = false; renderAll(); return }
+      if (action === 'toggle-autofix') { S.autoFixOpen = !S.autoFixOpen; renderAll(); return }
+      if (action === 'cancel-and-home') {
+        // 完成页的逃生口：EXPORT_READY 运行仍占着作品的 active_work_id（新运行会被 WORK_RUN_ACTIVE 拒绝）；
+        // 若已提交章节被删（导出 409 NO_COMMITTED_CHAPTERS）旧版本既不能导出也不能取消，整部作品锁死。
+        // 这里先调服务端取消（非终态才允许；已是终态会 409 —— 忽略并照样回入口），再清掉本地运行并回入口。
+        const cancelId = S.run && S.run.run_id
+        let cancelled = false
+        if (cancelId) {
+          try {
+            const r = await api('POST', `/runs/${encodeURIComponent(cancelId)}/cancel`)
+            cancelled = true
+            if (r && r.run) S.run = r.run
+          } catch (_) { /* 已是终态（COMPLETED/CANCELLED/FAILED）时取消会被拒：不阻断返回入口 */ }
+        }
+        cleanup()
+        try { localStorage.removeItem(LS_RUN) } catch (_) {}
+        S.run = null; S.detail = null; S.preview = null; S.events = []; S.exportResult = null; S.error = null; S.autoFixOpen = false
+        S.screen = 'landing'
+        notice(cancelled ? '已取消该运行：作品已释放，可以回入口重新发起新运行' : '已返回入口：可以重新发起新运行', 'success')
+        renderAll()
+        return
+      }
       if (action === 'new-work') { await startNewWizard(); return }
       if (action === 'pick-work') { await startExistingWizard(Number(el.dataset.workId)); return }
       if (action === 'choose-work') { await chooseWork(Number(el.dataset.workId)); return }
@@ -981,7 +1410,12 @@
       if (action === 'goto-step') { await saveCurrentStep(); S.stepIndex = Number(el.dataset.stepIndex) || 0; renderAll(); return }
       if (action === 'prev-step') { await saveCurrentStep(); S.stepIndex = Math.max(0, S.stepIndex - 1); renderAll(); return }
       if (action === 'next-step') { await nextStep(); return }
-      if (action === 'goto-step-name') { await gotoStepByName(el.dataset.stepName); return }
+      if (action === 'goto-step-name') {
+        const hadAction = !!(S.notice && S.notice.action)
+        const stayed = await jumpToTarget(el.dataset.stepName)
+        if (stayed && hadAction) { notice(null); renderAll() }
+        return
+      }
       if (action === 'add-row') { addRow(el.dataset.kind); return }
       if (action === 'remove-row') { removeRow(el.dataset.kind, Number(el.dataset.index)); return }
       if (action === 'suggest') { await suggestCandidates(el.dataset.kind); return }
@@ -1170,6 +1604,26 @@
     renderAll()
   }
 
+  /**
+   * 预检项「去补齐」的跳转：
+   * - 目标在当前向导步骤里（新作品向导的 name/basis/world/cast/plot/style 等）→ 切向导步骤；
+   * - 否则按主界面设置位置（角色/设定库/大纲/细纲/长期记忆/故事状态/AI 设置…）交给 app.js 的
+   *   window.NovelStudioOpenSetting 切作品 + 切视图/页签（已有作品向导没有 角色/设定 这些步骤）。
+   * 返回 true 表示仍停留在向导里（调用方据此清理过期提示）。
+   */
+  async function jumpToTarget(name) {
+    const steps = stepsOf()
+    if (steps.includes(name)) { await gotoStepByName(name); return true }
+    const target = SETTING_TITLES[name] ? name : (LEGACY_SETTING_ALIAS[name] || '')
+    if (!target) { notice(`没有可跳转的设置位置：${name}`, 'warn'); renderAll(); return true }
+    const open = (typeof window !== 'undefined' && typeof window.NovelStudioOpenSetting === 'function') ? window.NovelStudioOpenSetting : null
+    if (!open) { notice('设置页入口不可用：请刷新页面后重试', 'error'); renderAll(); return true }
+    const workId = Number((S.wizard && S.wizard.work_id) || S.workId) || 0
+    const ok = await open(workId, target)
+    if (ok === false) { notice('没有找到对应的设置位置', 'warn'); renderAll(); return true }
+    return false
+  }
+
   async function startNewWizard() {
     const channel = val('ocbv-channel') || 'auto'
     const configId = val('ocbv-config')
@@ -1254,6 +1708,10 @@
     if (!S.estimate || !S.estimate.consent_hash) { notice('请先生成费用估算', 'error'); renderAll(); return }
     const acceptUnpriced = $('#ocbv-accept-unpriced')
     const acceptWarnings = $('#ocbv-accept-warnings')
+    // 必须在 renderAll() **之前**读：renderAll 会用模板重画确认页，复选框是全新的未勾选元素。
+    // 之前这里在 renderAll 之后重新 querySelector，导致 author 勾了占位确认也永远不发 accept_placeholder_chapters。
+    const acceptPlaceholder = $('#ocbv-accept-placeholder')
+    const acceptPlaceholderChapters = !!(acceptPlaceholder && acceptPlaceholder.checked)
     S.busy = true
     notice('正在创建运行…')
     renderAll()
@@ -1265,7 +1723,7 @@
         accept_warnings: !!(S.acceptedWarnings || (acceptWarnings && acceptWarnings.checked)),
         accept_unpriced: !!(acceptUnpriced && acceptUnpriced.checked),
         // 占位章确认：只有勾了才发（服务端 409 的出路）。不勾却带占位章 → 服务端如实拒绝。
-        ...((() => { const el = $('#ocbv-accept-placeholder'); return el && el.checked })() ? { accept_placeholder_chapters: true } : {}),
+        ...(acceptPlaceholderChapters ? { accept_placeholder_chapters: true } : {}),
       }
       const r = await api('POST', `/wizard/${S.wizard.wizard_id}/confirm`, body, { timeout: 120000 })
       S.run = r.run
@@ -1288,11 +1746,21 @@
     // "1% 第1章 生成中"（2026-11-24 实测：CANCELLED 的运行在面板上显示成 9%、第 4 章）。
     if (['COMPLETED', 'CANCELLED', 'FAILED'].includes(S.run.status)) { renderAll(); return }
     // 从当前已知最大 seq 之后订阅，避免把整段历史再放一遍。
-    const maxSeq = (S.events || []).reduce((m, e) => Math.max(m, Number(e.seq || 0)), 0)
+    // latest_seq 来自服务端（比本地 S.events 可靠：事件列表可能只带最近 200 条）。
+    const maxSeq = Math.max(
+      Number(S.detail && S.detail.latest_seq) || 0,
+      (S.events || []).reduce((m, e) => Math.max(m, Number(e.seq || 0)), 0),
+    )
+    let liveLastSeq = maxSeq
     evtSource = new EventSource(`${API}/runs/${encodeURIComponent(runId)}/events?last_event_id=${maxSeq}`)
     evtSource.onmessage = (ev) => {
       try {
         const data = JSON.parse(ev.data)
+        const seq = Number(data.seq || 0)
+        // 只接受更新的事件：SSE 重连/重放里的旧事件不能把进度与当前章拨回第 1 章
+        // （重试后一旦 maxSeq 算小了，旧事件重放会让面板看起来像从第 1 章重新开始）。
+        if (seq > 0 && seq <= liveLastSeq) return
+        if (seq > 0) liveLastSeq = seq
         S.events.unshift({ ...data, type: data.type || 'event', created_at: data.created_at || new Date().toISOString() })
         if (S.events.length > 400) S.events.length = 400
         if (data.status) S.run.status = data.status
@@ -1369,7 +1837,7 @@
         action === 'pause' ? '暂停请求已接受：会在安全断点停下'
           : action === 'resume' ? '已恢复运行'
             : action === 'cancel' ? '已取消：已提交章节保留'
-              : `已重试：从断点继续，已完成步骤不会重复付费${r.repair_budget_reset ? '（该章修复预算已重置）' : ''}`,
+              : `已重试：从断点继续，已完成步骤不重跑；阻塞步骤重试会重新调用并可能计费${r.repair_budget_reset ? '（该章修复预算已重置）' : ''}`,
         'success',
       )
     } finally {

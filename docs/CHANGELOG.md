@@ -5,6 +5,213 @@
 
 ---
 
+### 🚀 v1.3.3（2026-12-20）
+
+> 承接 `v1.3.2`。本版是一轮累计改动（2026-12-14 → 12-19 的工作树，详见下方各条 Unreleased 记录）：题材内自由发挥 + 设定/伏笔自动入典 + 网文手感 + 来源红线、细纲生成读取本作大纲与设定、写作台常驻停止按钮、状态提案顶层多余字段容错、一键成书自动修复闭环与导出卡死修复，以及插件 0.18.0（`novel_ai_flavor`）。
+
+- 版本号 1.3.2 → 1.3.3；双语 README 徽章与发布状态指向 v1.3.3；`frontend-test.mjs` 的 QC-36 版本断言同步为 1.3.3（此前自 1.3.2 起与该断言不一致而红）。
+- 数据库：`db.js` 末尾追加迁移（新增 `setting_change_sets / setting_change_items / setting_feedback` 等表与若干列），旧库启动时自动迁移。
+- 验证（零计费，只信退出码）：`ci-offline-checks` 89/89、`verify-phase-map` 通过、`check-utf8` 通过（2014 文件、0 非法）。
+- 回滚：`git revert` 本版本提交；数据库新增表/列只增不删，旧版代码可继续运行。
+
+---
+### 🧭 题材内自由发挥 + 设定/伏笔自动入典 + 网文手感 + 来源红线（未发布 / Unreleased · 2026-12-19）
+
+> 按作者批准方案实施：**题材边界是唯一内容硬门禁**；题材内 AI 拥有修改/新增/删除设定、角色卡状态、角色增减、关系、知识边界、剧情线、伏笔埋下/回收、事件与记忆的全部创作权。
+> 手动 AI 写作：AI 先改（草稿态）并据此成文，成文后给作者审阅面板；作者可编辑/拒绝并写意见，AI 记录反馈后按作者设定重新成书，采纳时正文与设定同事务入账。
+> 一键成书：题材内全权自动生效，无逐章确认，设定/伏笔随章节原子提交，下一章可见。
+> 阶段映射：`.p1-baseline/verify-phase-map.mjs` 新增 `CANON` 阶段（shared 回滚）。
+
+- **数据库（`db.js` 末尾追加迁移，旧编号不动）**：`works` 增 `genre/world_mode/tone_json/genre_source`；`characters` 增 `archived`（删除走归档，历史保留、可恢复）；新增 `setting_change_sets / setting_change_items / setting_feedback`；`writing_redlines` 增 `catalog_key/catalog_version`。`ai/canon/schema.mjs` 集中新表 DDL。
+- **题材契约（`ai/genre/contract.mjs`）**：预设 romance/urban/xuanhuan/mystery/history/comedy/general + 现实/低幻想/高幻想世界模式；自动推断与作者覆盖；`genreViolationOf` 确定性越界检测；一键成书质量门禁新增 `GENRE_BOUNDARY_VIOLATION`（可定向修复；修复后仍越界则阻断，不提交）。
+- **统一设定变更集（`ai/canon/changes.mjs` / `store.mjs`）**：`character / character_relation / character_knowledge / world_entry / term / plotline / foreshadow / story_event / story_memory` 的 add/update/remove/resolve；每项记录 before/after、原因、依据；支持幂等 apply、revert、revise（edit/reject/note → feedback → 新 revision）；越界/非法变更整批拒绝不静默丢弃；change set 的 target 不含 genre/work，AI 无法修改题材边界本身。
+- **HTTP**：新增 `GET/PUT /api/novel/genre_contract`；`/api/novel/canon/change-sets`（建集/查询/追加/revise/apply/discard/revert）与 `/api/novel/canon/feedback`；`/api/novel/adopt` 支持可选 `canon_change_set_id + canon_decisions`（同一事务应用，失败整次回滚；旧请求兼容）；`/api/ai_context`、`/api/novel/context` 顶层追加 `genre_contract / narrative_blocks / canon_feedback`（不改 assembled 与层预算）。
+- **手动链路（`public/app.js`）**：蓝图确认后新增“AI 设定修改判断”→ 成文前草稿正典块 → 成文后设定提取追加；`showAIWritingResult` 新增设定修改审阅面板（逐项接受/拒绝/编辑/备注），新增“按我的设定重新成书”（最多 6 轮，旧稿按草稿保留）；审稿/修稿口径改为“题材边界/草稿正典冲突”，不再把题材内新增角色/地点/设定判成硬伤，并保护有功能的闲笔/玩梗/腹黑/支线触点/未闭合伏笔；新增“题材与手感”设置入口；红线管理与命中展示支持 `format` 与来源字段。`ai/writing/policy.mjs` 与前端兜底同步（版本 2026-12-19.1；新增 `allow_subplot_touches / allow_meme_teasing / allow_optional_foreshadow`）。
+- **一键成书（`ai/one-click-book/autopilot/`）**：向导题材写入作品；蓝图/成文/提案支持 `canon_changes`（未传新参数时旧提示词逐字节不变）；`stageCanonChanges` → prose 注入草稿设定块 → `appendCanonChanges` → `commitChapterAtomically` 事务内应用（可选 `canon_change_set_id` 仅在非空时进摘要/回执，旧 digest 不变；缺适配器 fail-closed）；断点恢复不重复 stage/append；新增 deps 缺失时旧路径兼容；`evaluateChapterQuality` 中 sourced 红线只做建议级（legacy 红线命中 ≥3 仍阻断），sourced-only 不触发自动建议修复；运行页显示设定变更数量与“题材内全权、可回滚”说明。
+- **网文手感/多线/自埋伏笔（`ai/narrative/`）**：`rhythm.mjs`（题材/世界模式/时代感知；允许有功能的闲笔、玩梗、搞笑、腹黑、细节拖拉，**不设字数/次数配额**；审稿/修稿不得删除有功能闲笔）；`threads.mjs`（按停滞度递 1–2 条可触达支线，可选 0–1 支线触点 + 0–1 日常闲笔，不泄露后续章目标）；`foreshadow.mjs`（自然埋 0–2 条、去重、证据与回收指南）；`index.mjs` 统一出口 `buildNarrativeBlocks`。
+- **来源红线（`ai/editing/ai-flavor-*` / `redline-catalog.mjs` / `docs/ai-flavor-redline-sources.md`）**：全网检索取证（32 组中英文查询、36 条来源、检索日期与抓取状态留档），新增 **130 条** sourced 规则（word 34 / phrase 34 / regex 54 / format 8），每条 `source_refs` 可回查来源摘录，不凭模型记忆新增；来源不足/打不开如实标 `snippet_only`。红线目录 = legacy 28 + sourced 130（同 kind+pattern 去重后有效 151）；新库 seed 158 行、旧库升级只追加 sourced 新条目（保留作者自定义、作品级覆盖、关闭项，不重复/不复活）；扫描支持 `format` 与 `sourced` 标志；`renderStyleContract` 紧凑渲染 sourced（≤3900 字，不挤占红线层 4000 预算）；红线命中仍为提示/建议，不自动改正文。
+- **独立验收与验证**：新增 `scripts/test-canon-boundary.mjs`（121 断言）、`test-canon-core.mjs`（106）、`test-narrative-core.mjs`（19）、`test-ai-flavor-redlines.mjs`（38）、`test-redline-scan.mjs`（56），并接入 `scripts/ci-offline-checks.mjs`（**89/89 通过**，零计费，真实库未触碰）。另实跑：`test-one-click-book-ai.mjs` 109/0、`test-one-click-book-ai-http.mjs` 42/0、`frontend-test.mjs` 777/0、`test-narrative-repair.mjs` 20/20 套件、`verify-phase-map.mjs` 通过、`check-utf8.mjs` 通过（2013 文件、0 非法）。G5 独立验收发现并修复一处生产缺陷：`rhythm.mjs` 的 `detectEra` 曾把题材契约块（含禁用句/禁词表）当故事文本做时代判断，导致历史被误判现代、现代言情被误判古代；已改为只认作品题材文本与世界模式。
+- **未验证 / 限制**：未调用真实付费模型（离线全部用 fake provider/纯函数）；真实浏览器点击级 UI 未做（`frontend-test.mjs` 为 vm + DOM 桩，另做隔离 HTTP 冒烟）；一键成书“AI 是否真的在真实模型上按全权提示词改设定/伏笔”仍依赖真实运行观察；语义型 AI 味线索只列在来源台账，不伪装成确定性红线；64 条 sourced 规则只有单一来源（已在台账标注）。
+
+---
+
+### 📋 细纲「AI 生成细纲」改为读取本作大纲与设定（未发布 / Unreleased · 2026-12-18）
+
+> 只改写作台前端（`public/app.js`）；不改服务端接口、不改模型调用与计费口径。作者报障：
+> 细纲页签点「AI 生成细纲」时，生成结果不看本小说的大纲和设定。
+
+- **根因（两处）**：
+  1. `aiFillChapterDetail` 虽然 `await loadAIContext({ stage: 'draft' })` 取了上下文，但**结果被直接丢掉**；
+     实际发给模型的只有：系统一句"大纲策划助手" + 章节标题、`chapter.summary`、现有细纲 JSON（截 1200 字）。
+     角色卡、世界观、设定词条、红线/文风、剧情线、卷章结构、前文/长期记忆/事件/伏笔、故事基石统统没进 prompt。
+  2. `loadAIContext` 只按写作台当前章（`state.currentChapterId`）装配，而细纲页选的是
+     `state.detailChapterId`——两者可能不是同一章，即使带上上下文也会拿错章的资料。
+  3. 另：`works.outline_json`（故事设计 → 大纲里的核心概念/主题/三幕节拍/冲突）**不在**服务端装配器
+     `assembled` 的层里（装配器只含卷/剧情线/章节标题摘要、角色、世界观、词条等），只靠 assembled 仍会缺故事基石。
+- **修复**：
+  - `loadAIContext(options)` 支持 `options.chapterId`：按指定章节取 `/ai_context`（缓存键含 chapter_id）；
+    目标章与写作台当前章不同时**只返回结果、不写回 `state.aiContext`**（不污染写作台当前章的缓存）。
+  - 新增 `buildStoryBibleBlock()`：把 `outline_json` 的核心概念、主题、三幕结构（含节拍）、外部/内部/交织冲突
+    渲染成文本；`aiContextBlock(ctx)` 支持传入指定上下文（默认仍读 `state.aiContext`）。
+  - `aiFillChapterDetail(chapterId)` 现在按细纲页选中章取装配上下文，并把以下内容一起发给模型：
+    本作大纲·故事基石、服务端装配的设定与上下文（角色/世界观/词条/红线/剧情线/卷章/前文/记忆/事件/伏笔/文风）、
+    目标章（章号/标题/所属卷/章节大纲摘要）、上一章与下一章摘要（含细纲核心事件/钩子）、现有细纲；
+    系统提示补充"不得写入设定与大纲里不存在的角色、地点或事实；不得提前实现后续章节才发生的情节"。
+    模型返回后仍只把 8 个细纲字段填回表单，由作者确认后保存。
+  - 同步给另一条「AI 细纲」（`buildAIOutlineMessages` / `runAIOutline`）的 prompt 补上故事基石段，口径一致。
+- **测试**：`frontend-test.mjs` 新增 `AI-DETAIL-1/2/3`（按选定章取 `/ai_context` 且不覆盖当前章缓存；发给
+  `/ai/outline` 的消息含核心概念/主题/三幕/冲突/装配设定/邻章摘要/所属卷；返回字段填入草稿并成功提示）——
+  实跑 750 PASS / 1 FAIL（唯一失败仍是既有 QC-36 版本断言）。`check-utf8`、`verify-phase-map` 通过。
+
+---
+
+### 🛑 写作台：写作进行中常驻「停止本次写作」按钮 + 蓝图确认框关闭不再卡死（未发布 / Unreleased · 2026-12-18）
+
+> 只改写作台前端（`public/app.js` / `index.html` / `styles.css`）；不改服务端接口、不改模型调用与计费口径。
+
+- **现象与根因**：`performToolbarAIWrite` 入口互斥 `state.aiWritePipelineRunning` 以前只由该函数的 `finally` 释放。
+  蓝图确认弹窗 `showBlueprintConfirm` 返回的 Promise 存在 `state.pendingBlueprint` 里，但 `closeModal()` 收口了
+  `pendingAIInstruction / pendingAIQuestion / pendingAIFinal / pendingGenResult / pendingToolbarAIWrite`，
+  **漏了 `pendingBlueprint`**。作者点 ✕ / 「取消」关掉蓝图确认框后，Promise 永不 resolve → 管线永远挂在 `await` 上，
+  互斥标志永不释放，进度卡也已经关闭；之后再点「AI 写作」只得到 toast「请点进度卡上的『停止』」——但页面上
+  根本没有进度卡可点（作者截图报障：写作台卡住，找不到结束按钮）。
+- **修复**：
+  - `closeModal()` 补上 `pendingBlueprint` 收口：关闭蓝图确认框＝取消本次写作，`resolve(null)`，管线正常走 `finally` 释放互斥；
+  - 写作期间在页面顶部常驻「**停止本次写作**」条（`#ai-write-stop-bar`，`data-action="ai-write-stop"`）：
+    `performToolbarAIWrite` 开始时显示、`finally` 隐藏；点击时 `cancelActiveWritePipeline()` 把等待中的弹窗
+    （蓝图确认/提问/结果选择）收口为取消、取消当前进度卡上的流式/慢通道任务，并设取消令牌；
+    管线在每个阶段边界（入口装配后、蓝图轮循环、蓝图获取后、确认后、上下文装配后、成文后、质检修复后、
+    结果弹窗/应用前）检查 `throwIfWriteCancelled()`，以 `cancelled` 错误结束并走已有的取消收尾（保留已生成草稿）；
+  - 忙时 toast 文案改为指向页面顶部的「停止本次写作」；`index.html` 加常驻节点、`styles.css` 加样式
+    （`.ai-write-stop-bar[hidden] { display:none }`，顶部居中、z-index 360）。
+- **测试**：`frontend-test.mjs` 新增 `P-MODAL-3b`（关闭蓝图确认框后 `pendingBlueprint` 的 Promise 必须
+  resolve 为 `null` 且状态清空）与 `P-MODAL-7`（index.html / styles.css / app.js 三处停止条接线齐全）——
+  实跑 747 PASS / 1 FAIL（唯一失败仍是既有 QC-36 版本断言）。`check-utf8`、`verify-phase-map` 通过。
+
+---
+
+### 🩹 状态提案顶层多余元数据字段不再反复阻塞 + 自动修复记录默认收起（未发布 / Unreleased · 2026-12-18）
+
+> 承接 2026-12-17 的自动修复轮。改一键成书状态提案的解析口径/提示词与运行页「自动修复记录」卡片的收起交互；
+> 不改数据库结构、授权字段与费用口径。
+
+- **现象与证据**：作品 57 的 `run-91ede7e28b45`（`channel=direct`、`deepseek-flash`）在长篇连跑中约每 5–10 章
+  在 `STATE_PROPOSALS` 被 `STATE_PROPOSAL_INVALID：状态提案包含未声明字段：……` 阻塞，且每次都是不同名字：
+  第 521 章 `foreshadow_status`、第 533 章 `unused`、第 539 章 `notes`、第 546 章 `foreshadow_status_note`、
+  第 550 章 `note`。模型返回的 `events`/`memory` 本身合法（第 550 章实际抽出 9 条 events + 289 字 memory），
+  只是在 JSON 顶层多带了一个元数据字段；旧解析见任何顶层未知键就抛 `STATE_PROPOSAL_INVALID`，
+  `STATE_PROPOSAL_INVALID` 按设计不自动改写、直接 BLOCKED，作者点重试重新抽取后模型又换一个字段名继续撞。
+- **解析口径修订**（`parseProposalOutput`）：`events` 与 `memory` **都在且类型正确**时，顶层多余未声明键只剥离，
+  不阻塞；`events`/`memory` 原样按既有严格规则（条目校验、summary/note/memory/events 限额、不裁剪）校验入账。
+  被剥离字段名经 `extra_fields` 返回，引擎写入 `STATE_PROPOSALS` step detail `undeclared_fields`、决策
+  `STATE_PROPOSAL_UNDECLARED_FIELDS_DROPPED`（纳入 `auto_fix_log`，运行页「自动修复记录」可见）与一条 warning 事件
+  ——**非静默**。**缺 `events` 或 `memory` 任一**（例如 `{proposals:[...]}`，真正的协议漂移）仍抛
+  `STATE_PROPOSAL_INVALID`（`UNDECLARED_FIELDS`）直接 BLOCKED；顶层字段不能掩盖超限（超限仍走
+  `STATE_PROPOSAL_TOO_LARGE` 一轮有界纠正/阻塞）。
+- **提示词**：`buildProposalPrompt` 明确写死「顶层只允许 events 与 memory 两个字段：不要输出 note、notes、unused、
+  foreshadow_status 等任何额外顶层字段（note 只能写在每条 event 里面）」。
+- **自动修复记录默认收起**：运行页「自动修复记录」卡片在长篇连跑后会累积上百条决策摘要（DSH 修复/建议修复/提案纠正），
+  全量铺开把页面拉得很长。现在默认收起：标题行右侧显示「展开自动修复记录（N 条）」按钮与一行收起提示，
+  点开后展开全部记录，按钮变为「收起自动修复记录（N 条）」；展开态存视图状态 `autoFixOpen`（`renderAll` 整块替换
+  innerHTML 也不丢），收起时记录仍保留在 DOM 中（`display:none`），不丢审计信息。
+- **EXPORT_READY 卡死修复（2026-12-18 实测 `run-912745281f97`）**：该运行完成后（COMMIT 已落章节 #711、状态
+  `EXPORT_READY`），章节 #711 在 1 分钟后被删除并重建 240 章（新 id #712–#951）；preview 找不到 #711 →
+  已提交章节 0 → 导出 409 `NO_COMMITTED_CHAPTERS`，而 `EXPORT_READY` 不是终态（`active_work_id=57` 仍占着作品，
+  新运行被 `WORK_RUN_ACTIVE` 拒绝）且旧 `runDetail.can.cancel` 为 `false`（取消按钮不可用、完成页也没有取消入口）
+  → 运行既导不出也取消不了，整部作品锁死。修复：`runDetail.can.cancel` 改为 `!terminal(status)`（与 `cancelRun`
+  的"非终态即可取消"同口径，`EXPORT_READY` 现在可取消，取消后 `CANCELLED` 释放 `active_work_id`）；
+  完成页在 0 已提交章节时不显示「全部通过」，改为「无已提交章节」+「无法给出质检结论」提示，并给出
+  「取消该运行并返回入口」按钮（POST `/runs/:id/cancel` → 清本地 run id → 回入口）。实测该卡死运行已通过
+  cancel 接口取消并释放作品 57，可重新发起新运行。
+- **测试与文档**：`test-one-click-book-ai.mjs` 新增 G16（97/97）、`test-one-click-book-ai-http.mjs` 新增 T5-P7
+  并在 T5-P1 断言 `EXPORT_READY` 可取消（42/42）、`frontend-test.mjs` 新增 T6-UI-19a/b/c 与 T6-UI-20a/b
+  （随后写作台再增 P-MODAL-3b / P-MODAL-7 与 AI-DETAIL-1/2/3，共 750 PASS / 1 FAIL，唯一失败仍是既有 QC-36）；
+  D2 的非法样例改为真正的协议漂移（缺 events/memory 的未声明输出）；
+  `docs/one-click-book/ai-mode.md`、`anti-drift.md` 同步修订。`check-utf8`、`verify-phase-map` 通过。
+
+---
+
+### 🛠️ 一键成书自动修复与 DSH 运行时修复（未发布 / Unreleased · 2026-12-17）
+
+> 承接 `v1.3.2`（HEAD 仍是 1.3.2，未改 `package.json` 版本）。本轮只改一键成书 AI 模式（autopilot）的自动修复闭环与运行时 DSH 只读修复通道；
+> 不改数据库结构、不新增/不修改授权字段（沿用 `consent.flags.auto_repair` 与 `max_repairs_per_chapter`），离线 CI 不发起真实 dsh 或付费调用。
+
+- **状态提案额度与超限纠正（事故章回归）**：事件上限改按 **max(章节目标字数, 实际正文字数)** 计算（1,000 字 → 10 条，每多 500 字 +2，封顶 20）；
+  事故章（目标 2000 / 正文 5112 字）额度 20，15 条事件直接通过。提示词、引擎 `parseProposalOutput` 与宿主 `proposeEvents` 共用同一组常量
+  （`memory ≤4000` / `summary ≤500` / `note ≤300`，从 `engine.mjs` 导出）；宿主 `ocbAutopilotProposeEvents` / `ocbAutopilotProposeMemory`
+  去掉 `.slice(0, 8)` / `(500)` / `(300)` / `(4000)`，**超限一律抛错、绝不静默裁剪**；引擎校验宿主返回 refs 数量（`PROPOSAL_REFS_MISMATCH`），
+  wants 为真但依赖缺失在调用前抛 `PROPOSAL_DEP_NOT_WIRED`。
+  `STATE_PROPOSAL_TOO_LARGE` 走**一轮有界纠正**：DSH 优先、失败/被拒/不可用时同一轮至多回退一次普通模型纠正；每条 event 带 `covers`
+  原始事件序号，`parseProposalCorrectionOutput` 校验恰覆盖 `1..originalCount`（不重不漏），剥离 covers 后再过原 schema；
+  仍超限保持 `STATE_PROPOSAL_TOO_LARGE` 阻塞不裁剪（message 写明「首次 N 条，上限 M，纠正 1 次后仍超限」）；`STATE_PROPOSAL_INVALID`
+  不自动改写；`auto_repair=false` 不纠正；每章一次（`proposal_correction_used` 持久化）。调用前 `beginStep`，失败落 `STATE_PROPOSALS` FAILED 明细。
+  **已知限制**：memory 超限只验收 ≤4000 字 + 提示词约束，无法机械证明事实不丢。
+- **门禁自动修复闭环**：问题三分（阻断 major/critical、建议 minor 且属 `ADVISORY_FIXABLE_CODES`、不可改写如 `BLUEPRINT_AS_PROSE`）；
+  不可改写直接 `QUALITY_GATE_FAILED`，不烧修复预算。阻断修复每轮先 DSH（stage `DSH_REPAIR`）、失败/被拒同轮回退模型（stage `REPAIRING`），
+  共享同轮 `repairs_used`，修完**重跑全部红线/连续性/质量**；连续性 `warning` 映射为 minor `CONTINUITY_WARNING`（带 upper），
+  长度验收取 `min(目标×1.8, 连续性上限)` 与 `ceil(目标×0.6)`。阻断清零/带风格例外后，若仍有可修建议项则执行**一次**建议修复
+  （`advisory_repair_used` 持久化、共享修复预算）；五项变差判据（建议项增加/出现阻断/红线或连续性 unknown/红线命中增加/字数偏离度变大）
+  任一命中即回滚原稿与旧 `draft_id`（新草稿保留为未应用历史），以原稿重跑门禁取结论。COMMIT detail 新增
+  `quality_exception` / `style_exception_codes` / `auto_fix { attempts, dsh_attempts, resolved_codes, remaining_codes, exception_codes }`；
+  `remaining_codes` 不阻断但如实透出；仅剩 `tier:'style'` 阻断项且预算用尽仍走 `style_only` 例外，correctness 阻断一律 BLOCKED；`auto_repair=false` 零修复调用。
+- **运行时 DSH 只读修复通道**：新增纯函数模块 `ai/one-click-book/autopilot/runtime-fix.mjs`（提示词、`parseDshRepairResult` 字段白名单 +
+  `run_id`/`chapter_id` 回显 + 正文 ≤30000、`parseProposalCorrectionOutput` covers 校验、sha256 幂等指纹）。
+  `harness.js` 新增 `options.profile` / `options.cwd` / `options.taskPatch` 校验与合并（`taskPatch` 在前、合并为单个 `--patch`、物化失败 fail-closed）。
+  `server.js` 新增 `ocbAutopilotCallDshRepair` 注入 `deps.callDshRepair`：`NOVELSTUDIO_OCB_DSH_REPAIR=0` 关闭；`novel` profile + 隔离只读 patch
+  （禁用 tool-fs / tool-fs-search / tool-bash / openviking-memory-runtime / novel-quality-auditor + 只读 persona）；临时空 cwd 用后清理；
+  `HARNESS_CONCURRENCY` 槽满直接 `HARNESS_BUSY` 不排队并同轮回退模型；注入 `NOVELSTUDIO_*`（不设 `PROPOSE_MODE`、保留 `AGENT_TOKEN`）；
+  **不写库**（正文仍走草稿 + 原子提交，提案仍走宿主）；usage 未知按 `run.model || 'deepseek-flash'` 估算并记 `usage_available=0` / `actual=null`；
+  每章同指纹最多一次 DSH 尝试，仅成功且已应用的结果写入 `dsh_applied_fingerprints`（失败尝试不缓存）；取消透传不记修复失败。
+- **服务、估算与重试**：`retryRun` 重置当前章 `repairs_used` / `dsh_repair_attempts` / `advisory_repair_used` / 指纹数组与
+  `proposal_correction_used` / `proposal_correction_calls`，事件文案改为「作者重试：已完成步骤不重跑；阻塞步骤重试会重新调用并可能计费」；
+  `estimateRun` 在 propose 开启时 max 调用数每章 +1、max 费用加一次提案形态，`uncertainty` 追加「自动修复/提案纠正可能调用本地 DSH 子进程，
+  usage 不可得、实际费用未知」；`preview` 章节项新增 `auto_fix` / `quality_exception` / `style_exception_codes`（旧运行默认 `null / '' / []`）；
+  `runDetail.auto_fix_log` 只收 `QUALITY_ADVISORY_REPAIR_*` / `QUALITY_REPAIR_*` / `DSH_REPAIR_*` / `STATE_PROPOSAL_CORRECTION_*` /
+  `COMMIT_WITH_STYLE_EXCEPTION` 的结构化摘要（四字段白名单、最多最近 100 条、不含 prompt/正文/密钥）。
+- **界面**：质量门禁行按优先级显示「未完全修复·带风格例外提交（codes）」「残留 N 条轻微项（已尝试自动修复）」「已自动修复 X 条 / 修复 N 次」
+  「自动修复后通过/已核验通过」，未提交且有失败码显示「仍未通过（阻塞）」；状态提案行支持 DONE（合并前后条数/纠正次数）、FAILED（错误码/原因/纠正尝试）
+  与旧运行按 `failure_code/failure_message` 展示；失败提示按失败码给下一步（预算/次数类不提示修复后重试，状态提案类说明重试会重新抽取并计费）；
+  新增「自动修复记录」卡片（`auto_fix_log` 或从 decisions 派生）；完成页章节项与结论卡如实显示自动修复/残留/例外且不再显示「全部通过」；旧运行保持旧文案。
+- **文档 / CI / 阶段映射**：更新 `docs/one-click-book/ai-mode.md`、`docs/one-click-book/anti-drift.md`；`scripts/ci-offline-checks.mjs` 登记
+  `scripts/test-one-click-book-runtime-fix.mjs`；`.p1-baseline/verify-phase-map.mjs` 追加阶段 `OCB2` 并用 `--write` 重生成 `docs/phase-map.md`。
+- **验证（全部零计费，只信退出码）**：`test-one-click-book-ai` 96/96（新增 G1–G15 / H1–H14）、`test-one-click-book-ai-http` 41/41（新增 T5-E1/P1–P6/A1/C1/L1）、
+  `test-one-click-book-runtime-fix` 23/23、`frontend-test` 通过 740 条 / 失败 1 条（既有 QC-36 版本声明仍断言 1.3.1，与 1.3.2 不一致；本轮未改）、
+  `verify-phase-map` 通过、`check-utf8` 通过。`ci-offline-checks` 本次实跑 **83/84**、exit 1：唯一失败为既有 QC-36 前端失败
+  （`frontend-test` 中版本声明仍断言 1.3.1，与 `package.json=1.3.2` 不一致；本轮未改该断言）。
+  `.p1-baseline/test-task-settings.mjs` 与 `.p1-baseline/test-model-switch-gate.mjs` 的静态接线断言已与本轮 `harness.js` 的
+  `options.taskPatch` 形状对齐（`!taskSettings` → `!modelOverrideByPatch`、`materializeTaskSettings` 增 `profile/taskPatch` 参数；
+  语义等价，实跑 50/50 与 36/36 通过）。
+- **未验证 / 风险**：真实 dsh 子进程加载隔离只读 patch 与 persona 覆盖是否生效、模型对 covers 合并/定向修复提示的服从率未做真实联调
+  （离线 CI 固定 `NOVELSTUDIO_OCB_DSH_REPAIR=0`，不 spawn 真实 dsh）；DSH 无 usage 时实际费用未知（按基准模型估算）；memory 合并无法机械证明事实不丢；
+  `estimateRun` 的 max 调用数按修复轮数计，DSH 失败同轮回退模型时单轮可能产生 2 次实际调用。
+- **回滚**：本轮未提交、无 schema 变更；按 T1 备份逐文件恢复，`docs/phase-map.md` 用 `node .p1-baseline/verify-phase-map.mjs --write` 重生成（见阶段 `OCB2` 的 note）。
+
+---
+
+### 🧩 插件 0.18.0 / host-contract 1.24.0（2026-12-16）
+
+> 只扩展 `novel-writing` 插件与一个只读宿主端点；不改数据库结构、不改默认生成路径、不新增模型调用。
+
+- **新增工具 `novel_ai_flavor`**（只读、确定性、零计费）：
+  - `action=detect`（默认）：对 `chapter_id` 对应正文或传入 `text` 做 AI 味检测，汇总三层**既有**确定性结果——
+    红线词句（`POST /api/novel/scan` 同源）、作者已启用的确定性编辑诊断（`scanEditing`，带段落/摘录/建议）、
+    与能力开关无关的叙事结构测量（`narrativeStyleDiagnosis`）；并附 7 项**语义复核清单**
+    （过度解释/否定式解释/角色声音同化/信息饱和/功能重复/细节功能密度/疑似伏笔 deferred），
+    清单条目通过 `policy_rule_id` 挂回 `ai/writing/policy.mjs` 的单一策略源。
+  - `action=revise`：模型自己改写后传入原稿与 `revised_text`，服务端重新检测并对照：
+    红线/诊断条数变化、减少/新增/残留项、结构测量差值、**数字/编号锁**（缺了/多了/次数变了）。
+    只报告事实，不自动判"改好了"；**不写正文/状态、不建审批**，写回仍走作者审批 + `novel_chapter_save`。
+- **新增宿主端点 `POST /api/novel/ai_flavor`**：`work_id`（必填）+ 可选 `chapter_id` / `text` /
+  `compare_text` / `skip_dialogue`；只读作者现有编辑规则 selection（请求体不能覆盖 abilities）；
+  跨作品章节 404；空正文 400。纯函数整理在 `ai/editing/ai-flavor.mjs`。
+- **契约与清单同步**：插件 0.17.0→0.18.0（`novel-tools.mjs` / `plugin.json` / `package.json` 三处一致），
+  工具 27→28、端点声明 76→77；`docs/host-contract.v1.json` 与 `docs/host-contract.md` 追加 1.24.0 记录；
+  两处创作人设（`agent.cordis.yml` / `cordis.patch.yml`）追加「检测→只改确认的问题→复核」的引导。
+- **验证**：新增离线套件 `.p1-baseline/test-ai-flavor.mjs`（纯函数 + 隔离实例 + 插件桩），
+  并入 `scripts/ci-offline-checks.mjs`；另跑 `verify-plugin-tools`、`test-host-contract`、`verify-phase-map`、`check-utf8`。
+
+---
+
 ### 🚀 v1.3.2（2026-12-14）
 
 > 承接 `v1.3.1`。本版只做一件事：把「一次运行能花多少钱」「一章装多少内容」这两条边界的控制权交回作者，

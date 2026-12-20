@@ -1,0 +1,2 @@
+backup=C:\Users\a1941\Desktop\DeepSeek\novel-studio-backup-ocb-autofix-20261217-143229
+evidence=.dsh/evidence/ocb-autofix-20261217-143229

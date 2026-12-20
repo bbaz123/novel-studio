@@ -10,6 +10,8 @@ import { migrationFailureError } from './ai/db-migration-failfast.mjs';
 // 一键成书 · AI 模式：8 张附加表（wizard/runs/steps/events/usage/decisions/pricing/exports）。
 // DDL 单点在 autopilot/schema.mjs，离线测试用同一份函数建到临时库，避免两处 DDL 漂移。
 import { ensureAutopilotSchema } from './ai/one-click-book/autopilot/schema.mjs';
+// 设定变更集三张表（2026-12-19，G1）：DDL 单点在 ai/canon/schema.mjs，与 autopilot/schema.mjs 同约定。
+import { ensureCanonSchema } from './ai/canon/schema.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 // NOVELSTUDIO_DATA_DIR：冒烟测试/多实例部署时重定向数据库目录（默认 data/）。
@@ -1399,6 +1401,15 @@ try {
   throw new Error(`一键成书表初始化失败（拒绝带病启动）：${e.message}`);
 }
 
+// 设定变更集三张表（2026-12-19，题材内 AI 全权改设定 / 手动确认通道）：附加式新表，不触碰既有表。
+// 与一键成书表同一约定：CREATE TABLE IF NOT EXISTS 在新库与旧库上都幂等；失败必须响亮，不能带病启动
+//（否则第一次写变更集时才会以"no such table"的方式在业务路径里炸）。
+try {
+  ensureCanonSchema(db);
+} catch (e) {
+  throw new Error(`设定变更集表初始化失败（拒绝带病启动）：${e.message}`);
+}
+
 // 兼容旧数据库：给已存在的表补充新增列；「列已存在」是预期情况静默跳过，其余错误告警（不再全吞）。
 const MIGRATIONS = [
   `ALTER TABLE works ADD COLUMN author_note TEXT NOT NULL DEFAULT ''`,
@@ -1498,6 +1509,28 @@ const MIGRATIONS = [
   // ⚠ 必须追加在数组末尾：迁移 id 是下标派生（m001…），插到中间会让既有库的账本编号整体错位。
   `ALTER TABLE works ADD COLUMN outline_json TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE chapters ADD COLUMN detail_json TEXT NOT NULL DEFAULT ''`,
+  // ── 2026-12-19 题材边界与设定变更集（G1）──────────────────────────────────────
+  // works：题材文本/canonical id、世界模式（realistic|low_fantasy|high_fantasy，空=推断）、
+  // 叙事手感 tone_json（{"humor":"light","meme":"light","teasing":"light","slack":"light"}）、
+  // 题材来源（manual|inferred|wizard）。默认空串/空对象 → 旧作品按「尚未设置」推断，不自动写库。
+  // characters：角色删除改为归档（archived=1），可恢复；默认 0 → 存量角色均为未归档，语义不变。
+  // ⚠ 必须追加在数组末尾：迁移 id 是下标派生（m001…），插到中间会让既有库的账本编号整体错位。
+  `ALTER TABLE works ADD COLUMN genre TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE works ADD COLUMN world_mode TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE works ADD COLUMN tone_json TEXT NOT NULL DEFAULT '{}'`,
+  `ALTER TABLE works ADD COLUMN genre_source TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE characters ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`,
+  // ── T15（2026-12-19）版本化红线目录 ────────────────────────────────────────
+  // writing_redlines 记录该行来自目录哪一条（legacy:<kind>:<pattern> 或 sourced key）与目录版本；
+  // 默认空串 → 旧库既有行按 kind+pattern 关联目录（legacy 优先），不要求旧行回填。
+  // 旧库升级只追加 sourced 新条目（见 server.js seedRedlinesIfEmpty），不改既有行。
+  // ⚠ 必须追加在数组末尾：迁移 id 是下标派生（m001…），插到中间会让既有库的账本编号整体错位。
+  `ALTER TABLE writing_redlines ADD COLUMN catalog_key TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE writing_redlines ADD COLUMN catalog_version TEXT NOT NULL DEFAULT ''`,
+  // ── 2026-12-19 审查 P3-10：作者在红线管理里填写的来源/说明链接需要持久化 ────────
+  // 默认空串 → 旧行仍按目录 kind+pattern 派生来源；作者填了自定义说明时覆盖显示。
+  // ⚠ 必须追加在数组末尾：迁移 id 是下标派生（m001…），插到中间会让既有库的账本编号整体错位。
+  `ALTER TABLE writing_redlines ADD COLUMN source TEXT NOT NULL DEFAULT ''`,
 ];
 // ── D4（S06 已修）：迁移必须**有账本**且**事务化** ──────────────────────────────
 // 病灶：旧循环逐条 `try { db.exec(sql) } catch {}` ——

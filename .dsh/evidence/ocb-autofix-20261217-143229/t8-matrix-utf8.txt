@@ -1,0 +1,6 @@
+﻿  · .p0-recon/headless-sim.p6.txt（已知证据捕获，刻意保留原样：26574 字节）
+  · .p0-recon/headless.composed.txt（已知证据捕获，刻意保留原样：28134 字节）
+  · .p0-recon/novel.p3.txt（已知证据捕获，刻意保留原样：26574 字节）
+
+扫描 1991 个文本文件：非法 UTF-8 0 个，缺 BOM 的 .ps1 0 个。
+

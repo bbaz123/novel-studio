@@ -1,4 +1,4 @@
-# Host Contract 1.23.0（宿主契约 · 冻结）
+# Host Contract 1.24.0（宿主契约 · 冻结）
 
 > **这份文档是 novel-writing 插件阶段的稳定地面。**
 > 冻结的是**已经验收过的行为与接口**，不是"理论完美"；任何新增宿主行为都必须以后再走主体变更流程（质量门 → 行为门 → 兼容门），
@@ -6,7 +6,7 @@
 >
 > - 机读契约面（由真实代码导出，不是手抄）：`docs/host-contract.v1.json`
 > - 契约测试（离线、零计费）：`node .p1-baseline/test-host-contract.mjs`
-> - 版本：**host-contract 1.23.0**（`HOST_CONTRACT_VERSION` 在 `server.js`；`GET /api/novel/ping` 会回报它）
+> - 版本：**host-contract 1.24.0**（`HOST_CONTRACT_VERSION` 在 `server.js`；`GET /api/novel/ping` 会回报它）
 > - 1.0.0 冻结于 **2026-09-25**（依据：`docs/main-v2-acceptance-2026-09-25.md` 的 A PASS 验收结论）
 > - 1.1.0 冻结于 **2026-09-26**（**附加式**扩展：确定性故事状态内核；预算常量、层顺序、默认生成路径均未变，逐字节基线 50/50 复验。见 §13）
 > - 1.2.0 冻结于 **2026-09-26**（**附加式**：只读事实端点 `GET /api/novel/state/facts`；并修正派生视图的章序展示——内部 0 基下标，展示一律 +1。见 §13）
@@ -37,6 +37,7 @@
 ---
 
 > - 1.23.0 冻结于 **2026-12-06**（**附加式 · 剧情线关联与人物弧里程碑**：新增表 `plotline_events`（事件↔剧情线多对多，role = start/beat/turn/resolve，`UNIQUE(work_id, plotline_id, event_id, role)`）与 `character_arcs`（人物弧里程碑：`phase` planned/achieved，挂 `chapter_index` + `evidence_event_id`）；`story_events` 追加 `prerequisite_event_ids`（默认 `[]`，事件的因果前置）。同一版本并入 M1 预算账校正：4 个门控层 `kind: cond → flex` 并声明 floor，`TOTAL_BUDGET.settings` 19000 → 22000。既有表结构、端点语义、默认生成路径不变；未开门控的作品 `assembled`/`manifest` 逐字节不变。同一版本还并入**必达条目层** `mandatory`（失败时 409 `MANDATORY_CONTEXT_INCOMPLETE`）、信封字段 `perspective_mode` 与状态码 409 的登记，详见 §1）
+> - 1.24.0 冻结于 **2026-12-16**（**附加式 · AI 味检测与改写复核**：新增只读端点 `POST /api/novel/ai_flavor`（`work_id` + 可选 `chapter_id`/`text`/`compare_text`/`skip_dialogue`；确定性、零模型调用、不写库）与只读模型工具 `novel_ai_flavor`（`action=detect|revise`）。检测汇总红线词句、作者已启用的确定性编辑诊断与与能力开关无关的结构测量，并附挂回 `ai/writing/policy.mjs` 的语义复核清单；`compare_text` 给出前后减少/新增/残留项、结构测量差值与数字/编号锁检查。不改正文/状态、不建审批；不新增上下文层、表或字段，默认生成路径与既有端点/工具语义不变）
 
 ## 0. 冻结范围与变更流程
 
@@ -190,18 +191,18 @@
 
 | 项 | 内容 |
 |---|---|
-| **输入** | 插件清单 `harness-plugins/novel-writing/plugin.json`：`tools`（27 个）、`engineEndpoints`（76 条）、`dshPlugin.contract`（exports / registersToolsVia）、`identityEnv`、`proposeModeEnv` |
+| **输入** | 插件清单 `harness-plugins/novel-writing/plugin.json`：`tools`（28 个）、`engineEndpoints`（77 条）、`dshPlugin.contract`（exports / registersToolsVia）、`identityEnv`、`proposeModeEnv` |
 | **输出** | dsh 侧工具注册（`ctx.tools.register`）+ 对宿主的 HTTP 调用；插件日志经 `POST /api/logs`（layer=`plugin`） |
 | **状态** | 插件进程是 dsh headless；无宿主侧长驻状态 |
 | **错误码** | 与所调端点一致（见各契约）；插件自身的失败必须上报日志而不是静默 |
 | **retryable** | 见 §9（按 HTTP 状态码分类） |
 | **兼容策略** | 工具名与端点映射冻结；**新增**工具允许（必须同步 fixture 与文档） |
-| **版本** | 1.12.0（插件面：工具 26、端点 75；1.12.0 给 `novel_write_pipeline` 增加可选 `direction` / `direction_source` 参数（仅用于检索与审计），并给两条 context 端点增加 `direction` / `direction_source` / `library_recall_phase` / `request_id` 可选参数与 `retrieval_stats` / `retrieval_plan` additive 响应字段——工具数与端点数**不变**；1.11.0 新增门控上下文层 `library`（默认关闭：关闭时该层不存在、不进 excluded、不计入下限）与资料库端点（`GET /api/novel/library/status|search|doc` 只读，模型侧可用；`PUT /api/novel/library/enabled`、`POST /api/novel/library/import|import/confirm`、`DELETE /api/novel/library/doc/:id` 为作者动作，模型侧一律 403）与模型工具 `novel_library`；资料不是本书事实，条目 canon 记 reference、层标题与条目标注一律写明「参考资料」。1.10.0 新增 `GET /api/import/guard` 与导入后重建的五条端点（`POST /api/import/rebuild/plan|record|confirm|cancel`、`GET /api/import/rebuild/status`），其中 **confirm 是作者动作**（模型侧 403）——模型可以规划批次、记录自己的抽取结果，不能把候选确认为正式状态；导入安全判据由 `ai/import/guard.mjs` 单点执行，TXT / Markdown / EPUB 三种既有格式全部保留；同一轮把请求体上限提到 36MB 并在超限时先排空请求体再回 413。1.9.0 新增 `novel_branch` 与沙盘/候选端点；1.4.0 起新增的 `POST /api/novel/adopt`、投影查看/重试/重放/重建/审计端点，1.6.0 的 `PUT /api/novel/editing`，以及 1.7.0 的 `POST/PUT/DELETE /api/novel/style/samples`、`POST /api/novel/style/profile`、`PUT/DELETE /api/novel/author_intent` 均为**作者界面专用**，模型侧调用返回 403；`GET /api/novel/editing*`、`POST /api/novel/editing/scan`、`GET /api/novel/style/*`、`GET /api/novel/author_intent`、`GET /api/novel/state/disclosure`、`GET /api/novel/library/status|search|doc` 只读，模型侧可用；1.9.0 的沙盘开 / 候选提交 / 列表 / 单条 / 比较端点模型侧可用——**采纳、丢弃、取消、重开是作者动作，模型侧一律 403**） |
-| **不变条件** | ① 1.0.0 的 15 个 `novel_*` 工具名与语义不变，1.1.0 新增 8 个（合计 23；1.3.0 新增 `novel_approvals`、1.9.0 新增 `novel_branch`、1.11.0 新增 `novel_library`、v1.2.1 新增只读 `novel_revision_status` 后现为 27）；② 端点面 = fixture `plugin_adapter.endpoints`（76 条）；③ 每个端点在 `server.js` 里真的存在（契约测试逐条核对） |
+| **版本** | 1.24.0（插件面：工具 28、端点 77；1.24.0 新增只读端点 `POST /api/novel/ai_flavor` 与只读工具 `novel_ai_flavor`（AI 味检测 + 改写前后复核，确定性、零模型调用、不写正文）；1.12.0 给 `novel_write_pipeline` 增加可选 `direction` / `direction_source` 参数（仅用于检索与审计），并给两条 context 端点增加 `direction` / `direction_source` / `library_recall_phase` / `request_id` 可选参数与 `retrieval_stats` / `retrieval_plan` additive 响应字段；1.11.0 新增门控上下文层 `library`（默认关闭：关闭时该层不存在、不进 excluded、不计入下限）与资料库端点（`GET /api/novel/library/status|search|doc` 只读，模型侧可用；`PUT /api/novel/library/enabled`、`POST /api/novel/library/import|import/confirm`、`DELETE /api/novel/library/doc/:id` 为作者动作，模型侧一律 403）与模型工具 `novel_library`；资料不是本书事实，条目 canon 记 reference、层标题与条目标注一律写明「参考资料」。1.10.0 新增 `GET /api/import/guard` 与导入后重建的五条端点（`POST /api/import/rebuild/plan|record|confirm|cancel`、`GET /api/import/rebuild/status`），其中 **confirm 是作者动作**（模型侧 403）——模型可以规划批次、记录自己的抽取结果，不能把候选确认为正式状态；导入安全判据由 `ai/import/guard.mjs` 单点执行，TXT / Markdown / EPUB 三种既有格式全部保留；同一轮把请求体上限提到 36MB 并在超限时先排空请求体再回 413。1.9.0 新增 `novel_branch` 与沙盘/候选端点；1.4.0 起新增的 `POST /api/novel/adopt`、投影查看/重试/重放/重建/审计端点，1.6.0 的 `PUT /api/novel/editing`，以及 1.7.0 的 `POST/PUT/DELETE /api/novel/style/samples`、`POST /api/novel/style/profile`、`PUT/DELETE /api/novel/author_intent` 均为**作者界面专用**，模型侧调用返回 403；`GET /api/novel/editing*`、`POST /api/novel/editing/scan`、`POST /api/novel/ai_flavor`、`GET /api/novel/style/*`、`GET /api/novel/author_intent`、`GET /api/novel/state/disclosure`、`GET /api/novel/library/status|search|doc` 只读，模型侧可用；1.9.0 的沙盘开 / 候选提交 / 列表 / 单条 / 比较端点模型侧可用——**采纳、丢弃、取消、重开是作者动作，模型侧一律 403**） |
+| **不变条件** | ① 1.0.0 的 15 个 `novel_*` 工具名与语义不变，1.1.0 新增 8 个（合计 23；1.3.0 新增 `novel_approvals`、1.9.0 新增 `novel_branch`、1.11.0 新增 `novel_library`、v1.2.1 新增只读 `novel_revision_status`、0.18.0 新增只读 `novel_ai_flavor` 后现为 28）；② 端点面 = fixture `plugin_adapter.endpoints`（77 条）；③ 每个端点在 `server.js` 里真的存在（契约测试逐条核对） |
 | **可观测字段** | 插件请求可带 `X-Trace-Op` / `X-Trace-Title`，日志 `layer=plugin` |
 | **不可绕过** | 绕过 context budget / 直写全局 settings / 自建 task-trace-recovery / 直写 DB / 绕开策略表调 `/api/ai/*` |
 
-**插件可以使用的工具**（26 个 `novel_*`：1.0.0 冻结 15 个 + 1.1.0 新增 8 个 + 1.3.0 的 `novel_approvals` + 1.9.0 的 `novel_branch` + 1.11.0 的 `novel_library`；名字与语义冻结）
+**插件可以使用的工具**（28 个 `novel_*`：1.0.0 冻结 15 个 + 1.1.0 新增 8 个 + 1.3.0 的 `novel_approvals` + 1.9.0 的 `novel_branch` + 1.11.0 的 `novel_library` + v1.2.1 的 `novel_revision_status` + 0.18.0 的 `novel_ai_flavor`；名字与语义冻结）
 
 | 工具 | 用途 |
 |---|---|
@@ -213,6 +214,7 @@
 | `novel_foreshadow_update` | 标记伏笔状态 |
 | `novel_consistency` | 成文后一致性核对 |
 | `novel_scan` | 确定性反 AI 腔红线扫描 |
+| `novel_ai_flavor` | AI 味检测（红线 + 已启用编辑诊断 + 结构测量 + 语义复核清单）与改写前后复核（只读，不写正文；零模型调用） |
 | `novel_style_contract` | 读写作红线清单 |
 | `novel_event_add` | 事件/伏笔/状态变化入账 |
 | `novel_memory_read` | 读完整长期记忆摘要 |
@@ -234,7 +236,7 @@
 | `novel_library` | 查共享资料库（跨作品写作参考资料）：search 按关键词/分类检索、read 按 id 读回原文窗口；资料不是本书事实，引用须标注「参考资料」 |
 
 （上表里的工具名同时出现在 fixture 的 `plugin_adapter.tools`；工具名与端点映射由 `verify-plugin-tools.mjs` 与契约测试双重核对。）
-**插件可以使用的接口**（白名单，76 条端点逐条列出；第 26 条起是 1.1.0–1.11.0 新增的确定性故事状态、披露派生视图、审批、编辑规则、作者意图、剧情分支沙盘、导入重建与共享资料库端点；其中沙盘的采纳/丢弃/取消/重开、`POST /api/import/rebuild/confirm` 与资料库的导入/删除/开关仅作者界面可用；v1.2.1 追加一条只读修稿闭环端点：`GET /api/novel/revision/closure/status`（回执由作者界面写入，不在模型工具白名单里））
+**插件可以使用的接口**（白名单，77 条端点逐条列出；第 26 条起是 1.1.0–1.11.0 新增的确定性故事状态、披露派生视图、审批、编辑规则、作者意图、剧情分支沙盘、导入重建与共享资料库端点；其中沙盘的采纳/丢弃/取消/重开、`POST /api/import/rebuild/confirm` 与资料库的导入/删除/开关仅作者界面可用；v1.2.1 追加一条只读修稿闭环端点：`GET /api/novel/revision/closure/status`（回执由作者界面写入，不在模型工具白名单里）；1.24.0 追加只读 AI 味检测端点：`POST /api/novel/ai_flavor`）
 
 ```
 GET /api/novel/ping
@@ -244,6 +246,7 @@ GET /api/novel/context?work_id=&chapter_id=&mode=
 GET/PUT /api/novel/redlines?work_id=
 GET/PUT /api/novel/semantic
 POST /api/novel/scan
+POST /api/novel/ai_flavor
 GET/POST /api/novel/events
 GET /api/novel/foreshadows?work_id=&status=
 POST /api/novel/foreshadows/:id/status

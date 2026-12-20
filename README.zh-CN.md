@@ -10,11 +10,11 @@ Novel Studio 是一款开源、**本地优先的 AI 小说写作工具（AI Nove
 [![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node.js 22.13+](https://img.shields.io/badge/Node.js-%E2%89%A522.13-339933?logo=node.js&logoColor=white)](package.json)
 [![Zero npm dependencies](https://img.shields.io/badge/npm%20dependencies-0-2ea44f)](package.json)
-[![版本 1.3.2 正式版](https://img.shields.io/badge/version-1.3.2%20%E6%AD%A3%E5%BC%8F%E7%89%88-blue)](https://github.com/bbaz123/novel-studio/releases/tag/v1.3.2)
+[![版本 1.3.3 正式版](https://img.shields.io/badge/version-1.3.3%20%E6%AD%A3%E5%BC%8F%E7%89%88-blue)](https://github.com/bbaz123/novel-studio/releases/tag/v1.3.3)
 
 [English README](README.md) · **简体中文** · [新手入门](docs/新手入门.md) · [更新日志](docs/CHANGELOG.md)
 
-> **版本说明：** 当前正式版为 **v1.3.2**，见 [Releases](https://github.com/bbaz123/novel-studio/releases/tag/v1.3.2) 与 [`package.json`](package.json)。本文对应仓库默认分支 `Experimental-Version-v1.0`，它是这个版本的持续迭代线（不是旧版 `main` 的使用文档）。
+> **版本说明：** 当前正式版为 **v1.3.3**，见 [Releases](https://github.com/bbaz123/novel-studio/releases/tag/v1.3.3) 与 [`package.json`](package.json)。本文对应仓库默认分支 `Experimental-Version-v1.0`，它是这个版本的持续迭代线（不是旧版 `main` 的使用文档）。
 >
 > **一键成书提示：** 相较 1.2.7，一键成书（AI 托管）已修改（连续性三态、必达条目校验、提案与正文原子提交），但**本版未实测**——没有针对改动后的链路跑过真实付费成书。若要用它连续成书，请先小范围试跑，并自行确认费用与结果。
 

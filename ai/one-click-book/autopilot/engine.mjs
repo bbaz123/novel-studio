@@ -23,6 +23,14 @@ import { progressPercent, runnableChapters, sha256, stableStringify } from './wi
 import { ACTIVE_RUN_STATUSES } from './store.mjs'
 import { buildMandatoryBlock, preflightMandatory, mandatoryDeliveryProblems } from '../../context/mandatory.mjs'
 import { normalizeLegacyGate } from '../../quality/strict-report.mjs'
+import { genreViolationOf } from '../../genre/contract.mjs'
+// 运行时 DSH 修复的纯函数层（提示词 / 严格信封解析 / covers 覆盖校验 / 修复指纹）：
+// 判据独立成模块、不反向依赖 engine（避免成环），真正 spawn dsh 子进程只发生在宿主 server.js；
+// 引擎只消费它的纯函数，才能在零计费的 fake 依赖下完整测通。
+import {
+  DSH_REPAIR_STAGE, buildDshProseRepairPrompt, buildDshProposalCorrectionPrompt, parseDshRepairResult,
+  parseProposalCorrectionOutput, dshRepairFingerprint, buildGenreBoundaryRepairInstruction,
+} from './runtime-fix.mjs'
 
 export const CHAPTER_STEPS = Object.freeze([
   'CONTEXT', 'PREFLIGHT', 'BLUEPRINT', 'PROSE_GENERATION', 'REDLINE_SCAN',
@@ -48,6 +56,16 @@ const PROMPT_VERSION = 'ocb-prompts-v1'
 /** 状态提案 item 级 schema：容器形状合法 ≠ 每一条都能入账（见 parseProposalOutput）。 */
 const PROPOSAL_KINDS = new Set(['event', 'foreshadow', 'relationship', 'state'])
 const PROPOSAL_FORESHADOW_STATUS = new Set(['', 'open', 'resolved'])
+
+/**
+ * `#callPaid` 的「前置门禁」错误码：在真正发起调用之前就抛错，不产生 usage 行。
+ * 为什么要把它们单独列出来：预算/次数/定价是硬闸门，回退到另一个执行器只会绕过它；
+ * 而且这类错误没有花掉调用，本步 `calls` 统计不能把它们算进去。
+ */
+const PAID_PREFLIGHT_CODES = new Set([
+  'API_CALL_LIMIT_REACHED', 'BUDGET_REACHED', 'BUDGET_EXCEEDED', 'COST_UNVERIFIABLE',
+  'RUN_NOT_FOUND', 'DSH_REPAIR_UNAVAILABLE',
+])
 
 export class AutopilotBlock extends Error {
   constructor(code, message, detail = null) {
@@ -107,14 +125,28 @@ function charCount(text) {
  *   · 模型合法地表示"本章没有产生新状态"（`{"events":[],"memory":""}`）。
  * 前两种必须停下并保留原因，第三种才是正常终态。
  *
- * 为什么"未声明字段"也算非法而不是忽略：模型换了协议（例如回 `{proposals:[...]}`）时，
+ * 为什么"缺字段的未声明输出"也算非法而不是忽略：模型换了协议（例如回 `{proposals:[...]}`）时，
  * 忽略未知字段会得到"0 条提案"——一个**看起来成功、实际什么都没入账**的终态。
  * 宁可停下来让人看见协议变了，也不要让它在账本上消失。
  *
+ * 2026-12-18 实测修订（作品 57 第 521/533/539/546/550 章反复阻塞）：deepseek-flash 会稳定返回合法的
+ * `events` + `memory`，却在顶层**多带一个无害元数据字段**（实测 `note`、`notes`、`unused`、
+ * `foreshadow_status`、`foreshadow_status_note`），旧写法一律 `UNDECLARED_FIELDS` 阻塞整本书，
+ * 作者重试重新抽取，模型又换一个名字继续撞（约每 5–10 章一次）。所以两种情形必须分开：
+ *   · events 或 memory **缺任一**（或其它类型错误）→ 仍是协议漂移，照旧 `STATE_PROPOSAL_INVALID` 停下；
+ *   · events 与 memory **都在**、类型正确 → 只剥离顶层多余键，events/memory 原样按严格规则校验；
+ *     被剥离的字段名经 `extra_fields` 返回，由引擎写进 step detail、决策账本与警告事件（**非静默**）。
+ *
  * @param {string} raw 模型原始输出
- * @returns {{events:Array, memory:string, empty:boolean}} `empty=true` 仅表示"合法的空结果"
+ * @param {{maxEvents?:number, maxMemoryChars?:number}} [opts] 本次事件的协议上限；引擎按本章篇幅传
+ *   `stateProposalEventCap(max(target_words, 实际正文字数))`，不传则用最小额度
+ *   （`STATE_PROPOSAL_MAX_EVENTS`）。提示词与校验必须用**同一个数字**。
+ * @returns {{events:Array, memory:string, canon_changes:Array, empty:boolean, extra_fields:string[]}} `empty=true` 仅表示"合法的空结果"；
+ *   `extra_fields` 是被剥离的顶层未声明键（正常为 `[]`），调用方必须落账本，不得静默丢弃。
+ *   `canon_changes` 是可选顶层字段（契约 §2 设定变更数组），缺省 `[]`；只做基本对象校验，
+ *   详细 target/op/定位校验交给宿主 canon store（非法项不得在本层静默丢弃）。
  */
-export function parseProposalOutput(raw) {
+export function parseProposalOutput(raw, { maxEvents = STATE_PROPOSAL_MAX_EVENTS, maxMemoryChars = STATE_PROPOSAL_MAX_MEMORY_CHARS } = {}) {
   const text = String(raw || '')
   if (!text.trim()) {
     const err = new AutopilotBlock('STATE_PROPOSAL_INVALID', '状态提案输出为空：不能当成"没有新状态"')
@@ -132,10 +164,12 @@ export function parseProposalOutput(raw) {
     err.detail = { reason: 'INVALID_SHAPE', type: Array.isArray(parsed) ? 'array' : typeof parsed }
     throw err
   }
-  const allowed = new Set(['events', 'memory'])
+  const allowed = new Set(['events', 'memory', 'canon_changes'])
   const extra = Object.keys(parsed).filter((k) => !allowed.has(k))
-  if (extra.length) {
-    const err = new AutopilotBlock('STATE_PROPOSAL_INVALID', `状态提案包含未声明字段：${extra.join('、')}`)
+  // 顶层多出未声明字段：只有 events 与 memory **都在** 时才按"无害元数据"剥离并留痕（见函数注释）；
+  // 缺任一字段说明协议换了（如 {proposals:[...]}），照旧停下暴露漂移。
+  if (extra.length && (parsed.events === undefined || parsed.memory === undefined)) {
+    const err = new AutopilotBlock('STATE_PROPOSAL_INVALID', `状态提案包含未声明字段：${extra.join('、')}（且缺少 events/memory）`)
     err.detail = { reason: 'UNDECLARED_FIELDS', fields: extra.slice(0, 8) }
     throw err
   }
@@ -148,6 +182,26 @@ export function parseProposalOutput(raw) {
     const err = new AutopilotBlock('STATE_PROPOSAL_INVALID', 'status.memory 必须是字符串')
     err.detail = { reason: 'INVALID_MEMORY' }
     throw err
+  }
+  // 设定变更数组（可选）：必须是数组，元素必须是非空对象且带 op/target 基础字段。
+  // 不在解析层静默丢弃非法项：非法即停并暴露具体下标；详细定位/取值校验由宿主 canon store 兜底。
+  if (parsed.canon_changes !== undefined && !Array.isArray(parsed.canon_changes)) {
+    const err = new AutopilotBlock('STATE_PROPOSAL_INVALID', 'status.canon_changes 必须是数组')
+    err.detail = { reason: 'INVALID_CANON_CHANGES', type: typeof parsed.canon_changes }
+    throw err
+  }
+  const canonChanges = Array.isArray(parsed.canon_changes) ? parsed.canon_changes : []
+  for (const [index, item] of canonChanges.entries()) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      const err = new AutopilotBlock('STATE_PROPOSAL_INVALID', `设定变更第 ${index + 1} 条不是对象`)
+      err.detail = { reason: 'CANON_ITEM_NOT_OBJECT', index }
+      throw err
+    }
+    if (typeof item.op !== 'string' || !item.op.trim() || typeof item.target !== 'string' || !item.target.trim()) {
+      const err = new AutopilotBlock('STATE_PROPOSAL_INVALID', `设定变更第 ${index + 1} 条缺少 op/target`)
+      err.detail = { reason: 'CANON_ITEM_FIELDS_INVALID', index }
+      throw err
+    }
   }
   const events = Array.isArray(parsed.events) ? parsed.events : []
   const memory = String(parsed.memory || '')
@@ -176,17 +230,30 @@ export function parseProposalOutput(raw) {
       err.detail = { reason: 'ITEM_FORESHADOW_STATUS_INVALID', index }
       throw err
     }
+    // summary/note 超长与事件超限同属"协议放不下"：旧宿主会静默 slice(0, 500)/(0, 300)，
+    // 事实被截半却看起来入账成功。解析阶段就抛 STATE_PROPOSAL_TOO_LARGE，交给有界纠正合并。
+    if (e.summary.length > STATE_PROPOSAL_MAX_SUMMARY_CHARS) {
+      const err = new AutopilotBlock('STATE_PROPOSAL_TOO_LARGE', `状态提案第 ${index + 1} 条 summary ${e.summary.length} 字，超过上限 ${STATE_PROPOSAL_MAX_SUMMARY_CHARS}：不做静默裁剪`)
+      err.detail = { reason: 'SUMMARY_TOO_LONG', index, chars: e.summary.length, max: STATE_PROPOSAL_MAX_SUMMARY_CHARS }
+      throw err
+    }
+    if (typeof e.note === 'string' && e.note.length > STATE_PROPOSAL_MAX_NOTE_CHARS) {
+      const err = new AutopilotBlock('STATE_PROPOSAL_TOO_LARGE', `状态提案第 ${index + 1} 条 note ${e.note.length} 字，超过上限 ${STATE_PROPOSAL_MAX_NOTE_CHARS}：不做静默裁剪`)
+      err.detail = { reason: 'NOTE_TOO_LONG', index, chars: e.note.length, max: STATE_PROPOSAL_MAX_NOTE_CHARS }
+      throw err
+    }
   }
-  // 超过协议上限**不静默裁剪**：`slice(0,8)` 会让多出来的状态无声消失，正是"状态入账不完整"
-  // 的漂移入口。提示词已写明 0–8 条，超出就是模型没守契约 → 停下（作者可重试或改切分方案）。
-  if (events.length > STATE_PROPOSAL_MAX_EVENTS) {
-    const err = new AutopilotBlock('STATE_PROPOSAL_TOO_LARGE', `状态提案 ${events.length} 条，超过上限 ${STATE_PROPOSAL_MAX_EVENTS}：不做静默裁剪`)
-    err.detail = { reason: 'TOO_MANY_EVENTS', count: events.length, max: STATE_PROPOSAL_MAX_EVENTS }
+  // 超过协议上限**不静默裁剪**：`slice(0,...)` 会让多出来的状态无声消失，正是"状态入账不完整"
+  // 的漂移入口。上限按本章篇幅缩放（`stateProposalEventCap`），且提示词与这里用**同一个数字**；
+  // 超出就是模型没守契约 → 停下（作者可重试或改切分方案）。
+  if (events.length > maxEvents) {
+    const err = new AutopilotBlock('STATE_PROPOSAL_TOO_LARGE', `状态提案 ${events.length} 条，超过上限 ${maxEvents}：不做静默裁剪`)
+    err.detail = { reason: 'TOO_MANY_EVENTS', count: events.length, max: maxEvents }
     throw err
   }
-  if (memory.length > STATE_PROPOSAL_MAX_MEMORY_CHARS) {
-    const err = new AutopilotBlock('STATE_PROPOSAL_TOO_LARGE', `状态提案 memory 段 ${memory.length} 字，超过上限 ${STATE_PROPOSAL_MAX_MEMORY_CHARS}：不做静默裁剪`)
-    err.detail = { reason: 'MEMORY_TOO_LONG', chars: memory.length, max: STATE_PROPOSAL_MAX_MEMORY_CHARS }
+  if (memory.length > maxMemoryChars) {
+    const err = new AutopilotBlock('STATE_PROPOSAL_TOO_LARGE', `状态提案 memory 段 ${memory.length} 字，超过上限 ${maxMemoryChars}：不做静默裁剪`)
+    err.detail = { reason: 'MEMORY_TOO_LONG', chars: memory.length, max: maxMemoryChars }
     throw err
   }
   // 提示词**永远**要求两个字段（未授权的那个要求返回空数组/空串），所以"两个字段都没有"
@@ -196,7 +263,7 @@ export function parseProposalOutput(raw) {
     err.detail = { reason: 'MISSING_FIELDS' }
     throw err
   }
-  return { events, memory: memory.trim(), empty: events.length === 0 && !memory.trim() }
+  return { events, memory: memory.trim(), canon_changes: canonChanges, empty: events.length === 0 && !memory.trim() && canonChanges.length === 0, extra_fields: extra }
 }
 
 /**
@@ -363,9 +430,21 @@ export function evaluateChapterQuality({ text, targetWords = 2000, redlines = nu
   }
   const redlineTotal = Number(redlines?.total) || 0
   if (redlineTotal > 0) {
+    // 红线分级：只有 legacy 规则（命中项带 sourced !== true）才计入阻断阈值。
+    // G6 新增的 sourced 红线（常见词/格式，如 仿佛/微微/一丝）命中再多也只进建议级，
+    // 否则真实一键成书几乎每章都会被 major 阻断修复/失败；redlineTotal 仍用于 issue/message。
+    const redlineHits = Array.isArray(redlines?.hits) ? redlines.hits : []
+    const legacyRedlineCount = redlineHits
+      .filter((h) => h && h.sourced !== true)
+      .reduce((sum, h) => sum + (Number(h.count) || 0), 0)
+    const sourcedRedlineCount = redlineHits
+      .filter((h) => h && h.sourced === true)
+      .reduce((sum, h) => sum + (Number(h.count) || 0), 0)
     issues.push({
-      code: 'REDLINE_HITS', severity: redlineTotal >= 3 ? 'major' : 'minor',
-      message: `红线命中 ${redlineTotal} 处：${(redlines?.hits || []).slice(0, 5).map((h) => h.pattern).join('、')}`,
+      code: 'REDLINE_HITS', severity: legacyRedlineCount >= 3 ? 'major' : 'minor',
+      message: `红线命中 ${redlineTotal} 处：${redlineHits.slice(0, 5).map((h) => h.pattern).join('、')}`,
+      // 观测字段只在存在 sourced 命中时追加：旧 legacy-only issue 形状保持完全不变。
+      ...(sourcedRedlineCount > 0 ? { legacy_count: legacyRedlineCount, sourced_count: sourcedRedlineCount } : {}),
     })
   }
   if (continuity && continuity.ok === false) {
@@ -396,6 +475,46 @@ export function evaluateChapterQuality({ text, targetWords = 2000, redlines = nu
 export function styleOnlyBlocking(issues) {
   const blocking = (issues || []).filter((i) => i.severity === 'major' || i.severity === 'critical')
   return blocking.length > 0 && blocking.every((i) => i.tier === 'style')
+}
+
+/**
+ * 建议修复（minor）可自动修的问题码：只收能靠"改写正文"消除的项。
+ * 为什么单独一份而不复用阻断集合：建议项修复失败不阻断，误收一个改不动的码只会白花一次修复调用，
+ * 还会把作者的修复预算消耗在一个注定修不好的提示上。
+ * 注意 REDLINE_HITS / TIC_OVERUSE 只有在 minor 档才进建议修复（major 档走阻断修复）。
+ */
+export const ADVISORY_FIXABLE_CODES = Object.freeze([
+  'OVERSHOOTS_TARGET', 'DIALOGUE_HEAVY', 'REDLINE_HITS', 'TIC_OVERUSE', 'TIC_TAIL_TEMPLATE', 'CONTINUITY_WARNING',
+])
+
+/**
+ * 阻断项（major/critical）里"改写正文能修"的码。不在集合里的阻断项属**不可改写**：
+ * 例如 BLUEPRINT_AS_PROSE（模型交回的是规划不是正文）或将来新增却没在这里登记的问题码——
+ * 继续修只会越修越偏，直接停并保留现场更诚实。
+ * TOO_SHORT_TO_COMMIT 保留在可修集合里：既有 B3/B4 断言要求"太短"走同一条有界修复路径
+ * （模型重写整章是最直接的修法），若把它归入不可改写会让既有行为回归。
+ */
+export const FIXABLE_BLOCKING_CODES = Object.freeze([
+  'DIALOGUE_OVERLOAD', 'TIC_OVERUSE', 'SHORT_OF_TARGET', 'TOO_FEW_PARAGRAPHS', 'REPEATED_SCENE',
+  'CONTINUITY_CRITICAL', 'REDLINE_HITS', 'OVERSHOOTS_TARGET', 'DIALOGUE_HEAVY', 'TIC_TAIL_TEMPLATE',
+  'CONTINUITY_WARNING', 'TOO_SHORT_TO_COMMIT',
+  // 题材越界可以通过“删掉/改写超题材元素”的定向修复消除（修复后重新过门禁）；
+  // 不登记会让它掉进 unfixable 分支直接停，等于把可修的越界当成系统错误。
+  'GENRE_BOUNDARY_VIOLATION',
+])
+
+/**
+ * 门禁问题三分（阻断修复循环与建议修复共用同一套判定）：
+ *   · blocking  —— major/critical，必须修；
+ *   · advisory  —— minor 且属于可自动修的建议码，阻断清零后做一次建议修复；
+ *   · unfixable —— blocking 中不属于可修集合的项，改写正文修不了，直接停。
+ */
+export function classifyGateIssues(issues) {
+  const list = Array.isArray(issues) ? issues.filter((i) => i && typeof i === 'object') : []
+  const blocking = list.filter((i) => i.severity === 'major' || i.severity === 'critical')
+  const advisory = list.filter((i) => i.severity === 'minor' && ADVISORY_FIXABLE_CODES.includes(String(i.code || '')))
+  const unfixable = blocking.filter((i) => !FIXABLE_BLOCKING_CODES.includes(String(i.code || '')))
+  return { blocking, advisory, unfixable }
 }
 
 /**
@@ -574,7 +693,115 @@ function blueprintScopeCorrectionBlock(scope) {
   ].join('\n')
 }
 
-export function buildBlueprintPrompt({ contextText, chapter, run, prev = null, mandatoryBlock = '' }) {
+// ── 题材/叙事/设定变更上下文块（G1 context 提供；未提供时保持旧提示词逐字节不变）──
+
+/** G1 genre_contract → 提示词文本（字符串/对象都兼容；block 是 buildGenreBlock 的成品）。 */
+function genreContractText(contract) {
+  if (!contract) return ''
+  if (typeof contract === 'string') return contract.trim()
+  if (typeof contract !== 'object') return ''
+  const block = String(contract.block || '').trim()
+  if (block) return block
+  const lines = []
+  if (contract.genre) lines.push(`题材：${String(contract.genre)}`)
+  if (contract.world_mode) lines.push(`世界模式：${String(contract.world_mode)}`)
+  const allowed = Array.isArray(contract.allowed) ? contract.allowed.map((x) => String(x)).filter(Boolean) : []
+  const forbidden = Array.isArray(contract.forbidden) ? contract.forbidden.map((x) => String(x)).filter(Boolean) : []
+  if (allowed.length) lines.push(`允许（题材内）：${allowed.join('、')}`)
+  if (forbidden.length) lines.push(`禁止（越界）：${forbidden.join('、')}`)
+  return lines.join('\n')
+}
+
+/**
+ * G1 ctx.narrative_blocks（G4 生成的 {genre, rhythm, threads, foreshadow}）→ 提示词文本。
+ * `includeGenre=false`：宿主已经单独提供 genre_contract 块时跳过 narrative.genre
+ * （两者是同一份题材契约块；同时拼会把同一块契约重复注入提示词，CR-20）。
+ */
+function narrativeBlocksText(narrative, { includeGenre = true } = {}) {
+  if (!narrative) return ''
+  if (typeof narrative === 'string') return narrative.trim()
+  if (typeof narrative !== 'object') return ''
+  const parts = []
+  for (const key of ['genre', 'rhythm', 'threads', 'foreshadow']) {
+    if (key === 'genre' && !includeGenre) continue
+    const text = String(narrative[key] || '').trim()
+    if (text) parts.push(text)
+  }
+  return parts.join('\n\n')
+}
+
+/** canon_feedback（最近反馈文本数组，也兼容对象数组）→ 提示词文本。 */
+function canonFeedbackText(feedback) {
+  const list = Array.isArray(feedback) ? feedback : (feedback ? [feedback] : [])
+  const lines = []
+  for (const item of list) {
+    if (typeof item === 'string') { if (item.trim()) lines.push(item.trim()); continue }
+    if (!item || typeof item !== 'object') continue
+    const head = [item.target, item.action].filter(Boolean).join('/')
+    const ai = typeof item.ai_value === 'string' ? item.ai_value : (item.ai_value ? JSON.stringify(item.ai_value) : '')
+    const author = typeof item.author_value === 'string' ? item.author_value : (item.author_value ? JSON.stringify(item.author_value) : '')
+    const note = String(item.author_note || '')
+    const text = [head ? `[${head}]` : '', note || author || ai].filter(Boolean).join(' ').trim()
+    if (text) lines.push(text)
+  }
+  return lines.slice(-20).join('\n')
+}
+
+function hasCanonContext({ narrative = null, genreContract = null, canonFeedback = null } = {}) {
+  return Boolean(genreContractText(genreContract) || narrativeBlocksText(narrative) || canonFeedbackText(canonFeedback))
+}
+
+/** 题材契约 + 叙事块 + 作者反馈：直接拼进提示词（空则返回 []，保持旧提示词字节不变）。 */
+function canonContextBlocks({ narrative = null, genreContract = null, canonFeedback = null } = {}) {
+  const blocks = []
+  const genre = genreContractText(genreContract)
+  if (genre) blocks.push('【题材契约（题材边界是唯一硬门槛，不得越过；不得修改题材边界本身）】', genre)
+  // 题材契约块已单独给出时，narrative.genre 是同一份文本（G1 写进 narrative_blocks.genre）：
+  // 只保留上面那一份，避免蓝图/正文提示词把整段契约重复注入（CR-20）。
+  const nar = narrativeBlocksText(narrative, { includeGenre: !genre })
+  if (nar) blocks.push('【叙事约束（题材/节奏/线程/伏笔）】', nar)
+  const fb = canonFeedbackText(canonFeedback)
+  if (fb) blocks.push('【作者反馈（对设定修改的意见：优先遵循，不要重复已被拒绝的改法）】', fb)
+  return blocks.length ? ['', ...blocks] : []
+}
+
+/** 从 stage/append 依赖返回值里取 change_set id（兼容几种常见包装；取不到返回 0）。 */
+function canonChangeSetIdOf(result) {
+  if (result === null || result === undefined) return 0
+  if (typeof result === 'number' || typeof result === 'string') {
+    const n = Number(result)
+    return Number.isSafeInteger(n) && n > 0 ? n : 0
+  }
+  if (typeof result !== 'object') return 0
+  for (const key of ['change_set_id', 'changeSetId', 'id']) {
+    const n = Number(result[key])
+    if (Number.isSafeInteger(n) && n > 0) return n
+  }
+  const nested = result.change_set && typeof result.change_set === 'object' ? Number(result.change_set.id) : 0
+  return Number.isSafeInteger(nested) && nested > 0 ? nested : 0
+}
+
+/**
+ * 一批 canon_changes 的稳定哈希（键排序后的 JSON → sha256）。
+ * 用途：stage/append 的幂等键由它派生——同一批变更（同一 run/章/phase）重复调用得到同一把键，
+ * 宿主据此复用已登记的草稿集/跳过重复追加（CR-16 断点恢复幂等；旧宿主忽略这些附加字段也能工作）。
+ */
+function canonChangesHash(changes) {
+  return sha256(stableStringify(Array.isArray(changes) ? changes : []))
+}
+
+/** stage/append 的稳定幂等键（与 changes 的键顺序无关；phase 区分 pre/post）。 */
+function canonIdempotencyKey({ runId, chapterId, phase, changesHash }) {
+  return `ocb:canon:${String(phase || 'pre')}:${String(runId ?? '')}:${Number(chapterId) || 0}:${String(changesHash || '')}`
+}
+
+export function buildBlueprintPrompt({
+  contextText, chapter, run, prev = null, mandatoryBlock = '',
+  narrative = null, genreContract = null, canonFeedback = null, canonEnabled = false,
+}) {
+  // 新题材/叙事/设定变更模式只在显式启用或提供了新上下文块时生效：
+  // 旧调用（无新参数）必须与旧输出**逐字节相同**（sha256 冻结断言守着）。
+  const canonActive = canonEnabled === true || hasCanonContext({ narrative, genreContract, canonFeedback })
   // P3.1：本章有目标时才收紧蓝图（节拍 3–4、并插入「本章边界」段）。
   // 没有目标的老计划/非 OCB 调用继续走原来的 3–6 条分支——那条路径的输出必须与收紧前
   // **逐字节相同**（sha256 断言守着），所以这里只做插值，不动任何既有字面量。
@@ -583,9 +810,19 @@ export function buildBlueprintPrompt({ contextText, chapter, run, prev = null, m
   const beatsConstraint = chapterGoal ? '3–4' : '3–6'
   return [
     '你是长篇小说的结构编辑。只输出**一个** JSON 对象本身（不要解释、不要 Markdown 代码块、不要在 JSON 前后写任何文字）。',
-    `JSON 结构：{"goal": "本章目标（一句话）", "beats": ["${beatsHint} 个必须发生的节拍"], "must_include": ["必须出现的情节点/物件/对话要点"], "hook": "章末钩子", "target_words": 数字}`,
+    canonActive
+      ? `JSON 结构：{"goal": "本章目标（一句话）", "beats": ["${beatsHint} 个必须发生的节拍"], "must_include": ["必须出现的情节点/物件/对话要点"], "hook": "章末钩子", "target_words": 数字, "canon_changes": [{"op": "add|update|remove|resolve", "target": "character|character_relation|character_knowledge|world_entry|term|plotline|foreshadow|story_event|story_memory", "id": 数字, "name": "名称（按名称查找时填）", "lookup": {}, "data": {}, "reason": "为什么改", "evidence": "正文依据"}]}`
+      : `JSON 结构：{"goal": "本章目标（一句话）", "beats": ["${beatsHint} 个必须发生的节拍"], "must_include": ["必须出现的情节点/物件/对话要点"], "hook": "章末钩子", "target_words": 数字}`,
     `约束：goal 不超过 80 字；beats ${beatsConstraint} 条、每条不超过 60 字；must_include 最多 5 条、每条不超过 40 字；hook 不超过 60 字。保持简短，这是规划不是正文。`,
     '你的输出会被程序直接 JSON.parse：多一个字符（解释/注释/尾随逗号）就会导致整章无法生成。',
+    ...(canonActive ? [
+      '',
+      '【题材内创作权限（自动生效，无需逐项确认）】',
+      '- 题材边界是唯一硬门槛：不得越过题材边界，也不得修改作品的题材边界本身。',
+      '- 题材内 AI 全权：可以新增/修改/删除角色设定与状态、增减角色（删除为归档）、改关系/知识边界/世界规则/词条/剧情线/伏笔（埋下/推进/回收）/事件/长期记忆；需要改设定时写入输出 JSON 的可选 canon_changes 数组（没有就写 []），每项给 reason 与 evidence。',
+      '- 不得提前写后续章：后续章的转折、揭示、解决都不在本章规划或发生；canon_changes 只记录本章会发生的变更，不得为后续章提前埋设定或改状态。',
+      `- 节拍上限不变：beats 控制在 ${BLUEPRINT_BEATS_MAX} 条以内；单章结构为 1 个主线推进 + 可选 0–1 个支线触点或日常闲笔、1 次转折、1 个章末钩子。`,
+    ] : []),
     // 本章边界属于**硬约束**：放在可裁剪的上下文之前（同 mandatoryBlock 的理由）。
     ...(chapterGoal ? [
       '',
@@ -593,11 +830,14 @@ export function buildBlueprintPrompt({ contextText, chapter, run, prev = null, m
       `- 本章目标（本章唯一要实现的）：${chapterGoal.slice(0, 600)}`,
       '- 不得提前实现后续章节的目标：后续章的转折、揭示、解决都不在本章发生。',
       '- 大纲与剧情线摘要只用于避免矛盾（人名、地点、已发生事实），不是本章要写的内容。',
-      `- 单章只写 1 个主场景、1 次转折、1 个章末钩子；beats 控制在 ${BLUEPRINT_BEATS_MAX} 条以内。`,
+      canonActive
+        ? `- 单章结构：1 个主线推进 + 可选 0–1 个支线触点或日常闲笔、1 次转折、1 个章末钩子；beats 控制在 ${BLUEPRINT_BEATS_MAX} 条以内。`
+        : `- 单章只写 1 个主场景、1 次转折、1 个章末钩子；beats 控制在 ${BLUEPRINT_BEATS_MAX} 条以内。`,
     ] : []),
     // 必达约束放在**被裁剪的上下文之前**：上下文可以按预算截断，硬约束不行。
     // 这一段由 ai/context/mandatory.mjs 生成并按条目校验送达（缺一条就不调用模型）。
     ...(mandatoryBlock ? ['', mandatoryBlock] : []),
+    ...(canonActive ? canonContextBlocks({ narrative, genreContract, canonFeedback }) : []),
     '',
     '【服务端装配的本章上下文（含作品设定、角色、前文衔接、未闭合伏笔等，已按预算裁剪）】',
     String(contextText || '').slice(0, 26000),
@@ -619,7 +859,9 @@ export function buildBlueprintPrompt({ contextText, chapter, run, prev = null, m
     ] : []),
     '',
     `【本章】第 ${chapter.index} 章《${chapter.title || ''}》；目标字数约 ${chapter.target_words || 2000} 字；运行模式：${run.mode}。`,
-    '要求：不要引入上下文里不存在的新角色/新设定；蓝图只规划，不写正文。',
+    canonActive
+      ? '要求：题材边界是唯一硬门槛；题材内可以自由新增/修改/删除设定、角色、关系、知识、世界规则、词条、剧情线、伏笔、事件与记忆（用 canon_changes 表示并给 reason/evidence），不得越过题材边界；蓝图只规划，不写正文。'
+      : '要求：不要引入上下文里不存在的新角色/新设定；蓝图只规划，不写正文。',
   ].join('\n')
 }
 
@@ -627,9 +869,17 @@ export function buildBlueprintPrompt({ contextText, chapter, run, prev = null, m
  * 正文提示词。与其它提示词构造函数一样导出：P3.1 的「无 goal 逐字节不变」只有在离线断言里
  * 才能守住（sha256 对一个固定入参），而写在引擎私有方法里就只能靠肉眼。
  */
-export function buildProsePrompt({ contextText, blueprint, chapter, run, style, mandatoryBlock = '' }) {
+export function buildProsePrompt({
+  contextText, blueprint, chapter, run, style, mandatoryBlock = '',
+  narrative = null, genreContract = null, canonFeedback = null, canonBlock = '', canonEnabled = false,
+}) {
   const ticWords = ticWordsOf(style)
   const actionWords = ticWords.filter((w) => w !== '像是')
+  // 新题材/叙事/设定变更模式只在显式启用或提供了新上下文块/canonBlock 时生效；
+  // 旧调用（无新参数）必须与旧输出**逐字节相同**（sha256 冻结断言守着）。
+  const canonActive = canonEnabled === true
+    || Boolean(String(canonBlock || '').trim())
+    || hasCanonContext({ narrative, genreContract, canonFeedback })
   // P3.1：本章有目标时才插入「本章边界」段；没有目标（旧计划）时输出与收紧前逐字节相同。
   const chapterGoal = String(chapter?.goal || '').trim()
   const rules = []
@@ -642,16 +892,26 @@ export function buildProsePrompt({ contextText, blueprint, chapter, run, style, 
   return [
     '你是这部长篇小说的作者，正在写一章正文。只输出章节正文本身：不要标题、不要解释、不要 JSON、不要 Markdown 代码块。',
     '正文第一句不能是「第 X 章」或章节名（标题由章节记录承载，正文重复就是排版瑕疵）。',
-    '必须遵守下面由服务端装配的上下文；不得引入上下文中不存在的角色、设定或事实。',
+    canonActive
+      ? '题材边界是唯一硬门槛：题材内可自由补全、修改或新增角色、设定、关系、知识、伏笔、事件与记忆，并自动入设定库；不得越过题材边界；不得违背本次草稿设定变更块；下面由服务端装配的上下文仍须遵守（与本次草稿设定变更块冲突时，以本次草稿设定变更块为准）。'
+      : '必须遵守下面由服务端装配的上下文；不得引入上下文中不存在的角色、设定或事实。',
     // 硬约束先于可裁剪的上下文出现（见 ai/context/mandatory.mjs 的送达契约）。
     ...(mandatoryBlock ? ['', mandatoryBlock] : []),
+    ...(canonActive ? canonContextBlocks({ narrative, genreContract, canonFeedback }) : []),
+    ...(canonActive && String(canonBlock || '').trim() ? [
+      '',
+      '【本次草稿设定变更（按此写；与旧上下文冲突时以本块为准）】',
+      String(canonBlock).trim().slice(0, 8000),
+    ] : []),
     ...(chapterGoal ? [
       '',
       '【本章边界（必须遵守）】',
       `- 本章目标（本章唯一要写的）：${chapterGoal.slice(0, 600)}`,
       '- 只写本章目标：不得提前实现后续章节的目标，后续章的转折、揭示、解决都不在本章发生。',
       '- 上下文里的大纲/剧情线摘要只用于避免矛盾（人名、地点、已发生事实），不是本章要写的内容。',
-      '- 单章只写 1 个主场景、1 次转折、1 个章末钩子。',
+      canonActive
+        ? '- 单章结构：1 个主线推进 + 可选 0–1 个支线触点或日常闲笔；1 次转折、1 个章末钩子。'
+        : '- 单章只写 1 个主场景、1 次转折、1 个章末钩子。',
       '- 后续章目标禁止写入：即使上下文里出现了后续章的目标或计划，也一律不得写成本章已发生的情节。',
     ] : []),
     '',
@@ -663,6 +923,13 @@ export function buildProsePrompt({ contextText, blueprint, chapter, run, style, 
     '',
     `【本章要求】第 ${chapter.index} 章《${chapter.title || ''}》，目标 ${chapter.target_words || 2000} 字：请控制在 ${Math.round((chapter.target_words || 2000) * 0.9)}–${Math.round((chapter.target_words || 2000) * 1.15)} 字之间，**不要超过上限**（超出会被质检标记并退回修复）。`,
     ...(rules.length ? ['【文风与红线】', ...rules] : []),
+    ...(canonActive ? [
+      '【网文手感与创作自由（自动生效，不设配额）】',
+      '- 角色口吻优先：可以写日常过场、闲笔、斗嘴、生活细节、情绪缓冲、支线小事件；有功能的“水”允许，不设字数/次数配额；反对的是无功能的复述与注水。',
+      '- 玩梗/搞笑/腹黑：以角色口吻与情境自然带出，不解释笑话、不 OOC、符合时代与题材（古代/正剧不乱塞现代网络梗，穿越/现代设定除外）；腹黑靠对话与后果。',
+      '- 每章仍要有主推进、变化与章末钩子；主线可交织 0–1 个支线触点或日常闲笔，不强制每章碰支线。',
+      '- 自埋伏笔：自然埋 0–2 条、有正文证据、可回收；不强制每章埋，未闭合伏笔不是错误。',
+    ] : []),
     '【反模板硬约束（违反会被退回重写）】',
     '- 不得复述上一章已经写过的场景/对话/关键物件；上一章结尾说过的话，本章不能原句再来一遍。',
     '- 开场切入方式必须与上一章不同：上一章若是「清晨出门」「某一声响之后」「第二天早上」，本章改用别的入口（场景中段、对话中段、视角切换、物件特写、时间跳跃后置）。',
@@ -681,12 +948,17 @@ export function buildProsePrompt({ contextText, blueprint, chapter, run, style, 
  * 定为**非阻断**：产出评语与引证供作者/审计使用；审稿失败或模型乱回不得卡住已提交的正文。
  * quote 必须逐字来自正文，程序侧不做"猜引文"，只原样落库。
  */
-export function buildReviewPrompt({ text, chapter, blueprint }) {
+export function buildReviewPrompt({ text, chapter, blueprint, narrative = null, genreContract = null, canonEnabled = false }) {
+  const canonActive = canonEnabled === true || hasCanonContext({ narrative, genreContract })
   return [
     '你是网文编辑，正在复审一章正文。只输出一个 JSON 对象，不要解释、不要 Markdown 代码块。',
     'JSON 结构：{"verdict":"pass|issues","severity":"none|minor|major","summary":"一句话结论","findings":[{"quote":"原文逐字片段","issue":"问题","impact":"对读者的影响","severity":"minor|major"}]}',
     '检查项：①是否复述了前文/上一章的场景与对话；②对话段落是否占比过高、叙述是否退化成舞台提示；③情绪转折有没有动作/物件支撑；④章末钩子是不是微小动作收束；⑤是否出现抽象抒情或模板化金句；⑥篇幅是否与目标严重偏离；⑦主角动机是否清楚可追。',
+    ...(canonActive ? [
+      '审稿口径（题材内创作自由）：有功能的闲笔、日常过场、玩梗/斗嘴、支线触点、尚未闭合的伏笔是正文的组成部分，不得当作低价值冗余或硬伤；不要因“出现未登记角色/设定”判违规（题材内新增/修改设定会自动入设定库）；只指出复述、无功能注水、与本次草稿设定冲突、越过题材边界、提前写后续章等真实问题。',
+    ] : []),
     'findings 最多 5 条，每条 quote 不超过 40 字，必须是正文里逐字存在的片段；没有问题就 verdict=pass、findings 为空数组。',
+    ...(canonActive ? canonContextBlocks({ narrative, genreContract }) : []),
     '',
     `【本章】第 ${chapter.index} 章《${chapter.title || ''}》 目标 ${chapter.target_words || 2000} 字`,
     '【本章蓝图】',
@@ -696,9 +968,33 @@ export function buildReviewPrompt({ text, chapter, blueprint }) {
   ].join('\n')
 }
 
-/** 状态提案的协议上限（与提示词一致）。超出即停，**不**静默裁剪。 */
-export const STATE_PROPOSAL_MAX_EVENTS = 8
+/** 状态提案的最小协议额度（≤1000 字章节用这个数）。超出即停，**不**静默裁剪。 */
+export const STATE_PROPOSAL_MAX_EVENTS = 10
+/** 状态提案额度的硬封顶：再长的章节也不会放宽到这个数以上。 */
+export const STATE_PROPOSAL_MAX_EVENTS_CAP = 20
 export const STATE_PROPOSAL_MAX_MEMORY_CHARS = 4000
+/** 单条事件的 summary 字数额度：提示词、解析、宿主三处共用同一个数字；超长抛出、不裁剪。 */
+export const STATE_PROPOSAL_MAX_SUMMARY_CHARS = 500
+/** 单条事件的 note 字数额度（同上）。 */
+export const STATE_PROPOSAL_MAX_NOTE_CHARS = 300
+
+/**
+ * 状态提案的事件额度按**本章目标字数**缩放。
+ *
+ * 为什么不再固定 8 条：2026-12-13 的真实成书实测里，一章约 1000 字的正文被抽出 9 条
+ * 真实发生的状态（人物知道了什么、伏笔开了什么），固定上限把"模型正常抽出的事实"
+ * 当成了违约，整本书停在 STATE_PROPOSALS，只能靠作者点重试赌一次采样。
+ * 按篇幅给额度后，短章仍拿小额度，长章不至于因为多两条事实就整本停摆；
+ * 越限**仍然不静默裁剪**（多出来的状态必须让作者看见）。
+ *
+ * 口径：1,000 字 → 10；每多 500 字 +2；3,500 字及以上封顶 20。
+ * 提示词与校验都读这一个函数，避免"提示词写 8、校验按 10"的漂移。
+ */
+export function stateProposalEventCap(targetWords) {
+  const words = Math.max(0, Math.min(20000, Number(targetWords) || 0))
+  const extra = Math.max(0, Math.floor((words - 1000) / 500))
+  return Math.min(STATE_PROPOSAL_MAX_EVENTS_CAP, STATE_PROPOSAL_MAX_EVENTS + extra * 2)
+}
 
 /**
  * 修稿请求的输入上限。**不是截断阈值**：超过就停下来报错，而不是"只修前 30000 字再声称整章修过"。
@@ -708,38 +1004,108 @@ export const REPAIR_TEXT_MAX_CHARS = 30000
 /** 状态抽取的输入上限（同上：超限即停，不静默截掉尾部事实）。 */
 export const EXTRACTION_TEXT_MAX_CHARS = 20000
 
-function buildRepairPrompt({ text, issues, chapter, mandatoryBlock = '', blueprint = null, ticWords = null }) {
+/**
+ * 修复后的篇幅验收区间：下限 = ceil(目标 × 0.6)（防止越修越短）；
+ * 上限 = min(floor(目标 × 1.8), 连续性告警上限) —— 连续性告警上限（如 600 字目标 → 750 字）
+ * 常常比质量上限（1080 字）更严格；只按 1.8 倍修，修完仍会踩连续性告警，
+ * 所以必须把更严格的那个写进提示词，交给模型一次改到位。
+ */
+function repairLengthLimit({ targetWords, issues = [], continuity = null } = {}) {
+  const target = Math.max(300, Number(targetWords) || 2000)
+  const minChars = Math.ceil(target * 0.6)
+  let maxChars = Math.floor(target * 1.8)
+  const consider = (raw) => {
+    const n = Number(raw)
+    if (Number.isFinite(n) && n > 0) maxChars = Math.min(maxChars, Math.floor(n))
+  }
+  for (const i of (Array.isArray(issues) ? issues : [])) {
+    if (i && i.code === 'CONTINUITY_WARNING') consider(i.upper)
+  }
+  for (const f of ((continuity && continuity.findings) || [])) {
+    if (f) consider(f?.evidence?.upper ?? f?.upper)
+  }
+  // 目标很小而连续性上限更低时，至少保证区间合法（min ≤ max），否则提示词会自相矛盾。
+  if (maxChars < minChars) maxChars = minChars
+  return { minChars, maxChars }
+}
+
+export function buildRepairPrompt({
+  text, issues, chapter, mandatoryBlock = '', blueprint = null, ticWords = null, lengthLimit = null,
+  canonEnabled = false, canonBlock = '', narrative = null, genreContract = null,
+}) {
+  const canonActive = canonEnabled === true
+    || Boolean(String(canonBlock || '').trim())
+    || hasCanonContext({ narrative, genreContract })
   const ticList = (Array.isArray(ticWords) && ticWords.length ? ticWords : DEFAULT_TIC_WORDS)
     .filter((w) => String(w || '').trim())
     .join(' / ')
+  const list = Array.isArray(issues) ? issues.filter((i) => i && typeof i === 'object') : []
+  const hasCode = (code) => list.some((i) => i.code === code)
+  // "长度类"的连续性告警：带 upper 上限，或 finding_code 含 length（如 chapter_length_over）；
+  // 非长度告警（剧情线停滞之类）不该让模型去压缩正文。
+  const lengthWarned = list.some((i) => i.code === 'CONTINUITY_WARNING'
+    && (Number(i.upper) > 0 || /length/i.test(String(i.finding_code || ''))))
+  const limit = lengthLimit && Number(lengthLimit.minChars) > 0
+    && Number(lengthLimit.maxChars) >= Number(lengthLimit.minChars)
+    ? { minChars: Math.ceil(Number(lengthLimit.minChars)), maxChars: Math.floor(Number(lengthLimit.maxChars)) }
+    : null
+  const rangeText = limit ? `${limit.minChars}–${limit.maxChars} 字` : ''
+  const targetRange = limit ? `${rangeText}以内` : '目标区间内'
   return [
     '你是小说修稿编辑。下面是一章正文和它的质检问题。请**只输出修好后的完整正文**，不要解释、不要 JSON。',
     '要求：只做定向修复，保留原有情节与人物，不要整章重写；修完必须仍然是一章完整正文。',
     '未获授权不得新增世界规则、改写既定事实或改变人物身份；已成立的事件、视角与章末落点必须保留。',
+    // 新口径：修稿仍不新增设定，但不得把有功能的闲笔/玩梗/支线触点/未闭合伏笔当错误删掉。
+    ...(canonActive ? [
+      '注意：有功能的闲笔、日常过场、玩梗/斗嘴、支线触点、尚未闭合的伏笔是正文的一部分，修复时保留它们；不得把未闭合伏笔当错误，也不得为了压缩篇幅删掉有功能的闲笔或玩梗。',
+      ...(String(canonBlock || '').trim() ? [
+        '【本次草稿设定变更（修稿不得推翻；与旧上下文冲突时以此为准）】',
+        String(canonBlock).trim().slice(0, 4000),
+      ] : []),
+    ] : []),
     // 修稿必须带**同一份**硬约束与冻结蓝图：只给"质检问题"会让修复把设定改回去。
     ...(mandatoryBlock ? ['', mandatoryBlock] : []),
     ...(blueprint ? ['', '【冻结的本章蓝图（不得改动）】', JSON.stringify(blueprint, null, 2).slice(0, 4000)] : []),
-    ...(issues.some((i) => i.code === 'DIALOGUE_OVERLOAD' || i.code === 'DIALOGUE_HEAVY') ? [
+    // 篇幅区间必须写进提示词：只列问题码，模型不知道"修到多少字算合格"。
+    ...(limit ? [`【篇幅要求】篇幅必须控制在 ${rangeText}之间（硬上限 ${limit.maxChars} 字）。超过硬上限或明显不足都会被重新判为不合格。`] : []),
+    ...(hasCode('OVERSHOOTS_TARGET') || lengthWarned ? [
+      `本轮重点（篇幅超长）：把正文压缩到 ${targetRange}——删掉重复的盘算、重复的内心独白、重复的对话与寒暄，保留关键情节、人物动机与章末钩子，不要整章重写、不要丢弃核心事件。`,
+    ] : []),
+    ...(hasCode('SHORT_OF_TARGET') ? [
+      `本轮重点（篇幅不足）：把正文扩写到 ${targetRange}——补动作的结果、环境的可见变化、人物关系的推进，不灌水、不重复前文、不用总结句凑字数。`,
+    ] : []),
+    ...(hasCode('TOO_FEW_PARAGRAPHS') ? [
+      '本轮重点（段落过少）：把正文拆成至少 3 个自然段（场景切换、动作与对白交替处自然分段），保持段落边界清晰。',
+    ] : []),
+    ...(hasCode('DIALOGUE_OVERLOAD') || hasCode('DIALOGUE_HEAVY') ? [
       '本轮重点（对话过载）：把**至少三分之一**的对白段落改写成非对白推进——动作结果、环境变化、设定信息、关系变化；对白不能连续两段没有动作包裹；允许删掉重复寒暄。改完对话段落占比要明显低于 55%。',
     ] : []),
-    ...(issues.some((i) => i.code === 'REPEATED_SCENE') ? [
+    ...(hasCode('GENRE_BOUNDARY_VIOLATION') ? [
+      // 与 DSH 提示词共用同一份 buildGenreBoundaryRepairInstruction 文案，并按 world_mode 生成：
+      // low_fantasy 允许系统/异能、high_fantasy 允许修仙/魔法，不能再写死"换成现实日常细节"。
+      buildGenreBoundaryRepairInstruction({
+        hit: list.find((i) => i.code === 'GENRE_BOUNDARY_VIOLATION'),
+        genreContract,
+      }),
+    ] : []),
+    ...(hasCode('REPEATED_SCENE') ? [
       '本轮重点（复述上一章）：删掉与上一章重复的场景与对白，换一个切入方式重写开场（场景中段 / 对话中段 / 物件特写 / 时间跳跃后置），只保留本章独有的推进。',
     ] : []),
-    ...(issues.some((i) => i.code === 'TIC_OVERUSE') ? [
+    ...(hasCode('TIC_OVERUSE') ? [
       `本轮重点（惯性词过量）：把「${ticList}」压到每章各不超过 1 次；重复的动作句改成具体动作、环境结果，或直接删。`,
     ] : []),
-    ...(issues.some((i) => i.code === 'TIC_TAIL_TEMPLATE') ? [
+    ...(hasCode('TIC_TAIL_TEMPLATE') ? [
       '本轮重点（章末收束）：最后一句不要停在"他做了个小动作"，要引出新问题、付出代价，或把钩子落到具体物件/决定上。',
     ] : []),
-    ...(issues.some((i) => i.code === 'REDLINE_HITS') ? (() => {
+    ...(hasCode('REDLINE_HITS') ? (() => {
       // 把红线命中的具体词从质检消息里取出来，逐词交代"必须消失"——只说"有红线命中"模型改不动。
-      const msg = issues.find((i) => i.code === 'REDLINE_HITS')?.message || '';
+      const msg = list.find((i) => i.code === 'REDLINE_HITS')?.message || '';
       const words = msg.split('：').slice(1).join('：').split(/[、，,]/).map((s) => s.trim()).filter(Boolean);
       return [`本轮重点（红线词必须消失）：${words.join('、') || '见质检清单'} 这些词一个都不能留，换成具体动作或删掉整句；不要用近义词替换。`];
     })() : []),
     '',
     '【质检问题】',
-    ...issues.map((i) => `- [${i.severity}] ${i.code}: ${i.message}`),
+    ...list.map((i) => `- [${i.severity}] ${i.code}: ${i.message}`),
     '',
     '【原正文（完整，不得只修开头）】',
     String(text || ''),
@@ -748,21 +1114,78 @@ function buildRepairPrompt({ text, issues, chapter, mandatoryBlock = '', bluepri
   ].join('\n')
 }
 
-function buildProposalPrompt({ text, chapter, wants }) {
+export function buildProposalPrompt({ text, chapter, wants, maxEvents = null, canonEnabled = false }) {
+  // 提示词里的数字必须与 parseProposalOutput 收到的 maxEvents 完全一致：
+  // 两处各算一次，会把「按上限写满 → 校验却按更小的数拦」变成必然踩的坑。
+  const cap = maxEvents === null || maxEvents === undefined
+    ? stateProposalEventCap(chapter?.target_words)
+    : Number(maxEvents)
   return [
     '你是小说状态记录员。请从本章正文抽取可以入账的状态变化，只输出一个 JSON 对象。',
-    'JSON 结构：{"events": [{"kind": "event|foreshadow|relationship|state", "summary": "一句话事实", "foreshadow_status": "open|resolved|", "note": "证据说明"}], "memory": "本章新增、后续章节仍需要知道的事实增量"}',
-    '只写正文里**确实发生**的事；不要推测、不要补充背景。事件 0–8 条。',
+    canonEnabled
+      ? 'JSON 结构：{"events": [{"kind": "event|foreshadow|relationship|state", "summary": "一句话事实", "foreshadow_status": "open|resolved|", "note": "证据说明"}], "memory": "本章新增、后续章节仍需要知道的事实增量", "canon_changes": [{"op": "add|update|remove|resolve", "target": "character|character_relation|character_knowledge|world_entry|term|plotline|foreshadow|story_event|story_memory", "id": 12, "name": "名称（按名称查找时填）", "lookup": {}, "data": {}, "reason": "为什么改", "evidence": "正文依据"}]}'
+      : 'JSON 结构：{"events": [{"kind": "event|foreshadow|relationship|state", "summary": "一句话事实", "foreshadow_status": "open|resolved|", "note": "证据说明"}], "memory": "本章新增、后续章节仍需要知道的事实增量"}',
+    // 2026-12-18 实测：模型会在合法 events/memory 旁多带顶层元数据字段（note/notes/unused 等），
+    // 旧解析一律阻塞整本书。这里先把顶层约束写死；解析端仍会剥离并记录（不静默）作为兜底。
+    canonEnabled
+      ? '顶层只允许 events、memory 与 canon_changes 三个字段：不要输出 note、notes、unused、foreshadow_status 等任何其它顶层字段（note 只能写在每条 event 里面）。'
+      : '顶层只允许 events 与 memory 两个字段：不要输出 note、notes、unused、foreshadow_status 等任何额外顶层字段（note 只能写在每条 event 里面）。',
+    `只写正文里**确实发生**的事；不要推测、不要补充背景。事件 0–${cap} 条。`,
+    // 限额行与 parseProposalOutput 的校验共用同一组常量：提示词不写限额，模型就会写超长再被拦。
+    `memory 不超过 ${STATE_PROPOSAL_MAX_MEMORY_CHARS} 字；每条 event 的 summary 不超过 ${STATE_PROPOSAL_MAX_SUMMARY_CHARS} 字、note 不超过 ${STATE_PROPOSAL_MAX_NOTE_CHARS} 字。`,
     // memory 只能是**增量**：单章摘要不能替换全书长期摘要（否则前 30 章的事实会被这一章挤掉）。
     'memory 只写"这一章新出现的事实"，不要写全书摘要、不要重复已有记忆、不要写"前文回顾"。',
     ...(wants.events ? [] : ['本次运行未授权事件提案：events 返回空数组。']),
     ...(wants.memory ? [] : ['本次运行未授权记忆提案：memory 返回空字符串。']),
+    // 题材内设定变更（一键成书自动入账）：不受 events/memory 授权开关限制，但只记录正文确实发生的。
+    ...(canonEnabled ? [
+      'canon_changes 是可选字段（可为空数组 []）：记录正文里**确实发生**的设定变更——角色新增/修改/删除归档与状态、角色关系、角色知识边界、世界规则/词条、剧情线、伏笔埋下与回收（op=resolve）、事件、长期记忆；op=add|update|remove|resolve，target=character|character_relation|character_knowledge|world_entry|term|plotline|foreshadow|story_event|story_memory；用 id 或 name/lookup 定位，data 写变更后内容，每项必须给 reason 与 evidence（正文依据）。',
+      'canon_changes 在题材边界内自动入账，不受 events/memory 授权开关影响；不得越过题材边界，不得提前写后续章；没有变更就返回 []。',
+    ] : []),
     '',
     '【作品】' + (chapter.work_title || ''),
     '【本章】第 ' + chapter.index + ' 章《' + (chapter.title || '') + '》',
     '【正文（完整）】',
     String(text || ''),
   ].join('\n')
+}
+
+/** 状态提案首次输出的"松散"统计：解析失败时仍要如实回答"模型实际输出了几条 / 几个字"。 */
+function looseProposalStats(raw) {
+  const loose = extractJson(raw) || {}
+  const events = Array.isArray(loose?.events) ? loose.events : []
+  const memory = typeof loose?.memory === 'string' ? loose.memory : ''
+  return { loose, events, memory, eventsCount: events.length, memoryChars: memory.length }
+}
+
+/**
+ * 超限的「首次 X，上限 Y」口径：决策理由与失败文案共用同一份措辞。
+ * 为什么集中在一处：两处各自拼数字迟早漂移，而作者/审计正是拿这句话核对"到底几条、上限多少"。
+ */
+function proposalOverflowHead(detail, fallbackMax) {
+  const d = detail && typeof detail === 'object' ? detail : {}
+  const reason = String(d.reason || 'TOO_MANY_EVENTS')
+  if (reason === 'MEMORY_TOO_LONG') {
+    return `状态提案 memory 首次 ${Number(d.chars) || 0} 字，上限 ${Number(d.max) || STATE_PROPOSAL_MAX_MEMORY_CHARS}`
+  }
+  if (reason === 'SUMMARY_TOO_LONG') {
+    return `状态提案第 ${(Number(d.index) || 0) + 1} 条 summary 首次 ${Number(d.chars) || 0} 字，上限 ${Number(d.max) || STATE_PROPOSAL_MAX_SUMMARY_CHARS}`
+  }
+  if (reason === 'NOTE_TOO_LONG') {
+    return `状态提案第 ${(Number(d.index) || 0) + 1} 条 note 首次 ${Number(d.chars) || 0} 字，上限 ${Number(d.max) || STATE_PROPOSAL_MAX_NOTE_CHARS}`
+  }
+  return `状态提案首次 ${Number(d.count) || 0} 条，上限 ${Number(d.max) || fallbackMax}`
+}
+
+function proposalOverflowFailureMessage(detail, fallbackMax) {
+  return `${proposalOverflowHead(detail, fallbackMax)}，纠正 1 次后仍超限（不作静默裁剪）`
+}
+
+function proposalOverflowRetryReason(detail, fallbackMax, dshAvailable) {
+  const strategy = dshAvailable
+    ? '先请求 DSH 运行时修复合并，失败/未通过校验时至多回退一次普通模型纠正'
+    : 'DSH 通道未接线，直接调用一次普通模型纠正'
+  return `${proposalOverflowHead(detail, fallbackMax)}：${strategy}（只合并同类事实、不删事实、不改事实；仍超限则停下，绝不裁剪）`
 }
 
 export class AutopilotEngine {
@@ -851,14 +1274,19 @@ export class AutopilotEngine {
     const plan = run.plan || {}
     const chapters = runnableChapters(plan)
     const skipped = (plan.chapters || []).filter((c) => c.skip).length
+    const committedBefore = this.#committedCount(runId, chapters)
     this.store.updateRun(runId, {
       chapters_total: chapters.length,
       chapters_skipped: skipped,
-      chapters_done: this.#committedCount(runId, chapters),
+      chapters_done: committedBefore,
     })
     this.#emit(runId, {
       type: 'run_started', status: 'RUNNING', stage: 'RUNNING',
-      message: `开始执行：${chapters.length} 章（跳过 ${skipped} 章）`,
+      // 重试/恢复时别说成"开始执行"却不提已完成章数：已提交的章节不会重跑（下面的循环按 COMMIT 跳过），
+      // 消息里如实写出"已完成 N 章不重跑"，免得作者从日志误以为从第 1 章重新开始。
+      message: committedBefore > 0
+        ? `继续执行：${chapters.length} 章（已完成 ${committedBefore} 章不重跑，跳过 ${skipped} 章）`
+        : `开始执行：${chapters.length} 章（跳过 ${skipped} 章）`,
     })
 
     try {
@@ -1014,6 +1442,10 @@ export class AutopilotEngine {
           // 回填的步骤无法还原当时的质检明细：`quality_ok:null` 表示"未知"，不伪造成 true。
           quality_ok: null, gate_status: receipt.gate_status || '',
           text_sha256: receipt.text_sha256, recovered: true, recovered_from: 'ocb_commits',
+          // 回执若带设定变更组 id：回填时如实带出（非空才写，旧回执字段不变）。
+          ...((Number(receipt.canon_change_set_id) || Number(receipt.detail?.canon_change_set_id) || 0) > 0
+            ? { canon_change_set_id: Number(receipt.canon_change_set_id) || Number(receipt.detail?.canon_change_set_id) }
+            : {}),
         },
       })
       this.store.addDecision({
@@ -1131,15 +1563,44 @@ export class AutopilotEngine {
     // 再按条目校验最终 prompt（见 #assertMandatoryDelivery）。
     this.#guardMandatoryBudget({ runId, chapterId, planned, ctx, mandatory, mandatoryBlock });
 
+    // 题材内创作权限模式：宿主给了题材/叙事/设定变更上下文，或接了 canon 新依赖时启用；
+    // 旧宿主/旧离线测试（两者都没有）保持旧提示词、旧步骤与旧调用次数，逐字节兼容。
+    const canonActive = Boolean(
+      typeof this.deps.stageCanonChanges === 'function'
+      || typeof this.deps.appendCanonChanges === 'function'
+      || hasCanonContext({ narrative: ctx.narrative_blocks, genreContract: ctx.genre_contract, canonFeedback: ctx.canon_feedback }),
+    )
+
     // ── BLUEPRINT ──
     if (this.#stopReason(runId)) return this.#stopReason(runId)
     const bpStep = this.store.getStep(runId, chapterId, 'BLUEPRINT')
-    let blueprint = (bpStep && bpStep.status === 'DONE' && bpStep.detail?.blueprint)
-      ? bpStep.detail.blueprint
-      : this.#readBlueprint(meta)
+    const bpDetail = bpStep && bpStep.detail && typeof bpStep.detail === 'object' ? bpStep.detail : {}
+    const stepBlueprint = bpDetail.blueprint && typeof bpDetail.blueprint === 'object' && !Array.isArray(bpDetail.blueprint)
+      ? bpDetail.blueprint : null
+    const reusedFromStep = Boolean(bpStep && bpStep.status === 'DONE' && stepBlueprint)
+    // 崩溃窗口（CR-16）：stage 调用前我们会把蓝图与 canon_stage 标记写进步骤明细；若副作用已发生
+    // 但进程在 finishStep 前崩溃，步骤停在 RUNNING/INTERRUPTED/FAILED。恢复时照样取回已保存蓝图与
+    // 已登记的 change_set_id，避免重新生成蓝图或重复建集。
+    const recoveredPendingBp = Boolean(!reusedFromStep && stepBlueprint
+      && ['RUNNING', 'INTERRUPTED', 'FAILED'].includes(String(bpStep?.status || '')))
+    let blueprint = (reusedFromStep || recoveredPendingBp ? stepBlueprint : null) || this.#readBlueprint(meta)
+    let freshBlueprint = false
+    let bpCall = null
+    // 断点恢复：从 BLUEPRINT step detail 取回 change_set_id 与草稿设定块，不重复建变更组、不重复计费。
+    // 不只认 DONE：崩溃前 patchStepDetail 落下的 staged 标记同样可信（只有 stage 成功后才写）。
+    let changeSetId = Number(bpDetail.change_set_id) || 0
+    let canonBlock = String(bpDetail.canon_block || '')
+    let canonStagedCount = Number(bpDetail.canon_changes_count) || 0
+    let canonStageMarker = bpDetail.canon_stage && typeof bpDetail.canon_stage === 'object' ? bpDetail.canon_stage : null
     if (!blueprint) {
       this.#stage(runId, 'BLUEPRINT', chapterId, `第 ${planned.index} 章：生成蓝图`)
-      const blueprintPrompt = buildBlueprintPrompt({ contextText: ctx.text, chapter: chapterCtx, run, prev: prevBrief, mandatoryBlock: mandatoryBlock.text })
+      const blueprintPrompt = buildBlueprintPrompt({
+        contextText: ctx.text, chapter: chapterCtx, run, prev: prevBrief, mandatoryBlock: mandatoryBlock.text,
+        narrative: ctx.narrative_blocks || null,
+        genreContract: ctx.genre_contract || null,
+        canonFeedback: ctx.canon_feedback || null,
+        canonEnabled: canonActive,
+      })
       const blueprintSystem = '你是长篇小说的结构编辑，只输出 JSON。'
       this.#assertMandatoryDelivery({ runId, chapterId, stage: 'BLUEPRINT', items: mandatoryItems, prompt: blueprintPrompt, system: blueprintSystem })
       let bp = await this.#callPaid({
@@ -1197,15 +1658,130 @@ export class AutopilotEngine {
         bp = bpRetry
       }
       await this.deps.saveBlueprint({ run: this.store.getRun(runId), chapterId, blueprint, targetWords: chapterCtx.target_words })
-      this.store.beginStep({ runId, chapterId, step: 'BLUEPRINT', inputHash: bp.input_hash })
+      bpCall = bp
+      freshBlueprint = true
+    }
+    // 蓝图阶段草稿设定变更：解析保留的 canon_changes（可为空）交给宿主登记成 draft change set，
+    // 返回的 block 写进正文提示词（与旧上下文冲突时以该块为准）。登记发生在正文之前：
+    // 失败即阻断本章（不能带着没登记的草稿设定成文）；step detail 记下 change_set_id 供断点复用。
+    const blueprintCanonChanges = Array.isArray(blueprint?.canon_changes) ? blueprint.canon_changes : []
+    let canonStagedNow = false
+    if (!changeSetId && blueprintCanonChanges.length > 0) {
+      if (typeof this.deps.stageCanonChanges === 'function') {
+        const stageChangesHash = canonChangesHash(blueprintCanonChanges)
+        const stageIdempotencyKey = canonIdempotencyKey({
+          runId, chapterId, phase: 'pre', changesHash: stageChangesHash,
+        })
+        const pendingStageMarker = {
+          phase: 'pre', changes_hash: stageChangesHash, idempotency_key: stageIdempotencyKey,
+          changes_count: blueprintCanonChanges.length, status: 'pending',
+        }
+        // 调用前先把 phase/changes_hash/幂等键与蓝图落进步骤明细（CR-16）：若 stage 的副作用
+        // 已发生而进程在 finishStep 前崩溃，恢复时凭同一幂等键/哈希让宿主复用同一草稿集，
+        // 而不是再建一组孤儿 draft（蓝图本身也要留给恢复路径，避免重新调用模型）。
+        this.store.beginStep({
+          runId, chapterId, step: 'BLUEPRINT',
+          inputHash: String(bpCall?.input_hash || bpStep?.input_hash || ''),
+          detail: {
+            ...bpDetail,
+            blueprint_hash: sha256(stableStringify(blueprint)),
+            blueprint,
+            call_id: String(bpCall?.call_id || bpDetail.call_id || ''),
+            canon_stage: pendingStageMarker,
+          },
+        })
+        let staged = null
+        try {
+          staged = await this.deps.stageCanonChanges({
+            run: this.store.getRun(runId), chapterId, changes: blueprintCanonChanges, phase: 'pre',
+            changesHash: stageChangesHash, idempotencyKey: stageIdempotencyKey,
+          })
+        } catch (e) {
+          // 阻断在正文之前：设定没登记就不能继续写，避免正文与设定脱节（错误码原样上抛给运行阻塞）。
+          throw e
+        }
+        const stagedId = canonChangeSetIdOf(staged)
+        if (!stagedId) {
+          throw new AutopilotBlock('CANON_STAGE_INVALID',
+            `第 ${planned.index} 章草稿设定变更登记失败：stageCanonChanges 未返回有效的 change_set_id`,
+            { phase: 'pre', changes: blueprintCanonChanges.length })
+        }
+        changeSetId = stagedId
+        canonBlock = String(staged?.block || staged?.change_set?.block || '')
+        const stagedItems = Array.isArray(staged?.items)
+          ? staged.items
+          : (Array.isArray(staged?.change_set?.items) ? staged.change_set.items : null)
+        canonStagedCount = stagedItems ? stagedItems.length : blueprintCanonChanges.length
+        canonStagedNow = true
+        canonStageMarker = {
+          phase: 'pre', changes_hash: stageChangesHash, idempotency_key: stageIdempotencyKey,
+          changes_count: blueprintCanonChanges.length, status: 'staged', change_set_id: changeSetId,
+        }
+        // 立刻把 change_set_id / canon_block 写进步骤明细（在 finishStep 之前）：此后即使崩溃，
+        // 恢复可直接复用已登记变更集，不再重复调用 stage。
+        try {
+          this.store.patchStepDetail({
+            runId, chapterId, step: 'BLUEPRINT',
+            patch: {
+              change_set_id: changeSetId,
+              canon_block: canonBlock,
+              canon_changes_count: canonStagedCount,
+              canon_stage: canonStageMarker,
+            },
+          })
+        } catch { /* 明细补写失败不阻断：finishStep 还会写一次，重复由宿主幂等键兜底 */ }
+        this.store.addDecision({
+          runId, chapterId, decision: 'CANON_CHANGES_STAGED',
+          reason: `第 ${planned.index} 章蓝图草稿设定变更 ${blueprintCanonChanges.length} 条已登记（change_set#${changeSetId}，将随正文原子提交）`,
+          automationScope: 'one_run', evidenceRefs: [`canon_change_set:${changeSetId}`, `chapter:${chapterId}`],
+        })
+        this.#emit(runId, {
+          type: 'stage', status: this.store.getRun(runId).status, stage: 'BLUEPRINT', chapter_id: chapterId,
+          message: `第 ${planned.index} 章草稿设定变更已登记（${blueprintCanonChanges.length} 条，change_set#${changeSetId}）`,
+        })
+      } else {
+        // 旧宿主/旧测试没有新 dep：不阻断旧路径，但不得静默（决策 + 警告事件留痕）。
+        this.store.addDecision({
+          runId, chapterId, decision: 'CANON_STAGE_DEP_MISSING',
+          reason: `第 ${planned.index} 章蓝图带 ${blueprintCanonChanges.length} 条设定变更，但宿主未接线 stageCanonChanges：按旧路径跳过登记`,
+          automationScope: 'one_run', evidenceRefs: [`chapter:${chapterId}`],
+        })
+        this.#emit(runId, {
+          type: 'warning', status: this.store.getRun(runId).status, stage: 'BLUEPRINT', chapter_id: chapterId,
+          message: `第 ${planned.index} 章蓝图带 ${blueprintCanonChanges.length} 条设定变更，但设置变更通道未接线：已跳过登记`,
+        })
+      }
+    }
+    if (freshBlueprint || canonStagedNow || recoveredPendingBp) {
+      const callId = bpCall ? String(bpCall.call_id || '') : String(bpDetail.call_id || '')
+      const finishDetail = {
+        blueprint_hash: sha256(stableStringify(blueprint)), blueprint, call_id: callId,
+        ...(changeSetId ? { change_set_id: changeSetId, canon_block: canonBlock } : {}),
+        ...(blueprintCanonChanges.length || changeSetId
+          ? { canon_changes_count: changeSetId ? canonStagedCount : blueprintCanonChanges.length }
+          : {}),
+        ...(canonStageMarker ? { canon_stage: canonStageMarker } : {}),
+      }
+      // beginStep 会清空 detail：这里必须把完整明细一起写进去，否则在 beginStep 与 finishStep
+      // 之间崩溃会把刚登记的 change_set_id / canon_stage 标记抹掉（CR-16 的恢复依据没了）。
+      this.store.beginStep({
+        runId, chapterId, step: 'BLUEPRINT',
+        inputHash: bpCall?.input_hash || String(bpStep?.input_hash || ''),
+        detail: finishDetail,
+      })
       this.store.finishStep({
         runId, chapterId, step: 'BLUEPRINT', status: 'DONE', outputHash: sha256(stableStringify(blueprint)),
         // 蓝图随步骤落库：服务重启后不必再花一次调用重生成（断点续跑不重复付费）。
-        detail: { blueprint_hash: sha256(stableStringify(blueprint)), blueprint, call_id: bp.call_id },
+        // change_set_id / canon_block 一并落库：重启续跑时直接复用，不重复建变更组、不重复计费。
+        detail: finishDetail,
       })
       this.#emit(runId, {
         type: 'stage', status: this.store.getRun(runId).status, stage: 'BLUEPRINT', chapter_id: chapterId,
-        message: `第 ${planned.index} 章蓝图已生成（${(blueprint.beats || []).length} 个节拍）`,
+        message: freshBlueprint
+          ? `第 ${planned.index} 章蓝图已生成（${(blueprint.beats || []).length} 个节拍）`
+          : (canonStagedNow
+            ? `第 ${planned.index} 章：复用已保存蓝图并补记草稿设定变更（不额外计费）`
+            : `第 ${planned.index} 章：从断点恢复已保存蓝图与设定变更（不重复建集、不重复计费）`),
       })
     } else {
       this.#emit(runId, {
@@ -1230,6 +1806,40 @@ export class AutopilotEngine {
       }
     }
     let repairsUsed = Number(proseStep?.detail?.repairs_used) || 0
+    // 修复计数与 DSH 指纹从步骤明细恢复：断点恢复/重试时不能把已经花过的修复预算当没花过。
+    let dshRepairAttempts = Number(proseStep?.detail?.dsh_repair_attempts) || 0
+    let advisoryRepairUsed = proseStep?.detail?.advisory_repair_used === true
+    const dshAttemptedFingerprints = Array.isArray(proseStep?.detail?.dsh_attempted_fingerprints)
+      ? proseStep.detail.dsh_attempted_fingerprints.slice() : []
+    const dshAppliedFingerprints = Array.isArray(proseStep?.detail?.dsh_applied_fingerprints)
+      ? proseStep.detail.dsh_applied_fingerprints.slice() : []
+    // 恢复判定（P3-08：该字段不再只写不读）：applied 指纹必是 attempted 的子集；若旧/半写明细
+    // 只留下 applied 而 attempted 缺失，也按"已尝试"处理，避免对同一稿重复发起 DSH 修复。
+    for (const fp of dshAppliedFingerprints) {
+      if (typeof fp === 'string' && fp && !dshAttemptedFingerprints.includes(fp)) dshAttemptedFingerprints.push(fp)
+    }
+    let proseCallId = String(proseStep?.detail?.call_id || '')
+    let proseInputHash = String(proseStep?.input_hash || '')
+    // 修复 / 建议修复 / 回滚后统一落 PROSE_GENERATION 明细：草稿 id、字数、计数与指纹一次写全，
+    // 否则断点恢复会按"没修过 / 没试过 DSH"重来，重复花修复预算。
+    const persistProseStep = ({ callId = '', inputHash = '', begin = true, patchDetail = null } = {}) => {
+      if (!begin && patchDetail) {
+        this.store.patchStepDetail({ runId, chapterId, step: 'PROSE_GENERATION', patch: patchDetail })
+        return
+      }
+      this.store.beginStep({ runId, chapterId, step: 'PROSE_GENERATION', inputHash: inputHash || proseInputHash || sha256(prose) })
+      this.store.finishStep({
+        runId, chapterId, step: 'PROSE_GENERATION', status: 'DONE', outputHash: sha256(prose),
+        detail: {
+          draft_id: draftId, chars: charCount(prose), call_id: callId || proseCallId,
+          repairs_used: repairsUsed,
+          dsh_repair_attempts: dshRepairAttempts,
+          dsh_attempted_fingerprints: dshAttemptedFingerprints.slice(),
+          dsh_applied_fingerprints: dshAppliedFingerprints.slice(),
+          advisory_repair_used: advisoryRepairUsed,
+        },
+      })
+    }
     let gates = null
     if (!prose) {
       this.#stage(runId, 'PROSE_GENERATION', chapterId, `第 ${planned.index} 章：生成正文`)
@@ -1237,6 +1847,11 @@ export class AutopilotEngine {
         contextText: ctx.text, blueprint, chapter: chapterCtx, run,
         style: (run.plan && run.plan.style) || null,
         mandatoryBlock: mandatoryBlock.text,
+        narrative: ctx.narrative_blocks || null,
+        genreContract: ctx.genre_contract || null,
+        canonFeedback: ctx.canon_feedback || null,
+        canonBlock,
+        canonEnabled: canonActive,
       })
       const proseSystem = '你是这部长篇小说作者，只输出章节正文。'
       this.#assertMandatoryDelivery({ runId, chapterId, stage: 'PROSE_GENERATION', items: mandatoryItems, prompt: prosePrompt, system: proseSystem })
@@ -1289,10 +1904,20 @@ export class AutopilotEngine {
       prose = stripLeadingChapterTitle(prose, chapterCtx.title)
       const saved = await this.deps.saveDraft({ run: this.store.getRun(runId), chapterId, text: prose })
       draftId = Number(saved?.draft_id) || null
-      this.store.beginStep({ runId, chapterId, step: 'PROSE_GENERATION', inputHash: proseResult.input_hash })
+      proseCallId = String(proseResult.call_id || '')
+      proseInputHash = String(proseResult.input_hash || '')
+      this.store.beginStep({ runId, chapterId, step: 'PROSE_GENERATION', inputHash: proseInputHash })
       this.store.finishStep({
         runId, chapterId, step: 'PROSE_GENERATION', status: 'DONE', outputHash: sha256(prose),
-        detail: { draft_id: draftId, chars: charCount(prose), call_id: proseResult.call_id, repairs_used: 0 },
+        detail: {
+          draft_id: draftId, chars: charCount(prose), call_id: proseCallId, repairs_used: repairsUsed,
+          dsh_repair_attempts: dshRepairAttempts,
+          // 从既有明细恢复的计数/指纹必须原样写回：初稿分支之前写死 []，会把恢复出来的
+          // DSH 指纹（含 P3-08 的 applied→attempted 归并结果）在初稿落库时抹掉。
+          dsh_attempted_fingerprints: dshAttemptedFingerprints.slice(),
+          dsh_applied_fingerprints: dshAppliedFingerprints.slice(),
+          advisory_repair_used: advisoryRepairUsed,
+        },
       })
       this.#emit(runId, {
         type: 'stage', status: this.store.getRun(runId).status, stage: 'PROSE_GENERATION', chapter_id: chapterId,
@@ -1305,10 +1930,32 @@ export class AutopilotEngine {
       : Math.max(0, Math.min(5, Number(run.consent?.max_repairs_per_chapter) || 0))
     // 带风格例外提交时留下的问题码：进入提交命令的 gate bundle，供服务端复核"例外是否只含风格类"。
     let styleExceptionCodes = []
+    // 第一次门禁的 issues codes：COMMIT detail 的 auto_fix.resolved_codes 以它为基线（修掉了哪些）。
+    let initialIssueCodes = []
+    let firstGateCaptured = false
     for (;;) {
       if (this.#stopReason(runId)) return this.#stopReason(runId)
-      const scans = await this.#runGates(runId, chapterId, prose, chapterCtx, signal, prevText)
+      const scans = await this.#runGates(runId, chapterId, prose, chapterCtx, signal, prevText, ctx.genre_contract)
       gates = scans
+      if (!firstGateCaptured) {
+        firstGateCaptured = true
+        const firstCodes = [...new Set((scans.quality.issues || []).map((i) => String(i?.code || '')).filter(Boolean))]
+        if (!scans.quality.ok) {
+          initialIssueCodes = firstCodes
+        } else {
+          // 首次门禁就通过：只有建议修复真的会被触发时才把首次建议项计入；
+          // 否则 auto_fix 不该把"本来就通过、什么都没修"的章节写成"已修复"。
+          // sourced 红线（来自检索目录的新增词句/格式）只做建议级提示：
+          // 它们命中面宽且多为常见表达，不能因为一次普通用词就触发整章付费“建议修复”。
+          // legacy 红线命中（issue 没有 legacy_count 或 legacy_count>0）仍按旧逻辑处理，
+          // 保住既有“红线命中 ≥3 → 定向修复”的行为与测试。
+          const firstAdvisory = classifyGateIssues(scans.quality.issues).advisory
+            .filter((i) => !(String(i.code) === 'REDLINE_HITS' && Number(i.legacy_count) === 0 && i.legacy_count !== undefined))
+          const willAttemptAdvisory = firstAdvisory.length > 0
+            && maxRepairs > 0 && repairsUsed < maxRepairs && !advisoryRepairUsed
+          initialIssueCodes = willAttemptAdvisory ? firstCodes : []
+        }
+      }
       // 关键检查"没做成"不能当"通过"：红线扫描/连续性 unknown（未接线、守卫不可用、异常、被跳过）
       // 时停下，保留草稿、不提交、不开始下一章。改写正文无法修复一个没跑起来的检查器。
       if (scans.redlines && scans.redlines.status === 'unknown') {
@@ -1332,6 +1979,15 @@ export class AutopilotEngine {
         throw new AutopilotBlock('CONTINUITY_CHECK_UNKNOWN',
           `第 ${planned.index} 章连续性检查未完成（${scans.continuity.reason || 'GATE_NOT_CHECKED'}）：已保留草稿，本章不提交`,
           { reason: scans.continuity.reason || 'GATE_NOT_CHECKED', findings: (scans.continuity.findings || []).slice(0, 12) })
+      }
+      const classified = classifyGateIssues(scans.quality.issues)
+      // 不可改写的阻断项（如 BLUEPRINT_AS_PROSE / 未登记的新阻断码）：改写正文修不了，
+      // 继续修只会越修越偏、白花修复预算，直接停在调用前并保留现场。
+      if (!scans.quality.ok && classified.unfixable.length > 0) {
+        const codes = [...new Set(classified.unfixable.map((i) => String(i?.code || '')))]
+        throw new AutopilotBlock('QUALITY_GATE_FAILED',
+          `第 ${planned.index} 章质检未通过（存在不可自动修复的阻断项：${codes.join('、')}）：已停止，不发起修复`,
+          { issues: scans.quality.issues, unfixable_codes: codes, evidence_refs: [`draft:${draftId}`, `context:${ctx.context_id}`] })
       }
       if (scans.quality.ok) break
       if (repairsUsed >= maxRepairs) {
@@ -1373,39 +2029,397 @@ export class AutopilotEngine {
           `第 ${planned.index} 章正文 ${prose.length} 字，超过单次修稿上限 ${REPAIR_TEXT_MAX_CHARS}：拒绝只修开头就声称整章已修`,
           { chars: prose.length, max: REPAIR_TEXT_MAX_CHARS })
       }
+      const lengthLimit = repairLengthLimit({
+        targetWords: chapterCtx.target_words, issues: scans.quality.issues, continuity: scans.continuity,
+      })
       const repairPrompt = buildRepairPrompt({
         text: prose, issues: scans.quality.issues, chapter: chapterCtx,
         mandatoryBlock: mandatoryBlock.text, blueprint,
         ticWords: ticWordsOf(run.plan?.style),
+        lengthLimit,
+        canonEnabled: canonActive,
+        canonBlock,
+        narrative: ctx.narrative_blocks || null,
+        genreContract: ctx.genre_contract || null,
       })
       const repairSystem = '你是小说修稿编辑，只输出修好后的完整正文。'
       this.#assertMandatoryDelivery({ runId, chapterId, stage: 'REPAIRING', items: mandatoryItems, prompt: repairPrompt, system: repairSystem })
       const repairBudget = Math.max(2400, Math.min(16000, Math.round(chapterCtx.target_words * 1.8) + 1800))
-      const callRepair = (reasoningEffort, retryIndex) => this.#callPaid({
-        runId, chapterId, stage: 'REPAIRING', signal, retryIndex, reasoningEffort,
-        prompt: repairPrompt,
-        system: repairSystem,
-        maxTokens: repairBudget,
+      const issueCodes = [...new Set(scans.quality.issues.map((i) => String(i?.code || '')).filter(Boolean))]
+      // 指纹 = sha256(run_id, chapter_id, failure_code, 输入正文哈希, 提案哈希)：同指纹每章最多一次 DSH，
+      // 防止"同一稿、同一问题"反复把 DSH 预算花在同一个必败的请求上。
+      const fingerprint = dshRepairFingerprint({
+        runId, chapterId, failureCode: issueCodes.join(','), inputHash: sha256(prose), proposalHash: '',
       })
-      let repaired = await callRepair('low', repairsUsed)
-      let next = String(repaired.text || '').trim()
-      if (!next) {
-        // 与正文同理：思考吃满预算 → 一次关闭思考的兜底，避免把"思考没留正文"当成质检失败。
-        repaired = await callRepair('off', repairsUsed + 1)
-        next = String(repaired.text || '').trim()
-        if (!next) throw new AutopilotBlock('EMPTY_REPAIR', '修复调用返回空正文（关闭思考重试后仍为空）', { evidence_refs: [`call:${repaired.call_id}`] })
+      let next = ''
+      let usedCall = null
+      let appliedViaDsh = false
+      // 1) DSH 运行时修复优先（仅当宿主接了通道，且指纹未在本章尝试过）
+      if (typeof this.deps.callDshRepair === 'function' && !dshAttemptedFingerprints.includes(fingerprint)) {
+        const dshPrompt = buildDshProseRepairPrompt({
+          runId, chapterId,
+          workTitle: chapterCtx.work_title || '',
+          chapterIndex: Number(chapterCtx.index) || 0,
+          chapterTitle: String(chapterCtx.title || ''),
+          chapterText: prose,
+          targetWords: chapterCtx.target_words,
+          issues: scans.quality.issues,
+          mandatoryBlock: mandatoryBlock.text,
+          blueprint,
+          constraints: '',
+          minChars: lengthLimit.minChars,
+          maxChars: lengthLimit.maxChars,
+          canonEnabled: canonActive,
+          genreContract: ctx.genre_contract || null,
+        })
+        const dshSystem = '你是小说修稿编辑，只输出 JSON。'
+        this.#assertMandatoryDelivery({ runId, chapterId, stage: DSH_REPAIR_STAGE, items: mandatoryItems, prompt: dshPrompt, system: dshSystem })
+        this.store.addDecision({
+          runId, chapterId, decision: 'DSH_REPAIR_REQUESTED',
+          reason: `第 ${planned.index} 章 DSH 运行时修复请求（第 ${repairsUsed} 次修复）：issues=${issueCodes.join('、')}`,
+          automationScope: 'one_run', evidenceRefs: [`draft:${draftId}`, `context:${ctx.context_id}`, `fingerprint:${fingerprint}`],
+        })
+        dshAttemptedFingerprints.push(fingerprint)
+        let dshRes = null
+        try {
+          dshRes = await this.#callPaid({
+            runId, chapterId, stage: DSH_REPAIR_STAGE, executor: 'dsh',
+            prompt: dshPrompt, system: dshSystem, maxTokens: repairBudget, signal,
+            repairKind: 'prose_repair',
+            repairContext: {
+              scope: 'blocking', failure_code: issueCodes.join(','), issue_codes: issueCodes,
+              fingerprint, repairs_used: repairsUsed, length_limit: lengthLimit,
+              target_words: chapterCtx.target_words, chapter_index: Number(chapterCtx.index) || 0,
+            },
+          })
+          dshRepairAttempts += 1
+          usedCall = dshRes
+        } catch (e) {
+          const preflightGate = PAID_PREFLIGHT_CODES.has(String(e?.code || ''))
+          if (!preflightGate) dshRepairAttempts += 1
+          // 门禁类错误（预算/次数/定价/run 不存在/取消）原样上抛，不回落模型——回退等于绕过硬闸门。
+          if (preflightGate || e?.name === 'AbortError' || this.#stopReason(runId)) throw e
+          this.store.addDecision({
+            runId, chapterId, decision: 'DSH_REPAIR_FAILED',
+            reason: `第 ${planned.index} 章 DSH 运行时修复调用失败（${String(e?.detail?.cause_code || e?.code || '')}: ${String(e?.message || e).slice(0, 160)}）：回退模型修复`,
+            automationScope: 'one_run', evidenceRefs: [`draft:${draftId}`, `call:${String(e?.detail?.call_id || '')}`],
+          })
+        }
+        if (dshRes) {
+          try {
+            // 严格信封校验：字段白名单 + kind/run_id/chapter_id 回显 + 正文非空且 ≤ 上限；
+            // 错 run/错章的返回绝不能套到本章上。
+            const parsedDsh = parseDshRepairResult(dshRes.text, { runId, chapterId, repairKind: 'prose_repair' })
+            next = String(parsedDsh.text || '').trim()
+            if (next) {
+              appliedViaDsh = true
+              this.store.addDecision({
+                runId, chapterId, decision: 'DSH_REPAIR_APPLIED',
+                reason: `第 ${planned.index} 章 DSH 运行时修复结果通过校验（${charCount(next)} 字）：作为本轮候选正文送复验`,
+                automationScope: 'one_run', evidenceRefs: [`draft:${draftId}`, `call:${dshRes.call_id}`, `fingerprint:${fingerprint}`],
+              })
+            }
+          } catch (ve) {
+            next = ''
+            this.store.addDecision({
+              runId, chapterId, decision: 'DSH_REPAIR_REJECTED',
+              reason: `第 ${planned.index} 章 DSH 运行时修复输出未通过校验（${String(ve?.code || '')}: ${String(ve?.message || ve).slice(0, 160)}）：回退模型修复`,
+              automationScope: 'one_run', evidenceRefs: [`draft:${draftId}`, `call:${dshRes.call_id}`],
+            })
+          }
+        }
       }
-      prose = next
-      prose = stripLeadingChapterTitle(prose, chapterCtx.title)
+      // 2) 模型修复回退（同一轮，不额外消耗 repairs_used）：DSH 不可用/失败/被拒时走既有 REPAIRING 调用
+      if (!next) {
+        const callRepair = (reasoningEffort, retryIndex) => this.#callPaid({
+          runId, chapterId, stage: 'REPAIRING', signal, retryIndex, reasoningEffort,
+          prompt: repairPrompt,
+          system: repairSystem,
+          maxTokens: repairBudget,
+        })
+        let repaired = await callRepair('low', repairsUsed)
+        next = String(repaired.text || '').trim()
+        if (!next) {
+          // 与正文同理：思考吃满预算 → 一次关闭思考的兜底，避免把"思考没留正文"当成质检失败。
+          repaired = await callRepair('off', repairsUsed + 1)
+          next = String(repaired.text || '').trim()
+          if (!next) throw new AutopilotBlock('EMPTY_REPAIR', '修复调用返回空正文（关闭思考重试后仍为空）', { evidence_refs: [`call:${repaired.call_id}`] })
+        }
+        usedCall = repaired
+        appliedViaDsh = false
+      }
+      prose = stripLeadingChapterTitle(next, chapterCtx.title)
+      proseCallId = String(usedCall?.call_id || proseCallId)
+      // 仅成功且真正被应用为候选正文的 DSH 结果才记 applied 指纹（供断点恢复复用）。
+      if (appliedViaDsh) dshAppliedFingerprints.push(fingerprint)
       const saved = await this.deps.saveDraft({ run: this.store.getRun(runId), chapterId, text: prose, reason: 'repair' })
       if (saved?.draft_id) draftId = Number(saved.draft_id)
-      this.store.beginStep({ runId, chapterId, step: 'PROSE_GENERATION', inputHash: repaired.input_hash })
-      this.store.finishStep({
-        runId, chapterId, step: 'PROSE_GENERATION', status: 'DONE', outputHash: sha256(prose),
-        detail: { draft_id: draftId, chars: charCount(prose), call_id: repaired.call_id, repairs_used: repairsUsed },
-      })
-      // 修复后必须重新过门禁：循环回到 #runGates，绝不在旧结论上提交。
+      proseInputHash = String(usedCall?.input_hash || proseInputHash)
+      persistProseStep({ callId: proseCallId, inputHash: usedCall?.input_hash || proseInputHash })
+      // 修复后必须重新过全部门禁（红线/连续性/质量）：循环回到 #runGates，绝不在旧结论上提交。
       if (this.#stopReason(runId)) return this.#stopReason(runId)
+    }
+
+    // ── 建议项修复（阻断清零或带风格例外后最多一次，共享 repairs_used）──
+    // 阻断项修完后，仍有可自动修的建议项且预算允许 → 换一次修复；候选稿必须先存新草稿再复验，
+    // 变差就回滚原稿与旧 draft_id（新草稿保留为未应用历史，不删除）。
+    const targetForDeviation = Math.max(300, Number(chapterCtx.target_words) || 2000)
+    const advisoryBefore = classifyGateIssues(gates.quality.issues).advisory
+      .filter((i) => !(String(i.code) === 'REDLINE_HITS' && Number(i.legacy_count) === 0 && i.legacy_count !== undefined))
+    if (advisoryBefore.length > 0) {
+      const canAdvisory = maxRepairs > 0 && repairsUsed < maxRepairs && !advisoryRepairUsed
+      const advisoryCodesText = advisoryBefore.map((i) => i.code).join('、')
+      // 建议修复入口与阻断修复共用同一个 30k 上限（CR-19）：超长时不得把整章塞给 DSH 提示词
+      // 让它同步抛 DSH_REPAIR_INPUT_TOO_LARGE 把运行打停；建议项本就不阻断，保留原稿并如实留痕即可。
+      const advisoryTooLong = prose.length > REPAIR_TEXT_MAX_CHARS
+      if (!canAdvisory || advisoryTooLong) {
+        const why = advisoryTooLong
+          ? `正文 ${prose.length} 字超过单次建议修复上限 ${REPAIR_TEXT_MAX_CHARS}（不截断，保留原稿，不发起建议修复）`
+          : (maxRepairs <= 0
+            ? '本次运行未授权自动修复（auto_repair=false 或修复次数上限为 0）'
+            : (advisoryRepairUsed ? '本章已完成过一次建议修复（每章只做一次）' : `修复预算已用尽（${repairsUsed}/${maxRepairs}）`))
+        this.store.addDecision({
+          runId, chapterId, decision: 'QUALITY_ADVISORY_REPAIR_SKIPPED',
+          reason: `第 ${planned.index} 章仍有可自动修复的建议项（${advisoryCodesText}），未自动修复：${why}；保留原稿`,
+          automationScope: 'one_run', evidenceRefs: [`draft:${draftId}`, `context:${ctx.context_id}`],
+        })
+      } else {
+        advisoryRepairUsed = true
+        repairsUsed += 1
+        const advisoryClass = classifyGateIssues(gates.quality.issues)
+        const snapshot = {
+          prose, draftId, callId: proseCallId,
+          advisoryCount: advisoryBefore.length,
+          blockingCount: advisoryClass.blocking.length,
+          redlineTotal: Number(gates.redlines?.total) || 0,
+          deviation: Math.abs(charCount(prose) / targetForDeviation - 1),
+        }
+        this.store.addDecision({
+          runId, chapterId, decision: 'QUALITY_ADVISORY_REPAIR_REQUESTED',
+          reason: `第 ${planned.index} 章阻断清零后仍有可自动修复的建议项（${advisoryCodesText}）：执行一次建议修复（第 ${repairsUsed}/${maxRepairs} 次）`,
+          automationScope: 'one_run', evidenceRefs: [`draft:${draftId}`, `context:${ctx.context_id}`],
+        })
+        const advisoryLength = repairLengthLimit({
+          targetWords: chapterCtx.target_words, issues: gates.quality.issues, continuity: gates.continuity,
+        })
+        const advisoryPrompt = buildRepairPrompt({
+          text: prose, issues: gates.quality.issues, chapter: chapterCtx,
+          mandatoryBlock: mandatoryBlock.text, blueprint,
+          ticWords: ticWordsOf(run.plan?.style),
+          lengthLimit: advisoryLength,
+          canonEnabled: canonActive,
+          canonBlock,
+          narrative: ctx.narrative_blocks || null,
+          genreContract: ctx.genre_contract || null,
+        })
+        const advisorySystem = '你是小说修稿编辑，只输出修好后的完整正文。'
+        this.#assertMandatoryDelivery({ runId, chapterId, stage: 'REPAIRING', items: mandatoryItems, prompt: advisoryPrompt, system: advisorySystem })
+        const advisoryBudget = Math.max(2400, Math.min(16000, Math.round(chapterCtx.target_words * 1.8) + 1800))
+        const advisoryAllCodes = [...new Set(gates.quality.issues.map((i) => String(i?.code || '')).filter(Boolean))]
+        const advisoryFingerprint = dshRepairFingerprint({
+          runId, chapterId, failureCode: advisoryAllCodes.join(','), inputHash: sha256(prose), proposalHash: '',
+        })
+        let candidate = ''
+        let advisoryCall = null
+        let advisoryViaDsh = false
+        let hardStop = null
+        // 建议修复同样 DSH 优先（同一指纹策略）
+        if (typeof this.deps.callDshRepair === 'function' && !dshAttemptedFingerprints.includes(advisoryFingerprint)) {
+          const dshPrompt = buildDshProseRepairPrompt({
+            runId, chapterId,
+            workTitle: chapterCtx.work_title || '',
+            chapterIndex: Number(chapterCtx.index) || 0,
+            chapterTitle: String(chapterCtx.title || ''),
+            chapterText: prose,
+            targetWords: chapterCtx.target_words,
+            issues: gates.quality.issues,
+            mandatoryBlock: mandatoryBlock.text,
+            blueprint,
+            constraints: '',
+            minChars: advisoryLength.minChars,
+            maxChars: advisoryLength.maxChars,
+            canonEnabled: canonActive,
+            genreContract: ctx.genre_contract || null,
+          })
+          const dshSystem = '你是小说修稿编辑，只输出 JSON。'
+          this.#assertMandatoryDelivery({ runId, chapterId, stage: DSH_REPAIR_STAGE, items: mandatoryItems, prompt: dshPrompt, system: dshSystem })
+          this.store.addDecision({
+            runId, chapterId, decision: 'DSH_REPAIR_REQUESTED',
+            reason: `第 ${planned.index} 章 DSH 运行时修复请求（建议修复，第 ${repairsUsed}/${maxRepairs} 次）：issues=${advisoryCodesText}`,
+            automationScope: 'one_run', evidenceRefs: [`draft:${draftId}`, `context:${ctx.context_id}`, `fingerprint:${advisoryFingerprint}`],
+          })
+          dshAttemptedFingerprints.push(advisoryFingerprint)
+          let dshRes = null
+          try {
+            dshRes = await this.#callPaid({
+              runId, chapterId, stage: DSH_REPAIR_STAGE, executor: 'dsh',
+              prompt: dshPrompt, system: dshSystem, maxTokens: advisoryBudget, signal,
+              repairKind: 'prose_repair',
+              repairContext: {
+                scope: 'advisory', failure_code: advisoryAllCodes.join(','), issue_codes: advisoryAllCodes,
+                fingerprint: advisoryFingerprint, repairs_used: repairsUsed, length_limit: advisoryLength,
+                target_words: chapterCtx.target_words, chapter_index: Number(chapterCtx.index) || 0,
+              },
+            })
+            dshRepairAttempts += 1
+            advisoryCall = dshRes
+          } catch (e) {
+            const preflightGate = PAID_PREFLIGHT_CODES.has(String(e?.code || ''))
+            if (!preflightGate) dshRepairAttempts += 1
+            if (preflightGate || e?.name === 'AbortError' || this.#stopReason(runId)) hardStop = e
+            else {
+              this.store.addDecision({
+                runId, chapterId, decision: 'DSH_REPAIR_FAILED',
+                reason: `第 ${planned.index} 章 DSH 运行时修复调用失败（建议修复，${String(e?.detail?.cause_code || e?.code || '')}: ${String(e?.message || e).slice(0, 160)}）：回退模型修复`,
+                automationScope: 'one_run', evidenceRefs: [`draft:${draftId}`, `call:${String(e?.detail?.call_id || '')}`],
+              })
+            }
+          }
+          if (dshRes) {
+            try {
+              const parsedDsh = parseDshRepairResult(dshRes.text, { runId, chapterId, repairKind: 'prose_repair' })
+              candidate = stripLeadingChapterTitle(String(parsedDsh.text || '').trim(), chapterCtx.title)
+              if (candidate) {
+                advisoryViaDsh = true
+                this.store.addDecision({
+                  runId, chapterId, decision: 'DSH_REPAIR_APPLIED',
+                  reason: `第 ${planned.index} 章 DSH 运行时修复结果通过校验（建议修复，${charCount(candidate)} 字）：作为建议修复候选送复验`,
+                  automationScope: 'one_run', evidenceRefs: [`draft:${draftId}`, `call:${dshRes.call_id}`, `fingerprint:${advisoryFingerprint}`],
+                })
+              } else {
+                this.store.addDecision({
+                  runId, chapterId, decision: 'DSH_REPAIR_REJECTED',
+                  reason: `第 ${planned.index} 章 DSH 运行时修复输出为空（建议修复）：回退模型修复`,
+                  automationScope: 'one_run', evidenceRefs: [`draft:${draftId}`, `call:${dshRes.call_id}`],
+                })
+              }
+            } catch (ve) {
+              candidate = ''
+              this.store.addDecision({
+                runId, chapterId, decision: 'DSH_REPAIR_REJECTED',
+                reason: `第 ${planned.index} 章 DSH 运行时修复输出未通过校验（${String(ve?.code || '')}: ${String(ve?.message || ve).slice(0, 160)}）：回退模型修复`,
+                automationScope: 'one_run', evidenceRefs: [`draft:${draftId}`, `call:${dshRes.call_id}`],
+              })
+            }
+          }
+        }
+        // 模型回退（同一轮）：DSH 不可用/失败/被拒/不可用时走既有修复调用
+        if (!hardStop && !candidate) {
+          const callAdvisoryModel = (reasoningEffort, retryIndex) => this.#callPaid({
+            runId, chapterId, stage: 'REPAIRING', signal, retryIndex, reasoningEffort,
+            prompt: advisoryPrompt,
+            system: advisorySystem,
+            maxTokens: advisoryBudget,
+          })
+          try {
+            let res = await callAdvisoryModel('low', repairsUsed)
+            let txt = String(res.text || '').trim()
+            if (!txt) {
+              res = await callAdvisoryModel('off', repairsUsed + 1)
+              txt = String(res.text || '').trim()
+            }
+            if (txt) {
+              candidate = stripLeadingChapterTitle(txt, chapterCtx.title)
+              advisoryCall = res
+            }
+          } catch (e) {
+            const preflightGate = PAID_PREFLIGHT_CODES.has(String(e?.code || ''))
+            // 门禁类/取消原样上抛；普通模型失败视作"没产出合法文本"（走 SKIPPED，不阻断）。
+            if (preflightGate || e?.name === 'AbortError' || this.#stopReason(runId)) hardStop = e
+          }
+        }
+        if (hardStop) {
+          // 硬停（预算/次数/取消）不能吞成"跳过"：保留原稿并把已消耗的计数落库，再原样上抛。
+          persistProseStep({ callId: proseCallId })
+          throw hardStop
+        }
+        if (!candidate) {
+          this.store.addDecision({
+            runId, chapterId, decision: 'QUALITY_ADVISORY_REPAIR_SKIPPED',
+            reason: `第 ${planned.index} 章建议修复未产出合法正文（DSH 与模型均无可用结果）：保留原稿，建议项 ${advisoryCodesText} 仍残留`,
+            automationScope: 'one_run', evidenceRefs: [`draft:${draftId}`, `context:${ctx.context_id}`],
+          })
+          persistProseStep({ callId: proseCallId })
+        } else {
+          // 候选正文先存新草稿（变差时它保留为未应用历史，不删除）
+          const saved = await this.deps.saveDraft({ run: this.store.getRun(runId), chapterId, text: candidate, reason: 'advisory_repair' })
+          const newDraftId = Number(saved?.draft_id) || draftId
+          let rescan = null
+          let rescanError = null
+          try {
+            rescan = await this.#runGates(runId, chapterId, candidate, chapterCtx, signal, prevText, ctx.genre_contract)
+          } catch (e) {
+            rescanError = e
+          }
+          const worsenReasons = []
+          if (rescanError) {
+            worsenReasons.push(`复验异常（${String(rescanError?.code || rescanError?.name || 'ERROR')}）`)
+          } else {
+            const rescanClass = classifyGateIssues(rescan.quality.issues)
+            const nextDeviation = Math.abs(charCount(candidate) / targetForDeviation - 1)
+            if (rescanClass.advisory.length > snapshot.advisoryCount) worsenReasons.push(`建议项增加（${snapshot.advisoryCount} → ${rescanClass.advisory.length}）`)
+            if (rescanClass.blocking.length > 0) worsenReasons.push(`出现阻断项（${[...new Set(rescanClass.blocking.map((i) => i.code))].join('、')}）`)
+            if (rescan.redlines?.status === 'unknown' || rescan.continuity?.status === 'unknown') worsenReasons.push('红线/连续性检查未知')
+            const rescanRedlines = Number(rescan.redlines?.total) || 0
+            if (rescanRedlines > snapshot.redlineTotal) worsenReasons.push(`红线命中增加（${snapshot.redlineTotal} → ${rescanRedlines}）`)
+            if (nextDeviation > snapshot.deviation) worsenReasons.push(`目标字数偏离度变大（${snapshot.deviation.toFixed(2)} → ${nextDeviation.toFixed(2)}）`)
+          }
+          if (worsenReasons.length > 0) {
+            // 回滚：恢复原稿与旧 draft_id；新草稿保留为未应用历史（不删除）
+            prose = snapshot.prose
+            draftId = snapshot.draftId
+            proseCallId = snapshot.callId || proseCallId
+            proseInputHash = ''
+            persistProseStep({ callId: proseCallId, inputHash: '' })
+            this.store.addDecision({
+              runId, chapterId, decision: 'QUALITY_ADVISORY_REPAIR_REVERTED',
+              reason: `第 ${planned.index} 章建议修复后变差（${worsenReasons.join('；')}）：丢弃修复稿（新草稿 draft#${newDraftId} 保留为未应用历史）、恢复原稿与 draft#${snapshot.draftId}`,
+              automationScope: 'one_run', evidenceRefs: [`draft:${snapshot.draftId}`, `draft:${newDraftId}`, `context:${ctx.context_id}`],
+            })
+            // 以原稿重新跑门禁：最终结论必须来自原稿，绝不复用修复稿的结论。
+            gates = await this.#runGates(runId, chapterId, prose, chapterCtx, signal, prevText, ctx.genre_contract)
+          } else {
+            // 接受：更新正文、草稿 id 与复验结论
+            prose = candidate
+            draftId = newDraftId
+            proseCallId = String(advisoryCall?.call_id || proseCallId)
+            proseInputHash = String(advisoryCall?.input_hash || '')
+            if (advisoryViaDsh) dshAppliedFingerprints.push(advisoryFingerprint)
+            persistProseStep({ callId: proseCallId, inputHash: proseInputHash })
+            gates = rescan
+            this.store.addDecision({
+              runId, chapterId, decision: 'QUALITY_ADVISORY_REPAIR_APPLIED',
+              reason: `第 ${planned.index} 章建议修复生效：待修建议项 ${snapshot.advisoryCount} → ${classifyGateIssues(rescan.quality.issues).advisory.length}，${charCount(candidate)} 字，draft#${newDraftId}`,
+              automationScope: 'one_run', evidenceRefs: [`draft:${newDraftId}`, `context:${ctx.context_id}`],
+            })
+          }
+        }
+      }
+    }
+    // 最终残留的可自动修建议项 → 如实留痕（不阻断提交，但不得装作没有残留）
+    const residualAdvisory = classifyGateIssues(gates.quality.issues).advisory
+    if (residualAdvisory.length > 0) {
+      this.store.addDecision({
+        runId, chapterId, decision: 'QUALITY_ADVISORY_REPAIR_REMAINING',
+        reason: `第 ${planned.index} 章仍有未消除的可自动修复建议项：${[...new Set(residualAdvisory.map((i) => i.code))].join('、')}（已写入 auto_fix.remaining_codes）`,
+        automationScope: 'one_run', evidenceRefs: [`draft:${draftId}`, `context:${ctx.context_id}`],
+      })
+    }
+    // COMMIT 明细的 auto_fix 汇总：首次失败（或触发建议修复）的 codes 减去最终仍在的 codes = 修好的；
+    // 最终 minor 非例外码 = 残留；风格例外另列 exception_codes。
+    const finalIssueCodeSet = new Set((gates.quality.issues || []).map((i) => String(i?.code || '')).filter(Boolean))
+    const resolvedCodes = [...new Set(initialIssueCodes)].filter((c) => !finalIssueCodeSet.has(c)).sort()
+    const exceptionCodeSet = new Set(styleExceptionCodes.map((c) => String(c)))
+    const remainingCodes = [...new Set((gates.quality.issues || [])
+      .filter((i) => i && i.severity === 'minor')
+      .map((i) => String(i?.code || ''))
+      .filter((c) => c && !exceptionCodeSet.has(c)))].sort()
+    const autoFixSummary = {
+      attempts: repairsUsed,
+      dsh_attempts: dshRepairAttempts,
+      resolved_codes: resolvedCodes,
+      remaining_codes: remainingCodes,
+      exception_codes: styleExceptionCodes.slice(),
     }
 
     // ── STATE_PROPOSALS ──
@@ -1417,8 +2431,13 @@ export class AutopilotEngine {
       events: run.consent?.flags?.auto_propose_events !== false,
       memory: run.consent?.flags?.auto_propose_memory !== false,
     }
+    // 题材内设定变更通道：只要宿主接了 appendCanonChanges（或上下文已启用 canon），
+    // 即使 events/memory 都未授权也要运行抽取，否则成文后的设定变化不会被登记。
+    const canonChannel = canonActive && typeof this.deps.appendCanonChanges === 'function'
     let authorizedRefs = []
     let pendingRefs = []
+    let canonAppended = 0
+    let canonAppendMarker = null
     const proposalStep = this.store.getStep(runId, chapterId, 'STATE_PROPOSALS')
     if (proposalStep && proposalStep.status === 'DONE') {
       // 断点续跑：提案步骤已完成、但 COMMIT 失败（护栏拒绝 / 回执写入抛错后回滚）。
@@ -1433,53 +2452,508 @@ export class AutopilotEngine {
         .filter(Boolean)
       authorizedRefs = refsOf(proposalStep.detail?.authorized)
       pendingRefs = refsOf(proposalStep.detail?.pending)
+      // 断点恢复：change_set_id / 追加计数从 STATE_PROPOSALS detail 取回（不重复追加、不重复建）。
+      const restoredSetId = Number(proposalStep.detail?.change_set_id) || 0
+      if (restoredSetId) changeSetId = restoredSetId
+      canonAppended = Number(proposalStep.detail?.canon_changes_count) || 0
       if (authorizedRefs.length) {
         this.#emit(runId, {
           type: 'stage', status: this.store.getRun(runId).status, stage: 'STATE_PROPOSAL', chapter_id: chapterId,
           message: `第 ${planned.index} 章：从断点恢复 ${authorizedRefs.length} 条已授权提案（将随正文提交）`,
         })
       }
-    } else if (wants.events || wants.memory) {
+    } else if (wants.events || wants.memory || canonChannel) {
       this.#stage(runId, 'STATE_PROPOSALS', chapterId, `第 ${planned.index} 章：抽取状态提案`)
+      // 依赖缺失不能静默跳过：wants 为真说明本次授权要写提案，旧写法 `&& this.deps.proposeEvents`
+      // 会把整段入账跳过，只留下一次已付费调用和"没有新状态"的假象。
+      const missingDeps = []
+      if (wants.events && typeof this.deps.proposeEvents !== 'function') missingDeps.push('proposeEvents')
+      if (wants.memory && typeof this.deps.proposeMemory !== 'function') missingDeps.push('proposeMemory')
+      if (canonActive && typeof this.deps.appendCanonChanges !== 'function') missingDeps.push('appendCanonChanges')
+      if (missingDeps.length) {
+        throw new AutopilotBlock('PROPOSAL_DEP_NOT_WIRED',
+          `状态提案依赖未接线：${missingDeps.join('、')} 缺失，拒绝在无法入账的情况下发起状态抽取`,
+          { missing: missingDeps })
+      }
       if (prose.length > EXTRACTION_TEXT_MAX_CHARS) {
         throw new AutopilotBlock('EXTRACTION_INPUT_TOO_LONG',
           `第 ${planned.index} 章正文 ${prose.length} 字，超过状态抽取上限 ${EXTRACTION_TEXT_MAX_CHARS}：拒绝只抽取前半章就当作整章已入账`,
           { chars: prose.length, max: EXTRACTION_TEXT_MAX_CHARS })
       }
-      const extraction = await this.#callPaid({
-        runId, chapterId, stage: 'STATE_PROPOSALS', signal,
-        prompt: buildProposalPrompt({ text: prose, chapter: chapterCtx, wants }),
-        system: '你是小说状态记录员，只输出 JSON。',
-        maxTokens: 2200,
-        // 与蓝图同理：JSON 结构阶段关闭思考，避免思考 token 吃掉输出预算导致被截断。
-        reasoningEffort: 'off',
+      // 事件额度按 **max(章节目标字数, 实际正文字数)** 计算：事故章目标 2000 字、实际正文 5112 字，
+      // 旧口径按目标算只有 14 条，模型抽出的 15 条真实事实就撞上限停摆；按实际正文算给到 20 条。
+      // 提示词、解析、宿主三处共用这一个数字（见 stateProposalEventCap）。
+      const proposalCap = stateProposalEventCap(Math.max(Number(chapterCtx.target_words) || 0, charCount(prose)))
+      const priorDetail = proposalStep?.detail || {}
+      const correctionAlreadyUsed = priorDetail.proposal_correction_used === true
+      let dshAttempts = Number(priorDetail.dsh_repair_attempts) || 0
+      // 调用前先把步骤落成 RUNNING：失败/取消时界面与审计才能看到"这一步开始过、花了几次调用"。
+      this.store.beginStep({
+        runId, chapterId, step: 'STATE_PROPOSALS',
+        inputHash: sha256(stableStringify({
+          stage: 'STATE_PROPOSALS', text_sha256: sha256(prose), max_events: proposalCap,
+          ...(canonActive ? { canon: true } : {}),
+        })),
+        detail: {
+          max_events: proposalCap, events_count: 0, proposal_correction_used: correctionAlreadyUsed,
+          // 重试/恢复时保留上一次 append 的幂等标记，崩溃现场不因 beginStep 覆盖而丢失。
+          ...(priorDetail.canon_append && typeof priorDetail.canon_append === 'object'
+            ? { canon_append: priorDetail.canon_append } : {}),
+        },
       })
-      // 严格解析：非法 JSON / 截断 / 换协议 一律停下；只有合法的空结果才算"没有新状态"。
-      const parsed = parseProposalOutput(extraction.text)
-      const refs = []
-      if (wants.events && parsed.events.length && this.deps.proposeEvents) {
-        const created = await this.deps.proposeEvents({ run: this.store.getRun(runId), chapterId, events: parsed.events })
-        for (const item of created || []) refs.push(item)
+      let calls = 0
+      let extraction = null
+      try {
+        extraction = await this.#callPaid({
+          runId, chapterId, stage: 'STATE_PROPOSALS', signal,
+          prompt: buildProposalPrompt({
+            text: prose, chapter: chapterCtx, wants, maxEvents: proposalCap,
+            canonEnabled: canonActive,
+          }),
+          system: '你是小说状态记录员，只输出 JSON。',
+          // 带 canon_changes 的输出更长：给足预算（旧路径保持 2200，不改变旧调用参数）。
+          maxTokens: canonActive ? 3600 : 2200,
+          // 与蓝图同理：JSON 结构阶段关闭思考，避免思考 token 吃掉输出预算导致被截断。
+          reasoningEffort: 'off',
+        })
+        calls += 1
+      } catch (e) {
+        // 前置门禁（次数/预算/定价/run 不存在）在真正发起调用前就抛错，没有花掉调用；
+        // 其余错误（模型失败/取消）已记一行失败 usage，本步调用数要算上；原样 rethrow（AbortError 也不吞）。
+        if (!PAID_PREFLIGHT_CODES.has(String(e?.code || ''))) calls += 1
+        this.#finishProposalFailed(runId, chapterId, {
+          error_code: String(e?.code || e?.name || 'STATE_PROPOSAL_FAILED'),
+          error: String(e?.message || e).slice(0, 300),
+          reason: 'EXTRACTION_CALL_FAILED',
+          max_events: proposalCap, events_count: 0, memory_chars: 0,
+          before_events: 0, after_events: 0, before_memory_chars: 0, after_memory_chars: 0,
+          corrections: 0, proposal_correction_used: correctionAlreadyUsed, proposal_correction_calls: 0,
+          dsh_repair_attempts: dshAttempts, calls,
+        })
+        throw e
       }
-      if (wants.memory && parsed.memory.trim() && this.deps.proposeMemory) {
-        // 单章记忆是**增量**（delta）：宿主把它合并进既有长期摘要，而不是替换整份摘要。
-        const created = await this.deps.proposeMemory({ run: this.store.getRun(runId), chapterId, delta: parsed.memory })
+      const original = looseProposalStats(extraction.text)
+      const originalCanonChanges = Array.isArray(original.loose?.canon_changes) ? original.loose.canon_changes : []
+      const beforeEvents = original.eventsCount
+      const beforeMemoryChars = original.memoryChars
+      let parsed = null
+      let correctionError = null
+      try {
+        // 严格解析：非法 JSON / 截断 / 换协议 一律停下；只有合法的空结果才算"没有新状态"。
+        parsed = parseProposalOutput(extraction.text, {
+          maxEvents: proposalCap, maxMemoryChars: STATE_PROPOSAL_MAX_MEMORY_CHARS,
+        })
+      } catch (e) {
+        correctionError = e
+      }
+      let corrections = 0
+      let correctionUsed = correctionAlreadyUsed
+      let correctionCalls = 0
+      let afterEvents = beforeEvents
+      let afterMemoryChars = beforeMemoryChars
+      let lastCorrectionError = null
+      if (correctionError) {
+        const errCode = String(correctionError.code || 'STATE_PROPOSAL_FAILED')
+        const errDetail = correctionError.detail && typeof correctionError.detail === 'object' ? correctionError.detail : {}
+        // 失败明细的通用字段：首次实际条数/字数（before）与最后一次纠正输出（after）。
+        const failDetail = (extra = {}) => ({
+          error_code: errCode,
+          error: String(correctionError.message || correctionError).slice(0, 300),
+          reason: String(errDetail.reason || ''),
+          events_count: beforeEvents,
+          memory_chars: beforeMemoryChars,
+          max_events: proposalCap,
+          before_events: beforeEvents,
+          after_events: afterEvents,
+          before_memory_chars: beforeMemoryChars,
+          after_memory_chars: afterMemoryChars,
+          corrections,
+          proposal_correction_used: correctionUsed,
+          proposal_correction_calls: correctionCalls,
+          dsh_repair_attempts: dshAttempts,
+          calls,
+          ...extra,
+        })
+        // STATE_PROPOSAL_INVALID：协议漂移不自动改写（重写一份"看起来合法"的提案等于替模型编事实），
+        // 直接落 FAILED 并原样抛出。
+        if (errCode !== 'STATE_PROPOSAL_TOO_LARGE') {
+          this.#finishProposalFailed(runId, chapterId, failDetail())
+          throw correctionError
+        }
+        // 超限（事件条数 / memory / summary / note）：一轮有界纠正。auto_repair=false 或本章已纠正过 → 不纠正。
+        if (run.consent?.flags?.auto_repair === false || correctionAlreadyUsed) {
+          this.#finishProposalFailed(runId, chapterId, failDetail())
+          throw correctionError
+        }
+        corrections = 1
+        // 进入纠正轮次即记为"已用"：失败后恢复/重跑不再自动纠正第二次（作者重试由 service 的 retryRun 重置）。
+        correctionUsed = true
+        const dshAvailable = typeof this.deps.callDshRepair === 'function'
+        const correctionSystem = '你是小说状态记录员，只输出 JSON。'
+        const correctionPrompt = buildDshProposalCorrectionPrompt({
+          runId, chapterId,
+          workTitle: chapterCtx.work_title || '',
+          chapterIndex: Number(chapterCtx.index) || 0,
+          chapterTitle: String(chapterCtx.title || ''),
+          rawOutput: extraction.text,
+          events: original.events,
+          memory: original.memory,
+          maxEvents: proposalCap,
+          maxMemoryChars: STATE_PROPOSAL_MAX_MEMORY_CHARS,
+          maxSummaryChars: STATE_PROPOSAL_MAX_SUMMARY_CHARS,
+          maxNoteChars: STATE_PROPOSAL_MAX_NOTE_CHARS,
+          reason: String(errDetail.reason || 'TOO_MANY_EVENTS'),
+          detail: errDetail,
+        })
+        // 覆盖证明的原始事件数：首次输出里能读出 events 数组就按它算，读不出才退回错误 detail 的 count。
+        const originalCount = Array.isArray(original.loose?.events)
+          ? original.loose.events.length
+          : (Number(errDetail.count) || 0)
+        // 纠正结果必须过三道校验：covers 不重不漏覆盖原始事件（parseProposalCorrectionOutput）→
+        // 剥离 covers 后仍是合法提案（parseProposalOutput）。任何一道不过都不算"修好了"。
+        const validateCorrection = (rawText, fromDsh) => {
+          let payload = rawText
+          if (fromDsh) {
+            // DSH 输出带信封（kind/run_id/chapter_id）：先严格校验信封与字段白名单，
+            // 错 run_id/chapter_id 的返回绝不能当成本章修复应用。
+            const envelope = parseDshRepairResult(rawText, { runId, chapterId, repairKind: 'proposal_correction' })
+            payload = JSON.stringify({ events: envelope.events, memory: typeof envelope.memory === 'string' ? envelope.memory : '' })
+          }
+          const stripped = parseProposalCorrectionOutput(payload, {
+            maxEvents: proposalCap,
+            maxMemoryChars: STATE_PROPOSAL_MAX_MEMORY_CHARS,
+            originalCount,
+            maxSummaryChars: STATE_PROPOSAL_MAX_SUMMARY_CHARS,
+            maxNoteChars: STATE_PROPOSAL_MAX_NOTE_CHARS,
+          })
+          const body = { events: stripped.events, memory: typeof stripped.memory === 'string' ? stripped.memory : '' }
+          return parseProposalOutput(JSON.stringify(body), {
+            maxEvents: proposalCap, maxMemoryChars: STATE_PROPOSAL_MAX_MEMORY_CHARS,
+          })
+        }
+        // 硬停错误（预算/次数/定价/run 不存在/取消）：原样上抛，绝不能吞成"普通纠正失败"再回退花钱。
+        const finishAndRethrow = (e) => {
+          this.#finishProposalFailed(runId, chapterId, failDetail({
+            error_code: String(e?.code || e?.name || 'STATE_PROPOSAL_FAILED'),
+            error: String(e?.message || e).slice(0, 300),
+            reason: String(errDetail.reason || ''),
+          }))
+          throw e
+        }
+        this.store.addDecision({
+          runId, chapterId, decision: 'STATE_PROPOSAL_CORRECTION_RETRY',
+          reason: proposalOverflowRetryReason(errDetail, proposalCap, dshAvailable),
+          automationScope: 'one_run', evidenceRefs: [`chapter:${chapterId}`],
+        })
+        // 1) DSH 运行时修复优先（仅当宿主接了 callDshRepair 函数）
+        if (dshAvailable) {
+          this.store.addDecision({
+            runId, chapterId, decision: 'DSH_REPAIR_REQUESTED',
+            reason: '状态提案超限：请求 DSH 运行时修复做合并纠正（只合并同类事实、不删事实、不改事实）',
+            automationScope: 'one_run', evidenceRefs: [`chapter:${chapterId}`],
+          })
+          let dshRes = null
+          try {
+            dshRes = await this.#callPaid({
+              runId, chapterId, stage: DSH_REPAIR_STAGE, executor: 'dsh',
+              prompt: correctionPrompt, system: correctionSystem,
+              maxTokens: 4000, signal, repairKind: 'proposal_correction', reasoningEffort: 'off',
+            })
+            calls += 1
+            correctionCalls += 1
+            dshAttempts += 1
+          } catch (e) {
+            const preflightGate = PAID_PREFLIGHT_CODES.has(String(e?.code || ''))
+            if (!preflightGate) { calls += 1; correctionCalls += 1; dshAttempts += 1 }
+            if (preflightGate || e?.name === 'AbortError' || this.#stopReason(runId)) finishAndRethrow(e)
+            // 调用本身失败（DSH 不可用/并发槽忙/超时/退出，已包成 MODEL_CALL_FAILED）：记失败后转模型回退。
+            this.store.addDecision({
+              runId, chapterId, decision: 'DSH_REPAIR_FAILED',
+              reason: `DSH 运行时修复调用失败（${String(e?.detail?.cause_code || e?.code || '')}: ${String(e?.message || e).slice(0, 160)}）：回退一次普通模型纠正`,
+              automationScope: 'one_run', evidenceRefs: [`chapter:${chapterId}`],
+            })
+          }
+          if (dshRes) {
+            const stats = looseProposalStats(dshRes.text)
+            afterEvents = stats.eventsCount
+            afterMemoryChars = stats.memoryChars
+            try {
+              const next = validateCorrection(dshRes.text, true)
+              parsed = next
+              this.store.addDecision({
+                runId, chapterId, decision: 'DSH_REPAIR_APPLIED',
+                reason: `DSH 运行时修复的合并结果通过校验：events ${beforeEvents} → ${next.events.length} 条，memory ${beforeMemoryChars} → ${next.memory.length} 字`,
+                automationScope: 'one_run', evidenceRefs: [`chapter:${chapterId}`, `call:${dshRes.call_id}`],
+              })
+            } catch (ve) {
+              lastCorrectionError = ve
+              this.store.addDecision({
+                runId, chapterId, decision: 'DSH_REPAIR_REJECTED',
+                reason: `DSH 运行时修复输出未通过校验（${String(ve?.code || 'PROPOSAL_CORRECTION_INVALID')}: ${String(ve?.message || ve).slice(0, 160)}）：回退一次普通模型纠正`,
+                automationScope: 'one_run', evidenceRefs: [`chapter:${chapterId}`, `call:${dshRes.call_id}`],
+              })
+            }
+          }
+        }
+        // 2) 模型回退（至多一次）：DSH 不可用、调用失败或输出未通过校验时才走这里。
+        if (!parsed) {
+          if (this.#stopReason(runId)) finishAndRethrow(new AutopilotBlock('RUN_STOPPED', '运行已停止'))
+          let modelRes = null
+          try {
+            modelRes = await this.#callPaid({
+              runId, chapterId, stage: 'STATE_PROPOSALS', executor: 'model',
+              prompt: correctionPrompt, system: correctionSystem,
+              maxTokens: 4000, signal, reasoningEffort: 'off', retryIndex: 1,
+            })
+            calls += 1
+            correctionCalls += 1
+          } catch (e) {
+            const preflightGate = PAID_PREFLIGHT_CODES.has(String(e?.code || ''))
+            if (!preflightGate) { calls += 1; correctionCalls += 1 }
+            if (preflightGate || e?.name === 'AbortError' || this.#stopReason(runId)) finishAndRethrow(e)
+            // 普通模型纠正调用本身失败：没有可用输出，按"纠正 1 次后仍超限"落库（保留原始错误）。
+            lastCorrectionError = e
+          }
+          if (modelRes) {
+            const stats = looseProposalStats(modelRes.text)
+            afterEvents = stats.eventsCount
+            afterMemoryChars = stats.memoryChars
+            try {
+              parsed = validateCorrection(modelRes.text, false)
+            } catch (ve) {
+              lastCorrectionError = ve
+            }
+          }
+        }
+        if (!parsed) {
+          // 纠正 1 次后仍失败/仍超限：保留原 STATE_PROPOSAL_TOO_LARGE 阻塞，绝不裁剪。
+          const message = proposalOverflowFailureMessage(errDetail, proposalCap)
+          const detail = {
+            ...errDetail,
+            ...failDetail({
+              error_code: 'STATE_PROPOSAL_TOO_LARGE',
+              error: message,
+              correction_error: lastCorrectionError
+                ? `${String(lastCorrectionError.code || '')}: ${String(lastCorrectionError.message || lastCorrectionError).slice(0, 200)}`
+                : '',
+            }),
+          }
+          this.#finishProposalFailed(runId, chapterId, detail)
+          throw new AutopilotBlock('STATE_PROPOSAL_TOO_LARGE', message, detail)
+        }
+      }
+      // 到这里 parsed 一定有值（首次即合法，或纠正后通过校验）。
+      // 纠正轮次只重写 events/memory：首次输出里的 canon_changes 若已通过解析校验，
+      // 不能因为纠正输出没带该字段而被静默丢掉（首次非法 canon 本应在首次解析就抛 INVALID）。
+      if (!parsed.canon_changes.length && originalCanonChanges.length) {
+        try {
+          const checkedCanon = parseProposalOutput(
+            JSON.stringify({ events: [], memory: '', canon_changes: originalCanonChanges }),
+            { maxEvents: proposalCap, maxMemoryChars: STATE_PROPOSAL_MAX_MEMORY_CHARS },
+          )
+          parsed.canon_changes = checkedCanon.canon_changes
+        } catch { /* 保留原有错误路径：首次非法 canon 不在纠正分支里掩盖 */ }
+      }
+      const canonChanges = Array.isArray(parsed.canon_changes) ? parsed.canon_changes : []
+      const refs = []
+      // 顶层多余元数据字段（如 note/notes/unused）：解析端已剥离，这里必须留痕（非静默），
+      // 否则"模型输出漂移"在账本上会变成从没发生过；events/memory 本身原样按严格规则校验。
+      const undeclaredFields = (Array.isArray(parsed.extra_fields) ? parsed.extra_fields : [])
+        .map((x) => String(x)).filter(Boolean).slice(0, 8)
+      if (undeclaredFields.length) {
+        this.store.addDecision({
+          runId, chapterId, decision: 'STATE_PROPOSAL_UNDECLARED_FIELDS_DROPPED',
+          reason: `状态提案顶层多出未声明字段（${undeclaredFields.join('、')}）：只剥离这些顶层元数据，events/memory 原样按严格规则校验入账（非静默：字段名已入账本）`,
+          automationScope: 'one_run', evidenceRefs: [`chapter:${chapterId}`, `call:${extraction.call_id}`],
+        })
+        this.#emit(runId, {
+          type: 'warning', status: this.store.getRun(runId).status, stage: 'STATE_PROPOSAL', chapter_id: chapterId,
+          message: `第 ${planned.index} 章：状态提案顶层多出未声明字段（${undeclaredFields.join('、')}），已剥离并记录（events/memory 未裁剪）`,
+          payload: { undeclared_fields: undeclaredFields },
+        })
+      }
+      const successDetail = {
+        max_events: proposalCap,
+        events_count: parsed.events.length,
+        memory_chars: parsed.memory.length,
+        corrections,
+        before_events: beforeEvents,
+        after_events: parsed.events.length,
+        before_memory_chars: beforeMemoryChars,
+        after_memory_chars: parsed.memory.length,
+        proposal_correction_used: correctionUsed,
+        proposal_correction_calls: correctionCalls,
+        dsh_repair_attempts: dshAttempts,
+        calls,
+        undeclared_fields: undeclaredFields,
+      }
+      if (wants.events && parsed.events.length) {
+        let created = null
+        try {
+          // 宿主按 maxEvents 校验并落库；旧宿主静默 slice(0,8) 会被下面的 refs 数量校验抓出来。
+          created = await this.deps.proposeEvents({
+            run: this.store.getRun(runId), chapterId, events: parsed.events, maxEvents: proposalCap,
+          })
+        } catch (e) {
+          this.#finishProposalFailed(runId, chapterId, {
+            ...successDetail,
+            error_code: String(e?.code || 'PROPOSAL_EVENTS_FAILED'),
+            error: String(e?.message || e).slice(0, 300),
+            reason: 'PROPOSE_EVENTS_FAILED',
+          })
+          throw e
+        }
+        if (!Array.isArray(created) || created.length !== parsed.events.length) {
+          const message = `状态提案入账引用数不符：解析出 ${parsed.events.length} 条事件，宿主只返回 ${Array.isArray(created) ? created.length : '非数组'} 个引用：拒绝把丢失/多出的提案当成功`
+          this.#finishProposalFailed(runId, chapterId, {
+            ...successDetail,
+            error_code: 'PROPOSAL_REFS_MISMATCH',
+            error: message,
+            reason: 'REFS_MISMATCH',
+          })
+          throw new AutopilotBlock('PROPOSAL_REFS_MISMATCH', message, {
+            parsed: parsed.events.length, returned: Array.isArray(created) ? created.length : null,
+          })
+        }
+        for (const item of created) refs.push(item)
+      }
+      if (wants.memory && parsed.memory.trim()) {
+        let created = null
+        try {
+          // 单章记忆是**增量**（delta）：宿主把它合并进既有长期摘要，而不是替换整份摘要。
+          created = await this.deps.proposeMemory({ run: this.store.getRun(runId), chapterId, delta: parsed.memory })
+        } catch (e) {
+          this.#finishProposalFailed(runId, chapterId, {
+            ...successDetail,
+            error_code: String(e?.code || 'PROPOSAL_MEMORY_FAILED'),
+            error: String(e?.message || e).slice(0, 300),
+            reason: 'PROPOSE_MEMORY_FAILED',
+          })
+          throw e
+        }
         if (created) refs.push(created)
+      }
+      // 成文后设定/伏笔提取结果：追加到同一 change set（pre 阶段没建则由宿主创建）。
+      // append 失败必须阻断本章——不能正文入账而设定没入账（正文与设定同一事务提交）。
+      if (canonActive && canonChanges.length) {
+        const appendChangesHash = canonChangesHash(canonChanges)
+        const appendIdempotencyKey = canonIdempotencyKey({
+          runId, chapterId, phase: 'post', changesHash: appendChangesHash,
+        })
+        const pendingAppendMarker = {
+          phase: 'post', changes_hash: appendChangesHash, idempotency_key: appendIdempotencyKey,
+          changes_count: canonChanges.length, change_set_id: changeSetId || 0, status: 'pending',
+        }
+        // 调用前先落 pending 标记（含 phase/changes_hash/幂等键/目标 change_set_id，CR-16）：
+        // 若 append 的副作用成功而 finishStep 前崩溃/抛错，重试时用同一幂等键/哈希让宿主去重，
+        // 不把同一批变更追加两次（重复应用会造出重复事件/记忆/关系）。旧宿主忽略附加字段也能工作。
+        try {
+          this.store.patchStepDetail({
+            runId, chapterId, step: 'STATE_PROPOSALS',
+            patch: { canon_append: pendingAppendMarker },
+          })
+        } catch { /* 明细补写失败不阻断：调用参数里仍带同一幂等键 */ }
+        canonAppendMarker = pendingAppendMarker
+        let appended = null
+        try {
+          appended = await this.deps.appendCanonChanges({
+            run: this.store.getRun(runId), chapterId, changeSetId: changeSetId || 0, changes: canonChanges,
+            phase: 'post', changesHash: appendChangesHash, idempotencyKey: appendIdempotencyKey,
+          })
+        } catch (e) {
+          this.#finishProposalFailed(runId, chapterId, {
+            ...successDetail,
+            canon_changes_count: canonChanges.length,
+            change_set_id: changeSetId || 0,
+            canon_append: pendingAppendMarker,
+            error_code: String(e?.code || 'CANON_APPEND_FAILED'),
+            error: String(e?.message || e).slice(0, 300),
+            reason: 'APPEND_CANON_CHANGES_FAILED',
+          })
+          throw e
+        }
+        const appendedId = canonChangeSetIdOf(appended) || changeSetId
+        if (!appendedId) {
+          const message = `第 ${planned.index} 章成文后设定变更 ${canonChanges.length} 条追加失败：appendCanonChanges 未返回有效的 change_set_id`
+          this.#finishProposalFailed(runId, chapterId, {
+            ...successDetail,
+            canon_changes_count: canonChanges.length,
+            change_set_id: 0,
+            canon_append: pendingAppendMarker,
+            error_code: 'CANON_APPEND_INVALID',
+            error: message,
+            reason: 'CANON_APPEND_INVALID',
+          })
+          throw new AutopilotBlock('CANON_APPEND_INVALID', message, { changes: canonChanges.length })
+        }
+        changeSetId = appendedId
+        const appendedItems = Array.isArray(appended?.items)
+          ? appended.items
+          : (Array.isArray(appended?.change_set?.items) ? appended.change_set.items : null)
+        // append 返回的 items 是整组（含 pre 阶段）时，成文后新增条数仍以本次 changes 为准。
+        canonAppended = canonChanges.length || (appendedItems ? appendedItems.length : 0)
+        canonAppendMarker = {
+          ...pendingAppendMarker,
+          change_set_id: changeSetId, status: 'appended',
+          appended_count: canonAppended,
+        }
+        // append 成功后立刻把标记与 change_set_id 写进步骤明细（finishStep 之前）：即使随后崩溃，
+        // 重试也能看到这批变更已登记到哪个 change_set，而不是当成"没追加过"。
+        try {
+          this.store.patchStepDetail({
+            runId, chapterId, step: 'STATE_PROPOSALS',
+            patch: {
+              change_set_id: changeSetId,
+              canon_changes_count: canonAppended,
+              canon_append: canonAppendMarker,
+            },
+          })
+        } catch { /* 明细补写失败不阻断：下方 finishStep 还会写一次 */ }
+        this.store.addDecision({
+          runId, chapterId, decision: 'CANON_CHANGES_APPENDED',
+          reason: `第 ${planned.index} 章成文后设定变更 ${canonChanges.length} 条已追加到 change_set#${changeSetId}（随正文原子提交）`,
+          automationScope: 'one_run', evidenceRefs: [`canon_change_set:${changeSetId}`, `chapter:${chapterId}`],
+        })
+        this.#emit(runId, {
+          type: 'stage', status: this.store.getRun(runId).status, stage: 'STATE_PROPOSAL', chapter_id: chapterId,
+          message: `第 ${planned.index} 章成文后设定变更 ${canonChanges.length} 条已登记（change_set#${changeSetId}）`,
+        })
+      } else if (canonChanges.length && !canonActive) {
+        // 旧宿主（无 canon 通道）：模型偶然多带的 canon_changes 不得静默消失——记决策与警告，按旧路径提交。
+        const canonCount = canonChanges.length
+        this.store.addDecision({
+          runId, chapterId, decision: 'CANON_CHANGES_IGNORED_NO_DEP',
+          reason: `状态提案输出了 ${canonCount} 条设定变更，但宿主未启用 canon 通道（旧路径）：未入账，需在宿主接线 appendCanonChanges 后重新抽取`,
+          automationScope: 'one_run', evidenceRefs: [`chapter:${chapterId}`, `call:${extraction.call_id}`],
+        })
+        this.#emit(runId, {
+          type: 'warning', status: this.store.getRun(runId).status, stage: 'STATE_PROPOSAL', chapter_id: chapterId,
+          message: `第 ${planned.index} 章：模型输出 ${canonCount} 条设定变更，但 canon 通道未接线，已按旧路径忽略并记录`,
+          payload: { canon_changes_count: canonCount },
+        })
       }
       const allowEvents = run.consent?.flags?.auto_commit_events === true
       const allowMemory = run.consent?.flags?.auto_commit_memory === true
       authorizedRefs = refs.filter((r) => (r.type === 'event' && allowEvents) || (r.type === 'memory' && allowMemory))
       pendingRefs = refs.filter((r) => !authorizedRefs.includes(r))
-      this.store.beginStep({ runId, chapterId, step: 'STATE_PROPOSALS', inputHash: extraction.input_hash })
       this.store.finishStep({
         runId, chapterId, step: 'STATE_PROPOSALS', status: 'DONE',
         detail: {
           proposals: refs.length, empty: parsed.empty,
           // auto_committed 指的是"已进入正典"：它发生在 COMMIT 事务里，这里只能如实写 false。
           auto_committed: false,
-          authorized: authorizedRefs.map((r) => `${r.type}:${r.id}`).slice(0, 20),
-          pending: pendingRefs.map((r) => `${r.type}:${r.id}`).slice(0, 20),
-          refs: refs.map((r) => `${r.type}:${r.id}`).slice(0, 20), call_id: extraction.call_id,
+          // 不得截断（CR-15）：事件额度封顶 20 + 1 条记忆 = 21 个引用；旧 slice(0, 20)
+          // 会让 COMMIT 失败后的恢复丢掉第 21 条已授权提案。全量落库，总数另记。
+          authorized: authorizedRefs.map((r) => `${r.type}:${r.id}`),
+          pending: pendingRefs.map((r) => `${r.type}:${r.id}`),
+          refs: refs.map((r) => `${r.type}:${r.id}`), call_id: extraction.call_id,
+          authorized_count: authorizedRefs.length,
+          pending_count: pendingRefs.length,
+          refs_count: refs.length,
+          // 断点恢复依据：change_set_id 必须进 step detail（旧路径不写，保持旧 detail 形状兼容）。
+          ...(canonActive ? { change_set_id: changeSetId || 0, canon_changes_count: canonAppended } : {}),
+          ...(canonAppendMarker ? { canon_append: canonAppendMarker } : {}),
+          ...successDetail,
         },
       })
       if (authorizedRefs.length) {
@@ -1500,8 +2974,10 @@ export class AutopilotEngine {
       this.#emit(runId, {
         type: 'stage', status: this.store.getRun(runId).status, stage: 'STATE_PROPOSAL', chapter_id: chapterId,
         message: refs.length
-          ? `第 ${planned.index} 章：${refs.length} 条状态提案（${authorizedRefs.length} 条将随正文入账，${pendingRefs.length} 条待确认）`
-          : `第 ${planned.index} 章：没有需要入账的新状态`,
+          ? `第 ${planned.index} 章：${refs.length} 条状态提案（${authorizedRefs.length} 条将随正文入账，${pendingRefs.length} 条待确认）${canonAppended > 0 ? `，设定变更 ${canonAppended} 条` : ''}`
+          : (canonAppended > 0
+            ? `第 ${planned.index} 章：${canonAppended} 条设定变更已登记（随正文原子入账）`
+            : `第 ${planned.index} 章：没有需要入账的新状态`),
       })
     }
 
@@ -1560,6 +3036,8 @@ export class AutopilotEngine {
       expected_cursor: Number(chapterCtx.expected_cursor) || 0,
       allow_events: run.consent?.flags?.auto_commit_events === true,
       allow_memory: run.consent?.flags?.auto_commit_memory === true,
+      // 只有在已登记设定变更组时才带该字段：旧路径命令保持逐字节/字段兼容。
+      ...(changeSetId > 0 ? { canon_change_set_id: changeSetId } : {}),
     }
     const committed = await this.deps.commitChapter(commitCommand)
     const outputHash = committed?.sha256 || committed?.receipt?.text_sha256 || textSha
@@ -1578,6 +3056,11 @@ export class AutopilotEngine {
         // 审计要能回答"这一章按哪一版契约提交"（P3-02：此前恒为空串）。
         contract_revision: String(mandatory.contract_hash || ''),
         quality_ok: gates.quality.ok,
+        // 自动修复结果必须随提交明细落库：预览/完成页据此显示"已自动修复/残留/带风格例外"，
+        // 旧运行没有这些字段时前端按旧文案兼容（不得把含问题的旧运行写成已自动修复）。
+        quality_exception: styleExceptionCodes.length ? 'style_only' : '',
+        style_exception_codes: styleExceptionCodes,
+        auto_fix: autoFixSummary,
         // 回执字段与既有 ocb_steps 的映射：导出链依赖 detail.stored_sha256，不能只增新名字。
         receipt_key: committed?.receipt?.key || '',
         applied_proposals: committed?.receipt?.applied_proposals || [],
@@ -1586,11 +3069,23 @@ export class AutopilotEngine {
         gate_status: gateBundle.status,
         required_checks: gateBundle.required_checks,
         text_sha256: textSha,
+        // 设定变更组 id 只在非空时写入（旧运行/旧路径的 COMMIT detail 字段集合保持兼容）。
+        // 回执/回执 detail 里的 id 与命令里的 changeSetId 至少有一个必须可读（P3-08：回放回执只在 detail 带 id）。
+        ...(changeSetId > 0
+          ? {
+            canon_change_set_id: Number(
+              committed?.canon_change_set_id
+              ?? committed?.receipt?.canon_change_set_id
+              ?? committed?.receipt?.detail?.canon_change_set_id
+              ?? changeSetId,
+            ) || changeSetId,
+          }
+          : {}),
       },
     })
     this.store.addDecision({
       runId, chapterId, decision: 'CHAPTER_COMMIT_AUTO',
-      reason: `质量门禁通过（红线 ${gates.redlines?.total || 0} 处、连续性 ${gates.continuity?.status || 'unknown'}），正文与 ${authorizedRefs.length} 条授权状态同事务入账`,
+      reason: `质量门禁通过（红线 ${gates.redlines?.total || 0} 处、连续性 ${gates.continuity?.status || 'unknown'}），正文与 ${authorizedRefs.length} 条授权状态同事务入账${changeSetId > 0 ? `，设定变更 change_set#${changeSetId} 一并应用` : ''}`,
       automationScope: 'one_run',
       evidenceRefs: [
         `context:${ctx.context_id}`, `draft:${draftId}`, `sha256:${outputHash}`,
@@ -1605,6 +3100,7 @@ export class AutopilotEngine {
         sha256: outputHash, chars: charCount(prose),
         applied_proposals: (committed?.receipt?.applied_proposals || []).length,
         replayed: !!committed?.replayed,
+        ...(changeSetId > 0 ? { canon_change_set_id: changeSetId } : {}),
       },
     })
     // 记住本章正文：下一章用它做「整段复述」判据（内存优先，回库兜底见 #prevProseText）。
@@ -1616,7 +3112,11 @@ export class AutopilotEngine {
     // consent.flags.review_enabled 有值，engine 全文没有任何读取）。这里把它接上：
     // 提交后复审，结论落 step + 事件。失败只记录不阻断，避免审稿把已写好的正文卡死。
     if (run.consent?.flags?.review_enabled === true && !this.#stepDone(runId, chapterId, 'AI_REVIEW')) {
-      await this.#runAiReview(runId, chapterId, prose, chapterCtx, blueprint, signal)
+      await this.#runAiReview(runId, chapterId, prose, chapterCtx, blueprint, signal, {
+        narrative: ctx.narrative_blocks || null,
+        genreContract: ctx.genre_contract || null,
+        canonEnabled: canonActive,
+      })
     }
     return 'committed'
   }
@@ -1670,13 +3170,20 @@ export class AutopilotEngine {
     }
   }
 
-  async #runAiReview(runId, chapterId, text, chapterCtx, blueprint, signal) {
+  async #runAiReview(runId, chapterId, text, chapterCtx, blueprint, signal, canonContext = null) {
     this.#stage(runId, 'AI_REVIEW', chapterId, `第 ${chapterCtx.index} 章：AI 复审`)
     this.store.beginStep({ runId, chapterId, step: 'AI_REVIEW', inputHash: sha256(text) })
     try {
+      const reviewOpts = canonContext && typeof canonContext === 'object'
+        ? {
+          narrative: canonContext.narrative || null,
+          genreContract: canonContext.genreContract || null,
+          canonEnabled: canonContext.canonEnabled === true,
+        }
+        : {}
       const res = await this.#callPaid({
         runId, chapterId, stage: 'AI_REVIEW', signal,
-        prompt: buildReviewPrompt({ text, chapter: chapterCtx, blueprint }),
+        prompt: buildReviewPrompt({ text, chapter: chapterCtx, blueprint, ...reviewOpts }),
         system: '你是网文编辑，只输出 JSON。',
         maxTokens: 1800,
         reasoningEffort: 'off',
@@ -1763,12 +3270,27 @@ export class AutopilotEngine {
     if (!beats.length && !parsed.goal) {
       throw new AutopilotBlock('BLUEPRINT_EMPTY', '蓝图既没有 goal 也没有 beats：拒绝把空规划写进章节')
     }
+    // canon_changes（契约 §2）非数组时**显式失败**，不得静默丢弃（CR-14；与 parseProposalOutput
+    // 的 INVALID_CANON_CHANGES 语义一致）：模型常把单条对象或字符串塞进该字段，静默 [] 会让
+    // 设定变更无声消失。缺省 undefined 才是合法的 []。
+    if (parsed.canon_changes !== undefined && !Array.isArray(parsed.canon_changes)) {
+      const err = new AutopilotBlock('BLUEPRINT_INVALID',
+        '蓝图的 canon_changes 必须是数组：不能静默丢弃设定变更（没有变更请写 [] 或缺省）',
+        {
+          reason: 'INVALID_CANON_CHANGES',
+          type: parsed.canon_changes === null ? 'null' : typeof parsed.canon_changes,
+        })
+      throw err
+    }
     return {
       goal: String(parsed.goal || '').slice(0, 600),
       beats,
       must_include: Array.isArray(parsed.must_include) ? parsed.must_include.map((x) => String(x).slice(0, 300)).filter(Boolean).slice(0, 12) : [],
       hook: String(parsed.hook || '').slice(0, 400),
       target_words: Math.max(0, Math.min(20000, Number(parsed.target_words) || 0)),
+      // 题材内设定变更（契约 §2）：缺省 []；详细 op/target/定位校验由宿主 stageCanonChanges 负责，
+      // 这里只保留数组，不静默丢项、也不改变既有字段。
+      canon_changes: Array.isArray(parsed.canon_changes) ? parsed.canon_changes : [],
       generated_by: 'one-click-book',
       prompt_version: PROMPT_VERSION,
     }
@@ -1875,7 +3397,7 @@ export class AutopilotEngine {
     )
   }
 
-  async #runGates(runId, chapterId, text, chapterCtx, signal, prevText = '') {
+  async #runGates(runId, chapterId, text, chapterCtx, signal, prevText = '', genreContract = null) {
     const run = this.store.getRun(runId)
     this.#stage(runId, 'REDLINE_SCAN', chapterId, `第 ${chapterCtx.index} 章：红线扫描`)
     // 未接线 ≠ 零命中：旧写法在 `deps.scanRedlines` 缺失时伪造 `{total:0,hits:[]}` 并记 DONE，
@@ -1940,6 +3462,44 @@ export class AutopilotEngine {
     // 模板化节拍：3–5 次记 minor（只提示），≥6 次记 **major + tier:'style'**（触发一次定向修复）。
     // 作品特有的惯性词来自 run.plan.style.tic_words；共享代码不写死某部作品的人名。
     for (const tic of evaluateTemplateTics({ text, ticWords: ticWordsOf(run.plan?.style) })) quality.issues.push(tic)
+    // 题材边界是唯一内容硬门禁：提示词里已经有边界块，但“已经告诉模型”不等于“生成结果没越界”。
+    // 这里用同一份 genreViolationOf 词表做确定性复核：现实/低幻想下出现超自然/赛博元素 → 阻断，
+    // 走有界定向修复（把超题材元素改掉）；修复后仍越界则 QUALITY_GATE_FAILED，绝不提交。
+    // 未提供题材契约（旧 run / 旧测试）时跳过，保持既有逐字节行为。
+    if (genreContract && typeof genreContract === 'object') {
+      const violation = genreViolationOf(genreContract, text)
+      if (violation) {
+        quality.issues.push({
+          code: violation.code, severity: 'major',
+          message: violation.message,
+          terms: Array.isArray(violation.terms) ? violation.terms : [],
+          word: violation.word || '',
+        })
+      }
+    }
+    // 连续性 warning（如 chapter_length_over）映射成可自动修的 minor 项：
+    // 门禁把 warning 判为"通过但有提醒"，evaluateChapterQuality 只在 ok:false 时加一条笼统告警，
+    // 正常通过的章节永远看不到告警内容与 upper 上限。这里逐条映射（带 finding_code 与 upper），
+    // 若已有等价项（同 finding_code，或 evaluateChapterQuality 那条没写 finding_code 的笼统项）
+    // 就补全字段、不重复加条目——否则一条告警会变成两条，建议修复预算也被重复消耗。
+    for (const f of (continuity.findings || [])) {
+      if (!f || String(f.severity || '') !== 'warning') continue
+      const findingCode = String(f.code || f.category || '')
+      const upper = Number(f?.evidence?.upper ?? f?.upper) || null
+      const existing = quality.issues.find((i) => i && i.code === 'CONTINUITY_WARNING'
+        && (String(i.finding_code || '') === findingCode || !i.finding_code))
+      if (existing) {
+        if (!existing.finding_code) existing.finding_code = findingCode
+        if (existing.upper === undefined || existing.upper === null) existing.upper = upper
+        continue
+      }
+      quality.issues.push({
+        code: 'CONTINUITY_WARNING', severity: 'minor',
+        message: `连续性告警：${String(f.message || findingCode)}`,
+        finding_code: findingCode,
+        upper,
+      })
+    }
     // 一致性：连续性门禁**自己**判 fail，但确定性质检没把它算成阻断时，不能"以质检为准"放行。
     // 原因有两类：① 宿主给的 severity 是 warning/major 而质检只拦 critical；② 门禁结论与
     // 质检的判据映射不一致。无论哪一种，提交端都会因 `continuity !== 'pass'` 拒绝整次事务，
@@ -1976,28 +3536,46 @@ export class AutopilotEngine {
     return { redlines, continuity, quality }
   }
 
+  /** STATE_PROPOSALS 失败落库：落库本身失败不能盖住原始错误（只记日志），由调用方继续 rethrow。 */
+  #finishProposalFailed(runId, chapterId, detail) {
+    try {
+      this.store.finishStep({ runId, chapterId, step: 'STATE_PROPOSALS', status: 'FAILED', detail: detail || {} })
+    } catch (e) {
+      this.logger('warn', 'ocb_proposal_step_finish_failed', `STATE_PROPOSALS 失败步骤落库失败：${e?.message || e}`, { run_id: runId })
+    }
+  }
+
   /**
    * 所有付费调用的唯一出口：预算/次数/定价前置校验 → 调用 → 记账 → 事件。
    * 任何失败也记一行（success=0），因为“失败重试”同样消耗调用次数。
+   *
+   * `executor` 决定实际执行器：'dsh' 走宿主注入的 `deps.callDshRepair`（运行时 DSH 修复），
+   * 'model' 走 `deps.callModel`。两者共用同一套预算预占、次数闸门、usage 记账与取消检查——
+   * 修复调用绝不能绕开记账，否则"花了多少钱、还剩多少预算"就没人能回答。
    */
-  async #callPaid({ runId, chapterId, stage, prompt, system, maxTokens = 4096, signal, retryIndex = 0, onDelta = null, reasoningEffort = '' }) {
+  async #callPaid({
+    runId, chapterId, stage, prompt, system, maxTokens = 4096, signal, retryIndex = 0, onDelta = null,
+    reasoningEffort = '', executor = 'model', repairKind = '', repairContext = null,
+  }) {
     const run = this.store.getRun(runId)
     if (!run) throw new AutopilotBlock('RUN_NOT_FOUND', 'run 不存在')
     const summary = this.store.usageSummary(runId)
     if (summary.calls >= run.api_call_limit) {
       throw new AutopilotBlock('API_CALL_LIMIT_REACHED', `已达到 API 调用次数上限（${run.api_call_limit} 次）：已暂停，未发起新的付费调用`)
     }
+    // 计费口径按执行器区分：DSH 运行时修复不回传 usage，但实际会消耗模型调用，
+    // 所以按基准模型 `run.model || 'deepseek-flash'` 保守预占并估算，实际费用保持未知（见下方 usage 分支）。
+    const billingModel = executor === 'dsh' ? (run.model || 'deepseek-flash') : (run.model || '')
     const priced = this.deps.priceTable ? this.deps.priceTable() : null
-    const model = run.model || ''
     const reserve = estimateNextCallMicros({
-      model, priceTable: priced, chars: String(prompt || '').length + String(system || '').length,
+      model: billingModel, priceTable: priced, chars: String(prompt || '').length + String(system || '').length,
       // 输出预占按 max_tokens 上界：只按输入字符外推会系统性低估长文成本。
       maxTokens,
     })
     const allowUnpriced = run.consent?.allow_unpriced_model === true || (run.plan?.estimate?.status === 'unknown' && run.consent?.accepted_unpriced === true)
     if (reserve === null) {
       if (!allowUnpriced) {
-        throw new AutopilotBlock('COST_UNVERIFIABLE', `模型「${model}」在价格表 ${priced?.version || 'unknown'} 里没有价格：无法证明预算内，已阻止新的付费调用`)
+        throw new AutopilotBlock('COST_UNVERIFIABLE', `模型「${billingModel}」在价格表 ${priced?.version || 'unknown'} 里没有价格：无法证明预算内，已阻止新的付费调用`)
       }
     } else if (run.budget_limit_micros > 0) {
       const projected = summary.spent_micros + Number(reserve)
@@ -2008,32 +3586,45 @@ export class AutopilotEngine {
         throw new AutopilotBlock('BUDGET_EXCEEDED', `预算已超限：${formatCny(summary.spent_micros)} / ${formatCny(run.budget_limit_micros)}`)
       }
     }
+    // DSH 通道未接线时不能悄悄退回 callModel：那会把"本该走 DSH 的修复"花到直连模型上。
+    // 它在任何记账之前拒绝（属于前置门禁，不产生 usage 行）。
+    if (executor === 'dsh' && typeof this.deps.callDshRepair !== 'function') {
+      throw new AutopilotBlock('DSH_REPAIR_UNAVAILABLE', `DSH 运行时修复通道未接线（${stage}）：拒绝发起修复调用`)
+    }
 
     const callId = `call-${sha256(`${runId}:${chapterId}:${stage}:${Date.now()}:${Math.random()}`).slice(0, 16)}`
     const startedAt = new Date().toISOString()
     const t0 = this.clock()
     try {
-      const result = await this.deps.callModel({
+      const args = {
         run: this.store.getRun(runId),
         chapterId, stage, prompt, system, maxTokens, signal, onDelta,
         // 只有 JSON 结构类阶段才显式降思考：默认 high 会把思考 token 也计入 max_tokens，
         // 导致"输出 1400 = max_tokens"被截断（2026-11-17 实测蓝图首跑即中）。
         reasoningEffort: reasoningEffort || undefined,
         meta: { call_id: callId, retry_index: retryIndex },
-      })
+        repairKind, repairContext,
+      }
+      const result = executor === 'dsh'
+        ? await this.deps.callDshRepair(args)
+        : await this.deps.callModel(args)
       const duration = Math.max(0, this.clock() - t0)
       const usage = normalizeUsage(result?.usage)
       const priceTable = this.deps.priceTable ? this.deps.priceTable() : null
-      const pricedCost = computeCostMicros(result?.model || model, usage, priceTable)
+      const pricedCost = computeCostMicros(result?.model || billingModel, usage, priceTable)
       const estimated = reserve === null ? null : Number(reserve)
+      const channel = result?.channel || (executor === 'dsh' ? 'dsh' : run.channel)
+      const provider = result?.provider || (executor === 'dsh' ? 'dsh' : '')
       this.store.recordUsage({
         call_id: callId, run_id: runId, work_id: run.work_id, chapter_id: chapterId, stage,
-        channel: result?.channel || run.channel, provider: result?.provider || '', model: result?.model || model,
+        channel, provider, model: result?.model || billingModel,
         reasoning_effort: run.reasoning_effort, started_at: startedAt, finished_at: new Date().toISOString(),
         duration_ms: duration, success: true, retry_index: retryIndex,
         ...usage,
         finish_reason: String(result?.finish_reason || ''),
         price_table_version: priceTable?.version || '',
+        // DSH 的 usage 为 null 时 normalizeUsage 给 usage_available=0 / PROVIDER_NO_USAGE，
+        // computeCostMicros 返回 USAGE_UNAVAILABLE → 按预占估算记账（estimated），actual 保持 null。
         estimated_cost_micros: pricedCost.status === 'known' ? null : estimated,
         actual_cost_micros: pricedCost.status === 'known' ? Number(pricedCost.cost_micros) : null,
         error_code: pricedCost.status === 'known' ? '' : pricedCost.reason,
@@ -2045,24 +3636,29 @@ export class AutopilotEngine {
         // （2026-11-23 R2：44 次 length 但引擎毫无感知，半截稿直接送检）。
         finish_reason: String(result?.finish_reason || ''),
         input_hash: sha256(stableStringify({ prompt_version: PROMPT_VERSION, stage, system: !!system, chars: String(prompt || '').length })),
-        model: result?.model || model,
+        model: result?.model || billingModel,
+        executor, channel,
       }
     } catch (e) {
       const duration = Math.max(0, this.clock() - t0)
       const usage = normalizeUsage(null)
+      const failureChannel = executor === 'dsh' ? 'dsh' : run.channel
+      const failureProvider = executor === 'dsh' ? 'dsh' : ''
       this.store.recordUsage({
         call_id: callId, run_id: runId, work_id: run.work_id, chapter_id: chapterId, stage,
-        channel: run.channel, provider: '', model, reasoning_effort: run.reasoning_effort,
+        channel: failureChannel, provider: failureProvider, model: billingModel, reasoning_effort: run.reasoning_effort,
         started_at: startedAt, finished_at: new Date().toISOString(), duration_ms: duration,
         success: false, retry_index: retryIndex, ...usage,
         finish_reason: '', usage_unknown_reason: 'CALL_FAILED',
-        price_table_version: this.deps.priceTable ? this.deps.priceTable().version : '',
+        price_table_version: this.deps.priceTable ? (this.deps.priceTable()?.version || '') : '',
         estimated_cost_micros: reserve === null ? null : Number(reserve), actual_cost_micros: null,
         error_code: String(e?.code || 'MODEL_CALL_FAILED'),
       })
       this.#emitUsage(runId)
       if (e && e.name === 'AbortError') throw e
-      throw new AutopilotBlock('MODEL_CALL_FAILED', `模型调用失败（${stage}）：${e?.message || e}`, { call_id: callId })
+      throw new AutopilotBlock('MODEL_CALL_FAILED', `模型调用失败（${stage}）：${e?.message || e}`, {
+        call_id: callId, executor, cause_code: String(e?.code || ''),
+      })
     }
   }
 
@@ -2119,7 +3715,7 @@ export class AutopilotEngine {
   }
 
   /** 构建并落一条完整事件（结构见方案 §10）。 */
-  #emit(runId, { type = 'progress', status = '', stage = '', chapter_id = null, message = '', blocking_reason = null, payload = {} } = {}) {
+  #emit(runId, { type = 'progress', status = '', stage = '', chapter_id = null, message = '', blocking_reason = null, failure_detail = null, payload = {} } = {}) {
     const run = this.store.getRun(runId)
     if (!run) return
     const summary = this.store.usageSummary(runId)
@@ -2170,6 +3766,9 @@ export class AutopilotEngine {
         elapsed_ms: elapsed, eta_ms: eta,
         message: message || '',
         blocking_reason,
+        // #loop 的 blocked 事件带 failure_detail（例如 INVALID_CANON_CHANGES reason）：
+        // 之前没解构导致整段 detail 被丢弃，运行阻塞时只剩一句 message，审计无法机器判因。
+        ...(failure_detail ? { failure_detail } : {}),
         ...payload,
       },
     })

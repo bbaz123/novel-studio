@@ -1,0 +1,33 @@
+ M .p1-baseline/verify-phase-map.mjs
+ M ai/one-click-book/autopilot/engine.mjs
+ M ai/one-click-book/autopilot/preflight.mjs
+ M ai/one-click-book/autopilot/service.mjs
+ M ai/one-click-book/autopilot/store.mjs
+ M ai/one-click-book/export/pdf.mjs
+ M docs/CHANGELOG.md
+ M docs/host-contract.md
+ M docs/host-contract.v1.json
+ M docs/one-click-book/ai-mode.md
+ M docs/one-click-book/anti-drift.md
+ M docs/one-click-book/export-publish-multibook.md
+ M docs/phase-map.md
+ M frontend-test.mjs
+ M harness-plugins/novel-writing/ENGINE.md
+ M harness-plugins/novel-writing/README.md
+ M harness-plugins/novel-writing/agent.cordis.yml
+ M harness-plugins/novel-writing/capabilities.mjs
+ M harness-plugins/novel-writing/cordis.patch.yml
+ M harness-plugins/novel-writing/novel-tools.mjs
+ M harness-plugins/novel-writing/package.json
+ M harness-plugins/novel-writing/plugin.json
+ M public/app.js
+ M public/one-click-book-view.js
+ M scripts/ci-offline-checks.mjs
+ M scripts/test-one-click-book-ai-http.mjs
+ M scripts/test-one-click-book-ai.mjs
+ M server.js
+ M tests/nsdsh/regression-findings.test.mjs
+ M tests/nsdsh/tool-capabilities.test.mjs
+?? .dsh/evidence/ocb-autofix-20261217-143229/
+?? .p1-baseline/test-ai-flavor.mjs
+?? ai/editing/ai-flavor.mjs

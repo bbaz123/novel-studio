@@ -1,0 +1,234 @@
+﻿═══ 阶段映射核对 ═══
+
+基线：ca1cdf96（与 main 的分叉点）
+真实改动集：1018 个文件
+
+【1. 完整性：改动是否都有归属】
+  ✓ 全部 1018 个改动都有归属
+
+【2. 存在性：映射指向的文件是否真的在】
+  ✓ P0 的 5 项证据都在
+  ✓ P1 的 4 项证据都在
+  ✓ P2 的 3 项证据都在
+  ✓ P3 的 2 项证据都在
+  ✓ P4 的 3 项证据都在
+  ✓ P5 的 3 项证据都在
+  ✓ P6 的 4 项证据都在
+  ✓ D8 的 6 项证据都在
+  ✓ X 的 3 项证据都在
+  ✓ S 的 4 项证据都在
+  ✓ T 的 0 项 evidence：已声明原因 —— 本阶段的交付物就是验收记录本身（docs/code-review-2026-09-19.md 与 -summary.md，已在 files 内认领）；没有可机器复核的独立证据文件
+  ✓ U 的 0 项 evidence：已声明原因 —— 本阶段交付物同样是验收记录（docs/code-review-2026-09-19-round2-summary.md，已在 files 内认领）；没有可机器复核的独立证据文件
+  ✓ V 的 1 项证据都在
+  ✓ W 的 2 项证据都在
+  ✓ W2 的 3 项证据都在
+  ✓ Y 的 3 项证据都在
+  ✓ Z0 的 3 项证据都在
+  ✓ Z1 的 3 项证据都在
+  ✓ Z2 的 5 项证据都在
+  ✓ Z3 的 4 项证据都在
+  ✓ Z4 的 1 项证据都在
+  ✓ Z5 的 2 项证据都在
+  ✓ R 的 5 项证据都在
+  ✓ PI 的 0 项 evidence：已声明原因 —— 机读证据只在本机 .verify-post/（已 gitignore、不随仓库分发）；仓库内可复核的是 docs/post-implementation-audit|acceptance|issues|results 四份交付文档（已在 files 内认领）
+  ✓ L 的 7 项证据都在
+  ✓ Z6 的 3 项证据都在
+  ✓ G1 的 5 项证据都在
+  ✓ TT 的 2 项证据都在
+  ✓ V1 的 2 项证据都在
+  ✓ G2 的 4 项证据都在
+  ✓ SE 的 1 项证据都在
+  ✓ SE4 的 2 项证据都在
+  ✓ SE5 的 2 项证据都在
+  ✓ SE6 的 6 项证据都在
+  ✓ SE7 的 1 项证据都在
+  ✓ SE8 的 7 项证据都在
+  ✓ SE9 的 1 项证据都在
+  ✓ NS0 的 3 项证据都在
+  ✓ V12 的 1 项证据都在
+  ✓ V13 的 2 项证据都在
+  ✓ V14 的 4 项证据都在
+  ✓ V15 的 3 项证据都在
+  ✓ V16 的 3 项证据都在
+  ✓ V17 的 4 项证据都在
+  ✓ V18 的 4 项证据都在
+  ✓ V19 的 3 项证据都在
+  ✓ V20 的 2 项证据都在
+  ✓ V21 的 1 项证据都在
+  ✓ P0M 的 2 项证据都在
+  ✓ P0Q2 的 7 项证据都在
+  ✓ QA1 的 3 项证据都在
+  ✓ QA2 的 2 项证据都在
+  ✓ QA3 的 3 项证据都在
+  ✓ OCB 的 6 项证据都在
+  ✓ AD 的 7 项证据都在
+  ✓ R12 的 2 项证据都在
+  ✓ UI2 的 2 项证据都在
+  ✓ AF 的 2 项证据都在
+  ✓ OCB2 的 4 项证据都在
+
+【3. 可回滚性：从真实依赖推导（不是手写判断）】
+  ✓ P0 推导=shared　声明=shared
+      · 文件 .p0-recon/capture-dsh-request.mjs 同时属于 P0/Z1——改动改在同一批代码里，撤不干净
+      · 文件 harness-plugins/novel-writing/ENGINE.md 同时属于 P0/Z1/Z3/L/Z6/AF——改动改在同一批代码里，撤不干净
+  ✓ P1 推导=shared（数据未声明，以推导为准）
+      · 文件 ai/context/layers.mjs 同时属于 P1/Z2/Z3/L——改动改在同一批代码里，撤不干净
+      · ai/context/layers.mjs 被 .p1-baseline/golden-novel.mjs（验收工具，Z3）import——撤掉会让该工具失效
+  ✓ P2 推导=shared　声明=shared
+      · 文件 ai/context/assembler.mjs 同时属于 P2/Z2/Z3——改动改在同一批代码里，撤不干净
+      · ai/context/assembler.mjs 被 .p1-baseline/test-context-manifest.mjs（验收工具，Z2/Z3）import——撤掉会让该工具失效
+  ✓ P3 推导=shared　声明=shared
+      · 文件 public/app.js 同时属于 P3/P4/P5/Z5/PI/Z6/TT/SE/SE4/SE5/SE6/V13/V14/V15/V16/V17/V18/V19/UI2——改动改在同一批代码里，撤不干净
+      · 文件 server.js 同时属于 P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19/AF/OCB2——改动改在同一批代码里，撤不干净
+  ✓ P4 推导=shared（数据未声明，以推导为准）
+      · ai/policy.mjs 被**生产代码** ai/quality-auditor/harness-task.mjs（QA2）import——撤掉会打断线上路径
+      · ai/policy.mjs 被**生产代码** db.js（P5/Z3/L/Z6/TT/SE6/V12/V13/V14）import——撤掉会打断线上路径
+  ✓ P5 推导=shared（数据未声明，以推导为准）
+      · ai/edit-distance.mjs 被**生产代码** server.js（P2/P3/P4/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19/AF/OCB2）import——撤掉会打断线上路径
+      · 文件 db.js 同时属于 P5/Z3/L/Z6/TT/SE6/V12/V13/V14——改动改在同一批代码里，撤不干净
+  ✓ P6 推导=shared（数据未声明，以推导为准）
+      · 文件 .p6-cutover/snapshot.mjs 同时属于 P6/NS0——改动改在同一批代码里，撤不干净
+      · .p6-cutover/snapshot.mjs 被 .p1-baseline/verify-phase-map.mjs（验收工具，X/Z3/TT/G2/SE/SE4/SE5/SE6/NS0/V12/V13/V14/V15/V16/V17/V18/V19/OCB2）import——撤掉会让该工具失效
+  ✓ D8 推导=shared（数据未声明，以推导为准）
+      · 文件 .p1-baseline/exp-concurrent-models.mjs 同时属于 D8/Z1——改动改在同一批代码里，撤不干净
+      · 文件 .p1-baseline/test-memory-compress-guard.mjs 同时属于 D8/Z2——改动改在同一批代码里，撤不干净
+  ✓ X 推导=shared（数据未声明，以推导为准）
+      · 文件 .p1-baseline/audit-llm-calls.mjs 同时属于 X/Z2——改动改在同一批代码里，撤不干净
+      · .p1-baseline/audit-llm-calls.mjs 被 .p0-recon/capture-dsh-request.mjs（验收工具，P0/Z1）import——撤掉会让该工具失效
+  ✓ S 推导=shared　声明=shared
+      · 文件 .p1-baseline/fake-llm.mjs 同时属于 S/Z2——改动改在同一批代码里，撤不干净
+      · .p1-baseline/fake-llm.mjs 被 .p1-baseline/golden-novel.mjs（验收工具，Z3）import——撤掉会让该工具失效
+  ✓ T 推导=shared　声明=shared
+      · zip-reader.mjs 被 .p1-baseline/test-import-guard.mjs（验收工具，R）import——撤掉会让该工具失效
+      · zip-reader.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19/AF/OCB2）import——撤掉会打断线上路径
+  ✓ U 推导=independent　声明=independent
+  ✓ V 推导=independent　声明=independent
+  ✓ W 推导=shared　声明=shared
+      · 文件 .github/ISSUE_TEMPLATE/config.yml 同时属于 W/G1——改动改在同一批代码里，撤不干净
+      · 文件 CONTRIBUTING.md 同时属于 W/Z2/G1/G2——改动改在同一批代码里，撤不干净
+  ✓ W2 推导=shared　声明=shared
+      · 文件 LICENSE 同时属于 W2/Z2——改动改在同一批代码里，撤不干净
+      · 文件 README.md 同时属于 X/W2/Z0/Z2/L/Z6/G1/G2/SE4/SE5/V14/V15/V16/V17——改动改在同一批代码里，撤不干净
+  ✓ Y 推导=shared（数据未声明，以推导为准）
+      · ai/continuity-guard-source.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19/AF/OCB2）import——撤掉会打断线上路径
+      · ai/continuity-guard.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19/AF/OCB2）import——撤掉会打断线上路径
+  ✓ Z0 推导=shared　声明=shared
+      · 文件 .gitignore 同时属于 Z0/NS0/V19/UI2——改动改在同一批代码里，撤不干净
+      · 文件 README.md 同时属于 X/W2/Z0/Z2/L/Z6/G1/G2/SE4/SE5/V14/V15/V16/V17——改动改在同一批代码里，撤不干净
+  ✓ Z1 推导=shared　声明=shared
+      · 文件 .p0-recon/capture-dsh-request.mjs 同时属于 P0/Z1——改动改在同一批代码里，撤不干净
+      · 文件 .p1-baseline/exp-concurrent-models.mjs 同时属于 D8/Z1——改动改在同一批代码里，撤不干净
+  ✓ Z2 推导=shared　声明=shared
+      · 文件 .p1-baseline/audit-llm-calls.mjs 同时属于 X/Z2——改动改在同一批代码里，撤不干净
+      · .p1-baseline/audit-llm-calls.mjs 被 .p0-recon/capture-dsh-request.mjs（验收工具，P0/Z1）import——撤掉会让该工具失效
+  ✓ Z3 推导=shared　声明=shared
+      · 文件 .p1-baseline/test-context-manifest.mjs 同时属于 Z2/Z3——改动改在同一批代码里，撤不干净
+      · 文件 .p1-baseline/test-host-contract.mjs 同时属于 Z2/Z3/TT——改动改在同一批代码里，撤不干净
+  ✓ Z4 推导=independent　声明=independent
+  ✓ Z5 推导=shared　声明=shared
+      · 文件 docs/README.md 同时属于 X/Z0/Z2/Z5/Z6/G1/TT/G2/NS0——改动改在同一批代码里，撤不干净
+      · 文件 frontend-test.mjs 同时属于 S/Z5/PI/Z6/TT/SE/SE4/SE5/SE6/V13/V14/V15/V16/V19/OCB2——改动改在同一批代码里，撤不干净
+  ✓ R 推导=shared　声明=shared
+      · 文件 .p1-baseline/test-editing-rules.mjs 同时属于 R/SE4/SE5/SE6——改动改在同一批代码里，撤不干净
+      · 文件 .p1-baseline/test-migration-idempotent.mjs 同时属于 R/Z6/SE6——改动改在同一批代码里，撤不干净
+  ✓ PI 推导=shared　声明=shared
+      · 文件 frontend-test.mjs 同时属于 S/Z5/PI/Z6/TT/SE/SE4/SE5/SE6/V13/V14/V15/V16/V19/OCB2——改动改在同一批代码里，撤不干净
+      · 文件 public/app.js 同时属于 P3/P4/P5/Z5/PI/Z6/TT/SE/SE4/SE5/SE6/V13/V14/V15/V16/V17/V18/V19/UI2——改动改在同一批代码里，撤不干净
+  ✓ L 推导=shared　声明=shared
+      · 文件 .p1-baseline/test-ov-recall-boundary.mjs 同时属于 R/L——改动改在同一批代码里，撤不干净
+      · 文件 README.md 同时属于 X/W2/Z0/Z2/L/Z6/G1/G2/SE4/SE5/V14/V15/V16/V17——改动改在同一批代码里，撤不干净
+  ✓ Z6 推导=shared　声明=shared
+      · 文件 .p1-baseline/test-migration-idempotent.mjs 同时属于 R/Z6/SE6——改动改在同一批代码里，撤不干净
+      · 文件 README.md 同时属于 X/W2/Z0/Z2/L/Z6/G1/G2/SE4/SE5/V14/V15/V16/V17——改动改在同一批代码里，撤不干净
+  ✓ G1 推导=shared　声明=shared
+      · 文件 .github/ISSUE_TEMPLATE/config.yml 同时属于 W/G1——改动改在同一批代码里，撤不干净
+      · 文件 CONTRIBUTING.md 同时属于 W/Z2/G1/G2——改动改在同一批代码里，撤不干净
+  ✓ TT 推导=shared　声明=shared
+      · 文件 .p1-baseline/test-host-contract.mjs 同时属于 Z2/Z3/TT——改动改在同一批代码里，撤不干净
+      · 文件 .p1-baseline/verify-all.mjs 同时属于 X/Z2/Z3/TT——改动改在同一批代码里，撤不干净
+  ✓ V1 推导=independent　声明=independent
+  ✓ G2 推导=shared　声明=shared
+      · 文件 .p1-baseline/verify-phase-map.mjs 同时属于 X/Z3/TT/G2/SE/SE4/SE5/SE6/NS0/V12/V13/V14/V15/V16/V17/V18/V19/OCB2——改动改在同一批代码里，撤不干净
+      · 文件 CONTRIBUTING.md 同时属于 W/Z2/G1/G2——改动改在同一批代码里，撤不干净
+  ✓ SE 推导=shared　声明=shared
+      · 文件 .p1-baseline/verify-phase-map.mjs 同时属于 X/Z3/TT/G2/SE/SE4/SE5/SE6/NS0/V12/V13/V14/V15/V16/V17/V18/V19/OCB2——改动改在同一批代码里，撤不干净
+      · 文件 frontend-test.mjs 同时属于 S/Z5/PI/Z6/TT/SE/SE4/SE5/SE6/V13/V14/V15/V16/V19/OCB2——改动改在同一批代码里，撤不干净
+  ✓ SE4 推导=shared　声明=shared
+      · 文件 .p1-baseline/test-editing-rules.mjs 同时属于 R/SE4/SE5/SE6——改动改在同一批代码里，撤不干净
+      · 文件 .p1-baseline/verify-phase-map.mjs 同时属于 X/Z3/TT/G2/SE/SE4/SE5/SE6/NS0/V12/V13/V14/V15/V16/V17/V18/V19/OCB2——改动改在同一批代码里，撤不干净
+  ✓ SE5 推导=shared　声明=shared
+      · 文件 .p1-baseline/test-editing-rules.mjs 同时属于 R/SE4/SE5/SE6——改动改在同一批代码里，撤不干净
+      · 文件 .p1-baseline/verify-phase-map.mjs 同时属于 X/Z3/TT/G2/SE/SE4/SE5/SE6/NS0/V12/V13/V14/V15/V16/V17/V18/V19/OCB2——改动改在同一批代码里，撤不干净
+  ✓ SE6 推导=shared　声明=shared
+      · 文件 .p1-baseline/test-editing-rules.mjs 同时属于 R/SE4/SE5/SE6——改动改在同一批代码里，撤不干净
+      · 文件 .p1-baseline/test-migration-idempotent.mjs 同时属于 R/Z6/SE6——改动改在同一批代码里，撤不干净
+  ✓ SE7 推导=independent　声明=independent
+  ✓ SE8 推导=independent　声明=independent
+  ✓ SE9 推导=shared　声明=shared
+      · ai/writing/compile.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19/AF/OCB2）import——撤掉会打断线上路径
+      · ai/writing/scopes.mjs 被**生产代码** ai/writing/policy.mjs（SE4/SE5）import——撤掉会打断线上路径
+  ✓ NS0 推导=shared　声明=shared
+      · 文件 .gitignore 同时属于 Z0/NS0/V19/UI2——改动改在同一批代码里，撤不干净
+      · 文件 .p1-baseline/verify-phase-map.mjs 同时属于 X/Z3/TT/G2/SE/SE4/SE5/SE6/NS0/V12/V13/V14/V15/V16/V17/V18/V19/OCB2——改动改在同一批代码里，撤不干净
+  ✓ V12 推导=shared　声明=shared
+      · 文件 .p1-baseline/verify-phase-map.mjs 同时属于 X/Z3/TT/G2/SE/SE4/SE5/SE6/NS0/V12/V13/V14/V15/V16/V17/V18/V19/OCB2——改动改在同一批代码里，撤不干净
+      · ai/db-migration-failfast.mjs 被**生产代码** db.js（P5/Z3/L/Z6/TT/SE6/V13/V14）import——撤掉会打断线上路径
+  ✓ V13 推导=shared　声明=shared
+      · 文件 .p1-baseline/verify-phase-map.mjs 同时属于 X/Z3/TT/G2/SE/SE4/SE5/SE6/NS0/V12/V13/V14/V15/V16/V17/V18/V19/OCB2——改动改在同一批代码里，撤不干净
+      · 文件 db.js 同时属于 P5/Z3/L/Z6/TT/SE6/V12/V13/V14——改动改在同一批代码里，撤不干净
+  ✓ V14 推导=shared　声明=shared
+      · 文件 .p1-baseline/test-1020-dsh-real-integration.mjs 同时属于 V14/V19——改动改在同一批代码里，撤不干净
+      · 文件 .p1-baseline/verify-phase-map.mjs 同时属于 X/Z3/TT/G2/SE/SE4/SE5/SE6/NS0/V12/V13/V14/V15/V16/V17/V18/V19/OCB2——改动改在同一批代码里，撤不干净
+  ✓ V15 推导=shared　声明=shared
+      · 文件 .p1-baseline/browser-acceptance-v124.mjs 同时属于 V15/V16——改动改在同一批代码里，撤不干净
+      · 文件 .p1-baseline/verify-phase-map.mjs 同时属于 X/Z3/TT/G2/SE/SE4/SE5/SE6/NS0/V12/V13/V14/V15/V16/V17/V18/V19/OCB2——改动改在同一批代码里，撤不干净
+  ✓ V16 推导=shared　声明=shared
+      · 文件 .p1-baseline/browser-acceptance-v124.mjs 同时属于 V15/V16——改动改在同一批代码里，撤不干净
+      · 文件 .p1-baseline/verify-phase-map.mjs 同时属于 X/Z3/TT/G2/SE/SE4/SE5/SE6/NS0/V12/V13/V14/V15/V16/V17/V18/V19/OCB2——改动改在同一批代码里，撤不干净
+  ✓ V17 推导=shared　声明=shared
+      · 文件 .p1-baseline/verify-phase-map.mjs 同时属于 X/Z3/TT/G2/SE/SE4/SE5/SE6/NS0/V12/V13/V14/V15/V16/V17/V18/V19/OCB2——改动改在同一批代码里，撤不干净
+      · 文件 README.md 同时属于 X/W2/Z0/Z2/L/Z6/G1/G2/SE4/SE5/V14/V15/V16/V17——改动改在同一批代码里，撤不干净
+  ✓ V18 推导=shared　声明=shared
+      · 文件 .p1-baseline/verify-phase-map.mjs 同时属于 X/Z3/TT/G2/SE/SE4/SE5/SE6/NS0/V12/V13/V14/V15/V16/V17/V18/V19/OCB2——改动改在同一批代码里，撤不干净
+      · 文件 docs/phase-map.md 同时属于 X/Z1/Z3/NS0/V12/V13/V14/V15/V16/V17/V18/V19/OCB2——改动改在同一批代码里，撤不干净
+  ✓ V19 推导=shared　声明=shared
+      · 文件 .gitignore 同时属于 Z0/NS0/V19/UI2——改动改在同一批代码里，撤不干净
+      · 文件 .p1-baseline/test-1020-dsh-real-integration.mjs 同时属于 V14/V19——改动改在同一批代码里，撤不干净
+  ✓ V20 推导=independent　声明=independent
+  ✓ V21 推导=independent　声明=independent
+  ✓ P0M 推导=independent　声明=independent
+  ✓ P0Q2 推导=independent　声明=independent
+  ✓ QA1 推导=shared　声明=shared
+      · ai/editing/review-contract.mjs 被**生产代码** ai/quality-auditor/review-integrity.mjs（QA2）import——撤掉会打断线上路径
+      · ai/editing/review-contract.mjs 被**生产代码** ai/quality-auditor/routes.mjs（QA2）import——撤掉会打断线上路径
+  ✓ QA2 推导=shared　声明=shared
+      · ai/quality-auditor/contracts.mjs 被**生产代码** scripts/quality-auditor/test-acceptance-checks.mjs（P0Q2）import——撤掉会打断线上路径
+      · ai/quality-auditor/contracts.mjs 被**生产代码** scripts/quality-auditor/test-relevance.mjs（P0Q2）import——撤掉会打断线上路径
+  ✓ QA3 推导=independent　声明=independent
+  ✓ OCB 推导=shared　声明=shared
+      · 文件 ai/one-click-book/autopilot/commit.mjs 同时属于 OCB/AD——改动改在同一批代码里，撤不干净
+      · ai/one-click-book/autopilot/commit.mjs 被**生产代码** scripts/test-one-click-book-ai.mjs（OCB2）import——撤掉会打断线上路径
+  ✓ AD 推导=shared　声明=shared
+      · ai/context/mandatory.mjs 被 .p1-baseline/test-assembler.mjs（验收工具，P2）import——撤掉会让该工具失效
+      · ai/context/mandatory.mjs 被**生产代码** ai/one-click-book/autopilot/engine.mjs（OCB/OCB2）import——撤掉会打断线上路径
+  ✓ R12 推导=shared　声明=shared
+      · server/routes/plotline-routes.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19/AF/OCB2）import——撤掉会打断线上路径
+  ✓ UI2 推导=shared　声明=shared
+      · 文件 .gitignore 同时属于 Z0/NS0/V19/UI2——改动改在同一批代码里，撤不干净
+      · 文件 public/app.js 同时属于 P3/P4/P5/Z5/PI/Z6/TT/SE/SE4/SE5/SE6/V13/V14/V15/V16/V17/V18/V19/UI2——改动改在同一批代码里，撤不干净
+  ✓ AF 推导=shared　声明=shared
+      · ai/editing/ai-flavor.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19/OCB2）import——撤掉会打断线上路径
+      · 文件 docs/CHANGELOG.md 同时属于 S/SE4/SE5/V14/V15/V16/V17/AF/OCB2——改动改在同一批代码里，撤不干净
+  ✓ OCB2 推导=shared　声明=shared
+      · 文件 .p1-baseline/verify-phase-map.mjs 同时属于 X/Z3/TT/G2/SE/SE4/SE5/SE6/NS0/V12/V13/V14/V15/V16/V17/V18/V19/OCB2——改动改在同一批代码里，撤不干净
+      · 文件 ai/one-click-book/autopilot/engine.mjs 同时属于 OCB/OCB2——改动改在同一批代码里，撤不干净
+
+  可独立回滚的阶段：U、V、Z4、V1、SE7、SE8、V20、V21、P0M、P0Q2、QA3
+
+【4. 文档与数据是否一致】
+  ✗ docs/phase-map.md 已过期（首个差异在第 1840 行）—— 跑 --write 重新生成
+      磁盘: - **本阶段认领的文件**（186 个）：
+      应然: - **本阶段认领的文件**（192 个）：
+
+✗ 阶段映射核对未通过（1 处问题）
+

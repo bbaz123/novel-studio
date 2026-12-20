@@ -331,11 +331,17 @@ export function narrativeCandidateSignals(text, opts = {}) {
   const note = (diagnostic, reason) => insufficient.push({ diagnostic, reason });
 
   // scan.mjs：**消费**它的确定性 findings（能力开关只影响要不要产出 finding，测量值总会算）。
+  // 调用方（server.js 的 ai_flavor）已经为选中能力跑过含 story-shape 的单次扫描时，
+  // 直接复用该结果，避免同一文本被 scanEditing 解析两遍（CR-26）。
   let scan = { findings: [], scanned: {} };
-  try {
-    scan = scanEditing(raw, { abilities: ['story-shape'], genre: opts.genre, characters: opts.characters, task: 'review' });
-  } catch (e) {
-    note('*', `确定性统计不可用（${e && e.message ? e.message : e}）：本次只给结构候选`);
+  if (opts.scan && typeof opts.scan === 'object' && Array.isArray(opts.scan.findings) && opts.scan.scanned) {
+    scan = opts.scan;
+  } else {
+    try {
+      scan = scanEditing(raw, { abilities: ['story-shape'], genre: opts.genre, characters: opts.characters, task: 'review' });
+    } catch (e) {
+      note('*', `确定性统计不可用（${e && e.message ? e.message : e}）：本次只给结构候选`);
+    }
   }
   const findings = Array.isArray(scan.findings) ? scan.findings : [];
   // ⚠️ 段号口径必须统一：scan.mjs 的 `paragraphsOf` 按 `\n+` 切，而本模块按空行（`\n{2,}`）切

@@ -2403,6 +2403,139 @@ export const PHASES = [
       + '要连图标一起回退，则用 `design/backup-2026-12-08/` 的 `index.html` / `app.js` / `styles.css` 覆盖回去。'
       + '**未做**：各视图的卡片/信息结构仍是旧的，按屏分批另起阶段。',
   },
+  {
+    // 2026-12-16：插件 novel_ai_flavor + 只读端点 POST /api/novel/ai_flavor（宿主契约 1.24.0）。
+    // 新模块 ai/editing/ai-flavor.mjs 是纯函数；server.js / 插件 / 契约文档与多个既有阶段共享，故 shared。
+    id: 'AF',
+    title: '2026-12-16 AI 味检测与改写复核（novel_ai_flavor 工具 + 只读端点 + 契约 1.24.0）',
+    files: [
+      'ai/editing/ai-flavor.mjs',
+      '.p1-baseline/test-ai-flavor.mjs',
+      'server.js',
+      'harness-plugins/novel-writing/',
+      'docs/host-contract.v1.json',
+      'docs/host-contract.md',
+      'docs/CHANGELOG.md',
+      'scripts/ci-offline-checks.mjs',
+      'tests/nsdsh/regression-findings.test.mjs',
+    ],
+    evidence: [
+      'ai/editing/ai-flavor.mjs',
+      '.p1-baseline/test-ai-flavor.mjs',
+    ],
+    rollback: 'shared',
+    note: '**目的**：给小说工坊内置 DSH 插件加一条「检测 → 只改确认的问题 → 复核」的 AI 味闭环。'
+      + '**新模块**：`ai/editing/ai-flavor.mjs`（纯函数：语义复核清单挂回 `ai/writing/policy.mjs` 的 WRITING_RULES.id；'
+      + '红线/诊断前后对照；数字/编号锁；结构测量差值）。'
+      + '**只读边界**：`POST /api/novel/ai_flavor` 确定性、零模型调用、不写库、不建审批；abilities 只读作者现有 selection；'
+      + '正文写回仍走作者审批 + `novel_chapter_save`。'
+      + '**兼容**：默认生成路径、既有端点/工具语义、上下文层/预算/表结构均不变；'
+      + '插件版本 0.17.0→0.18.0（三处同步），工具 27→28、端点声明 76→77，契约 1.23.0→1.24.0 附加式。'
+      + '**回滚**：删 `ai/editing/ai-flavor.mjs` 与 `.p1-baseline/test-ai-flavor.mjs`，撤 `server.js` 的 import 与 ai_flavor 路由块、'
+      + '`harness-plugins/novel-writing/` 的 novel_ai_flavor 注册/能力表/清单/人设改动、契约与 CHANGELOG/测试计数改动，'
+      + '再跑 `node .p1-baseline/verify-phase-map.mjs --write` 重生成阶段映射。',
+  },
+  {
+    // 2026-12-17 一键成书自动修复与 DSH 运行时修复（事故 run-91ede7e28b45：状态提案超限 + 4 条 minor 只展示不修）。
+    // 新增纯函数模块 runtime-fix.mjs 与离线 fake 套件；engine/service/wizard/harness/server/前端/测试与既有阶段共享，故 shared。
+    // 证据目录 `.dsh/evidence/ocb-autofix-20261217-143229/` 属既有 OCB 阶段的 `.dsh/evidence/` 认领范围，不重复列入，
+    // 也不写进 evidence 存在性检查（本机证据不随干净检出分发）。
+    id: 'OCB2',
+    title: '2026-12-17 一键成书自动修复与运行时 DSH 修复（提案额度/纠正 + 门禁建议修复 + 只读隔离 DSH 通道）',
+    files: [
+      'ai/one-click-book/autopilot/runtime-fix.mjs',
+      'ai/one-click-book/autopilot/engine.mjs',
+      'ai/one-click-book/autopilot/service.mjs',
+      'ai/one-click-book/autopilot/wizard.mjs',
+      'harness.js',
+      'server.js',
+      'public/one-click-book-view.js',
+      'scripts/test-one-click-book-runtime-fix.mjs',
+      'scripts/test-one-click-book-ai.mjs',
+      'scripts/test-one-click-book-ai-http.mjs',
+      'frontend-test.mjs',
+      'scripts/ci-offline-checks.mjs',
+      'docs/one-click-book/ai-mode.md',
+      'docs/one-click-book/anti-drift.md',
+      'docs/CHANGELOG.md',
+      '.p1-baseline/verify-phase-map.mjs',
+      'docs/phase-map.md',
+    ],
+    evidence: [
+      'ai/one-click-book/autopilot/runtime-fix.mjs',
+      'scripts/test-one-click-book-runtime-fix.mjs',
+      'docs/one-click-book/ai-mode.md',
+      'docs/one-click-book/anti-drift.md',
+    ],
+    rollback: 'shared',
+    note: '**目的**：修掉两处静默/摆烂——状态提案额度按目标字数算导致事故章 15 条被 14 条上限卡死，'
+      + '以及门禁 minor 只展示不修/状态提案超限直接 BLOCKED。'
+      + '**新增模块**：`ai/one-click-book/autopilot/runtime-fix.mjs`（零依赖纯函数：DSH 正文修复/提案纠正提示词、'
+      + '`parseDshRepairResult` 信封与字段白名单严格解析、`parseProposalCorrectionOutput` covers 不重不漏校验、'
+      + 'sha256 幂等指纹）。'
+      + '**引擎**：提案额度按 max(目标字数, 实际正文) 计算（10–20 条；memory 4000/summary 500/note 300 同源，'
+      + '宿主体去掉 slice(0,8)/(500)/(300)/(4000) 改抛错）；`STATE_PROPOSAL_TOO_LARGE` 一轮有界纠正'
+      + '（DSH 优先、模型回退、仍超限保持阻塞不裁剪）；门禁问题三分（阻断/建议/不可改写），阻断修复 DSH 优先、'
+      + '模型回退共享一轮 `repairs_used`，建议修复每章一次且变差回滚原稿与旧 `draft_id`，COMMIT detail 落 '
+      + '`auto_fix`/`quality_exception`/`style_exception_codes`。'
+      + '**运行时 DSH 通道**：`server.js` 新增 `ocbAutopilotCallDshRepair`（隔离只读 patch 禁用 '
+      + 'tool-fs/tool-fs-search/tool-bash/openviking-memory-runtime/novel-quality-auditor + 只读 persona，临时空 cwd，'
+      + '并发槽满 `HARNESS_BUSY` 同轮回退模型，不设 `PROPOSE_MODE`，不写库，usage 未知按 `run.model||deepseek-flash` '
+      + '估算记 `usage_available=0`，`NOVELSTUDIO_OCB_DSH_REPAIR=0` 关闭）；`harness.js` 增加 `profile`/`cwd`/`taskPatch` '
+      + '校验与单一 `--patch` 合并。'
+      + '**服务/预估/前端**：`retryRun` 重置当前章修复与纠正计数；`estimateRun` propose 开启时 max 调用数每章 +1、'
+      + 'max 费用加一次提案形态并提示 DSH 费用未知；preview 章节项带 `auto_fix/quality_exception/style_exception_codes`；'
+      + '`runDetail.auto_fix_log` 白名单摘要（不含 prompt/正文/密钥）；界面补质量门禁四态与阻塞、状态提案行、'
+      + '失败提示、自动修复记录、完成页状态与旧运行兼容。'
+      + '**文档/CI**：`docs/one-click-book/ai-mode.md`、`docs/one-click-book/anti-drift.md` 同步行为与已知限制；'
+      + '`scripts/ci-offline-checks.mjs` 登记 `scripts/test-one-click-book-runtime-fix.mjs`。'
+      + '**回滚**：删除 `runtime-fix.mjs` 与 `scripts/test-one-click-book-runtime-fix.mjs`，撤销 engine/harness/server/'
+      + 'service/wizard/前端/测试/文档的本轮改动（本轮无 schema 变更；本轮之前已有的未提交改动不要一起清掉，'
+      + '按 `.dsh/evidence/ocb-autofix-20261217-143229/` 的 T1 备份逐文件恢复），'
+      + '再跑 `node .p1-baseline/verify-phase-map.mjs --write` 重生成阶段映射。',
+  },
+  {
+    // 2026-12-19 用户批准的方案：题材边界是唯一内容硬门禁；题材内 AI 全权改设定/角色/伏笔，
+    // 手动链路成文后审阅并可按作者修改重生成，一键成书自动生效；新增网文手感/多线/自埋伏笔模块；
+    // 新增来自全网检索取证的 AI 味红线目录与扫描。纯新增模块 + 多个共享文件接线，故 shared。
+    id: 'CANON',
+    title: '2026-12-19 题材内自由发挥 + 设定/伏笔自动入典 + 网文手感 + 来源红线',
+    files: [
+      'ai/canon/',
+      'ai/genre/',
+      'ai/narrative/',
+      'ai/editing/ai-flavor-corpus.json',
+      'ai/editing/ai-flavor-formats.mjs',
+      'ai/editing/ai-flavor-redlines.mjs',
+      'ai/editing/redline-catalog.mjs',
+      // 2026-12-19 审查 CR-30：作者自定义正则的灾难性回溯静态检查（纯函数，被 server.js 引用）。
+      'ai/editing/regex-safety.mjs',
+      'docs/ai-flavor-redline-sources.md',
+      'scripts/test-canon-core.mjs',
+      'scripts/test-canon-boundary.mjs',
+      'scripts/test-narrative-core.mjs',
+      'scripts/test-ai-flavor-redlines.mjs',
+      'scripts/test-redline-scan.mjs',
+    ],
+    evidence: [
+      'ai/genre/contract.mjs',
+      'ai/canon/store.mjs',
+      'ai/narrative/index.mjs',
+      'ai/editing/redline-catalog.mjs',
+      'docs/ai-flavor-redline-sources.md',
+      'scripts/test-canon-boundary.mjs',
+    ],
+    rollback: 'shared',
+    note: '**目的**：① 题材契约（唯一内容硬门禁）与统一设定变更集（角色/关系/知识/世界观/词条/剧情线/伏笔/事件/记忆的增删改、归档、回滚）；'
+      + '② 手动 AI 写作：成文前设定判断 → 成文 → 成文后提取 → 设定修改审阅面板（接受/编辑/拒绝并记录反馈）→ 按作者修改重生成 → 采纳时与正文同事务入账；'
+      + '③ 一键成书：题材内全权修改设定并自动入账，蓝图/提案携带 `canon_changes`，随章节原子提交，下一章可见；'
+      + '④ 网文手感/多线织入/自埋伏笔纯模块（有功能的闲笔、玩梗、腹黑、支线触点，不设配额）；'
+      + '⑤ 全网检索取证的红线目录（36 来源 / 130 条 sourced 规则，来源台账可回查）+ `format` 扫描 + 旧库只追加迁移 + sourced 只做建议级（legacy 命中门槛不变）。'
+      + '**回滚**：删新增目录/文件与 5 个新测试脚本；撤 `db.js` 末尾新增迁移与新表、`server.js` 的 genre/canon/redline 接线段、'
+      + '`public/app.js` 的设定判断/审阅/红线 UI 段、`ai/one-click-book/autopilot/` 的 canon 接线段、策略与提示词改动；'
+      + '用户原有未提交改动按基线快照（仓库外 `C:\\Users\\a1941\\Desktop\\DeepSeek\\novel-studio-baseline-20261219\\`）逐文件核对恢复；'
+      + '再跑 `node .p1-baseline/verify-phase-map.mjs --write` 重生成阶段映射。',
+  },
 ];
 
 /** 末段 `*` 通配 + 目录前缀 + 精确路径。 */

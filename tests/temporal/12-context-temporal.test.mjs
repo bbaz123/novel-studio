@@ -105,7 +105,8 @@ try {
   const ch1row = await mkChar('王师傅', '旧字段最新值·不应被采用');
   const ch2row = await mkChar('主角', '旧字段最新值·不应被采用');
   const ch3row = await mkChar('神秘人', '旧字段最新值·不应被采用');
-  a.ok('C0 角色表存在王师傅/主角/神秘人（供 search 桶对照）', ch1row.status === 201 && ch2row.status === 201 && ch3row.status === 201, [ch1row.status, ch2row.status, ch3row.status].join(','));
+  const archivedRow = await client.api('POST', '/api/characters', { work_id: W, name: '旧归档角色', status: '已归档', identity: '归档对照', archived: 1 });
+  a.ok('C0 角色表存在王师傅/主角/神秘人（供 search 桶对照）', ch1row.status === 201 && ch2row.status === 201 && ch3row.status === 201 && archivedRow.status === 201, [ch1row.status, ch2row.status, ch3row.status, archivedRow.status].join(','));
 
   // ── C1：章前装配（mode=full 默认章前）────────────────────────────────────
   const ctxBefore = await client.api('GET', `/api/novel/context?work_id=${W}&chapter_id=${c5}&mode=full`);
@@ -123,6 +124,12 @@ try {
   a.ok('C1 manifest 无 memory 层', Array.isArray(jb.context_manifest) && !jb.context_manifest.some((l) => l && l.id === 'memory'));
   a.ok('C1 层 note 带机器可核对游标标记', Array.isArray(jb.context_manifest) && jb.context_manifest.some((l) => /^temporal:ch\d+:(before|after):/.test(String(l && l.note || ''))), JSON.stringify((jb.context_manifest || []).map((l) => l && l.id + ':' + String(l.note || '').slice(0, 60))));
   a.ok('C1 有未来事件被计数拦下（events_hidden>=2）', jb.temporal_context.filtered && Number(jb.temporal_context.filtered.events_hidden) >= 2, JSON.stringify(jb.temporal_context.filtered));
+  // CR-24：narrative_blocks 也必须遵守时态游标——第 8 章的未来伏笔摘要不得泄漏进叙事块。
+  const nbText = JSON.stringify(jb.narrative_blocks || {});
+  a.ok('C1 narrative_blocks 遵守时态边界：未来伏笔不进 rhythm/threads/foreshadow',
+    jb.narrative_blocks && String(jb.narrative_blocks.genre || '').length > 0
+      && !nbText.includes(FUTURE_FORESHADOW) && !String(jb.narrative_blocks.foreshadow || '').includes(W_MARK),
+    `narrative_blocks=${nbText.slice(0, 300)}`);
 
   // ── C2：章后装配 ────────────────────────────────────────────────────────
   const ctxAfter = await client.api('GET', `/api/novel/context?work_id=${W}&chapter_id=${c5}&mode=full&boundary=after`);
@@ -131,6 +138,7 @@ try {
   a.ok('C2 boundary=after 生效（last_visible_index=4）', ctxAfter.status === 200 && ja.temporal_context && ja.temporal_context.cursor.boundary === 'after' && ja.temporal_context.cursor.last_visible_index === 4, JSON.stringify(ja.temporal_context && ja.temporal_context.cursor));
   a.ok('C2 章后包含第 5 章的已确认更正（负伤）', asmA.includes('负伤'), asmA.slice(0, 300));
   a.ok('C2 章后仍不含第 6 章之后的未来事实', !asmA.includes('战死') && !asmA.includes('神秘人') && !asmA.includes(W_MARK));
+  a.ok('C2 narrative_blocks 章后仍不泄漏未来伏笔', !JSON.stringify(ja.narrative_blocks || {}).includes(FUTURE_FORESHADOW), JSON.stringify(ja.narrative_blocks || {}).slice(0, 240));
 
   // ── C3：缓存不串（同请求命中 / 换章换边界换视角各自独立）─────────────────
   const ctxBeforeAgain = await client.api('GET', `/api/novel/context?work_id=${W}&chapter_id=${c5}&mode=full`);
@@ -164,9 +172,14 @@ try {
   const foresAll = await client.api('GET', `/api/novel/foreshadows?work_id=${W}&status=all`);
   a.ok('C5 foreshadows：无 chapter_id 时旧行为不变', !foresAll.json.temporal_filter && (foresAll.json.foreshadows || []).some((e) => String(e.summary).includes(W_MARK)));
 
-  const cons = await client.api('POST', '/api/novel/consistency', { work_id: W, chapter_id: c5, text: '<p>第5章 主角与王师傅在山道上赶路。</p>' });
+  const cons = await client.api('POST', '/api/novel/consistency', { work_id: W, chapter_id: c5, text: '<p>第5章 主角与王师傅在山道上赶路，旧归档角色也在场。</p>' });
   const cl = (cons.json && cons.json.checklist) || {};
   a.ok('C5 consistency：清单事件按截至本章过滤', cons.status === 200 && !(cl.recent_events || []).some((e) => String(e.summary).includes(W_MARK)) && !(cl.open_foreshadows || []).some((e) => String(e.summary).includes(W_MARK)), JSON.stringify((cl.recent_events || []).map((e) => e.summary)));
+  // CR-13：归档角色不再被当作活跃角色进入一致性清单（present_characters / registered_names）。
+  a.ok('C5 consistency：归档角色不进 present_characters 与 registered_names',
+    !(cl.present_characters || []).some((c) => String(c.name) === '旧归档角色')
+      && !(cl.registered_names?.characters || []).includes('旧归档角色'),
+    JSON.stringify({ present: (cl.present_characters || []).map((c) => c.name), registered: cl.registered_names?.characters }));
   a.ok('C5 consistency：全书记忆不进事实层（显式说明原因）', cl.story_memory === '' && typeof cl.story_memory_note === 'string' && cl.story_memory_note.length > 0);
   const wang = (cl.present_characters || []).find((c) => c.name === '王师傅');
   a.ok('C5 consistency：角色状态为时态值（截至本章，不回落最新值）', !!wang && String(wang.status).includes('负伤') && wang.status_source === 'temporal' && !String(wang.status).includes('战死'), JSON.stringify(wang));

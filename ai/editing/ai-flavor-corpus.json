@@ -1,0 +1,1791 @@
+{
+  "version": "2026-12-19.1",
+  "retrieved_at": "2026-12-19",
+  "search": {
+    "method": "web_search 多组中英文关键词检索 + web_fetch 抓取公开页面原文；抓不到全文的页面仅保留搜索结果摘要（status=snippet_only），不凭模型记忆补条目。",
+    "keywords": [
+      "AI味 词汇 列表 写作 高频词",
+      "AI写作 痕迹 不是……而是 句式",
+      "AI味 检测 词表 网文 写作",
+      "ChatGPT AI writing tells overused words list",
+      "Wikipedia signs of AI writing patterns",
+      "AI slop words phrases list em dash",
+      "AI generated text common phrases delve tapestry",
+      "AI 味 翻译腔 句式 总结 研究表明",
+      "AI 写作 三段式 排比 小标题 总结 格式",
+      "AI 味 破折号 滥用 句式 排比",
+      "AI 小说 去AI味 句式 模板 摘要",
+      "ChatGPT overuse bullet points bold headings formatting AI tell",
+      "AI writing rule of three tricolon pattern",
+      "AI-generated text structure short punchy sentences template",
+      "AI 味 感官描写 段落 模板 描写",
+      "中文 AI 腔 高频词 论文 2026 研究",
+      "去AI味 中文 词表 首先 其次 最后 值得注意的是 综上所述",
+      "AI 写作 滥用破折号 引号 强调 格式",
+      "humanizer skill Wikipedia signs of AI writing",
+      "Graphite AI Tells study words em dash",
+      "AI-generated fiction tells phrases clichés novel",
+      "AI 味 小说 描写 高频词 仿佛 微微 嘴角",
+      "知乎 AI 味 词句 句式 清单",
+      "AI writing detection list Chinese particles 不是 而是 更是",
+      "中文 大模型 写作 高频词 研究 值得注意的是 赋能 助力",
+      "AI 味 网文 禁用词 表 空气中弥漫 时间静止",
+      "AI writing tells 'it is worth noting' 'in conclusion' phrases list",
+      "Pangram AI phrases not just X but Y list",
+      "Wikipedia Signs of AI writing AI vocabulary delve tapestry",
+      "AI fiction clichés list shiver down spine breath",
+      "AI 小说 陈词滥调 描写 空气仿佛凝固 时间仿佛静止",
+      "AI writing excessive em dash colon quotation marks pattern"
+    ]
+  },
+  "sources": [
+    {
+      "id": "S01",
+      "title": "注意规避！研究发现AI辅助论文中这些英文词汇使用量激增",
+      "site": "AJE 美国期刊专家（aje.cn）",
+      "url": "https://www.aje.cn/arc/avoid-ai-writing-words-in-academic-papers",
+      "status": "page_fetched",
+      "retrieved_at": "2026-12-19",
+      "quote": "AI经常使用underscore the importance of、underscore the need for等固定搭配来强化论述。",
+      "extra_quotes": [
+        "\"This study delves into the underlying mechanisms of drug resistance.\"",
+        "\"These findings underscore the importance of early intervention.\"",
+        "\"The intricate relationship between inflammation and metabolic dysfunction remains poorly understood.\"",
+        "\"A meticulous analysis was conducted to evaluate the effects of treatment.\"",
+        "\"This pathway plays a pivotal role in tumor progression.\"",
+        "\"Our results provide novel insights, showcasing the potential of this therapeutic strategy.\"",
+        "特别关注\"plays a pivotal role\"、\"underscores the importance of\"、\"provides valuable insights into\"等固定搭配。",
+        "-   **Delve：** 2022—2024年，使用比例增长约1500%。",
+        "此外，meticulous、pivotal、showcasing等词汇也值得关注。"
+      ]
+    },
+    {
+      "id": "S02",
+      "title": "「不是，而是」：AI写作留给文字世界的特洛伊木马",
+      "site": "网易号 · 虎嗅APP",
+      "url": "https://m.163.com/dy/article/L6GA3MTR051188EA.html",
+      "status": "page_fetched",
+      "retrieved_at": "2026-12-19",
+      "quote": "最近，我开始在写作中有意识的避免使用“不是…而是…”的句式，甚至还减少了文章中的破折号。这两个形式正在快速成为AI写作的标识。"
+    },
+    {
+      "id": "S03",
+      "title": "AI 满篇的“不是……而是……”，我开始不敢写了",
+      "site": "36氪（转载果壳）",
+      "url": "https://eu.36kr.com/zh/p/3940739242868104",
+      "status": "page_fetched",
+      "retrieved_at": "2026-12-19",
+      "quote": "“不是……而是……”已经成了最出名的 AI 口癖之一。我愿把它和“破折号”、三段式排比、“接住你”，并称为 AI 的“四大名著”。",
+      "extra_quotes": [
+        "你让它讲软件的新功能，它说：“这不只是一次升级，更是一场工作方式的革命。”",
+        "比如，“这不是混乱，而是秩序重新形成前的失控状态。”",
+        "研究机构 Pangram 还统计过，“不是而是”的“近亲”句式“Not just X,but Y（不只还有）”，在 AI 文本中的出现频率大约是人类文本的三倍。"
+      ]
+    },
+    {
+      "id": "S04",
+      "title": "Claude 戒掉了 99% 的破折号，人类却开始染上「AI 味」",
+      "site": "36氪（转载爱范儿）",
+      "url": "https://eu.36kr.com/zh/p/4091399856323209",
+      "status": "page_fetched",
+      "retrieved_at": "2026-12-19",
+      "quote": "清晰、礼貌、完整、有条理，通常都是好回答的重要特征，但当这些偏好被反复强化，模型也容易形成固定的写作套路，开头先认可用户，接着分点说明，最后再补上一段总结。",
+      "extra_quotes": [
+        "一位网友辛辛苦苦写了一大段模仿回答，最后突然放弃：「算了，我尽力了」，其他人还认真点评，觉得他少加了一句「……而这很难得」。",
+        "Claude Fable 5.2 相比上一代，回答长度缩短了 43%，英文长破折号（Em Dash）的使用量更是暴跌 99%。"
+      ]
+    },
+    {
+      "id": "S05",
+      "title": "Common phrases that show you’ve used AI for writing",
+      "site": "British Council English Online",
+      "url": "https://englishonline.britishcouncil.org/blog/articles/common-phrases-that-show-youve-used-ai-for-writing/",
+      "status": "page_fetched",
+      "retrieved_at": "2026-12-19",
+      "quote": "| _tapestry_ | a complex combination of different elements | _a mix of_  <br>_a combination of_ |",
+      "extra_quotes": [
+        "| _delve into_ | to examine or search for information deeply | _explore_  <br>_look into_  <br>_examine_ |",
+        "| _navigate the landscape_ | to deal with a complex situation | _deal with_  <br>_handle_ |",
+        "| _pivotal_ | very important or central | _key_  <br>_essential_  <br>_important_ |",
+        "| _showcase_ | to show the best qualities or parts of something | _present_  <br>_demonstrate_  <br>_highlight_ |",
+        "Our recent efforts to improve team meetings were a pivotal step in navigating the changing landscape of modern work. The team showcased collaboration, flexibility, and commitment while working together to achieve better results. In conclusion, it was a valuable experience that highlights the importance of teamwork.",
+        "Our team is a rich tapestry of talents, perspectives and experiences",
+        "-   **Lists of three**",
+        "Ideas are often grouped into sets of three, even when they don’t add much meaning."
+      ]
+    },
+    {
+      "id": "S06",
+      "title": "humanizer 2.1.1（基于 Wikipedia:Signs of AI writing 的中英改写指南）",
+      "site": "中国科技云 SkillHub（skillhub.cstcloud.cn）",
+      "url": "https://skillhub.cstcloud.cn/skills/69c8f7807f1a8d2a6dfbde76",
+      "status": "page_fetched",
+      "retrieved_at": "2026-12-19",
+      "quote": "**High-frequency AI words:** Additionally, align with, crucial, delve, emphasizing, enduring, enhance, fostering, garner, highlight (verb), interplay, intricate/intricacies, key (adjective), landscape (abstract noun), pivotal, showcase, tapestry (abstract noun), testament, underscore (verb), valuable, vibrant",
+      "extra_quotes": [
+        "It's not just about the beat riding under the vocals; it's part of the aggression and atmosphere. It's not merely a song, it's a statement.",
+        "Constructions like \"Not only...but...\" or \"It's not just about..., it's...\" are overused.",
+        "The term is primarily promoted by Dutch institutions—not by the people themselves. You don't say \"Netherlands, Europe\" as an address—yet this mislabeling continues—even in official documents.",
+        "It blends **OKRs (Objectives and Key Results)**, **KPIs (Key Performance Indicators)**, and visual strategy tools such as the **Business Model Canvas (BMC)** and **Balanced Scorecard (BSC)**.",
+        "- **User Experience:** The user experience has been significantly improved with a new interface.",
+        "## Strategic Negotiations And Global Partnerships",
+        "🚀 **Launch Phase:** The product launches in Q3",
+        "Here is an overview of the French Revolution. I hope this helps! Let me know if you'd like me to expand on any section.",
+        "Great question! You're absolutely right that this is a complex topic. That's an excellent point about the economic factors.",
+        "\"It is important to note that the data shows\" → \"The data shows\"",
+        "The new software update serves as a testament to the company's commitment to innovation.",
+        "The future looks bright for the company. Exciting times lie ahead as they continue their journey toward excellence. This represents a major step in the right direction."
+      ]
+    },
+    {
+      "id": "S07",
+      "title": "去AI味润笔师——中文去AI痕迹写作技能",
+      "site": "千问AI平台 Skills 社区（qianwenai.com）",
+      "url": "https://www.qianwenai.com/hub/skills/@user_21z1v/de-ai-writer",
+      "status": "page_fetched",
+      "retrieved_at": "2026-12-19",
+      "quote": "表现为\"不是……而是……更是……\"式的整齐三连。",
+      "extra_quotes": [
+        "小标题或段落开头机械地用\"首先\"\"其次\"\"再次\"\"最后\"串联。",
+        "结尾必来一段\"总而言之\"\"综上所述\"\"说到底\"，把前文观点再念一遍。",
+        "\"不仅……而且……更……\"层层拔高，情绪永远在爬坡，没有停顿。",
+        "\"在这个快节奏的时代\"\"随着科技的飞速发展\"——放哪篇都能用的开头，等于哪篇都没用。",
+        "\"值得注意的是\"\"不得不说\"\"值得一提的是\"，正文里频繁出现这类提示语。",
+        "\"三个关键\"\"四大维度\"\"五大法宝\"，不管内容够不够，先凑个整齐的数。",
+        "在这个快节奏的时代，我们要学会时间管理。首先，要明确目标；其次，要制定计划；最后，要坚决执行。综上所述，时间管理能力至关重要。",
+        "在这个信息爆炸的时代，我们不仅要学会获取信息，更要学会筛选信息，最重要的是学会内化信息。总而言之，信息处理能力已经成为现代人不可或缺的核心素养。"
+      ]
+    },
+    {
+      "id": "S08",
+      "title": "Xiaohongshu Writing（小红书爆款写作 Skill 中的去AI味检查清单）",
+      "site": "360 安全技能中心（skillhub.360.com）",
+      "url": "https://skillhub.360.com/skills/xiaohongshu-writing",
+      "status": "page_fetched",
+      "retrieved_at": "2026-12-19",
+      "quote": "| 机械连接词 | \"值得注意的是\"、\"综上所述\"、\"不难发现\" | \"说实话\"、\"其实\"、\"真的\" |",
+      "extra_quotes": [
+        "| 三段式结构 | \"首先...其次...最后...\" | 直接说事，不用套路 |",
+        "| 空洞大词 | \"赋能\"、\"闭环\"、\"数字化转型\"、\"智慧时代\" | \"帮忙\"、\"完整流程\"、\"升级\" |",
+        "| AI高频词 | \"助力\"、\"彰显\"、\"凸显\"、\"焕发\"、\"深度剖析\" |",
+        "| 标点滥用 | 破折号太多、分号太密 |",
+        "首先，我想介绍一下函数层。函数层是机器学习的基础，它定义了模型的结构。",
+        "其次，损失层非常重要。它决定了我们如何衡量模型的好坏。",
+        "最后，优化层是让模型不断改进的关键。",
+        "综上所述，这三层结构帮助我们理解机器学习的本质。"
+      ]
+    },
+    {
+      "id": "S09",
+      "title": "为了去AI味，人类开始主动写烂文章了......",
+      "site": "网易号（转载量子位）",
+      "url": "https://m.163.com/dy/article/LBC139SK051181GK.html",
+      "status": "page_fetched",
+      "retrieved_at": "2026-12-19",
+      "quote": "当训练于人类语言的AI开始一段话里冒出10个雷霆破折号、10个冒号、10个引号、10个不是而是的时候，人类开始退避三舍了",
+      "extra_quotes": [
+        "于是说半天不加一个破折号，不加一个冒号，不加一个不是、虽然、仅仅、不过、然而、真正"
+      ]
+    },
+    {
+      "id": "S10",
+      "title": "AI Tells（10,000 human articles + 90,000 AI-generated articles）",
+      "site": "Graphite（graphite.io）",
+      "url": "https://graphite.io/five-percent/research/ai-tells",
+      "status": "page_fetched",
+      "retrieved_at": "2026-12-19",
+      "quote": "One well-known example of an AI tell is the overuse of the em dash (“—” or “--”).",
+      "extra_quotes": [
+        "For example, “less like a _ and more like” appears 125 times in Claude Opus 5 articles and once in human articles.",
+        "| not simply | 157x |",
+        "| is not just | 18x |",
+        "| the \\_ is not just a \\_ it is | 153x |",
+        "| furthermore the | 43x |",
+        "| matters because | 132x |",
+        "| without sacrificing | 6.4x |",
+        "| single most | ∞ (0 in Astra articles) |",
+        "| absolutely essential | 32x |",
+        "GPT-6 Astra favors corrective phrasing like “rather than” and “not simply,” Claude Opus 5 favors superlative phrasing like “single most,” and Gemini 3.1 Pro favors formal transitions like “furthermore.”",
+        "Claude Makes “Less X, More Y” Comparisons 82x as Often as Human Writers"
+      ]
+    },
+    {
+      "id": "S11",
+      "title": "AI体",
+      "site": "百度百科（baike.baidu.com）",
+      "url": "https://baike.baidu.com/item/AI%E4%BD%93/69920885",
+      "status": "snippet_only",
+      "retrieved_at": "2026-12-19",
+      "note": "web_fetch 返回 HTTP 403 百度安全验证；摘录来自 web_search 结果页摘要。",
+      "quote": "AI文本还常高频使用破折号，并常见“精确到离谱的数字”、看似深沉实则空转的抒情表达、“先否定再转折”的写法、“总分总”框架与“首先”“其次”“最后”的分条罗列、“值得一提的是”等高频过渡词，以及给普通词语加引号以示强调"
+    },
+    {
+      "id": "S12",
+      "title": "AI味儿，到底是什么味儿？",
+      "site": "今日头条（toutiao.com）",
+      "url": "https://www.toutiao.com/article/7718225655540597257/",
+      "status": "snippet_only",
+      "retrieved_at": "2026-12-19",
+      "note": "web_fetch 返回 HTTP 200 但正文为空（动态渲染）；摘录来自 web_search 结果页摘要。",
+      "quote": "用词方面，“值得一提的是”“综上所述”这类过渡词高频出现，普通词语也常被加上引号以示强调。句式上，AI偏爱“先否定再转折”的写法，“不是……而是……”的句式也反复登场。结构上，它更依赖固定模板，喜欢用“总分总”框架，再以“首先”“其次”“最后”把理由分条罗列。",
+      "extra_quotes": [
+        "“嘴角上扬了12.8度”等精确到离谱的数字，“仿佛过了一个世纪，又仿佛只是一瞬”，这样看似深沉实则空转的抒情表达，预设一个不存在的前提然后再否定"
+      ]
+    },
+    {
+      "id": "S13",
+      "title": "novel-humanize/references/banned-words.md（禁用词清单 + AI模板句式清洗表）",
+      "site": "GitHub · qi531416/novel-humanize",
+      "url": "https://github.com/qi531416/novel-humanize/blob/main/references/banned-words.md",
+      "status": "snippet_only",
+      "retrieved_at": "2026-12-19",
+      "note": "web_fetch 对 github.com / raw.githubusercontent.com 抓取失败；摘录来自 web_search 结果页摘要。",
+      "quote": "仿佛|犹如|一丝|微微|轻轻|淡淡|然而|因此|此外|似乎|宛如|俨然",
+      "extra_quotes": [
+        "空气中弥漫着…… / 空气仿佛凝固了 | 悬疑/情感类AI高度复用句",
+        "指尖泛白 / 指节泛白 | 悬疑AI标配生理反应，一篇出现两次以上就是模板堆砌",
+        "心跳轰鸣 / 心跳如鼓 / 心跳漏了一拍 | AI标配紧张反应三件套",
+        "说白了|意味着什么|本质上|某种程度上|值得一提的是|不得不说|总而言之|综上所述|由此可见|值得注意的是|不可忽视的是|深度赋能|全面赋能|加持|多维度|全方位|系统性|精准化|毋庸置疑|显而易见|在当今时代|在这个快速发展的时代|基于以上分析|从某种意义上说|归根结底"
+      ]
+    },
+    {
+      "id": "S14",
+      "title": "novel-creator-skill/references/humanizer-guide.md（去AI味润色指南·中文小说版）",
+      "site": "GitHub · leenbj/novel-creator-skill",
+      "url": "https://github.com/leenbj/novel-creator-skill/blob/main/references/humanizer-guide.md",
+      "status": "snippet_only",
+      "retrieved_at": "2026-12-19",
+      "note": "web_fetch 对 github.com 抓取失败；摘录来自 web_search 结果页摘要。",
+      "quote": "| 映入眼帘 | 陈词滥调的视觉过渡 | 直接写看到了什么 |",
+      "extra_quotes": [
+        "| 不禁 | 剥夺角色主动性 | 直接写角色的行动 |",
+        "| 仿佛/宛如/宛若 | 过度比喻，每段一次即过多 | 用具体感知描写替代 |",
+        "| 心中暗道/暗自思忖 | 内心独白套话 | 删除或改为行动 |",
+        "| 沉声道/淡淡地说/缓缓说道 | 对话标签膨胀 | 统一用\"说\"或直接删标签 |",
+        "| 脸色一变/身形一顿 | 反应套话 | 写具体的生理反应 |",
+        "| 嘴角微扬/勾起一抹弧度 | 微笑套话（AI特征极强） | \"他笑了\"或删掉 |",
+        "| 不由自主/情不自禁 | 主体性剥夺 | 改为角色主动发出行动 |",
+        "| 只见/此时此刻 | 场景过渡套话 | 直接切换场景 |",
+        "| 目光如炬/目光深邃 | 眼睛描写套话 | 写眼睛看向哪里、做了什么 |",
+        "\"微微\"、\"淡淡\"、\"缓缓\"、\"轻轻\"、\"悄然\"、\"默默\"、\"隐隐\""
+      ]
+    },
+    {
+      "id": "S15",
+      "title": "awesome-novel-agent/knowledge/anti-ai/anti-ai-writing.md（去 AI 味完整指南）",
+      "site": "GitHub · modoojunko/awesome-novel-agent",
+      "url": "https://github.com/modoojunko/awesome-novel-agent/blob/main/knowledge/anti-ai/anti-ai-writing.md",
+      "status": "snippet_only",
+      "retrieved_at": "2026-12-19",
+      "note": "web_fetch 对 github.com 抓取失败；摘录来自 web_search 结果页摘要。",
+      "quote": "AI 在章节结尾处有强烈的总结和升华倾向：",
+      "extra_quotes": [
+        "- \"从这一刻起，一切都将不同\"",
+        "- 情绪+动作+环境三件套：\"他深吸一口气，望着远方的天际线，心中五味杂陈\"",
+        "特征：\"这就是\"\"这意味着\"\"他明白了\"\"总的来说\"",
+        "特征：\"未来可期\"\"拭目以待\"\"来日方长\"（含变体）",
+        "替换句式（不是A而是B → 直接写B）",
+        "替换情态词（仿佛/一丝/不禁 → 删除或白描）"
+      ]
+    },
+    {
+      "id": "S16",
+      "title": "oh-story-claudecode/skills/story-short-analyze/references/banned-words.md（AI味禁用词与句式表）",
+      "site": "GitHub · zenstory-ai/oh-story-claudecode",
+      "url": "https://github.com/zenstory-ai/oh-story-claudecode/blob/4eed2fc91dd94e3e9aa90b9620e647260fbbc1e4/skills/story-short-analyze/references/banned-words.md",
+      "status": "snippet_only",
+      "retrieved_at": "2026-12-19",
+      "note": "web_fetch 对 github.com 抓取失败；摘录来自 web_search 结果页摘要。",
+      "quote": "★★★ | \"仿佛/犹如/宛若……一般\" | \"仿佛能穿透一切一般\" | 删掉或白描",
+      "extra_quotes": [
+        "★★★ | \"眼中闪过一丝……\" / \"嘴角勾起一抹……\" | \"眼中闪过一丝悲伤\" | 他垂下眼 / 他嘴角一扯",
+        "| \"取而代之的是\" | \"笑容消失，取而代之的是冰冷\" | AI 过渡模板；直接写新状态 |",
+        "仿佛、犹如、宛若、如同、一丝、一抹、些许、几分、隐约、毫无征兆、几不可闻、微不可察",
+        "深吸一口气、缓缓、不禁、微微、轻轻、淡淡",
+        "眼中闪过、嘴角勾起、眉头微皱、眉眼低垂、瞳孔微缩、瞳孔收缩、瞳孔一缩、指节泛白、眼神锐利、目光锐利"
+      ]
+    },
+    {
+      "id": "S17",
+      "title": "oh-story-claudecode/skills/story-short-write/references/banned-words.md（AI味禁用词与句式表）",
+      "site": "GitHub · zenstory-ai/oh-story-claudecode",
+      "url": "https://raw.githubusercontent.com/zenstory-ai/oh-story-claudecode/698c7609f21e5384cabd87f9cc19742ef5529eea/skills/story-short-write/references/banned-words.md",
+      "status": "snippet_only",
+      "retrieved_at": "2026-12-19",
+      "note": "web_fetch 对 raw.githubusercontent.com 抓取失败；摘录来自 web_search 结果页摘要。",
+      "quote": "| \"（浑身）散发着一股X气息/气场\" | \"浑身散发着一股生人勿近的气息\" | 万能气场描写；写旁人的反应 |",
+      "extra_quotes": [
+        "| \"这一刻终于明白/从这一刻开始/才刚刚开始\" | \"这一刻，他终于明白\" / \"反击才刚刚开始\" | AI 收束腔；删总结，用动作或未解决问题收尾 |",
+        "情态类 仿佛、犹如、宛若、如同、一丝、一抹、些许、几分、隐约、毫无征兆、几不可闻、微不可察",
+        "动作类 深吸一口气、缓缓、不禁、微微、轻轻、淡淡",
+        "心理类 心中一动、心头一震、心下了然、心中暗道、心底泛起、不由得、心中一凛",
+        "过渡类 不由自主、情不自禁、自然而然、话锋一转"
+      ]
+    },
+    {
+      "id": "S18",
+      "title": "oh-story-claudecode/skills/story-deslop/references/banned-words.md（AI 味词句信号索引）",
+      "site": "jsDelivr CDN · zenstory-ai/oh-story-claudecode",
+      "url": "https://cdn.jsdelivr.net/gh/zenstory-ai/oh-story-claudecode@main/skills/story-deslop/references/banned-words.md",
+      "status": "snippet_only",
+      "retrieved_at": "2026-12-19",
+      "note": "web_fetch 对 cdn.jsdelivr.net 抓取失败；摘录来自 web_search 结果页摘要。",
+      "quote": "| 弱化与装饰 | 微微、淡淡、缓缓、轻轻、一丝、一抹、些许、几分、隐约、微不可察、几不可闻、毫无征兆 |",
+      "extra_quotes": [
+        "| 通用反应 | 深吸一口气、不禁、眼中闪过、嘴角勾起、嘴角微扬、脸色一变、眉头微皱、眉眼低垂、瞳孔微缩、瞳孔收缩、瞳孔一缩、指节泛白、指尖轻叩、攥紧袖口、袖口里攥紧、目光移开、眼神锐利、目光锐利、目光如炬、头皮发紧、眼皮一跳、心口一沉、胃里翻涌 |",
+        "| 空泛定性 | 不容置疑、不容置喙、不易察觉、显而易见、毫无疑问、不可否认、前所未有、坚定、闪烁着光芒、狡黠、深邃、凛冽、冰冷、散发着一股生人勿近的气息 |",
+        "| 模板比喻 | 仿佛／犹如／宛若……一般；仿佛、犹如、宛若、宛如、如同、如潮水般、像潮水般、如闪电般、仿佛春风、犹如疾风骤雨、仿佛能穿透一切一般、像命运的齿轮、像上辈子的尘埃、像在宣判、眼里淬了毒、梨花带雨、如沐春风 |",
+        "| 自动过渡与书面表达 | 映入眼帘、只见、此时此刻、不由自主、情不自禁、自然而然、话锋一转、取而代之的是、瓦解、无名火、往我心上捅刀子 |"
+      ]
+    },
+    {
+      "id": "S19",
+      "title": "cn-humanizer/references/cn-ai-patterns.md（中文AI写作模式完整目录）",
+      "site": "GitHub · 0xtresser/cn-humanizer",
+      "url": "https://github.com/0xtresser/cn-humanizer/blob/main/references/cn-ai-patterns.md",
+      "status": "snippet_only",
+      "retrieved_at": "2026-12-19",
+      "note": "web_fetch 对 github.com 抓取失败；摘录来自 web_search 结果页摘要。",
+      "quote": "### 2. 空洞归纳 结尾来个\"综上所述\"然后把前面说过的话再说一遍，信息量为零。",
+      "extra_quotes": [
+        "信号词： \"综上所述\"、\"总而言之\"、\"概括来说\"、\"由此可见\"、\"总的来说\"、\"一言以蔽之\"",
+        "改写前： 综上所述，人工智能技术在医疗、教育和金融领域均展现出了巨大的应用潜力，未来发展前景广阔。",
+        "排比堆砌 \"不仅A、而且B、更C\"三件套。",
+        "信号词： \"不仅...而且...更...\"、\"既...又...还...\"、\"一方面...另一方面...此外...\"、\"首先...其次...最后...\"（内容空洞时）",
+        "改写前： 该平台不仅提升了用户体验，而且优化了运营效率，更为行业发展树立了新的标杆。",
+        "过度连接 每个句子开头都要来个连接词。",
+        "信号词： \"此外\"、\"另外\"、\"与此同时\"、\"值得一提的是\"、\"值得注意的是\"、\"除此之外\"、\"不仅如此\"、\"更重要的是\"、\"毫无疑问\"、\"事实上\"、\"不可否认\""
+      ]
+    },
+    {
+      "id": "S20",
+      "title": "stop-slop-zh/references/phrases.md（中文 AI 套话词汇黑名单）",
+      "site": "GitHub · VincentOld/stop-slop-zh",
+      "url": "https://github.com/VincentOld/stop-slop-zh/blob/main/references/phrases.md",
+      "status": "snippet_only",
+      "retrieved_at": "2026-12-19",
+      "note": "web_fetch 对 github.com 抓取失败；摘录来自 web_search 结果页摘要。",
+      "quote": "值得注意的是 / 值得一提的是 / 值得关注的是 / 不得不说 / 不可否认 / 毫无疑问 / 不容忽视",
+      "extra_quotes": [
+        "首先 / 其次 / 再者 / 最后 | 分点骨架 | 直接讲，不用\"首先\"",
+        "综上所述 / 总而言之 / 总的来说 | 结尾收束 | 删掉，让最后一句自然成为结尾",
+        "由此可见 / 不难看出 / 显而易见 | 推论 | 删，或换成具体推理",
+        "与此同时 / 与之相对 | 并列 | 直接换行另起一段"
+      ]
+    },
+    {
+      "id": "S21",
+      "title": "Novelist-Skills/novel-ai-lexicon/SKILL.md（AI 味词级分级特征库）",
+      "site": "GitHub · KurohaneKaoruko/Novelist-Skills",
+      "url": "https://github.com/KurohaneKaoruko/Novelist-Skills/blob/25183ebcee650c25d39a985322d2698e099f2e5b/novel-ai-lexicon/SKILL.md",
+      "status": "snippet_only",
+      "retrieved_at": "2026-12-19",
+      "note": "web_fetch 对 github.com 抓取失败；摘录来自 web_search 结果页摘要。",
+      "quote": "一级：套路模板（出现即改写） 声音描写框架 的口吻／带着不容置疑的……／回荡着／回荡在／弥漫着／空气中弥漫／空气里弥漫／落针可闻／针落可闻／时间静止／世界仿佛只剩／整个世界安静",
+      "extra_quotes": [
+        "伪具体（“像淬了毒的匕首”）？万能框架（“眼中流露出……的表情”）？"
+      ]
+    },
+    {
+      "id": "S22",
+      "title": "salt-story/references/anti-ai.md（去 AI 味：从检查清单到底层认知）",
+      "site": "GitHub · yfge/salt-story",
+      "url": "https://raw.githubusercontent.com/yfge/salt-story/main/references/anti-ai.md",
+      "status": "snippet_only",
+      "retrieved_at": "2026-12-19",
+      "note": "web_fetch 对 raw.githubusercontent.com 抓取失败；摘录来自 web_search 结果页摘要。",
+      "quote": "❌ \"空气中弥漫着……的气息\"",
+      "extra_quotes": [
+        "❌ \"时间仿佛在这一刻静止了\"",
+        "❌ \"他/她的眼中闪过一丝……\"",
+        "❌ \"心中涌起一股难以言喻的……\"",
+        "❌ \"一种说不清道不明的感觉\"",
+        "❌ \"仿佛在无声地诉说着什么\"",
+        "❌ \"像是在说给自己听\"",
+        "❌ \"事实上\"作为段落开头",
+        "❌ \"然而\"作为段落开头（全文最多出现2次）"
+      ]
+    },
+    {
+      "id": "S23",
+      "title": "cn-humanizer/references/cn-ai-vocabulary.md（中文AI词汇表）",
+      "site": "GitHub · 0xtresser/cn-humanizer",
+      "url": "https://raw.githubusercontent.com/0xtresser/cn-humanizer/main/references/cn-ai-vocabulary.md",
+      "status": "snippet_only",
+      "retrieved_at": "2026-12-19",
+      "note": "web_fetch 对 raw.githubusercontent.com 抓取失败；摘录来自 web_search 结果页摘要。",
+      "quote": "| 赋能 | 互联网黑话之王 | 帮、支持、给...用上 |",
+      "extra_quotes": [
+        "| 深耕 | AI最爱用的动词之一 | 做了很久、专注于 |",
+        "| 聚焦 | 几乎每篇AI文章都有 | 关注、盯着、主要做 |",
+        "| 助力 | 企业软文标配 | 帮、推动 |",
+        "| 打造 | 什么都能打造 | 做、建、搞 |",
+        "| 引领 | 谁都在引领 | 带头、领先 |",
+        "| 全方位 | 假大空修饰语 | 各方面、（具体说哪些方面） |",
+        "| 多维度 | 同上 | （直接说哪几个维度） |",
+        "| 高质量 | 空洞形容词 | （用数据说明质量） |",
+        "| 沉浸式 | 互联网黑话 | （描述具体体验） |",
+        "| 一站式 | 营销用语 | 全包、什么都有 |",
+        "| 闭环 | 管理黑话 | 从头到尾、形成循环 |",
+        "| 抓手 | 官腔 | 切入点、办法、工具 |",
+        "| 底层逻辑 | 伪深度 | 根本原因、核心原理、说白了 |",
+        "| 顶层设计 | 官腔 | 整体规划、大方向 |",
+        "| 降本增效 | 企业八股 | 省钱、提效率 |",
+        "| 提质增效 | 同上 | 做得更好更快 |",
+        "| 数智化 | \"数字化+智能化\"的造词 | 数字化、用上了AI |"
+      ]
+    },
+    {
+      "id": "S24",
+      "title": "de-ai-writer/references/ai-patterns-zh.md（中文 AI 腔模式清单）",
+      "site": "GitHub · sickn33/agentic-awesome-skills",
+      "url": "https://github.com/sickn33/agentic-awesome-skills/blob/12c0d66d3c007b8109edb0e7211812119be09d84/skills/de-ai-writer/references/ai-patterns-zh.md",
+      "status": "snippet_only",
+      "retrieved_at": "2026-12-19",
+      "note": "web_fetch 对 github.com 抓取失败；摘录来自 web_search 结果页摘要。",
+      "quote": "**识别**：不是……而是……；不仅是……更是……；与其说……不如说……；并非……而是……；拆成两句的版本（\"这不意味着 X。它意味着 Y。\"）；句尾的否定小尾巴（\"……，不是猜的\"）。",
+      "extra_quotes": [
+        "**病因**：否定的一半在打倒一个没人主张的观点，让肯定的一半显得更大。"
+      ]
+    },
+    {
+      "id": "S25",
+      "title": "boraoztunc/skills ai-writing-detection.md（AI Writing Detection）",
+      "site": "GitHub · boraoztunc/skills",
+      "url": "https://raw.githubusercontent.com/boraoztunc/skills/0c1752b5473955443e75e2f17344bd45052060cb/seo-audit/references/ai-writing-detection.md",
+      "status": "snippet_only",
+      "retrieved_at": "2026-12-19",
+      "note": "web_fetch 对 raw.githubusercontent.com 抓取失败；摘录来自 web_search 结果页摘要。",
+      "quote": "| it is worth noting that | note that, importantly |",
+      "extra_quotes": [
+        "| in the realm of | in, within, regarding |",
+        "| in the landscape of | in, within |",
+        "| in today's [anything] | currently, now, today |",
+        "- \"In the realm of...\""
+      ]
+    },
+    {
+      "id": "S26",
+      "title": "skills/ai-writing-detection/reference/formatting-patterns.md（Formatting Patterns in AI-Generated Text）",
+      "site": "GitHub · Ayiming12/skills",
+      "url": "https://github.com/Ayiming12/skills/blob/3d947c0d453441f4f2d53efd2d375f6e0268b685/ai-writing-detection/reference/formatting-patterns.md",
+      "status": "snippet_only",
+      "retrieved_at": "2026-12-19",
+      "note": "web_fetch 对 github.com 抓取失败；摘录来自 web_search 结果页摘要。",
+      "quote": "AI strongly tends to capitalize all main words in section headings.",
+      "extra_quotes": [
+        "Global Context: Critical Mineral Demand",
+        "High-Stakes Deals: Glencore, China, and Russia",
+        "Wikipedia/human convention: Global context: critical mineral demand"
+      ]
+    },
+    {
+      "id": "S27",
+      "title": "humanise-text-skill/reference/structural_tells.md（Structural Tells: Patterns That Betray AI Authorship）",
+      "site": "GitHub · 199-biotechnologies/humanise-text-skill",
+      "url": "https://github.com/199-biotechnologies/humanise-text-skill/blob/main/reference/structural_tells.md",
+      "status": "snippet_only",
+      "retrieved_at": "2026-12-19",
+      "note": "web_fetch 对 github.com 抓取失败；摘录来自 web_search 结果页摘要。",
+      "quote": "### 1B. Ascending Tricolon (Rule of Three)",
+      "extra_quotes": [
+        "AI forces ideas into groups of three with increasing length or intensity.",
+        "- \"I honed my skills in coding, collaboration, and problem-solving.\"",
+        "- \"My love for biology grew from fascination to passion to purpose.\"",
+        "- \"I have learned to persevere in the face of challenges, to embrace new opportunities, and to lead with empathy and conviction.\""
+      ]
+    },
+    {
+      "id": "S28",
+      "title": "clickhouse-docs ai-tells.md（AI Writing Tells -- Detection and Remediation Catalogue）",
+      "site": "GitHub · clickhouse/clickhouse-docs",
+      "url": "https://github.com/clickhouse/clickhouse-docs/blob/89036285e33b88b424ebc397cce3cb70e9c2b5a9/.claude/skills/docs-pr-review/references/ai-tells.md",
+      "status": "snippet_only",
+      "retrieved_at": "2026-12-19",
+      "note": "web_fetch 对 github.com 抓取失败；摘录来自 web_search 结果页摘要。",
+      "quote": "### 1.1 Em-dash overuse **Severity:** High (when 3+ per article) / Medium (1-2 instances) **Description:** AI inserts em-dashes where commas, parentheses, or separate sentences would be more natural."
+    },
+    {
+      "id": "S29",
+      "title": "weijt606/anti-vibe-writing Release 1.5.0 commit（strip AI typographic tells + layout forms）",
+      "site": "GitHub · weijt606/anti-vibe-writing",
+      "url": "https://github.com/weijt606/anti-vibe-writing/commit/65a88a909d9d59acd56344a33b84362aec24dcf2",
+      "status": "snippet_only",
+      "retrieved_at": "2026-12-19",
+      "note": "web_fetch 对 github.com 抓取失败；摘录来自 web_search 结果页摘要。",
+      "quote": "新增\"格式形式\"对照表：把 AI 爱用的*排版*（满屏加粗、每小段一个标题、该用句子却列点、`1. 2. 3.` 框架、`> 提示框`、分割线、表格塞两三条信息）一一换成真人随手会打的最朴素形式。",
+      "extra_quotes": [
+        "新增\"标点符号痕迹\"层：把最容易被一眼认出、也最常被平台（Reddit 等）和检测工具拦的 AI 标点拎出来专门处理：破折号 `——` / `—`、英文弯引号、`…` 字符、句中乱入的 `→ • ·`。"
+      ]
+    },
+    {
+      "id": "S30",
+      "title": "agentic-awesome-skills ai-tells.md: the 2026 list",
+      "site": "GitHub · sickn33/agentic-awesome-skills",
+      "url": "https://github.com/sickn33/agentic-awesome-skills/blob/12c0d66d3c007b8109edb0e7211812119be09d84/plugins/agentic-awesome-skills/skills/boring-marketing-brand-voice/references/ai-tells.md",
+      "status": "snippet_only",
+      "retrieved_at": "2026-12-19",
+      "note": "web_fetch 对 github.com 抓取失败；摘录来自 web_search 结果页摘要。",
+      "quote": "REVISED em-dash chains to a model-dependent tell (ChatGPT now under-uses them; only Claude over-uses)."
+    },
+    {
+      "id": "S31",
+      "title": "verve-skill/references/wordlist.md（Word and phrase lists）",
+      "site": "GitHub · dbhq-uk/verve-skill",
+      "url": "https://raw.githubusercontent.com/dbhq-uk/verve-skill/main/skills/verve/references/wordlist.md",
+      "status": "snippet_only",
+      "retrieved_at": "2026-12-19",
+      "note": "web_fetch 对 raw.githubusercontent.com 抓取失败；摘录来自 web_search 结果页摘要。",
+      "quote": "*delve* dropped off sharply in 2025.",
+      "extra_quotes": [
+        "The era column follows Wikipedia's *Signs of AI writing* (updated August 2026), which tracks the words ChatGPT overused in each period: **GPT-4** (2023 to mid-2024), **GPT-4o** (mid-2024 to mid-2025) and **GPT-5** (mid-2025 on)."
+      ]
+    },
+    {
+      "id": "S32",
+      "title": "Content Humanizer - 内容人性化助手（去 AI 写作痕迹）",
+      "site": "360 安全技能中心（skillhub.360.com）",
+      "url": "https://skillhub.360.com/skills/content-humanizer-zh",
+      "status": "page_fetched",
+      "retrieved_at": "2026-12-19",
+      "quote": "**高频 AI 词汇**：此外、至关重要、深入探讨、持久的、增强、培养、获得、突出、相互作用、复杂性、关键性的、展示、织锦、证明、强调、宝贵的、充满活力的",
+      "extra_quotes": [
+        "**公式结构**：不仅...而且...、这不仅仅是...而是...、从 X 到 Y（虚假范围）、作为/标志着/见证了",
+        "**风格问题**：破折号滥用、粗体过度、表情符号装饰、弯引号",
+        "新的软件更新作为公司致力于创新的证明。此外，它提供了无缝、直观和强大的用户体验——确保用户能够高效地完成目标。这不仅仅是一次更新，而是我们思考生产力方式的革命。",
+        "❌ \"值得注意的是\" → ✅ 直接说",
+        "❌ \"为了实现这一目标\" → ✅ \"为了这一点\""
+      ]
+    },
+    {
+      "id": "S33",
+      "title": "9 signs of AI writing, backed by data",
+      "site": "Pangram（pangram.com）",
+      "url": "https://www.pangram.com/signs-of-ai-writing",
+      "status": "page_fetched",
+      "retrieved_at": "2026-12-19",
+      "quote": "| [AI words and phrases](#sig-ngrams) | 45xdelve intoTells of AI WritingAI PhraseWord patterns that appear far more often in AI-generated text | 3   | 30  | 12× |",
+      "extra_quotes": [
+        "| [Em dashes](#sig-emDash) | Tells of AI WritingEm DashOveruse of em dashes where human writers typically would not | 2   | 17  | 10× |",
+        "| [Bullet lists](#sig-bullets) | \\- Salivary glandsTells of AI WritingBullet ListsStructured lists used to organize information systematically | 3   | 28  | 9× |",
+        "| [Triads](#sig-triads) | Triads1past, 2present and 3futureTells of AI WritingTriadsGrouping ideas in threes, a common AI rhetorical pattern | 5   | 19  | 4× |",
+        "| [\"Not just X but Y\"](#sig-notJust) | Anot just survive Bbut thriveTells of AI WritingContrast Pattern'Not just A but B' constructions common in AI writing | 1   | 3   | 3× |",
+        "| [AI-style headers](#sig-aiHeaders) | Certainly! Here'sTells of AI WritingAI HeaderOverly helpful headers and introductions common in AI output | 1   | 2   | 2× |",
+        "| [Emojis](#sig-emoji) | 🚀Tells of AI WritingEmojiEmoji inserted where human writers typically would not | 0.1 | 0.2 | 2× |",
+        "35xIn today's fast-paced worldTells of AI WritingAI PhraseWord patterns that appear far more often in AI-generated text, it's 22xcrucial to note thatTells of AI Writing",
+        "Markdown formatting inserted into plain text contexts"
+      ]
+    },
+    {
+      "id": "S34",
+      "title": "Wikipedia:Signs of AI writing",
+      "site": "Wikipedia（en.wikipedia.org）",
+      "url": "https://en.wikipedia.org/wiki/Wikipedia:Signs_of_AI_writing",
+      "status": "snippet_only",
+      "retrieved_at": "2026-12-19",
+      "note": "web_fetch 对 en.wikipedia.org 抓取失败；摘录来自 web_search 结果页摘要（High density of \"AI vocabulary\" words / Words to watch）。",
+      "quote": "Words to watch: Additionally (especially beginning a sentence),[14][15] align with,[12][16] boasts (meaning \"has\"),[17] bolstered,[16] crucial,[1][14][15] deep dive,[18] delve,[12][16][1][19] emphasizing,[12][16] enduring,[16] enhance,[16][1] fostering,[16][1] garner,[12][16] highlight (as a verb),[1][19] interplay,[16] intricate/intricacies,[12][16][13][19] landscape (as an abstract noun),[1] meticulous/meticulously,[17][16] pivotal,[16][1] robust, showcase,[12][16][19] tapestry (as an abstract noun),[1][13][19] testament,[1] underscore (as a verb),[12][16][1][19] valuable,[14] vibrant[13]"
+    },
+    {
+      "id": "S35",
+      "title": "AIGC风格词大全：哪些表达最容易触发AI检测？",
+      "site": "意得辑 Editage（editage.cn）",
+      "url": "https://www.editage.cn/sci-writing/6791/",
+      "status": "snippet_only",
+      "retrieved_at": "2026-12-19",
+      "note": "web_fetch 返回 HTTP 200 但正文被截断为空；摘录来自 web_search 结果页摘要。",
+      "quote": "开头类：”值得注意的是”、”不言而喻”、”毋庸置疑”，每一段都用一个，阅稿人读三段就腻了。",
+      "extra_quotes": [
+        "承接类：”这意味着”、”这表明”、”由此可见”，论文里每段都来一句，整篇文章的逻辑线都被磨平。",
+        "有时候就会用比如”赋能”、”衔接”、”闭环”这种商业圈的词放进学术文本里",
+        "还有一种最隐蔽的：”进行探讨”、”展开分析”、”实施研究”，动词太泛，反而显得像翻译腔AI。"
+      ]
+    },
+    {
+      "id": "S36",
+      "title": "AI写小说的套路被扒光了：Claude爱平铺，GPT总做梦，Gemini只会“他如何如何”（StoryScope 论文报道）",
+      "site": "钛媒体（tmtpost.com）",
+      "url": "https://www.tmtpost.com/8008644.html",
+      "status": "page_fetched",
+      "retrieved_at": "2026-12-19",
+      "quote": "他感到胸口发紧，冷汗顺着脊背滑落，周围的灯光似乎暗了下来。空气中弥漫着一种说不清的气息，像雨后的泥土，又像某种古老的记忆。",
+      "extra_quotes": [
+        "过去一年，网上充斥着各种“AI写作鉴别指南”：爱用破折号？AI写的。爱用“首先、其次、最后”？AI写的。形容词堆砌？AI写的。",
+        "数据显示，81%的情况下AI会通过生理感受和身体隐喻来传达情绪（人类只有38%）。",
+        "AI写“害怕”：胸口发紧、冷汗直流、灯光变暗、空气中弥漫着某种气息……"
+      ]
+    }
+  ],
+  "redlines": [
+    {
+      "key": "zh_word_fangfu",
+      "kind": "word",
+      "pattern": "仿佛",
+      "note": "小说写作清单中的比喻万能引子 / 一级禁用词线索；多个来源同时收录。孤立出现不算证据，以堆叠与密度复核。",
+      "exceptions": [],
+      "source_refs": ["S13", "S14", "S16", "S18"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_weiyi",
+      "kind": "word",
+      "pattern": "微微",
+      "note": "弱化副词 / 微动作词，小说去 AI 味清单高频收录；单次使用可能正常，成片堆叠时复核。",
+      "exceptions": [],
+      "source_refs": ["S13", "S14", "S16", "S17", "S18"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_huanhuan",
+      "kind": "word",
+      "pattern": "缓缓",
+      "note": "慢动作万能前缀 / 弱化副词，多个小说去 AI 味清单收录。",
+      "exceptions": [],
+      "source_refs": ["S14", "S16", "S17", "S18"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_bujin",
+      "kind": "word",
+      "pattern": "不禁",
+      "note": "情态词，清单指其剥夺角色主动性；以密度复核。",
+      "exceptions": [],
+      "source_refs": ["S14", "S15", "S16", "S17", "S18"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_yisi",
+      "kind": "word",
+      "pattern": "一丝",
+      "note": "情态弱化词，小说清单列为一级禁用词线索；豁免固定成语“一丝不苟”。",
+      "exceptions": ["一丝不苟"],
+      "source_refs": ["S13", "S15", "S16", "S18"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_yimo",
+      "kind": "word",
+      "pattern": "一抹",
+      "note": "“一抹 X”万能量词线索。",
+      "exceptions": [],
+      "source_refs": ["S16", "S17", "S18"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_qingqing",
+      "kind": "word",
+      "pattern": "轻轻",
+      "note": "弱化副词 / 微动作词，多清单高频收录。",
+      "exceptions": [],
+      "source_refs": ["S13", "S14", "S16", "S17", "S18"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_dandan",
+      "kind": "word",
+      "pattern": "淡淡",
+      "note": "弱化副词 / 对话标签（淡淡地说）线索。",
+      "exceptions": [],
+      "source_refs": ["S13", "S14", "S16", "S17", "S18"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_wanru",
+      "kind": "word",
+      "pattern": "宛如",
+      "note": "比喻套词线索。",
+      "exceptions": [],
+      "source_refs": ["S13", "S14", "S16", "S18"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_wannuo",
+      "kind": "word",
+      "pattern": "宛若",
+      "note": "比喻套词线索。",
+      "exceptions": [],
+      "source_refs": ["S14", "S16", "S18"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_youyu",
+      "kind": "word",
+      "pattern": "犹如",
+      "note": "比喻套词线索。",
+      "exceptions": [],
+      "source_refs": ["S13", "S16", "S18"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_yingrulian",
+      "kind": "word",
+      "pattern": "映入眼帘",
+      "note": "陈词滥调的视觉过渡套话。",
+      "exceptions": [],
+      "source_refs": ["S14", "S18"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_xinzhongandao",
+      "kind": "word",
+      "pattern": "心中暗道",
+      "note": "内心独白套话线索。",
+      "exceptions": [],
+      "source_refs": ["S14", "S17"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_anzisicun",
+      "kind": "word",
+      "pattern": "暗自思忖",
+      "note": "内心独白套话线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S14"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_shenxixiyikouqi",
+      "kind": "phrase",
+      "pattern": "深吸一口气",
+      "note": "情绪+动作+环境三件套中的常见动作 / 通用反应模板。",
+      "exceptions": [],
+      "source_refs": ["S15", "S17", "S18"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_querdainzhideshi",
+      "kind": "phrase",
+      "pattern": "取而代之的是",
+      "note": "AI 过渡模板线索。",
+      "exceptions": [],
+      "source_refs": ["S16", "S17", "S18"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_buzijuzhu",
+      "kind": "word",
+      "pattern": "不由自主",
+      "note": "情态 / 过渡套话，清单指其弱化角色主体性。",
+      "exceptions": [],
+      "source_refs": ["S14", "S17", "S18"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_qingbuzijin",
+      "kind": "word",
+      "pattern": "情不自禁",
+      "note": "情态 / 过渡套话，清单指其弱化角色主体性。",
+      "exceptions": [],
+      "source_refs": ["S14", "S17", "S18"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_zuijiaoweiyang",
+      "kind": "word",
+      "pattern": "嘴角微扬",
+      "note": "微笑套话线索。",
+      "exceptions": [],
+      "source_refs": ["S14", "S18"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_lianseyibian",
+      "kind": "phrase",
+      "pattern": "脸色一变",
+      "note": "反应套话线索。",
+      "exceptions": [],
+      "source_refs": ["S14", "S18"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_shenxingyidun",
+      "kind": "phrase",
+      "pattern": "身形一顿",
+      "note": "反应套话线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S14"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_muguangruju",
+      "kind": "word",
+      "pattern": "目光如炬",
+      "note": "眼睛描写套话线索。",
+      "exceptions": [],
+      "source_refs": ["S14", "S18"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_muguangshenshui",
+      "kind": "word",
+      "pattern": "目光深邃",
+      "note": "眼睛描写套话线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S14"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_chenshendao",
+      "kind": "phrase",
+      "pattern": "沉声道",
+      "note": "对话标签膨胀线索。",
+      "exceptions": [],
+      "source_refs": ["S14"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_zuijiaogouqi",
+      "kind": "phrase",
+      "pattern": "嘴角勾起",
+      "note": "表情模板线索（嘴角勾起一抹……）。",
+      "exceptions": [],
+      "source_refs": ["S16", "S18"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_yanzhongshanguo",
+      "kind": "phrase",
+      "pattern": "眼中闪过",
+      "note": "表情模板线索（眼中闪过一丝……）。",
+      "exceptions": [],
+      "source_refs": ["S16", "S17", "S18"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_zhijiefanbai",
+      "kind": "phrase",
+      "pattern": "指节泛白",
+      "note": "悬疑 / 紧张反应模板堆砌线索。",
+      "exceptions": [],
+      "source_refs": ["S13", "S16", "S17", "S18"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_xintiaolouleiyipai",
+      "kind": "phrase",
+      "pattern": "心跳漏了一拍",
+      "note": "AI 标配紧张反应三件套之一（单源）。",
+      "exceptions": [],
+      "source_refs": ["S13"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_xinzhongyidong",
+      "kind": "word",
+      "pattern": "心中一动",
+      "note": "心理描写套话线索。",
+      "exceptions": [],
+      "source_refs": ["S17"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_kongqizhongmimanzhe",
+      "kind": "phrase",
+      "pattern": "空气中弥漫着",
+      "note": "悬疑 / 情感类 AI 高度复用句线索；正常环境描写也可能使用，按上下文复核。",
+      "exceptions": [],
+      "source_refs": ["S13", "S21", "S22", "S36"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_kongqifangfuguning",
+      "kind": "phrase",
+      "pattern": "空气仿佛凝固",
+      "note": "场景停顿模板句线索。",
+      "exceptions": [],
+      "source_refs": ["S13"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_congzheyikeqi",
+      "kind": "phrase",
+      "pattern": "从这一刻起，一切都将不同",
+      "note": "章节结尾总结 / 升华倾向例句。",
+      "exceptions": [],
+      "source_refs": ["S15"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_funeng",
+      "kind": "word",
+      "pattern": "赋能",
+      "note": "互联网黑话 / 公文腔线索；小说叙述中出现多为腔调失真。",
+      "exceptions": [],
+      "source_refs": ["S08", "S13", "S23", "S35"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_shengeng",
+      "kind": "word",
+      "pattern": "深耕",
+      "note": "中文 AI 词汇表一级高频词线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S23"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_jujiao",
+      "kind": "word",
+      "pattern": "聚焦",
+      "note": "中文 AI 词汇表一级高频词线索；正常光学/镜头义也常用，需看语境。",
+      "exceptions": [],
+      "source_refs": ["S23"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_zhuli",
+      "kind": "word",
+      "pattern": "助力",
+      "note": "企业软文 / AI 高频词线索。",
+      "exceptions": [],
+      "source_refs": ["S08", "S23"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_dazao",
+      "kind": "word",
+      "pattern": "打造",
+      "note": "中文 AI 词汇表一级高频词线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S23"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_yinling",
+      "kind": "word",
+      "pattern": "引领",
+      "note": "中文 AI 词汇表一级高频词线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S23"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_quanfangwei",
+      "kind": "word",
+      "pattern": "全方位",
+      "note": "假大空修饰语线索。",
+      "exceptions": [],
+      "source_refs": ["S13", "S23"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_duoweidu",
+      "kind": "word",
+      "pattern": "多维度",
+      "note": "假大空修饰语线索。",
+      "exceptions": [],
+      "source_refs": ["S13", "S23"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_yizhanshi",
+      "kind": "word",
+      "pattern": "一站式",
+      "note": "营销用语线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S23"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_bihuan",
+      "kind": "word",
+      "pattern": "闭环",
+      "note": "管理黑话 / 机械连接词线索。",
+      "exceptions": [],
+      "source_refs": ["S08", "S23", "S35"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_zhuashou",
+      "kind": "word",
+      "pattern": "抓手",
+      "note": "官腔线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S23"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_dicengluoji",
+      "kind": "phrase",
+      "pattern": "底层逻辑",
+      "note": "伪深度词线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S23"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_dingcengsheji",
+      "kind": "phrase",
+      "pattern": "顶层设计",
+      "note": "官腔线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S23"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_jiangbenzenxiao",
+      "kind": "word",
+      "pattern": "降本增效",
+      "note": "企业八股线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S23"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_tizhizengxiao",
+      "kind": "word",
+      "pattern": "提质增效",
+      "note": "企业八股线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S23"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_word_shuzhihua",
+      "kind": "word",
+      "pattern": "数智化",
+      "note": "造词线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S23"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_jinxingtantao",
+      "kind": "phrase",
+      "pattern": "进行探讨",
+      "note": "翻译腔 AI 的动词泛化线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S35"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_zhankaifenxi",
+      "kind": "phrase",
+      "pattern": "展开分析",
+      "note": "翻译腔 AI 的动词泛化线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S35"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_zhidezhuyideshi",
+      "kind": "phrase",
+      "pattern": "值得注意的是",
+      "note": "高频过渡词 / 提示语，多来源交叉列为 AI 痕迹。",
+      "exceptions": [],
+      "source_refs": ["S07", "S08", "S11", "S13", "S19", "S20", "S32", "S35"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_zhideyitideshi",
+      "kind": "phrase",
+      "pattern": "值得一提的是",
+      "note": "高频过渡词 / 提示语，多来源交叉列为 AI 痕迹。",
+      "exceptions": [],
+      "source_refs": ["S07", "S11", "S12", "S13", "S19", "S20"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_zongshangsuoshu",
+      "kind": "phrase",
+      "pattern": "综上所述",
+      "note": "总结腔 / 空洞归纳信号词，多来源交叉收录。",
+      "exceptions": [],
+      "source_refs": ["S07", "S08", "S12", "S13", "S19", "S20"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_zongeryanzhi",
+      "kind": "phrase",
+      "pattern": "总而言之",
+      "note": "总结腔信号词。",
+      "exceptions": [],
+      "source_refs": ["S07", "S13", "S19", "S20"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_youcikjian",
+      "kind": "phrase",
+      "pattern": "由此可见",
+      "note": "推论 / 过度连接过渡词。",
+      "exceptions": [],
+      "source_refs": ["S13", "S19", "S20", "S35"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_zheshiyizhe",
+      "kind": "phrase",
+      "pattern": "这意味着",
+      "note": "承接类 / 过度连接词线索。",
+      "exceptions": [],
+      "source_refs": ["S15", "S35"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_zongdeshuolai",
+      "kind": "phrase",
+      "pattern": "总的来说",
+      "note": "总结 / 结尾收束信号词。",
+      "exceptions": [],
+      "source_refs": ["S15", "S19", "S20"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_budebushuo",
+      "kind": "phrase",
+      "pattern": "不得不说",
+      "note": "提示语 / 强调虚壳线索。",
+      "exceptions": [],
+      "source_refs": ["S07", "S13", "S20"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_buyanyueryu",
+      "kind": "phrase",
+      "pattern": "不言而喻",
+      "note": "强调虚壳 / 开头类套词线索。",
+      "exceptions": [],
+      "source_refs": ["S13", "S35"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_haowuyiwen",
+      "kind": "phrase",
+      "pattern": "毫无疑问",
+      "note": "强调虚壳 / 过度连接线索。",
+      "exceptions": [],
+      "source_refs": ["S13", "S19", "S20"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_suizhekejifeisufazhan",
+      "kind": "phrase",
+      "pattern": "随着科技的飞速发展",
+      "note": "万能金句开头线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S07"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_weilaikeqi",
+      "kind": "phrase",
+      "pattern": "未来可期",
+      "note": "空洞收束语线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S15"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_shimuyidai",
+      "kind": "phrase",
+      "pattern": "拭目以待",
+      "note": "空洞收束语线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S15"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_lairifangchang",
+      "kind": "phrase",
+      "pattern": "来日方长",
+      "note": "空洞收束语线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S15"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_regex_bushi_ershi",
+      "kind": "regex",
+      "pattern": "不是[^。！？\\n]{1,24}而是",
+      "note": "“不是……而是……”否定式对照句式家族；注意它是人类也会用的句式，来源亦承认其正常用法，按频率与是否虚设靶子复核。",
+      "exceptions": [],
+      "source_refs": ["S02", "S03", "S07", "S11", "S12", "S24", "S32"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_regex_bushi_ershi_gengshi",
+      "kind": "regex",
+      "pattern": "不是[^。！？\\n]{1,20}而是[^。！？\\n]{1,20}更是",
+      "note": "三段式排比“不是……而是……更是……”（单源）。",
+      "exceptions": [],
+      "source_refs": ["S07"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_regex_buzhishi_gengshi",
+      "kind": "regex",
+      "pattern": "不(?:只是|仅是|仅仅是)[^。！？\\n]{1,24}(?:更是|而是)",
+      "note": "“不只是/不仅仅是……更是/而是……”否定排比家族。",
+      "exceptions": [],
+      "source_refs": ["S03", "S24", "S32"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_regex_bujin_erqie_geng",
+      "kind": "regex",
+      "pattern": "不仅[^。！？\\n]{1,20}(?:而且|并且)[^。！？\\n]{1,20}更",
+      "note": "“不仅……而且……更……”三连递进 / 完美递进线索；普通两层递进不命中。",
+      "exceptions": [],
+      "source_refs": ["S07", "S19"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_regex_shuzi_coupai",
+      "kind": "regex",
+      "pattern": "(?:三个关键|四大维度|五大法宝)",
+      "note": "数字凑排比线索（来源例句）。",
+      "exceptions": [],
+      "source_refs": ["S07"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_regex_kuaisijiedeshidai",
+      "kind": "regex",
+      "pattern": "在这个(?:快节奏|快速发展)的时代",
+      "note": "万能金句开头变体线索。",
+      "exceptions": [],
+      "source_refs": ["S07", "S13"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_regex_fangfo_yiban",
+      "kind": "regex",
+      "pattern": "(?:仿佛|犹如|宛若)[^。！？\\n]{0,20}一般",
+      "note": "“仿佛/犹如/宛若……一般”模板比喻句式。",
+      "exceptions": [],
+      "source_refs": ["S16", "S17"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_regex_yanzhong_shanguo",
+      "kind": "regex",
+      "pattern": "(?:眼中|眼底|眸中)[^。！？\\n]{0,6}(?:闪过|掠过)(?:一丝|一抹|几分)?",
+      "note": "“眼中闪过 X”反应模板家族。",
+      "exceptions": [],
+      "source_refs": ["S16", "S22"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_regex_sanfa_qixi",
+      "kind": "regex",
+      "pattern": "(?:浑身|身上)?散发着?[^。！？\\n]{0,12}(?:气息|气场)",
+      "note": "“浑身散发着一股 X 气息/气场”万能气场描写。",
+      "exceptions": [],
+      "source_refs": ["S17", "S18"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_regex_shijian_jingzhi",
+      "kind": "regex",
+      "pattern": "时间[^。！？\\n]{0,6}静止",
+      "note": "“时间仿佛静止 / 时间静止”场景停顿模板。",
+      "exceptions": [],
+      "source_refs": ["S13", "S21", "S22"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_regex_luozhen_kewen",
+      "kind": "regex",
+      "pattern": "(?:落针|针落)可闻",
+      "note": "声音描写一级套路模板（单源）。",
+      "exceptions": [],
+      "source_refs": ["S21"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_regex_xinzhong_yongqi",
+      "kind": "regex",
+      "pattern": "心中涌起一股[^。！？\\n]{0,8}难以言喻的",
+      "note": "“心中涌起一股难以言喻的……”抒情套句（单源）。",
+      "exceptions": [],
+      "source_refs": ["S22"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_yizhongshuobuqing",
+      "kind": "phrase",
+      "pattern": "一种说不清道不明的感觉",
+      "note": "空转抒情套句（单源）。",
+      "exceptions": [],
+      "source_refs": ["S22"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_fangfo_wusheng",
+      "kind": "phrase",
+      "pattern": "仿佛在无声地诉说着什么",
+      "note": "空转抒情套句（单源）。",
+      "exceptions": [],
+      "source_refs": ["S22"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_phrase_xiangshi_shuogei",
+      "kind": "phrase",
+      "pattern": "像是在说给自己听",
+      "note": "空转抒情套句（单源）。",
+      "exceptions": [],
+      "source_refs": ["S22"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "zh_regex_shishishang",
+      "kind": "regex",
+      "pattern": "(?:^|[\\r\\n])[ \\t\\u3000]*事实上|事实上(?=[\"“])",
+      "note": "“事实上”作为段落开头过渡语线索（来源同时限制“然而”全文最多 2 次，属密度判断，本轮未做单次命中规则）；第二种写法只用于识别来源摘录里被引号括起的词条本身。",
+      "exceptions": [],
+      "source_refs": ["S22"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_delve",
+      "kind": "regex",
+      "pattern": "\\b[Dd]elve(?:s|d|ing)?\\b",
+      "note": "英文 AI 学术高频繁词（delve / delves / delved / delving）；有来源指出 2025 年后已减少，仅作线索。",
+      "exceptions": [],
+      "source_refs": ["S01", "S05", "S06", "S31", "S33", "S34"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_tapestry",
+      "kind": "regex",
+      "pattern": "\\b[Tt]apestry\\b",
+      "note": "英文 AI 高频抽象名词线索。",
+      "exceptions": [],
+      "source_refs": ["S05", "S06", "S34"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_underscore",
+      "kind": "regex",
+      "pattern": "\\b[Uu]nderscore(?:s|d|ing)?\\b",
+      "note": "英文 AI 高频动词线索（underscore / underscores / underscored / underscoring）；名词“下划线”义罕见。",
+      "exceptions": [],
+      "source_refs": ["S01", "S06", "S34"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_underscore_importance",
+      "kind": "regex",
+      "pattern": "\\b[Uu]nderscore[ds]? the importance of\\b",
+      "note": "固定搭配“underscore(s) the importance of”线索。",
+      "exceptions": [],
+      "source_refs": ["S01"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_pivotal",
+      "kind": "regex",
+      "pattern": "\\b[Pp]ivotal\\b",
+      "note": "英文 AI 高频强调形容词线索。",
+      "exceptions": [],
+      "source_refs": ["S01", "S05", "S06", "S34"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_intricate",
+      "kind": "regex",
+      "pattern": "\\b[Ii]ntricate\\b",
+      "note": "英文 AI 高频形容词线索（含 intricacies 词根的形式另见来源，本规则只覆盖 intricate 原形）。",
+      "exceptions": [],
+      "source_refs": ["S01", "S06", "S34"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_meticulous",
+      "kind": "regex",
+      "pattern": "\\b[Mm]eticulous(?:ly)?\\b",
+      "note": "英文 AI 高频形容词线索。",
+      "exceptions": [],
+      "source_refs": ["S01", "S34"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_showcase",
+      "kind": "regex",
+      "pattern": "\\b[Ss]howcas(?:e|es|ed|ing)\\b",
+      "note": "英文 AI 高频动词线索（showcase / showcases / showcased / showcasing）。",
+      "exceptions": [],
+      "source_refs": ["S01", "S05", "S06", "S34"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_vibrant",
+      "kind": "regex",
+      "pattern": "\\b[Vv]ibrant\\b",
+      "note": "英文 AI 高频形容词线索。",
+      "exceptions": [],
+      "source_refs": ["S06", "S34"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_testament",
+      "kind": "regex",
+      "pattern": "\\b[Tt]estament\\b",
+      "note": "英文 AI 高频名词线索（a testament to…）。",
+      "exceptions": [],
+      "source_refs": ["S06", "S34"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_phrase_plays_pivotal_role",
+      "kind": "phrase",
+      "pattern": "plays a pivotal role",
+      "note": "固定搭配“plays a pivotal role”线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S01"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_provides_valuable_insights",
+      "kind": "regex",
+      "pattern": "\\b[Pp]rovides valuable insights into\\b",
+      "note": "固定搭配“provides valuable insights into”线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S01"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_highlights_importance",
+      "kind": "regex",
+      "pattern": "\\b[Hh]ighlights? the importance of\\b",
+      "note": "固定搭配“highlight(s) the importance of”线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S05"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_in_the_realm_of",
+      "kind": "regex",
+      "pattern": "\\b[Ii]n the realm of\\b",
+      "note": "英文套话开头 / 过渡短语（单源）。",
+      "exceptions": [],
+      "source_refs": ["S25"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_in_the_landscape_of",
+      "kind": "regex",
+      "pattern": "\\b[Ii]n the landscape of\\b",
+      "note": "英文套话过渡短语（单源）。",
+      "exceptions": [],
+      "source_refs": ["S25"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_navigate_landscape",
+      "kind": "regex",
+      "pattern": "[Nn]avigate the landscape",
+      "note": "英文套话短语（单源）。",
+      "exceptions": [],
+      "source_refs": ["S05"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_rich_tapestry",
+      "kind": "regex",
+      "pattern": "\\b[Rr]ich tapestry of\\b",
+      "note": "英文套话短语（单源）。",
+      "exceptions": [],
+      "source_refs": ["S05"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_align_with",
+      "kind": "regex",
+      "pattern": "\\b[Aa]lign with\\b",
+      "note": "英文 AI 高频短语线索。",
+      "exceptions": [],
+      "source_refs": ["S06", "S34"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_deep_dive",
+      "kind": "regex",
+      "pattern": "\\b[Dd]eep dive\\b",
+      "note": "英文 AI 高频短语线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S34"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_furthermore",
+      "kind": "regex",
+      "pattern": "\\b[Ff]urthermore\\b",
+      "note": "正式过渡词线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S10"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_additionally",
+      "kind": "regex",
+      "pattern": "\\b[Aa]dditionally\\b",
+      "note": "英文 AI 高频过渡词线索。",
+      "exceptions": [],
+      "source_refs": ["S06", "S34"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_not_just_but",
+      "kind": "regex",
+      "pattern": "\\b[Nn]ot just\\b[^.!?\\n]{1,60}\\b(?:but|it['’]s)\\b",
+      "note": "“Not just X but Y / It's not just X, it's Y”否定排比家族；来源称 AI 出现频率约为人类三倍。",
+      "exceptions": [],
+      "source_refs": ["S06", "S33", "S34"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_not_merely_its",
+      "kind": "regex",
+      "pattern": "\\b[Nn]ot merely\\b[^.!?\\n]{1,60}[,;]\\s*it['’]s\\b",
+      "note": "“It's not merely X, it's Y”否定排比例句线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S06"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_is_not_just_a_it_is",
+      "kind": "regex",
+      "pattern": "\\b[Ii]s not just a\\b[^.!?\\n]{1,30}\\bit is\\b",
+      "note": "“is not just a X, it is Y”对照框架线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S10"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_less_like_more_like",
+      "kind": "regex",
+      "pattern": "\\b[Ll]ess like\\b[^.!?\\n]{1,30}\\band more like\\b",
+      "note": "“less like a X and more like Y”对照框架线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S10"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_not_simply",
+      "kind": "regex",
+      "pattern": "\\b[Nn]ot simply\\b",
+      "note": "“not simply”修正 / 对比措辞线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S10"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_matters_because",
+      "kind": "regex",
+      "pattern": "\\b[Mm]atters because\\b",
+      "note": "“matters because”强调重要性句型线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S10"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_without_sacrificing",
+      "kind": "regex",
+      "pattern": "\\b[Ww]ithout sacrificing\\b",
+      "note": "“without sacrificing / without losing”回避取舍句型线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S10"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_single_most",
+      "kind": "regex",
+      "pattern": "\\b[Ss]ingle most\\b",
+      "note": "最高级措辞线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S10"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_absolutely_essential",
+      "kind": "regex",
+      "pattern": "\\b[Aa]bsolutely essential\\b",
+      "note": "强调词线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S10"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_it_is_important_to_note",
+      "kind": "regex",
+      "pattern": "\\b[Ii]t is important to note that\\b",
+      "note": "填充短语线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S06"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_it_is_worth_noting",
+      "kind": "regex",
+      "pattern": "\\b[Ii]t is worth noting that\\b",
+      "note": "英文过渡 / 开头短语线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S25"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_in_conclusion",
+      "kind": "regex",
+      "pattern": "\\b[Ii]n conclusion\\b",
+      "note": "结尾可预测总结线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S05"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_serves_as_testament",
+      "kind": "regex",
+      "pattern": "\\b[Ss]erves as a testament\\b",
+      "note": "夸大象征固定搭配线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S06"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_i_hope_this_helps",
+      "kind": "regex",
+      "pattern": "\\bI hope this helps\\b",
+      "note": "聊天机器人协作话术残留线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S06"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_certainly_heres",
+      "kind": "regex",
+      "pattern": "\\bCertainly! Here['’]s",
+      "note": "AI 风格开场白 / 标题线索（单源）；不要求后续边界，以适配来源表格中的连写。",
+      "exceptions": [],
+      "source_refs": ["S33"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_youre_absolutely_right",
+      "kind": "regex",
+      "pattern": "\\bYou['’]re absolutely right\\b",
+      "note": "谄媚 / 协作话术线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S06"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_let_me_know_if_youd_like",
+      "kind": "regex",
+      "pattern": "\\bLet me know if you['’]d like\\b",
+      "note": "协作话术残留线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S06"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_future_looks_bright",
+      "kind": "regex",
+      "pattern": "\\b[Tt]he future looks bright\\b",
+      "note": "空泛积极结尾线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S06"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_exciting_times_lie_ahead",
+      "kind": "regex",
+      "pattern": "\\bExciting times lie ahead\\b",
+      "note": "空泛积极结尾线索（单源）。",
+      "exceptions": [],
+      "source_refs": ["S06"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_crucial_to_note_that",
+      "kind": "regex",
+      "pattern": "[Cc]rucial to note that",
+      "note": "英文提示语线索（单源）；不要求后续边界，以适配来源表格中的连写。",
+      "exceptions": [],
+      "source_refs": ["S33"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "en_regex_in_todays_fast_paced_world",
+      "kind": "regex",
+      "pattern": "[Ii]n today['’]s fast-paced world",
+      "note": "英文万能开头线索（单源）；不要求前置边界，以适配来源表格中的连写。",
+      "exceptions": [],
+      "source_refs": ["S33"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "fmt_markdown_bold",
+      "kind": "format",
+      "pattern": "format:markdown-bold",
+      "note": "纯文本 / 小说正文中残留的 Markdown 加粗标记（**…**）；来源：humanizer 粗体过度、Pangram Markdown、anti-vibe-writing 满屏加粗。",
+      "exceptions": [],
+      "source_refs": ["S06", "S29", "S33"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "fmt_markdown_bullet_list",
+      "kind": "format",
+      "pattern": "format:markdown-bullet-list",
+      "note": "Markdown 项目符号 / 编号列表行（连续的列表行合并为一个块）；来源：Pangram Bullet lists、humanizer、anti-vibe-writing 列点。",
+      "exceptions": [],
+      "source_refs": ["S06", "S29", "S33"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "fmt_inline_header_list",
+      "kind": "format",
+      "pattern": "format:inline-header-list",
+      "note": "行内标题式竖排列表（例如“- **标题：** 内容”）；来源：humanizer 第 15 条（单源）。",
+      "exceptions": [],
+      "source_refs": ["S06"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "fmt_title_case_heading",
+      "kind": "format",
+      "pattern": "format:title-case-heading",
+      "note": "Markdown 章节标题全部主要单词首字母大写（Title Case）；中文正文一般不出现，英文标题/引文线索。",
+      "exceptions": [],
+      "source_refs": ["S06", "S26"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "fmt_emoji_decorated_line",
+      "kind": "format",
+      "pattern": "format:emoji-decorated-line",
+      "note": "行首 / 标题 / 项目符号后装饰表情符号；来源：humanizer 第 17 条、Pangram Emojis。中文小红书等平台表情符号属正常风格，仅对小说正文 / 纯文本线索。",
+      "exceptions": [],
+      "source_refs": ["S06", "S33"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "fmt_em_dash_overuse",
+      "kind": "format",
+      "pattern": "format:em-dash-overuse",
+      "note": "长破折号（—— / — / --）单篇出现 ≥3 次返回全部位置（来源阈值 3+ per article）。注意 2026 年多项来源指出新模型已减少破折号、人类反而更常用，本规则只作弱线索，不应当作作者身份证据。",
+      "exceptions": [],
+      "source_refs": ["S06", "S28", "S10", "S04", "S30", "S09"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "fmt_ordinal_sequence_cn",
+      "kind": "format",
+      "pattern": "format:ordinal-sequence-cn",
+      "note": "“首先……其次……最后……”按顺序在 200 字窗口内同现（每段跳转最多 200 字）；来源：去AI味润笔师、小红书写作清单、AI体、今日头条、AI味禁用词表、cn-humanizer、stop-slop-zh 等。",
+      "exceptions": [],
+      "source_refs": ["S07", "S08", "S11", "S12", "S17", "S19", "S20", "S36"],
+      "introduced_in": "2026-12-19.1"
+    },
+    {
+      "key": "fmt_list_of_three_en",
+      "kind": "format",
+      "pattern": "format:list-of-three-en",
+      "note": "英文三项并列（A, B, and C / A, B and C）；来源：Ascending Tricolon (Rule of Three)、Pangram Triads、humanizer Rule of Three、British Council Lists of three。三项并列在人类写作中亦常见，只作线索。",
+      "exceptions": [],
+      "source_refs": ["S27", "S05", "S06", "S33"],
+      "introduced_in": "2026-12-19.1"
+    }
+  ]
+}

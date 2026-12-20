@@ -62,12 +62,38 @@
 
 ## 三、状态提案与单章记忆
 
-- 严格解析：`{"events":[...],"memory":"..."}`；非法 JSON / 类型错 / 未声明字段 / 字段缺失 →
-  `STATE_PROPOSAL_INVALID`（BLOCKED）。只有 `{"events":[],"memory":""}` 是合法空结果。
+- 严格解析：`{"events":[...],"memory":"..."}`；非法 JSON / 类型错 / 未声明字段且缺 events 或 memory /
+  字段缺失 → `STATE_PROPOSAL_INVALID`（BLOCKED）。只有 `{"events":[],"memory":""}` 是合法空结果。
+  **顶层多余元数据字段不等于换协议（2026-12-18 修订）**：当 `events` 与 `memory` 两者都在且类型正确时，
+  顶层多出的未声明键（实测 `note`/`notes`/`unused`/`foreshadow_status`/`foreshadow_status_note`）只剥离、
+  不阻塞——但**非静默**：字段名写入 step detail `undeclared_fields`、决策
+  `STATE_PROPOSAL_UNDECLARED_FIELDS_DROPPED` 与 warning 事件（events/memory 本身仍按下面全部严格规则校验，
+  不裁剪任何事实）；缺 events 或 memory 任一仍按协议漂移停下（`UNDECLARED_FIELDS`）。
+  提示词写死「顶层只允许 events 与 memory 两个字段」。
   **条目级同样严格**：空对象 / 空 summary / summary 非字符串 / 未知 `kind` / 非法
   `foreshadow_status` → 同码停下；不再由 `proposeEvents` 的 `continue` 静默丢弃。
-  **超过协议上限（>8 条事件 / memory >4000 字）→ `STATE_PROPOSAL_TOO_LARGE`**：
+  **超过本章额度（>N 条事件 / memory >4000 字 / summary >500 字 / note >300 字）→ `STATE_PROPOSAL_TOO_LARGE`**：
+  N 按 **max(章节目标字数, 实际正文字数)** 缩放（1,000 字 → 10 条，每多 500 字 +2，封顶 20；见
+  `stateProposalEventCap`），提示词里的 "事件 0–N 条"、引擎 `parseProposalOutput` 与宿主 `proposeEvents({ maxEvents })`
+  用的是**同一个数字**（常量从 `engine.mjs` 导出，`server.js` 直接 import）。
+  **不静默裁剪**：宿主 `ocbAutopilotProposeEvents` / `ocbAutopilotProposeMemory` 不再 `slice(0, 8)` /
+  `slice(0, 500)` / `slice(0, 300)` / `slice(0, 4000)`，超限一律抛 `STATE_PROPOSAL_TOO_LARGE`
+  （`TOO_MANY_EVENTS` / `MEMORY_TOO_LONG` / `SUMMARY_TOO_LONG` / `NOTE_TOO_LONG`），空 summary / 非对象抛
+  `STATE_PROPOSAL_INVALID`；引擎校验宿主返回的 refs 数量必须等于解析出的事件数，否则 `PROPOSAL_REFS_MISMATCH`；
+  `wants.events/memory` 为真但宿主依赖缺失时在调用前抛 `PROPOSAL_DEP_NOT_WIRED`。
   不静默裁剪，因为少掉的那几条状态会无声消失，正是入账不完整的漂移入口。
+  （2026-12-13 真实成书实测：固定 8 条把一章 1000 字里正常抽出的 9 条真实状态判成违约，
+  整本书停在 `STATE_PROPOSALS`，只能靠作者点重试赌一次采样。）
+- **超限只纠正一轮，且必须可证明覆盖**：`STATE_PROPOSAL_TOO_LARGE` 在 `auto_repair !== false` 且本章未纠正过时，
+  优先 DSH 运行时修复、失败/被拒/不可用时同一轮至多回退一次普通模型纠正。每条 event 必须带 `covers`
+  （1 起始的原始事件序号）；`parseProposalCorrectionOutput` 要求所有 covers 合并后恰好覆盖
+  `1..originalCount` 每个下标一次（不重不漏、总数 === originalCount）、events ≤ 上限、memory/summary/note 不超限、
+  顶层无未知键；通过后**剥离 covers** 再按原 `parseProposalOutput` schema 校验（DSH 输出另过信封校验）。
+  纠正 1 次后仍不合法/仍超限 → 保留 `STATE_PROPOSAL_TOO_LARGE` 阻塞，绝不裁剪，落库 0 条。
+  `STATE_PROPOSAL_INVALID` 不自动改写（直接 BLOCKED）；`auto_repair=false` 不纠正；每章一次
+  （`proposal_correction_used` 持久化到 step detail，作者重试才由 `service.retryRun` 重置）。
+  **已知限制**：memory 超限只验收 ≤4000 字 + 提示词约束，无法机械证明合并后事实一条不丢；
+  summary/note 同样只按长度校验。
 - `issues` / `deferred` / `beats` 若**存在但类型不对**（例如 `issues` 是字符串），质检判据返回
   `INVALID_REPORT_SHAPE`（unknown）——不能把它读成空列表再判 pass。
 - `memory` 是**增量**：宿主以 `delta` 落 `story_memory_proposals`，settle 时走
@@ -120,3 +146,55 @@
   仍与正文同事务入账；提案抽取步骤不会重复计费。
 - 同一章重试：回执命中 → 回放；回执缺失但正文已变 → CAS 失败 → 停在安全检查点。
 - 回执写入成功即"已提交"；通知/索引失败只记为 `notification: deferred`，不回滚正文。
+- **作者重试只重置当前章的修复/纠正计数，不缓存失败尝试**：`service.retryRun` 重置
+  `PROSE_GENERATION` 的 `repairs_used` / `dsh_repair_attempts` / `advisory_repair_used` /
+  `dsh_attempted_fingerprints` / `dsh_applied_fingerprints` 与 `STATE_PROPOSALS`（若存在）的
+  `proposal_correction_used` / `proposal_correction_calls` / `dsh_repair_attempts`；已完成步骤、草稿与已付费
+  调用保留。DSH 指纹 `dshRepairFingerprint = sha256(JSON.stringify([runId, chapterId, failureCode,
+  inputHash, proposalHash]))` 每章同指纹最多一次 DSH 尝试；只有成功且真正被应用为候选正文的结果才写
+  `dsh_applied_fingerprints`，失败/被拒的尝试不写入、不缓存。
+
+## 六、自动修复闭环与运行时 DSH 修复（不静默、不复用旧结论）
+
+- **问题三分，不可改写就停**：`classifyGateIssues` 分 `blocking`（major/critical）、`advisory`（minor 且属于
+  `ADVISORY_FIXABLE_CODES`）与 `unfixable`（blocking 中不在 `FIXABLE_BLOCKING_CODES` 的项，如
+  `BLUEPRINT_AS_PROSE` 或未登记的新阻断码）。存在 `unfixable` → 不发起修复直接 `QUALITY_GATE_FAILED`
+  BLOCKED，不烧修复预算。建议修复只收能靠改写正文消除的 minor 码（`REDLINE_HITS` / `TIC_OVERUSE`
+  仅在 minor 档进建议修复）。
+- **修复后必须重跑全部检查**：阻断修复的每一轮（DSH 优先、模型回退共享同一轮 `repairs_used`）先保存新草稿，
+  再重新执行 `#runGates`（红线 / 连续性 / 质量）；建议修复同样先存新草稿再复验。**绝不在旧结论上提交**。
+- **unknown 不得变通过**：红线/连续性 `unknown` 直接停（`REDLINE_SCAN_UNKNOWN` / `CONTINUITY_CHECK_UNKNOWN`），
+  修复或提交都不会把它变成 `pass`；建议修复复验出现 `unknown` 也判变差并回滚原稿重跑门禁。
+  连续性 `warning` 映射为 minor `CONTINUITY_WARNING`（带 `upper` 上限），修复长度上限取
+  `min(floor(目标×1.8), 连续性上限)`，避免修完仍踩更严格的告警线。
+- **建议修复变差回滚**：五项判据任一成立即回滚——advisory 数量增加、出现任何 major/critical、红线或连续性
+  unknown、红线命中数增加、目标字数偏离度变大。回滚恢复原稿与旧 `draft_id`（新草稿保留为未应用历史，不删除），
+  记 `QUALITY_ADVISORY_REPAIR_REVERTED`，并以原稿重跑门禁取最终结论；接受则以复验结论为准，记
+  `QUALITY_ADVISORY_REPAIR_APPLIED`。每章最多一次建议修复（`advisory_repair_used` 持久化）；
+  `auto_repair=false` 或预算用尽 → `QUALITY_ADVISORY_REPAIR_SKIPPED`，不调用、不阻断。
+- **DSH 只读隔离，不写库**：`runtime-fix.mjs` 纯函数负责提示词、严格解析、covers 校验与指纹；宿主
+  `ocbAutopilotCallDshRepair` 复用 `runHarnessTaskWithProgress`，但每次调用隔离：临时空 cwd（用后清理）、
+  `novel` profile + `buildIsolatedRepairPatch()`（禁用 `tool-fs`、`tool-fs-search`、`tool-bash`、
+  `openviking-memory-runtime`、`novel-quality-auditor`，`system-prompt` 覆盖为只读修复角色）、
+  `taskPatch` 与模型覆盖合并成单个 `--patch`（物化失败 fail-closed）、占 `HARNESS_CONCURRENCY` 槽位且槽满
+  `HARNESS_BUSY` 不排队（同轮回退模型）。DSH 只返回文本：正文由引擎走 `saveDraft` + 提交事务，提案由宿主
+  `proposeEvents` / `proposeMemory` 落 pending，均走既有 CAS、回执、门禁复核与作者授权口径；不写正式正文、
+  不写状态正典、不发审批。
+- **宿主严格校验 / 复验 fail-closed**：DSH 输出必须通过 `parseDshRepairResult`——只允许 ```json 围栏、字段
+  白名单（prose：`kind/run_id/chapter_id/text`；proposal_correction：`kind/run_id/chapter_id/events/memory`）、
+  `kind` 匹配、`run_id`/`chapter_id` 回显一致（错作品/错章拒绝）、正文非空且 ≤ 30000 字；
+  提案纠正再过 `parseProposalCorrectionOutput`（covers 覆盖 + 限额）与 `parseProposalOutput`；正文修复结果与
+  建议修复结果都必须经门禁复验，提交端仍按 `gates.text_sha256` 与 `style_only` 例外码双向相等复核；蓝图满足
+  既有解析与越界校验（DSH 修复不改蓝图，蓝图越界仍走 `BLUEPRINT_OUT_OF_SCOPE`）。任何不符 →
+  `DSH_REPAIR_REJECTED` / `DSH_REPAIR_FAILED` → 同轮回退模型；模型也修不好就保持原阻塞，绝不把「已请求修复」
+  当「已修复」。门禁类错误（预算/次数/定价/run 不存在）与取消不回落模型，原样上抛。
+- **残留与例外如实透出**：COMMIT step `detail` 写 `quality_exception`（仅 `'style_only'` 或 `''`）、
+  `style_exception_codes` 与 `auto_fix: { attempts, dsh_attempts, resolved_codes, remaining_codes,
+  exception_codes }`；correctness 阻断一律 BLOCKED，只有仅剩 `tier:'style'` 阻断项且预算用尽才带风格例外提交。
+  `remaining_codes` 不阻断但必须进入 preview、完成页与 `auto_fix_log`，不得显示成「全部通过」；
+  `auto_fix_log` 只含 `{decision, chapter_id, reason, created_at}` 白名单（最多最近 100 条），**不含 prompt /
+  正文 / 密钥**；旧运行无这些字段时 preview 给 `null / '' / []`，界面保持旧文案。
+- **费用与闸门边界**：DSH、纠正、建议修复调用都经 `#callPaid`，共用预算预占、`api_call_limit`、usage 记账与
+  取消检查；DSH usage 未知时按 `run.model || 'deepseek-flash'` 保守估算并记 `usage_available=0`
+  （`actual_cost_micros=null`，实际费用未知，绝不当 0）；`auto_repair=false` 时 `maxRepairs=0`，不发起任何
+  修复 / DSH / 纠正 / 建议修复调用。

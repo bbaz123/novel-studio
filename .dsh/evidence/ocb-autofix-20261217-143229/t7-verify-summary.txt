@@ -1,0 +1,7 @@
+﻿# T7 验收记录
+- node .p1-baseline/verify-phase-map.mjs -> exit 0（OCB2 阶段已登记，docs/phase-map.md 由 --write 生成，128324 字节一致）
+- node .p1-baseline/check-utf8.mjs -> exit 0（扫描 1983 文件，非法 UTF-8 0）
+- node .p1-baseline/test-task-settings.mjs -> exit 0（通过 50 / 失败 0）
+- node .p1-baseline/test-model-switch-gate.mjs -> exit 0（通过 36 / 失败 0）
+- 说明：harness.js 增加 taskPatch 后，两处静态接线断言从 !taskSettings 改为 !modelOverrideByPatch（语义等价：只有模型覆盖未由 --patch 承担时才回退全局改写互斥）；由 lead 在 T7 范围内更新并复跑通过。
+- scripts/ci-offline-checks.mjs 已登记 scripts/test-one-click-book-runtime-fix.mjs；docs（ai-mode / anti-drift / CHANGELOG）已同步。

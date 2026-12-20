@@ -15,6 +15,9 @@
 - ZIP 写入器：`export/zip.mjs`（deflateRaw + CRC32，不支持 ZIP64，超限报错）。
 - 每种产物在 `manifest/deliverable-manifest.json` 记 `kind / sha256 / producer / tool_version`。
 - **PDF 缺 Edge 时**：`unsupported: ["pdf"]`，不生成空文件；有 Edge 但渲染失败 → 真实错误（不降级）。
+- **PDF 打印等待有上限**：默认 45 秒（`NOVELSTUDIO_PDF_RENDER_TIMEOUT_MS` 可覆盖，钳制 5 秒–5 分钟）。
+  超时（`PDF_RENDER_TIMEOUT`）与"进程提前退出/没产出文件"（`PDF_RENDER_FAILED`）都快速返回；
+  旧实现用 `execFileSync(timeout: 120_000)`，Edge 起不来时会同步等满 120 秒，界面像假死。
 - 实测（4 章书）：`book.md 1249B / book.docx 2216B / book.epub 3593B / book.pdf 56563B`。
 - 结构校验（python `zipfile`）：docx `testzip=None`、部件 `[Content_Types].xml / _rels/.rels / word/document.xml / docProps/core.xml`；
   epub `testzip=None`、首条 `mimetype compress_type=0`、4 个章节 XHTML 齐全。
@@ -23,6 +26,8 @@
 ### 踩过的坑（已修，防回退）
 
 1. **Edge 退出码 0 但 PDF 还没落盘**：必须同步轮询文件大小稳定（`Atomics.wait` 实现 sleep），立刻 stat 会误报“未产出”。
+   现在走 `spawnSync`（显式超时 + `killSignal`）而不是 `execFileSync`：进程退出即返回，
+   退出后仍要等落盘稳定；Edge 起不来时按超时终止，不拖成 120 秒假死。
 2. **相对路径会被 Edge 静默丢弃**（退出码 0 没文件）：`workDir` 与 `--print-to-pdf` 必须绝对路径，HTML 用 `pathToFileURL`。
 3. **`msedge --version` 在中文系统返回本地化提示而非版本号**：不编造版本，退回文件指纹（`file-mtime + size`）写入 `tool_version`。
 

@@ -10,11 +10,11 @@ Novel Studio is an open-source, **local-first AI novel writing studio** for long
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node.js 22.13+](https://img.shields.io/badge/Node.js-%E2%89%A522.13-339933?logo=node.js&logoColor=white)](package.json)
 [![Zero npm dependencies](https://img.shields.io/badge/npm%20dependencies-0-2ea44f)](package.json)
-[![Version 1.3.2](https://img.shields.io/badge/version-1.3.2-blue)](https://github.com/bbaz123/novel-studio/releases/tag/v1.3.2)
+[![Version 1.3.3](https://img.shields.io/badge/version-1.3.3-blue)](https://github.com/bbaz123/novel-studio/releases/tag/v1.3.3)
 
 **English** · [简体中文](README.zh-CN.md) · [Getting started (中文)](docs/新手入门.md) · [Changelog](docs/CHANGELOG.md)
 
-> **Release status:** the current release is **v1.3.2 (stable)** — see [Releases](https://github.com/bbaz123/novel-studio/releases/tag/v1.3.2) and [`package.json`](package.json). This README describes the repository's default branch, `Experimental-Version-v1.0`, the ongoing development line for that release (not the older `main` branch).
+> **Release status:** the current release is **v1.3.3 (stable)** — see [Releases](https://github.com/bbaz123/novel-studio/releases/tag/v1.3.3) and [`package.json`](package.json). This README describes the repository's default branch, `Experimental-Version-v1.0`, the ongoing development line for that release (not the older `main` branch).
 >
 > **One-click book caveat:** the AI autopilot was changed after v1.2.7 (continuity tri-state, mandatory-context checks, atomic proposal + prose commit) and is **not re-tested end to end in this release** — no paid book run was performed against the changed pipeline. If you plan to use it, start with a short chapter range and check the cost and output yourself.
 

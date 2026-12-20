@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { db, withTransaction, inTransaction, migrationDiagnostics } from './db.js';
-import { isHarnessAvailable, isHarnessBuilt, runHarnessTaskWithProgress, modelSwitchLoad, harnessRuntimeInfo, setHarnessRepoOverride, looksLikeDshRepo, bootstrapHarnessSettings, dshSettingsPath, readDshCredential, writeDshCredential } from './harness.js';
+import { isHarnessAvailable, isHarnessBuilt, runHarnessTaskWithProgress, modelSwitchLoad, harnessRuntimeInfo, setHarnessRepoOverride, looksLikeDshRepo, bootstrapHarnessSettings, dshSettingsPath, readDshCredential, writeDshCredential, buildIsolatedRepairPatch, DSH_PROFILE } from './harness.js';
 import { readZip } from './zip-reader.mjs';
 import * as ImportGuard from './ai/import/guard.mjs';
 import { htmlToPlain, plainText, plainTextHead, plainTextTail } from './text-utils.js';
@@ -31,7 +31,19 @@ import * as NovelIndexStore from './ai/novel-index/store.mjs';
 import { planAndExecute as runRetrievalPlan } from './ai/novel-index/plan.mjs';
 import { layerContribution, recallHitContribution, omittedRecallContribution, dshContribution, dshBundleRuleEntries, buildContributionRecord, recordContributions, latestContributions, listContributions, findDuplicateLayer } from './ai/context/contributions.mjs';
 import { editingRuleCatalog, resolveEditingSelection, editingSelectionToSettings, buildEditingRuleBlock } from './ai/editing/rules.mjs';
-import { scanEditing } from './ai/editing/scan.mjs';
+import { scanEditing, STORY_SHAPE_RULE_IDS } from './ai/editing/scan.mjs';
+// 作者自定义正则的灾难性回溯静态检查（CR-30）与自定义规则的短文本扫描上限。
+import { checkRedlineRegexSafety, CUSTOM_REGEX_TEXT_MAX_CHARS } from './ai/editing/regex-safety.mjs';
+// AI 味检测与改写复核（2026-12-16）：只做确定性结果的整理与前后对照，不调模型、不写库。
+import { buildDetection as buildAiFlavorDetection, compareDetections as compareAiFlavorDetections } from './ai/editing/ai-flavor.mjs';
+// 版本化红线目录（T15 / 2026-12-19）：legacy 28 条 + G6 有来源 130 条合并成唯一目录；
+// server.js 的种子、listRedlines 来源信息、风格契约渲染、扫描器都从这里取，避免两份清单漂移。
+import {
+  REDLINE_CATALOG_VERSION, LEGACY_DEFAULT_REDLINES, REDLINE_CATALOG, catalogEntryFor, legacyEntryFor,
+  sourceDetailsOf, provenanceOf, isValidFormatPattern, KNOWN_FORMAT_IDS, formatDisplayLabel,
+} from './ai/editing/redline-catalog.mjs';
+// format 红线的执行器（与 G6 ai-flavor-formats.mjs 同一份实现；扫描与保存校验共用）。
+import { runAiFlavorFormat } from './ai/editing/ai-flavor-formats.mjs';
 // E03：审稿报告的结构化与**引用核验**（复用 E04 的判定，不另写一套）。
 import { structureReviewReport, resolveReviewQuoteBase } from './ai/editing/narrative-review.mjs';
 // 2026-10-23：审稿底本指纹（`base_hash` 与修稿快照同算法；另存 sha256 强摘要）。
@@ -109,6 +121,14 @@ import { buildMandatoryItems, buildMandatoryBlock, mandatoryDeliveryProblems, MA
 // public/quality-strict.js（无构建步骤，不能 ESM import），两边由离线用例对拍防漂移。
 import { assertCommitGate, styleExceptionCovers } from './ai/quality/strict-report.mjs';
 import { commitChapterAtomically } from './ai/one-click-book/autopilot/commit.mjs';
+// 状态提案限额常量的单一来源（T2 起由 engine.mjs 导出）：宿主端校验与引擎解析必须用同一个数字，
+// 否则会出现「解析放行、宿主静默裁剪」的漂移（旧宿主 slice 8 / 500 / 300 / 4000 的根因）。
+import {
+  STATE_PROPOSAL_MAX_EVENTS_CAP,
+  STATE_PROPOSAL_MAX_MEMORY_CHARS,
+  STATE_PROPOSAL_MAX_SUMMARY_CHARS,
+  STATE_PROPOSAL_MAX_NOTE_CHARS,
+} from './ai/one-click-book/autopilot/engine.mjs';
 // R01：真实 SDK 子进程通道（默认关闭；未设 NOVELSTUDIO_SDK_ROUTE 时行为与改造前逐字一致）。
 import { runSdkAnalysis, routeShapeFor } from './ai/runtime/sdk-route.mjs';
 import { recordIntent as recordAnalysisIntent } from './ai/jobs/queue-store.mjs';
@@ -117,6 +137,11 @@ import { createDispatcher, reconcileOnStart } from './ai/jobs/dispatcher.mjs';
 import { createProjectionOutbox, drainUntilIdle } from './server/services/projection-outbox.mjs';
 import { buildCompressionPrompt } from './ai/memory-compress-prompt.mjs';
 import { editDistance } from './ai/edit-distance.mjs';
+// 题材边界与设定变更集（2026-12-19，G1）：题材契约（唯一内容硬门禁）/ 变更项校验 / 变更集存储。
+// 题材边界只能由作者设置；AI 在题材内的设定修改走 change set 通道（adopt / OCB commit 同事务应用）。
+import { normalizeGenreInput, resolveWorkContract } from './ai/genre/contract.mjs';
+import { createCanonStore } from './ai/canon/store.mjs';
+import { normalizeChanges as normalizeCanonChanges, normalizeDecisions as normalizeCanonDecisions, buildChangesBlock } from './ai/canon/changes.mjs';
 // 2026-09-22 报告 · 第 1 步：审稿前的**零 token 确定性连续性预检**。
 // 检查项与阈值立场写在 ai/continuity-guard.mjs 的文件头；这里只做接线与存储。
 import { findingKey, computePlotlineHealth, resolvePlotlineStallThreshold } from './ai/continuity-guard.mjs';
@@ -676,6 +701,133 @@ function touchWork(workId) {
   }
 }
 
+// ── 题材契约 / 设定变更集 / 叙事块（2026-12-19，G1 接线）─────────────────────────
+// 变更集存储复用宿主的同一个 db/prepare/now 与**深度感知事务原语**（嵌套走 SAVEPOINT）：
+// adopt / OCB commit 在自己的 withTx 里直接调 canonStore.applyChangeSetTx，不会二次 BEGIN。
+const canonStore = createCanonStore({ db, prepare, now, withTx: (fn) => withTransaction(fn) });
+
+/** 作品题材契约（不自动写库：缺字段按文本推断，GET 只读返回）。作品不存在返回 null。 */
+function genreContractOfWork(workId) {
+  const work = prepare('SELECT * FROM works WHERE id = ?').get(Number(workId));
+  return work ? resolveWorkContract(work) : null;
+}
+
+/**
+ * 叙事块（G4 模块）的懒加载：ai/narrative/index.mjs 尚未落盘或加载失败时降级为空块，
+ * **绝不让 server 启动/上下文端点因为它崩掉**。`genre` 块由本文件按题材契约单独生成。
+ */
+let narrativeModule = null;
+async function loadNarrativeModule() {
+  if (narrativeModule) return narrativeModule;
+  const file = path.join(__dirname, 'ai', 'narrative', 'index.mjs');
+  try {
+    if (!fs.existsSync(file)) return null;
+    const mod = await import('./ai/narrative/index.mjs');
+    if (mod && typeof mod.buildNarrativeBlocks === 'function') {
+      narrativeModule = mod;
+      return mod;
+    }
+    return null;
+  } catch (e) {
+    log({ level: 'warn', layer: 'ai', kind: 'narrative_module_unavailable', message: `叙事模块加载失败，narrative_blocks 按空块降级：${e.message}` });
+    return null;
+  }
+}
+
+function emptyNarrativeBlocks(genreBlock = '') {
+  return { genre: String(genreBlock || ''), rhythm: '', threads: '', foreshadow: '' };
+}
+
+/**
+ * 生成 narrative_blocks = {genre, rhythm, threads, foreshadow}（契约 §3）。
+ * 纯字符串拼装、不动 assembled / 层预算；G4 模块不可用时 rhythm/threads/foreshadow 为空串。
+ */
+async function buildNarrativeBlocksFor({ workId, chapterId = null, work = null, contract = null, planChapters = null, openForeshadows = null, temporalCursor = null }) {
+  const row = work || prepare('SELECT * FROM works WHERE id = ?').get(Number(workId));
+  const genreBlock = contract ? String(contract.block || '') : (row ? resolveWorkContract(row).block : '');
+  const empty = emptyNarrativeBlocks(genreBlock);
+  if (!row) return empty;
+  const mod = await loadNarrativeModule();
+  if (!mod) return empty;
+  try {
+    const plotlines = prepare('SELECT * FROM plotlines WHERE work_id = ? ORDER BY position ASC, id ASC').all(Number(workId));
+    // 只查「有没有正文」布尔值，不把全书章节正文读进内存（CR-26）；threads.mjs 消费 has_content。
+    const chapters = prepare(`
+      SELECT id, work_id, volume_id, plotline_id, title, summary, position,
+        CASE WHEN TRIM(COALESCE(content, '')) <> '' THEN 1 ELSE 0 END AS has_content
+      FROM chapters WHERE work_id = ? ORDER BY position ASC, id ASC
+    `).all(Number(workId));
+    // 调用方（buildNovelContext）已按当前时态游标过滤过 openForeshadows 时直接复用；
+    // 否则自己查，并在有游标时过滤——未来章节的伏笔不得注入上下文（CR-24）。
+    let effectiveOpenForeshadows;
+    if (Array.isArray(openForeshadows)) {
+      effectiveOpenForeshadows = openForeshadows;
+    } else {
+      const rawOpen = prepare(`
+        SELECT id, chapter_id, kind, summary, payload, foreshadow_status, resolves_event_id, created_at
+        FROM story_events WHERE work_id = ? AND kind = 'foreshadow'
+          AND COALESCE(foreshadow_status, '') NOT IN ('resolved', 'dropped')
+        ORDER BY id ASC
+      `).all(Number(workId));
+      if (temporalCursor && temporalCursor.enabled && temporalCursor.ok !== false) {
+        effectiveOpenForeshadows = StoryState.Temporal.filterRowsByCursor(rawOpen, temporalCursor, {
+          chapterIdOf: (e) => e.chapter_id, label: 'foreshadow',
+        }).kept;
+      } else {
+        effectiveOpenForeshadows = rawOpen;
+      }
+    }
+    const out = mod.buildNarrativeBlocks({
+      work: { ...row, genre_contract: contract || resolveWorkContract(row) },
+      plotlines, chapters,
+      currentChapterId: chapterId ? Number(chapterId) : null,
+      planChapters: Array.isArray(planChapters) ? planChapters : [],
+      openForeshadows: effectiveOpenForeshadows,
+      // 契约块已作为 narrative_blocks.genre 顶层返回；不再附进 rhythm 末尾，避免同一块在提示词里重复。
+    });
+    return {
+      genre: genreBlock,
+      rhythm: String(out?.rhythm || ''),
+      threads: String(out?.threads || ''),
+      foreshadow: String(out?.foreshadow || ''),
+    };
+  } catch (e) {
+    log({ level: 'warn', layer: 'ai', kind: 'narrative_blocks_failed', message: `叙事块生成失败（work ${workId}）：${e.message}；按空块降级` });
+    return empty;
+  }
+}
+
+/** 变更集路由的统一错误出口：只把 CanonError 转成 4xx（带机器可判 code/errors）；其它错误交回外层 500。 */
+function canonRouteError(res, e) {
+  if (e && e.name === 'CanonError') {
+    return sendError(res, Number(e.status) || 400, e.message || '设定变更失败', {
+      code: e.code || 'CANON_ERROR',
+      ...(Array.isArray(e.errors) ? { errors: e.errors } : {}),
+      ...(e.detail ? { detail: e.detail } : {}),
+    });
+  }
+  throw e;
+}
+
+/** 变更集 impact 之后通知 OpenViking 增量同步（按 target 映射到既有资源类型；失败不影响主流程）。 */
+function notifyCanonTargets(workId, changeSet) {
+  const items = Array.isArray(changeSet?.items) ? changeSet.items : [];
+  const seen = new Set();
+  const resourceOf = (target) => ({
+    character: 'characters', character_relation: 'relations', world_entry: 'world_entries', term: 'terms',
+    plotline: 'plotlines', foreshadow: 'events', story_event: 'events', story_memory: 'story_memory',
+  }[target] || '');
+  for (const item of items) {
+    const resource = resourceOf(item.target);
+    if (!resource) continue;
+    const entityId = Number(item.applied_entity_id || item.target_id) || null;
+    const key = `${resource}:${entityId || ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    try { notifyChange(resource, { workId: Number(workId), id: entityId || Number(workId) }); } catch (_) { /* 同步是旁路 */ }
+  }
+}
+
 function getAppSettingDb(key, fallback = '') {
   const row = prepare('SELECT value FROM app_settings WHERE key = ?').get(key);
   return row ? String(row.value) : fallback;
@@ -850,13 +1002,16 @@ async function openVikingStatusPayload() {
 // ---------- 通用 CRUD ----------
 // 集中管理各资源的表名、字段、排序和默认值，避免多个地方重复定义。
 const RESOURCE_CONFIG = {
-  works: { table: 'works', order: 'id DESC', fields: ['title', 'description', 'author_note', 'default_chapter_words', 'total_chapters', 'story_structure', 'narrative_pov', 'style_positive', 'outline_json'], defaults: { description: '', author_note: '', default_chapter_words: 2000, total_chapters: 0, story_structure: '', narrative_pov: '', style_positive: '', outline_json: '' } },
+  // 2026-12-19：works 追加题材字段（genre/world_mode/tone_json/genre_source），供通用 CRUD 写入；
+  // 作者设置题材边界走专用 PUT /api/novel/genre_contract（那里会规范化 + 记录 genre_source='manual'）。
+  works: { table: 'works', order: 'id DESC', fields: ['title', 'description', 'author_note', 'default_chapter_words', 'total_chapters', 'story_structure', 'narrative_pov', 'style_positive', 'outline_json', 'genre', 'world_mode', 'tone_json', 'genre_source'], defaults: { description: '', author_note: '', default_chapter_words: 2000, total_chapters: 0, story_structure: '', narrative_pov: '', style_positive: '', outline_json: '', genre: '', world_mode: '', tone_json: '{}', genre_source: '' } },
   volumes: { table: 'volumes', order: 'position ASC, id ASC', fields: ['work_id', 'title', 'summary', 'position'], defaults: { summary: '', position: 0 } },
   plotlines: { table: 'plotlines', order: 'position ASC, id ASC', fields: ['work_id', 'title', 'kind', 'summary', 'position'], defaults: { summary: '', position: 0 } },
   chapters: { table: 'chapters', order: 'position ASC, id ASC', fields: ['work_id', 'volume_id', 'plotline_id', 'parent_id', 'title', 'summary', 'content', 'author_note', 'blueprint_json', 'detail_json', 'target_words', 'context_character_ids', 'position'], defaults: { summary: '', content: '', author_note: '', blueprint_json: '', detail_json: '', target_words: 0, context_character_ids: '', position: 0 } },
   categories: { table: 'categories', order: 'position ASC, id ASC', fields: ['work_id', 'name', 'color', 'position'], defaults: { color: '#6366f1', position: 0 } },
   terms: { table: 'terms', order: 'updated_at DESC, id DESC', fields: ['work_id', 'category_id', 'title', 'content', 'tags'], defaults: { content: '', tags: '' } },
-  characters: { table: 'characters', order: 'name ASC', fields: ['work_id', 'name', 'identity', 'appearance', 'personality', 'background', 'status', 'avatar_color', 'mes_example', 'tags', 'system_prompt', 'aliases'], defaults: { identity: '', appearance: '', personality: '', background: '', status: '', avatar_color: '#8b5cf6', mes_example: '', tags: '', system_prompt: '', aliases: '' } },
+  // archived：角色删除采用归档（archived=1，可恢复）；通用 CRUD 可读写该列，canon remove 写它。
+  characters: { table: 'characters', order: 'name ASC', fields: ['work_id', 'name', 'identity', 'appearance', 'personality', 'background', 'status', 'avatar_color', 'mes_example', 'tags', 'system_prompt', 'aliases', 'archived'], defaults: { identity: '', appearance: '', personality: '', background: '', status: '', avatar_color: '#8b5cf6', mes_example: '', tags: '', system_prompt: '', aliases: '', archived: 0 } },
   relations: { table: 'character_relations', order: 'id ASC', fields: ['work_id', 'from_character_id', 'to_character_id', 'relation', 'description'], defaults: { relation: '', description: '' } },
   plotline_characters: { table: 'plotline_characters', order: 'id ASC', fields: ['work_id', 'plotline_id', 'character_id', 'status', 'notes'], defaults: { status: '', notes: '' } },
   world_entries: { table: 'world_entries', order: 'position ASC, id ASC', fields: ['work_id', 'title', 'content', 'keywords', 'is_pinned', 'priority', 'position'], defaults: { content: '', keywords: '', is_pinned: 0, priority: 50, position: 0 } },
@@ -1102,7 +1257,7 @@ function search(q, workId) {
   // 关系行只存角色 id，这里补上双方姓名，检索结果才对模型可读。
   const charNames = new Map();
   if (workId) {
-    for (const c of prepare('SELECT id, name FROM characters WHERE work_id = ?').all(workId)) charNames.set(c.id, c.name);
+    for (const c of prepare('SELECT id, name FROM characters WHERE work_id = ? AND COALESCE(archived, 0) = 0').all(workId)) charNames.set(c.id, c.name);
   }
   const relations = rank(
     queryRows('character_relations', ['relation', 'substr(description,1,2000)']).map((r) => ({
@@ -1210,7 +1365,7 @@ const AI_REQUEST_TIMEOUT_MS = LONG_AI_TIMEOUT_MS;
 // confirm / bootstrap 是作者动作，模型侧 403；确认前不写任何正式状态）。PUT /api/novel/state/temporal 启用
 // 改为迁移门禁（缺表/缺索引 → 503，不吞错误继续跑），启用即登记迁移版本，响应新增 migration 与首次启用的
 // enable_scope（预算 + 待重建范围）；未开启作品不触发额外模型调用、旧上下文不变；插件工具/端点面不变，无新表。
-const HOST_CONTRACT_VERSION = '1.23.0';
+const HOST_CONTRACT_VERSION = '1.24.0';
 
 // 非流式 AI 响应的字节上限（P09，2026-10-18）。
 // 旧实现直接 `await resp.text()`：provider 返回异常大响应（或错误页）时，进程会把整段
@@ -2379,7 +2534,7 @@ async function compressStoryMemory(workId, onChunk, signal) {
   // 从而把它排除在零损失护栏之外。该读取仅发生在显式记忆压缩/护栏路径，不进常规生成上下文。
   const chapters = prepare(`SELECT title, summary, content
     FROM chapters WHERE work_id = ? ORDER BY position ASC, id ASC`).all(workId);
-  const characters = prepare('SELECT name, identity, personality, status FROM characters WHERE work_id = ? ORDER BY name ASC').all(workId);
+  const characters = prepare('SELECT name, identity, personality, status FROM characters WHERE work_id = ? AND COALESCE(archived, 0) = 0 ORDER BY name ASC').all(workId);
   const worlds = prepare('SELECT title, content FROM world_entries WHERE work_id = ? ORDER BY position ASC, id ASC').all(workId);
 
   // 作品规模（正文总字数）：护栏的字数下限按它分档（2026-09-20 用户规格）。
@@ -2495,7 +2650,7 @@ compressStoryMemory = traceFn('compressStoryMemory（压缩长期记忆）', com
 function agentMemoryGuardOf(workId, summary) {
   const chapters = prepare(`SELECT title, summary, content
     FROM chapters WHERE work_id = ? ORDER BY position ASC, id ASC`).all(workId);
-  const characters = prepare('SELECT name FROM characters WHERE work_id = ? ORDER BY name ASC').all(workId);
+  const characters = prepare('SELECT name FROM characters WHERE work_id = ? AND COALESCE(archived, 0) = 0 ORDER BY name ASC').all(workId);
   const worldEntries = prepare('SELECT title FROM world_entries WHERE work_id = ? ORDER BY position ASC, id ASC').all(workId);
   const chapterText = chapters.map((c) => `【${c.title}】${c.summary || ''} ${plainText(c.content || '')}`).join('\n');
   // 作品规模一并传入：字数下限按它自适应（2026-09-20）。
@@ -2541,7 +2696,8 @@ function namesOfCharacter(c) {
 // opts：{ plotlineId, corpus, extraTexts, recentSummaries }
 function selectSceneCharacters(workId, opts = {}) {
   // T5：允许调用方传入「已按游标过滤」的角色行（启用时态引擎时默认只带已登记角色）。
-  const all = Array.isArray(opts.characters) ? opts.characters : prepare('SELECT * FROM characters WHERE work_id = ? ORDER BY name ASC').all(workId);
+  // 默认只取未归档角色（archived=1 = 已归档，可恢复；不参与出场选择）。
+  const all = Array.isArray(opts.characters) ? opts.characters : prepare('SELECT * FROM characters WHERE work_id = ? AND COALESCE(archived, 0) = 0 ORDER BY name ASC').all(workId);
   const scores = new Map();
   const add = (id, pts) => scores.set(id, (scores.get(id) || 0) + pts);
   const hitsOf = (c, text) => namesOfCharacter(c).reduce((sum, nm) => sum + countNameHits(nm, text), 0);
@@ -2765,6 +2921,10 @@ function buildAIContext(chapterId) {
   const redlineRows = listRedlines(work.id);
   const targetWords = (Number(chapter.target_words) > 0 ? Number(chapter.target_words) : 0)
     || Number(work.default_chapter_words) || 2000;
+  // 题材契约 / 反馈（2026-12-19，additive）：只读附加字段，不进 assembled、不改层预算。
+  const genreContract = resolveWorkContract(work);
+  let canonFeedback = [];
+  try { canonFeedback = canonStore.recentFeedbackText(work.id, 20); } catch (_) { canonFeedback = []; }
 
   return {
     _chapter: chapter, // 内部字段：供 /api/ai_context 复用原始章节行做语义召回，返回前删除
@@ -2788,7 +2948,13 @@ function buildAIContext(chapterId) {
     redlines: redlineRows.map((r) => ({ kind: r.kind, pattern: r.pattern, note: r.note, exceptions: Array.isArray(r.exceptions) ? r.exceptions : [] })),
     style_contract: renderStyleContract(redlineRows, work.style_positive || ''),
     work_author_note: replaceVars(work.author_note || ''),
-    chapter_author_note: replaceVars(chapter.author_note || '')
+    chapter_author_note: replaceVars(chapter.author_note || ''),
+    // 2026-12-19（additive，契约 §3）：题材契约 / 叙事块 / 作者反馈。
+    // 同步版本无法 await 动态 import：narrative_blocks 的 rhythm/threads/foreshadow 先留空，
+    // /api/ai_context 会用 buildNovelContext 的完整结果覆盖（同一份 work/chapter）。
+    genre_contract: genreContract,
+    narrative_blocks: emptyNarrativeBlocks(genreContract.block),
+    canon_feedback: canonFeedback
   };
 }
 
@@ -2800,56 +2966,89 @@ buildAIContext = traceFn('buildAIContext（UI 预览上下文）', buildAIContex
 // ---------- 创作内核：写作红线 / 事件账本 / 记忆版本 / 场景上下文 ----------
 // 供 dsh 创作插件与后续 UI 调用；生成前取上下文、生成后扫描红线、落事件与记忆快照。
 
-const DEFAULT_REDLINES = [
-  { kind: 'word', pattern: '微微', note: 'AI 高频微动作词，尤其“微微一愣/微微一笑”连击，慎用' },
-  { kind: 'word', pattern: '缓缓', note: '慢动作万能前缀，易显拖沓' },
-  { kind: 'word', pattern: '不禁', note: '典型 AI 腔触发词，慎用' },
-  { kind: 'word', pattern: '仿佛', note: '比喻万能引子，一个段落内至多一次' },
-  { kind: 'word', pattern: '眸', note: '眸/眼眸/眼底堆砌是 AI 腔重灾区' },
-  { kind: 'word', pattern: '嘴角', note: '嘴角微表情模板（勾起/上扬/弧度）' },
-  { kind: 'word', pattern: '一抹', note: '“一抹 X”万能量词（神色/笑意/弧度）' },
-  { kind: 'word', pattern: '不由得', note: 'AI 腔触发词，慎用' },
-  { kind: 'word', pattern: '心中一动', note: '情绪套话' },
-  { kind: 'word', pattern: '心念电转', note: '情绪套话' },
-  { kind: 'word', pattern: '波澜不惊', note: '装逼套话' },
-  { kind: 'word', pattern: '深不可测', note: '装逼套话' },
-  { kind: 'word', pattern: '不怒自威', note: '装逼套话' },
-  { kind: 'word', pattern: '眼神一凝', note: '反应套话' },
-  { kind: 'word', pattern: '沉声道', note: '对话标签套话，改用动作/语气代替' },
-  { kind: 'word', pattern: '冷冷道', note: '对话标签套话' },
-  { kind: 'word', pattern: '冷哼一声', note: '高频反应模板' },
-  { kind: 'word', pattern: '空气仿佛凝固', note: '场景停顿模板句' },
-  { kind: 'word', pattern: '时间仿佛静止', note: '场景停顿模板句' },
-  { kind: 'phrase', pattern: '眼中闪过', note: '“眼中闪过+神色”万能反应句' },
-  { kind: 'phrase', pattern: '眼底掠过', note: '同上' },
-  { kind: 'phrase', pattern: '脸上浮现', note: '表情万能句' },
-  { kind: 'phrase', pattern: '嘴角勾起一抹', note: '笑容模板句' },
-  { kind: 'phrase', pattern: '在这一刻', note: '时间放大模板，慎用' },
-  { kind: 'phrase', pattern: '一股强大的气势', note: '气势万能句' },
-  { kind: 'phrase', pattern: '一股恐怖的', note: '威压模板' },
-  { kind: 'regex', pattern: '(?:眼中|眼底|眸中).{0,8}(?:闪过|掠过|闪过一丝)', note: '“眼中闪过 X”家族' },
-  { kind: 'regex', pattern: '浑身一震', note: '“X 浑身一震”型反应模板' }
-];
+// 默认红线种子来自版本化目录（ai/editing/redline-catalog.mjs：legacy 28 条 + G6 有来源 130 条）。
+// 不再在 server.js 里另抄一份 DEFAULT_REDLINES —— 两份清单必然漂移。
+// legacy 的 kind/pattern/note 文案与顺序由目录原样保留。
+const DEFAULT_REDLINES = LEGACY_DEFAULT_REDLINES;
 
-const VALID_REDLINE_KINDS = new Set(['word', 'phrase', 'regex']);
+const VALID_REDLINE_KINDS = new Set(['word', 'phrase', 'regex', 'format']);
 
-// 首次启动时写入默认红线（work_id 为空 = 全局默认）。
+function insertCatalogRedlineRow(stmt, entry) {
+  stmt.run(
+    null, entry.kind, entry.pattern, entry.note || '', JSON.stringify(Array.isArray(entry.exceptions) ? entry.exceptions : []),
+    1, entry.key, REDLINE_CATALOG_VERSION,
+  );
+}
+
+/**
+ * 首次启动 / 目录升级时写入红线种子（work_id 为空 = 全局默认）。
+ *
+ * 规则（T15）：
+ *   · 全新库（未 seeded 且全局行为 0）：seed **全部目录规则**（legacy + sourced，共 158 行），
+ *     每行写 catalog_key / catalog_version；记录 app_settings `redlines_seeded=1`、
+ *     `redlines_catalog_version=目录版本`；
+ *   · 旧库升级（已有全局行，或 seeded=1 但 `redlines_catalog_version` 缺失/落后）：**只追加**
+ *     目录里的 sourced 新条目；不覆盖/不删除作者自定义与作品级覆盖、不重新启用已关闭项、
+ *     不重复插入（按 catalog_key 与 kind+pattern 双重判重）；与 legacy 默认同 kind+pattern 的
+ *     sourced 条目在升级时跳过——历史已被作者删除的旧默认不得复活；
+ *   · 作者清空/删除全局默认后不得因重启复活：`redlines_catalog_version` 已等于当前版本时直接返回；
+ *     即使版本落后，只要 seeded=1 且全局行为 0（作者清空了全部全局默认）也只记版本、不灌回。
+ */
 function seedRedlinesIfEmpty() {
-  // 用 app_settings 标志判断是否已初始化，而非「全局红线计数为 0」：
-  // 用户清空默认红线是合法操作，不应在下次启动被重新灌入。
-  if (getAppSettingDb('redlines_seeded', '') === '1') return;
-  const row = prepare('SELECT COUNT(*) AS c FROM writing_redlines WHERE work_id IS NULL').get();
-  if (Number(row.c) > 0) { setAppSettingDb('redlines_seeded', '1'); return; }
-  db.exec('BEGIN');
-  try {
-    const stmt = prepare('INSERT INTO writing_redlines (work_id, kind, pattern, note) VALUES (NULL, ?, ?, ?)');
-    for (const r of DEFAULT_REDLINES) stmt.run(r.kind, r.pattern, r.note || '');
-    db.exec('COMMIT');
-    setAppSettingDb('redlines_seeded', '1');
-  } catch (e) {
-    db.exec('ROLLBACK');
-    throw e;
+  const seeded = getAppSettingDb('redlines_seeded', '') === '1';
+  const seededVersion = getAppSettingDb('redlines_catalog_version', '');
+  if (seeded && seededVersion === REDLINE_CATALOG_VERSION) return;
+  const globalCount = Number(prepare('SELECT COUNT(*) AS c FROM writing_redlines WHERE work_id IS NULL').get().c) || 0;
+  const insertStmt = prepare('INSERT INTO writing_redlines (work_id, kind, pattern, note, exceptions, enabled, catalog_key, catalog_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+  if (!seeded && globalCount === 0) {
+    // 新库：seed 全部目录规则（legacy + sourced）。
+    withTransaction(() => {
+      for (const entry of REDLINE_CATALOG) insertCatalogRedlineRow(insertStmt, entry);
+      setAppSettingDb('redlines_seeded', '1');
+      setAppSettingDb('redlines_catalog_version', REDLINE_CATALOG_VERSION);
+    });
+    return;
   }
+  // 作者清空/删光全局默认：尊重作者选择，不因升级把默认灌回来（只记版本，防以后重复判断）。
+  if (seeded && globalCount === 0) {
+    setAppSettingDb('redlines_catalog_version', REDLINE_CATALOG_VERSION);
+    return;
+  }
+  // 旧库升级：只追加 sourced 新条目。
+  const existingRows = prepare('SELECT kind, pattern, catalog_key FROM writing_redlines WHERE work_id IS NULL').all();
+  const existingKindPattern = new Set(existingRows.map((r) => `${r.kind}:${r.pattern}`));
+  const existingKeys = new Set(existingRows.map((r) => String(r.catalog_key || '')).filter(Boolean));
+  // P3-05：目录有版本时，只追加「比已灌入版本更新」的条目。
+  // 这样作者删掉的旧版 sourced 条目在下次升级时不会被当作“缺失”重新灌回；
+  // seededVersion 为空（pre-T15 旧库）时仍按旧行为补齐全部 sourced 条目。
+  const versionRank = (v) => {
+    const m = /^(\d{4})-(\d{2})-(\d{2})\.(\d+)$/.exec(String(v || '').trim());
+    if (!m) return null;
+    return Number(m[1]) * 100000000 + Number(m[2]) * 1000000 + Number(m[3]) * 10000 + Number(m[4]);
+  };
+  const seedRank = versionRank(seededVersion);
+  const introducedAfterSeed = (entry) => {
+    if (!seededVersion || seedRank === null) return true;
+    const r = versionRank(entry.introduced_in);
+    // 无法解析 introduced_in 的目录项保守按“新条目”处理，保持旧行为不丢条目。
+    return r === null ? true : r > seedRank;
+  };
+  const toAdd = REDLINE_CATALOG.filter((entry) => entry.sourced
+    && introducedAfterSeed(entry)
+    && !existingKeys.has(entry.key)
+    && !existingKindPattern.has(`${entry.kind}:${entry.pattern}`)
+    // 与 legacy 默认同 kind+pattern：即使旧行已被作者删除也不再补回（历史已删除的旧默认不恢复）。
+    && !legacyEntryFor(entry.kind, entry.pattern));
+  withTransaction(() => {
+    for (const entry of toAdd) {
+      // 双保险：重复启动/并发场景下按 (kind, pattern) 再查一次，绝不重复插入。
+      const dup = prepare('SELECT id FROM writing_redlines WHERE work_id IS NULL AND kind = ? AND pattern = ? LIMIT 1').get(entry.kind, entry.pattern);
+      if (dup) continue;
+      insertCatalogRedlineRow(insertStmt, entry);
+    }
+    setAppSettingDb('redlines_seeded', '1');
+    setAppSettingDb('redlines_catalog_version', REDLINE_CATALOG_VERSION);
+  });
 }
 
 // 读取红线：全局默认 + 作品级覆盖（作品级存在时优先于同名全局项）。
@@ -2861,23 +3060,54 @@ function parseRedlineExceptions(row) {
   } catch (_) { return []; }
 }
 
+/** 给一条红线行附上目录来源信息（catalog_key / sourced / source_refs / sources）。 */
+function decorateRedlineRow(row) {
+  const prov = provenanceOf(row.kind, row.pattern, row.catalog_key);
+  return {
+    ...row,
+    exceptions: parseRedlineExceptions(row),
+    catalog_key: prov.catalog_key,
+    sourced: prov.sourced,
+    source_refs: prov.source_refs,
+    sources: prov.sources,
+  };
+}
+
 function listRedlines(workId) {
   const globalRows = prepare('SELECT * FROM writing_redlines WHERE work_id IS NULL ORDER BY id ASC').all();
   const workRows = workId ? prepare('SELECT * FROM writing_redlines WHERE work_id = ? ORDER BY id ASC').all(workId) : [];
-  const byKey = new Map(globalRows.filter((r) => Number(r.enabled)).map((r) => [`${r.kind}:${r.pattern}`, r]));
+  // 同一 kind+pattern 在新库里可能同时有 legacy 与 sourced 两行（目录全量 seed）：
+  // legacy 优先——保持 legacy 的既有文案与门禁级别不变；来源明细仍可从目录按 key 查询。
+  // 作品级覆盖行按 kind+pattern 覆盖全局（旧语义）；作者自定义行不带 catalog_key 时按 kind+pattern 关联目录。
+  const byKey = new Map();
+  for (const r of globalRows) {
+    if (!Number(r.enabled)) continue;
+    const key = `${r.kind}:${r.pattern}`;
+    const prev = byKey.get(key);
+    if (!prev) { byKey.set(key, r); continue; }
+    const prevSourced = provenanceOf(prev.kind, prev.pattern, prev.catalog_key).sourced;
+    const nextSourced = provenanceOf(r.kind, r.pattern, r.catalog_key).sourced;
+    if (prevSourced && !nextSourced) { byKey.set(key, r); continue; }
+    if (!prevSourced && nextSourced) continue;
+    byKey.set(key, r);
+  }
   for (const r of workRows) {
     const key = `${r.kind}:${r.pattern}`;
     if (Number(r.enabled)) byKey.set(key, r);
     else byKey.delete(key);
   }
-  return [...byKey.values()].map((r) => ({ ...r, exceptions: parseRedlineExceptions(r) }));
+  return [...byKey.values()].map(decorateRedlineRow);
 }
 
 // 全量替换某一 scope 的红线（workId 为空则替换全局默认）。
-// 校验：类型白名单、模式非空、长度上限（防病态正则）、regex 可编译。
+// 校验：类型白名单（含 format）、模式非空、长度上限（防病态正则）、regex 可编译、
+// format 必须是 `format:<已知 id>`（未知 id 直接拒绝，避免存进去却永远扫不到——比静默接受更诚实）。
+// 目录元数据：提交了 catalog_key 且属于目录则保留；否则按 kind+pattern 从目录推导
+//（作品级覆盖行不要求带 key 也能识别 sourced）。作者自定义条目（目录里没有）key/版本留空。
 function replaceRedlines(workId, entries) {
   if (!Array.isArray(entries)) throw new Error('entries 必须是数组');
   const MAX_PATTERN = 500;
+  const normalized = [];
   for (const e of entries) {
     const kind = asString(e.kind, 'phrase');
     if (!VALID_REDLINE_KINDS.has(kind)) throw new Error(`未知红线类型：${kind}`);
@@ -2885,59 +3115,136 @@ function replaceRedlines(workId, entries) {
     if (!pattern.trim()) throw new Error('红线模式不能为空');
     if (pattern.length > MAX_PATTERN) throw new Error(`红线模式过长（上限 ${MAX_PATTERN} 字符）`);
     if (kind === 'regex') {
-      try { new RegExp(pattern); } catch (_) { throw new Error(`非法正则：${pattern.slice(0, 80)}`); }
-      // 病态正则启发式拦截：嵌套量词（如 (a+)+、(\w+)* 再叠量词）易造成灾难性回溯。
-      if (/\([^)]*[+*{][^)]*\)\s*[+*{]/.test(pattern)) {
-        throw new Error('正则包含嵌套量词，存在灾难性回溯风险，请简化');
-      }
+      // CR-30：用结构检查替换原先只认简单嵌套量词的直线启发式；同时覆盖 (a|a?)+ / (a|aa)+ 等形态。
+      const safety = checkRedlineRegexSafety(pattern);
+      if (!safety.ok) throw new Error(safety.reason);
+    }
+    if (kind === 'format' && !isValidFormatPattern(pattern)) {
+      throw new Error(`未知 AI 味格式：${pattern.slice(0, 80)}（可选：${KNOWN_FORMAT_IDS.join(' / ')}）`);
     }
     const exceptions = Array.isArray(e.exceptions)
       ? e.exceptions.map((s) => asString(s, '').trim()).filter(Boolean).slice(0, 20)
       : [];
     if (exceptions.some((s) => s.length > 100)) throw new Error('豁免词过长（单个上限 100 字符）');
+    const rawCatalogKey = asString(e.catalog_key, '');
+    // CR-23：kind/pattern 与旧 key 不一致时 catalogEntryFor 会回落/返回 null，旧来源不再沿用。
+    const entry = catalogEntryFor(kind, pattern, rawCatalogKey);
+    // P3-10：作者填写的来源/说明链接随行持久化（上限 1000 字，防止异常大字段）。
+    const source = asString(e.source, '').trim().slice(0, 1000);
+    normalized.push({
+      kind, pattern,
+      note: asString(e.note, ''),
+      exceptions,
+      enabled: e.enabled === false ? 0 : 1,
+      catalogKey: entry ? entry.key : '',
+      catalogVersion: entry ? REDLINE_CATALOG_VERSION : '',
+      source,
+    });
   }
-  db.exec('BEGIN');
-  try {
+  withTransaction(() => {
     prepare('DELETE FROM writing_redlines WHERE work_id IS ?').run(workId ?? null);
-    const stmt = prepare('INSERT INTO writing_redlines (work_id, kind, pattern, note, exceptions, enabled) VALUES (?, ?, ?, ?, ?, ?)');
-    for (const e of entries) {
-      const exceptions = Array.isArray(e.exceptions)
-        ? e.exceptions.map((s) => asString(s, '').trim()).filter(Boolean).slice(0, 20)
-        : [];
-      stmt.run(workId ?? null, asString(e.kind, 'phrase'), asString(e.pattern, ''), asString(e.note, ''), JSON.stringify(exceptions), e.enabled === false ? 0 : 1);
+    const stmt = prepare('INSERT INTO writing_redlines (work_id, kind, pattern, note, exceptions, enabled, catalog_key, catalog_version, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
+    for (const e of normalized) {
+      stmt.run(workId ?? null, e.kind, e.pattern, e.note, JSON.stringify(e.exceptions), e.enabled, e.catalogKey, e.catalogVersion, e.source);
     }
-    db.exec('COMMIT');
-  } catch (e) {
-    db.exec('ROLLBACK');
-    throw e;
-  }
+  });
   return listRedlines(workId);
 }
 
+// ── 风格红线契约渲染（T15：sourced 规则紧凑分组，legacy 保持旧逐行+note）────────────
+const REDLINE_KIND_NAMES = { word: '慎用词', phrase: '慎用句式', regex: '句式模式', format: 'AI 味格式' };
+const REDLINE_SOURCED_KIND_ORDER = ['word', 'phrase', 'regex', 'format'];
+const STYLE_CONTRACT_TARGET_CHARS = 3800;
+
+function redlineKindName(kind) {
+  return REDLINE_KIND_NAMES[kind] || '慎用句式';
+}
+
+/** 红线在契约文本里的显示形式：format 用短标签（如「长破折号滥用」），其余用 pattern 本身。 */
+function redlineDisplayPattern(row) {
+  const pattern = String(row.pattern || '');
+  return row.kind === 'format' ? formatDisplayLabel(pattern) : pattern;
+}
+
+/**
+ * sourced 规则 → 按 kind 分组的短行（只放 pattern，不含 note/来源）。
+ * 超过预算时可传 maxPerLine / onePerKind 继续压缩：每组保底留 1 条代表，并标注「共 N 条」。
+ */
+function buildSourcedRedlineLines(sourcedRows, { onePerKind = false, maxPerLine = 0 } = {}) {
+  const groups = new Map();
+  for (const r of sourcedRows) {
+    const kind = String(r.kind || 'phrase');
+    const text = redlineDisplayPattern(r);
+    if (!text) continue;
+    const list = groups.get(kind) || [];
+    if (!list.includes(text)) list.push(text);
+    groups.set(kind, list);
+  }
+  const kinds = [...REDLINE_SOURCED_KIND_ORDER, ...[...groups.keys()].filter((k) => !REDLINE_SOURCED_KIND_ORDER.includes(k))];
+  const lines = [];
+  for (const kind of kinds) {
+    const all = groups.get(kind);
+    if (!all || !all.length) continue;
+    const label = redlineKindName(kind);
+    const total = all.length;
+    let items = onePerKind ? all.slice(0, 1) : all.slice();
+    if (maxPerLine > 0) {
+      const build = (list) => `- [${label}] ${list.join('、')}${list.length < total ? `…（共 ${total} 条）` : ''}`;
+      if (build(items).length > maxPerLine) {
+        const kept = [];
+        for (const it of all) {
+          const cand = [...kept, it];
+          if (kept.length > 0 && build(cand).length > maxPerLine) break;
+          kept.push(it);
+          if (build(kept).length > maxPerLine) break;
+        }
+        items = kept.length ? kept : all.slice(0, 1);
+      }
+    }
+    lines.push(`- [${label}] ${items.join('、')}${items.length < total ? `…（共 ${total} 条）` : ''}`);
+  }
+  return lines;
+}
+
 // 把红线渲染成给模型看的“写作风格契约”文本；stylePositive 为作品级正向风格要求。
+// T15：目录新增 130 条 sourced 规则后，若全带 note 会超过红线层 4000 字 cap：
+//   · legacy 行保持旧格式（逐行 + 豁免 + note）——现有文案/行为不变；
+//   · sourced 行按 kind 分组压缩成一行（只放 pattern/短标签，不含 note 与来源）；
+//   · 总输出目标 ≤ 3800 字（保留正向风格）；仍超时优先继续压缩 sourced 组（保底每组 1 条代表）。
 function renderStyleContract(rows, stylePositive = '') {
   const enabled = rows.filter((r) => Number(r.enabled));
-  const lines = enabled.map((r) => {
-    const kindName = r.kind === 'regex' ? '句式模式' : (r.kind === 'word' ? '慎用词' : '慎用句式');
+  const legacyRows = enabled.filter((r) => !r.sourced);
+  const sourcedRows = enabled.filter((r) => r.sourced);
+  const legacyLines = legacyRows.map((r) => {
+    const kindName = redlineKindName(r.kind);
     const exceptions = Array.isArray(r.exceptions) && r.exceptions.length ? `（豁免：${r.exceptions.join('、')}）` : '';
     return `- [${kindName}] ${r.pattern}${exceptions}${r.note ? `（${r.note}）` : ''}`;
   });
-  const parts = [];
-  if (lines.length) {
-    parts.push([
-      '【写作风格红线 · 反 AI 腔】请在写作时主动避免以下词句；若确需使用，每次出现前先问自己是否有更具体、更有画面感的写法：',
-      ...lines
-    ].join('\n'));
-  }
+  const header = '【写作风格红线 · 反 AI 腔】请在写作时主动避免以下词句；若确需使用，每次出现前先问自己是否有更具体、更有画面感的写法：';
   const positive = String(stylePositive || '').trim();
-  if (positive) {
-    parts.push(`【正向风格要求】本作品的风格追求（请主动体现，而非仅仅避免红线）：\n${positive}`);
+  const assemble = (sourcedLines) => {
+    const redlineLines = [...legacyLines, ...sourcedLines];
+    const parts = [];
+    if (redlineLines.length) parts.push([header, ...redlineLines].join('\n'));
+    if (positive) parts.push(`【正向风格要求】本作品的风格追求（请主动体现，而非仅仅避免红线）：\n${positive}`);
+    return parts.length ? parts.join('\n\n') : '（未启用任何红线规则）';
+  };
+  if (!sourcedRows.length) return assemble([]);
+  let out = assemble(buildSourcedRedlineLines(sourcedRows));
+  if (out.length <= STYLE_CONTRACT_TARGET_CHARS) return out;
+  for (const opts of [{ maxPerLine: 600 }, { maxPerLine: 320 }, { maxPerLine: 180 }, { maxPerLine: 100 }, { onePerKind: true }]) {
+    out = assemble(buildSourcedRedlineLines(sourcedRows, opts));
+    if (out.length <= STYLE_CONTRACT_TARGET_CHARS) return out;
   }
-  return parts.length ? parts.join('\n\n') : '（未启用任何红线规则）';
+  return out;
 }
 
 // 在文本中确定性扫描红线命中（用于生成后自查）。
 // opts.skip_dialogue=true 时先剥掉引号内对话再扫：角色台词的口语词不应按叙述标准误杀。
+// T15：支持 kind='format'（走 G6 runAiFlavorFormat 的确定性执行器），并给每条命中附 `sourced`：
+//   · legacy 命中 sourced:false（保持旧结构字段 kind/pattern/note/count/sample 兼容）；
+//   · 目录 sourced / 作者 format 等命中的 sourced:true（OCB 门禁据此只把它当建议级）。
+// exceptions 对 format 的 sample 同样生效（sample 包含任一豁免词即跳过）。
 function scanAgainstRedlines(rows, text, opts = {}) {
   const hits = [];
   // 扫描文本长度上限：防病态正则叠加超长输入导致的灾难性回溯阻塞事件循环。
@@ -2951,13 +3258,28 @@ function scanAgainstRedlines(rows, text, opts = {}) {
     if (!Number(r.enabled)) continue;
     const pattern = String(r.pattern || '');
     if (!pattern || pattern.length > 500) continue; // 超长/异常模式跳过（防病态正则）
-    const exceptions = Array.isArray(r.exceptions) ? r.exceptions.filter((s) => String(s || '').length <= 100) : [];
+    const exceptions = Array.isArray(r.exceptions)
+      ? r.exceptions.map((s) => String(s || '')).filter((s) => s.length > 0 && s.length <= 100)
+      : [];
+    // 行上有 sourced 布尔就用它（listRedlines 已解析）；手工构造的行（测试/旧调用）按目录补充解析。
+    const sourced = typeof r.sourced === 'boolean'
+      ? r.sourced
+      : Boolean(provenanceOf(r.kind, pattern, r.catalog_key).sourced);
     let count = 0;
     let sample = '';
     try {
-      if (r.kind === 'regex') {
+      if (r.kind === 'format') {
+        // AI 味格式（Markdown 残留 / 列表 / 破折号滥用 / 三点并列…）：未知 id 返回 []（count=0，不抛错）。
+        const found = runAiFlavorFormat(pattern, clean)
+          .filter((h) => h && h.sample && !exceptions.some((e) => String(h.sample).includes(e)));
+        count = found.length;
+        sample = String(found[0]?.sample || '').slice(0, 240);
+      } else if (r.kind === 'regex') {
+        // CR-30：目录里人工审计过的 sourced 正则可扫到 100 万字符上限；
+        // 作者自定义正则只扫前 20k 字符，配合 replaceRedlines 的结构安全校验降低主线程卡死风险。
+        const scanText = sourced ? clean : clean.slice(0, CUSTOM_REGEX_TEXT_MAX_CHARS);
         const re = new RegExp(pattern, 'g');
-        const found = (clean.match(re) || []).filter((m) => !exceptions.some((e) => m.includes(e)));
+        const found = (scanText.match(re) || []).filter((m) => !exceptions.some((e) => m.includes(e)));
         count = found.length;
         sample = found[0] || '';
       } else {
@@ -2974,8 +3296,10 @@ function scanAgainstRedlines(rows, text, opts = {}) {
           if (!sample) sample = clean.slice(Math.max(0, idx - 14), idx + pattern.length + 14);
         }
       }
-    } catch (_) { /* 非法正则跳过 */ }
-    if (count > 0) hits.push({ kind: r.kind, pattern, note: r.note || '', count, sample: sample || '' });
+    } catch (_) { /* 非法正则/格式跳过 */ }
+    if (count > 0) {
+      hits.push({ kind: r.kind, pattern, note: r.note || '', count, sample: sample || '', sourced });
+    }
   }
   return hits.sort((a, b) => b.count - a.count);
 }
@@ -3498,7 +3822,9 @@ async function buildNovelContext(workId, chapterId, mode = 'full', contextOpts =
   const allChapters = prepare('SELECT id, work_id, volume_id, plotline_id, parent_id, title, summary, author_note, blueprint_json, target_words, context_character_ids, position, created_at, updated_at FROM chapters WHERE work_id = ? ORDER BY position ASC, id ASC').all(workId);
   const volumes = prepare('SELECT * FROM volumes WHERE work_id = ? ORDER BY position ASC, id ASC').all(workId);
   const plotlines = prepare('SELECT * FROM plotlines WHERE work_id = ? ORDER BY position ASC, id ASC').all(workId);
-  const allCharacters = prepare('SELECT * FROM characters WHERE work_id = ? ORDER BY name ASC').all(workId);
+  // 归档角色（characters.archived=1，角色删除走归档而非物理删除）不再进入出场候选/关系网：
+  // 归档即"退场但可恢复"，把它当活跃角色注入会让 AI 继续写死人/已退场的人。
+  const allCharacters = prepare('SELECT * FROM characters WHERE work_id = ? AND COALESCE(archived, 0) = 0 ORDER BY name ASC').all(workId);
   const nameById = new Map(allCharacters.map((c) => [c.id, c.name]));
 
   let chapter = null;
@@ -4453,6 +4779,23 @@ async function buildNovelContext(workId, chapterId, mode = 'full', contextOpts =
     }
   }
 
+  // 题材契约 / 叙事块 / 作者反馈（2026-12-19，additive，契约 §3）：只追加顶层字段，
+  // **不进 assembled、不改层预算**；叙事块来自 G4 模块（缺失则空块降级，不影响装配结果）。
+  let genreContract = null;
+  try { genreContract = resolveWorkContract(work); } catch (_) { genreContract = null; }
+  let canonFeedback = [];
+  try { canonFeedback = canonStore.recentFeedbackText(workId, 20); } catch (_) { canonFeedback = []; }
+  const narrativeBlocks = await buildNarrativeBlocksFor({
+    workId,
+    chapterId: chapter ? chapter.id : null,
+    work,
+    contract: genreContract,
+    planChapters: contextOpts.chapterPlan?.chapters || contextOpts.planChapters || null,
+    // 复用本函数已算好的时态过滤结果：未来章节/未确认内容不得经叙事块泄漏（CR-24）。
+    openForeshadows,
+    temporalCursor: cursorUsable ? cursor : null,
+  });
+
   return {
     ok: true,
     mode,
@@ -4541,7 +4884,12 @@ async function buildNovelContext(workId, chapterId, mode = 'full', contextOpts =
     //   retrieval_stats.index_queries.total    = 索引查询次数（含资料索引与资产索引）
     // retrieval_plan 只记录计划摘要与匹配统计；它不是新的上下文层，不参与 assembled。
     retrieval_stats: finalizeRetrievalStats(retrievalAcc),
-    retrieval_plan: retrievalPlanMeta
+    retrieval_plan: retrievalPlanMeta,
+    // 2026-12-19（additive，契约 §3）：题材契约 / 叙事块 / 作者反馈。
+    // 题材边界只能由作者设置；这三块只读附加，消费方（OCB 引擎 / 手动链路）用于提示词。
+    genre_contract: genreContract,
+    narrative_blocks: narrativeBlocks,
+    canon_feedback: canonFeedback
   };
 }
 
@@ -6750,7 +7098,12 @@ async function handleAPI(req, res, pathname, query) {
       // E02（2026-10-09，additive）：直连通道也要能回答"这一轮注入了哪一版编辑规则"
       // （阶段/hash/来源）。少了它，直连与 Harness 的"同阶段等价"只能靠读源码判断，
       // 而两条通道各自算一份规则块正是 E02 要防的漂移。
-      edit_rules: budgeted ? budgeted.edit_rules : null
+      edit_rules: budgeted ? budgeted.edit_rules : null,
+      // 2026-12-19（additive，契约 §3）：题材契约 / 叙事块 / 作者反馈。
+      // 取自同一次分层装配结果（与 /api/novel/context 同源）；不进 assembled、不改层预算。
+      genre_contract: budgeted ? budgeted.genre_contract : ctx.genre_contract,
+      narrative_blocks: budgeted ? budgeted.narrative_blocks : ctx.narrative_blocks,
+      canon_feedback: budgeted ? budgeted.canon_feedback : ctx.canon_feedback
     });
   }
 
@@ -8123,6 +8476,181 @@ async function handleStoryStateRoute({ segments, method, query, req, res }) {
     const handled = await handleStoryStateRoute({ segments, method, query, req, res });
     if (handled !== false) return handled;
   }
+  // ---------- 题材契约（G1，2026-12-19）：题材边界是唯一内容硬门禁 ----------
+  // GET 只读：缺字段时推断但**不自动写库**（返回 inferred 标记）；PUT 只能作者通道
+  //（模型/向导不得改题材边界本身）。改完 touchWork：上下文缓存里的 genre_contract / narrative_blocks 必须失效。
+  if (resource === 'novel' && segments[2] === 'genre_contract') {
+    if (method === 'GET') {
+      const workId = parsePositiveInt(query.work_id);
+      if (workId === null) return sendError(res, 400, '缺少 work_id（正整数）');
+      const work = prepare('SELECT * FROM works WHERE id = ?').get(workId);
+      if (!work) return sendError(res, 404, '作品不存在');
+      const contract = resolveWorkContract(work);
+      return sendJSON(res, 200, {
+        ok: true, contract,
+        feedback: canonStore.recentFeedbackText(workId, 20),
+        feedback_rows: canonStore.listFeedback({ workId, limit: 20 }),
+      });
+    }
+    if (method === 'PUT') {
+      const author = requireAuthorChannel(req, '题材边界设置');
+      if (!author.ok) return sendError(res, author.status, author.message);
+      const body = await readBody(req);
+      const workId = parsePositiveInt(body.work_id);
+      if (workId === null) return sendError(res, 400, '缺少 work_id（正整数）');
+      const work = prepare('SELECT * FROM works WHERE id = ?').get(workId);
+      if (!work) return sendError(res, 404, '作品不存在');
+      if (!['genre', 'world_mode', 'tone'].some((k) => body[k] !== undefined)) {
+        return sendError(res, 400, '没有可保存的题材设置（需要 genre / world_mode / tone 至少一项）');
+      }
+      const normalized = normalizeGenreInput(body);
+      if (!normalized.ok) {
+        return sendError(res, 400, `题材设置校验失败：${normalized.errors.map((e) => e.message).join('；')}`, {
+          code: 'GENRE_INPUT_INVALID', errors: normalized.errors,
+        });
+      }
+      const value = normalized.value;
+      const nextGenre = value.genre !== undefined ? value.genre : String(work.genre || '');
+      const nextWorld = value.world_mode !== undefined ? value.world_mode : String(work.world_mode || '');
+      const nextTone = value.tone !== undefined ? JSON.stringify(value.tone) : String(work.tone_json || '{}');
+      // genre_source 固定 manual：作者经 PUT 设置的题材边界，来源就是作者手动。
+      prepare('UPDATE works SET genre = ?, world_mode = ?, tone_json = ?, genre_source = ?, updated_at = ? WHERE id = ?')
+        .run(nextGenre, nextWorld, nextTone, 'manual', now(), workId);
+      touchWork(workId);
+      try { notifyChange('works', { workId, id: workId }); } catch (_) { /* 同步是旁路 */ }
+      const updated = prepare('SELECT * FROM works WHERE id = ?').get(workId);
+      return sendJSON(res, 200, {
+        ok: true, contract: resolveWorkContract(updated),
+        feedback: canonStore.recentFeedbackText(workId, 20),
+        feedback_rows: canonStore.listFeedback({ workId, limit: 20 }),
+      });
+    }
+    return sendError(res, 405, 'Method not allowed');
+  }
+  // ---------- 设定变更集（G1，2026-12-19）：change set 通道 ----------
+  // 写接口一律作者通道（模型侧不能直接写/应用；模型只通过 AI 输出 → 宿主 stage/append 落 draft）。
+  // 读接口（GET change-sets / feedback）不限制通道。所有写操作成功后 touchWork 让上下文缓存失效。
+  if (resource === 'novel' && segments[2] === 'canon') {
+    if (segments[3] === 'feedback' && method === 'GET') {
+      const workId = parsePositiveInt(query.work_id);
+      if (workId === null) return sendError(res, 400, '缺少 work_id（正整数）');
+      if (!prepare('SELECT id FROM works WHERE id = ?').get(workId)) return sendError(res, 404, '作品不存在');
+      const limitRaw = Number(query.limit);
+      const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(200, Math.trunc(limitRaw)) : 50;
+      return sendJSON(res, 200, { ok: true, feedback: canonStore.listFeedback({ workId, limit }) });
+    }
+    if (segments[3] === 'change-sets') {
+      const setId = segments[4] === undefined ? null : parseId(segments[4]);
+      const action = segments[5] || '';
+      if (segments[4] === undefined) {
+        if (method === 'GET') {
+          const workId = parsePositiveInt(query.work_id);
+          if (workId === null) return sendError(res, 400, '缺少 work_id（正整数）');
+          if (!prepare('SELECT id FROM works WHERE id = ?').get(workId)) return sendError(res, 404, '作品不存在');
+          let chapterId = null;
+          if (query.chapter_id !== undefined && query.chapter_id !== '') {
+            chapterId = parsePositiveInt(query.chapter_id);
+            if (chapterId === null) return sendError(res, 400, 'chapter_id 必须是正整数');
+          }
+          // CR-26：默认只返回最近 200 组（按 id DESC）；可用 limit 显式调整（1–500）。
+          // 旧调用方不传 limit 时仍拿最新一组优先的列表；长跑作品不再把全部 before/after 大 JSON 一次吐出。
+          const limitRaw = Number(query.limit);
+          const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(500, Math.trunc(limitRaw)) : 200;
+          const changeSets = canonStore.listChangeSets({ workId, chapterId, status: asString(query.status, ''), limit });
+          return sendJSON(res, 200, { ok: true, change_sets: changeSets, limit });
+        }
+        if (method === 'POST') {
+          const author = requireAuthorChannel(req, '设定变更');
+          if (!author.ok) return sendError(res, author.status, author.message);
+          const body = await readBody(req);
+          const workId = parsePositiveInt(body.work_id);
+          if (workId === null) return sendError(res, 400, '缺少 work_id（正整数）');
+          if (!prepare('SELECT id FROM works WHERE id = ?').get(workId)) return sendError(res, 404, '作品不存在');
+          let chapterId = null;
+          if (body.chapter_id !== undefined && body.chapter_id !== null && body.chapter_id !== '') {
+            chapterId = parsePositiveInt(body.chapter_id);
+            if (chapterId === null) return sendError(res, 400, 'chapter_id 必须是正整数');
+          }
+          try {
+            const created = canonStore.createChangeSet({
+              workId, chapterId,
+              mode: asString(body.mode, 'manual') || 'manual',
+              runId: asString(body.run_id, ''),
+              summary: body.summary !== undefined ? asString(body.summary, '') : undefined,
+              changes: body.changes,
+              sourceTextSha: asString(body.source_text_sha, ''),
+              sourceText: typeof body.source_text === 'string' ? body.source_text : '',
+            });
+            return sendJSON(res, 200, { ok: true, change_set: created.change_set });
+          } catch (e) { return canonRouteError(res, e); }
+        }
+        return sendError(res, 405, 'Method not allowed');
+      }
+      if (segments[4] !== undefined && setId === null) return sendError(res, 404, '变更集 id 必须是正整数');
+      if (setId !== null && action === '') {
+        if (method === 'GET') {
+          const changeSet = canonStore.getChangeSet(setId);
+          if (!changeSet) return sendError(res, 404, `设定变更集 #${setId} 不存在`);
+          return sendJSON(res, 200, { ok: true, change_set: changeSet });
+        }
+        if (method === 'PATCH') {
+          const author = requireAuthorChannel(req, '设定变更');
+          if (!author.ok) return sendError(res, author.status, author.message);
+          const body = await readBody(req);
+          try {
+            const appended = canonStore.appendChanges(setId, {
+              append_changes: body.append_changes !== undefined ? body.append_changes : body.changes,
+              summary: body.summary,
+              source_text_sha: body.source_text_sha,
+              source_text: typeof body.source_text === 'string' ? body.source_text : '',
+            });
+            return sendJSON(res, 200, { ok: true, change_set: appended.change_set });
+          } catch (e) { return canonRouteError(res, e); }
+        }
+        return sendError(res, 405, 'Method not allowed');
+      }
+      if (setId !== null && ['revise', 'apply', 'discard', 'revert'].includes(action) && method === 'POST') {
+        const author = requireAuthorChannel(req, '设定变更');
+        if (!author.ok) return sendError(res, author.status, author.message);
+        const body = await readBody(req);
+        try {
+          if (action === 'revise') {
+            const result = canonStore.revise(setId, { decisions: body.decisions, note: body.note });
+            const wid = Number(result.change_set?.work_id) || 0;
+            if (wid) touchWork(wid);
+            return sendJSON(res, 200, result);
+          }
+          if (action === 'apply') {
+            // 应用与决策记录同一事务：withTx 是深度感知事务原语，失败整次回滚。
+            const result = withTx(() => canonStore.applyChangeSetTx(setId, {
+              decisions: body.decisions,
+              workId: body.work_id !== undefined && body.work_id !== null && body.work_id !== '' ? body.work_id : undefined,
+            }));
+            const wid = Number(result.change_set?.work_id) || 0;
+            if (wid) {
+              touchWork(wid);
+              notifyCanonTargets(wid, result.change_set);
+            }
+            return sendJSON(res, 200, result);
+          }
+          if (action === 'discard') {
+            const result = canonStore.discardChangeSet(setId, { workId: body.work_id });
+            return sendJSON(res, 200, { ok: true, change_set: result.change_set });
+          }
+          // revert
+          const result = canonStore.revertChangeSet(setId, { workId: body.work_id });
+          const wid = Number(result.change_set?.work_id) || 0;
+          if (wid) {
+            touchWork(wid);
+            notifyCanonTargets(wid, result.change_set);
+          }
+          return sendJSON(res, 200, result);
+        } catch (e) { return canonRouteError(res, e); }
+      }
+      return sendError(res, 404, '未知的设定变更集操作');
+    }
+    return sendError(res, 404, 'API not found');
+  }
   // ---------- 作者审批（R02.2）：模型侧写入的执行边界 ----------
   // 创建/撤销**拒绝模型通道**（X-Novel-Agent），只有作者界面能产生审批；查询两种通道都可读。
   if (resource === 'novel' && segments[2] === 'approvals') {
@@ -8306,6 +8834,29 @@ async function handleStoryStateRoute({ segments, method, query, req, res }) {
     // 事后排查必须能从采纳记录里看到"当时还欠哪几条"。
     const unresolvedIssueIds = [...new Set((Array.isArray(body.unresolved_issue_ids) ? body.unresolved_issue_ids : [])
       .map((s) => asString(s, '').trim()).filter(Boolean))].slice(0, 100);
+    // ── 设定变更集（2026-12-19，契约 §3）：可选字段 ──────────────────────────────
+    // 旧请求不传 canon_change_set_id / canon_decisions 时：norm、payloadHash、事务内容、响应形状
+    // 全部与改造前逐字节一致（幂等键不能因为加了新字段而漂移，否则旧 operation_key 重放会 409）。
+    let canonChangeSetId = null;
+    const canonIdRaw = body.canon_change_set_id;
+    if (canonIdRaw !== undefined && canonIdRaw !== null && canonIdRaw !== '') {
+      canonChangeSetId = parsePositiveInt(canonIdRaw);
+      if (canonChangeSetId === null) return sendError(res, 400, 'canon_change_set_id 必须是正整数');
+    }
+    let canonDecisions = [];
+    if (body.canon_decisions !== undefined && body.canon_decisions !== null) {
+      if (!Array.isArray(body.canon_decisions)) return sendError(res, 400, 'canon_decisions 必须是数组');
+      const normDec = normalizeCanonDecisions(body.canon_decisions);
+      if (!normDec.ok) {
+        return sendError(res, 400, `canon_decisions 校验失败：${normDec.errors.map((x) => x.message).join('；')}`, {
+          code: 'CANON_DECISION_INVALID', errors: normDec.errors,
+        });
+      }
+      canonDecisions = normDec.decisions;
+      if (canonDecisions.length && canonChangeSetId === null) {
+        return sendError(res, 400, 'canon_decisions 需要同时提供 canon_change_set_id');
+      }
+    }
     if (adoptMode === 'explicit_force' && forceAck !== FORCE_ACK) {
       return sendError(res, 409, '明确强制覆盖需要作者二次确认（force_ack 缺失）：普通合并不会覆盖基线已变的正文，请走「明确覆盖」入口', {
         code: 'REVISION_FORCE_NOT_CONFIRMED',
@@ -8385,6 +8936,18 @@ async function handleStoryStateRoute({ segments, method, query, req, res }) {
         legacy_hashes: expected.legacy_hashes && typeof expected.legacy_hashes === 'object' ? expected.legacy_hashes : {},
       },
     };
+    // 只有带了 canon 字段才进幂等指纹：旧请求的 payloadHash 与改造前逐字节相同。
+    if (canonChangeSetId !== null) {
+      norm.canon_change_set_id = canonChangeSetId;
+      if (canonDecisions.length) {
+        norm.canon_decisions = canonDecisions.map((d) => ({
+          item_id: d.item_id,
+          action: d.action,
+          value: d.value === undefined ? null : d.value,
+          note: d.note || '',
+        }));
+      }
+    }
     const payloadHash = sha16(stableStringify(norm));
     const prior = prepare('SELECT * FROM adoption_operations WHERE idempotency_key = ?').get(opKey);
     if (prior) {
@@ -8424,6 +8987,23 @@ async function handleStoryStateRoute({ segments, method, query, req, res }) {
     for (const [id, wantHash] of Object.entries(expected.legacy_hashes || {})) {
       if (wantHash && legacyHashes[String(id)] && wantHash !== legacyHashes[String(id)]) {
         return sendError(res, 409, `提案 #${id} 的内容在界面确认后发生了变化，请重新审阅后再采纳`);
+      }
+    }
+    // 设定变更集预检（快速失败；真正的裁决在事务内 applyChangeSetTx 里重做一遍）。
+    if (canonChangeSetId !== null) {
+      const preSet = canonStore.getChangeSet(canonChangeSetId);
+      if (!preSet) return sendError(res, 404, `设定变更集 #${canonChangeSetId} 不存在`);
+      if (Number(preSet.work_id) !== workId) return sendError(res, 400, `设定变更集 #${canonChangeSetId} 不属于该作品`);
+      if (preSet.chapter_id && chapterId && Number(preSet.chapter_id) !== Number(chapterId)) {
+        return sendError(res, 400, `设定变更集 #${canonChangeSetId} 属于第 ${preSet.chapter_id} 章，与本次采纳章节（#${chapterId}）不一致`);
+      }
+      if (preSet.status === 'discarded') return sendError(res, 409, `设定变更集 #${canonChangeSetId} 已丢弃，不能应用`);
+      if (preSet.status === 'superseded') return sendError(res, 409, `设定变更集 #${canonChangeSetId} 已被新修订取代，不能应用；请应用最新变更集`);
+      const setItemIds = new Set((preSet.items || []).map((it) => Number(it.id)));
+      for (const d of canonDecisions) {
+        if (!setItemIds.has(Number(d.item_id))) {
+          return sendError(res, 400, `canon_decisions 里的变更项 #${d.item_id} 不属于设定变更集 #${canonChangeSetId}`, { code: 'CANON_ITEM_NOT_FOUND' });
+        }
       }
     }
     let result;
@@ -8553,9 +9133,24 @@ async function handleStoryStateRoute({ segments, method, query, req, res }) {
           const latestDraft = prepare(`SELECT id FROM chapter_save_versions WHERE chapter_id = ? AND kind = 'draft' AND draft_applied = 0 ORDER BY created_at DESC, id DESC LIMIT 1`).get(chapterId);
           if (latestDraft) draftAppliedId = markDraftsApplied(chapterId, [Number(latestDraft.id)], { mode: 'up-to' }) ? Number(latestDraft.id) : null;
         }
+        // 3c) 设定变更集（可选）：与正文/提案同一事务应用；失败抛错 → 整次采纳回滚（正文也不会写）。
+        // 已在 applied 的变更集按幂等返回（重放/重复采纳不会二次应用）；rejected 项跳过不应用。
+        let canonApplied = null;
+        if (canonChangeSetId !== null) {
+          const canonResult = canonStore.applyChangeSetTx(canonChangeSetId, { workId, decisions: canonDecisions, chapterId });
+          canonApplied = {
+            change_set_id: Number(canonResult.change_set?.id) || canonChangeSetId,
+            revision: Number(canonResult.change_set?.revision) || 0,
+            status: canonResult.change_set?.status || 'applied',
+            applied: canonResult.applied || [],
+            skipped: canonResult.skipped || [],
+            feedback: canonResult.feedback || [],
+            idempotent: canonResult.idempotent === true,
+          };
+        }
         // 4) 投影 outbox（与正文同一事务；外部调用在提交后由 worker 执行）
         const projections = [];
-        if (contentProvided || stateApplied.length || legacyRefs.length) {
+        if (contentProvided || stateApplied.length || legacyRefs.length || canonChangeSetId !== null) {
           const proj = enqueueProjectionInTx(workId, {
             chapterId, kind: 'ov_work_sync', dedupKey: `adopt:${opKey}`,
             payload: { reason: 'adopt', operation_key: opKey, chapter_id: chapterId, adopt_kind: asString(body.adopt_kind, '') },
@@ -8584,6 +9179,8 @@ async function handleStoryStateRoute({ segments, method, query, req, res }) {
             base_hash_at_force: forcedOverwrite ? contentHashBefore : '',
             verified_candidate_hash: verifiedCandidateHash,
             unresolved_issue_ids: unresolvedIssueIds,
+            // 只有本次请求带了 canon_change_set_id 才出现该字段（旧请求响应形状不变）。
+            ...(canonApplied ? { canon: canonApplied } : {}),
           },
         };
         // 覆盖必须留一条**服务端**的审计事件：客户端的 review_merge_overwrite 只是"准备覆盖"的证据，
@@ -8618,6 +9215,9 @@ async function handleStoryStateRoute({ segments, method, query, req, res }) {
     touchWork(workId);
     notifyChange('chapters', { workId, id: chapterId || 0 });
     if (legacyRefs.length) notifyChange('events', { workId, id: workId });
+    if (result.adopt && result.adopt.canon) {
+      try { notifyCanonTargets(workId, canonStore.getChangeSet(Number(result.adopt.canon.change_set_id))); } catch (_) { /* 同步是旁路 */ }
+    }
     maybeAutoCompressMemory(workId);
     drainProjectionOutbox().catch(() => { /* 失败保留 failed，界面可见可重试 */ });
     // 把提交后的真实版本标记随回包下发（2026-10-02）：界面用它更新本地章节行，
@@ -8706,7 +9306,7 @@ async function handleStoryStateRoute({ segments, method, query, req, res }) {
       const requested = Array.isArray(body.abilities) ? body.abilities.map((x) => String(x)) : selection.abilities;
       const abilities = requested.filter((id) => selection.abilities.includes(id));
       const text = typeof body.text === 'string' && body.text.trim() ? body.text : htmlToPlain((chapter && chapter.content) || '');
-      const characters = prepare('SELECT id, name, personality, mes_example FROM characters WHERE work_id = ? ORDER BY name ASC').all(workId);
+      const characters = prepare('SELECT id, name, personality, mes_example FROM characters WHERE work_id = ? AND COALESCE(archived, 0) = 0 ORDER BY name ASC').all(workId);
       const foreshadows = prepare("SELECT id, summary, foreshadow_status FROM story_events WHERE work_id = ? AND kind = 'foreshadow' ORDER BY id ASC").all(workId)
         .map((f) => ({ ...f, status: f.foreshadow_status }));
       const out = scanEditing(text, { abilities, genre: selection.genre, task: 'review', characters, foreshadows });
@@ -8725,6 +9325,71 @@ async function handleStoryStateRoute({ segments, method, query, req, res }) {
         // 无论有没有候选都明确口径：这一层是确定性候选，不是"诊断结论"。
         narrative_status: narrative ? narrative.semantic_status : 'not_requested',
       });
+    }
+    // ── AI 味检测与改写复核（2026-12-16，插件工具 novel_ai_flavor）─────────────
+    // 只读、确定性、零模型调用、不写库：把 ① 红线词句 ② 作者已启用的确定性编辑诊断
+    // ③ 与能力开关无关的结构测量合在一起，并附「机器判不了、必须由模型逐条判断」的语义清单。
+    // 规则开关仍只由作者控制：这里只读取现有 selection，不接受请求体覆盖 abilities；
+    // 不改写正文——改完要入库仍走作者审批 + /api/novel/chapter_save。
+    if (resource === 'novel' && segments[2] === 'ai_flavor' && method === 'POST') {
+      const body = await readBody(req);
+      const workId = Number(body.work_id) || 0;
+      if (!workId) return sendError(res, 400, '缺少 work_id');
+      const work = prepare('SELECT * FROM works WHERE id = ?').get(workId);
+      if (!work) return sendError(res, 404, '作品不存在');
+      const chapterId = Number(body.chapter_id) || 0;
+      const chapter = chapterId ? prepare('SELECT id, work_id, content FROM chapters WHERE id = ?').get(chapterId) : null;
+      if (chapterId && (!chapter || Number(chapter.work_id) !== workId)) return sendError(res, 404, '章节不存在或不属于该作品');
+      if (body.text !== undefined && body.text !== null && typeof body.text !== 'string') return sendError(res, 400, 'text 必须是字符串');
+      if (body.compare_text !== undefined && body.compare_text !== null && typeof body.compare_text !== 'string') return sendError(res, 400, 'compare_text 必须是字符串');
+      const inputText = typeof body.text === 'string' && body.text.trim() ? body.text : htmlToPlain((chapter && chapter.content) || '');
+      if (!inputText.trim()) return sendError(res, 400, '缺少 text（也未提供带正文的 chapter_id）');
+      const compareText = typeof body.compare_text === 'string' ? body.compare_text : '';
+      const skipDialogue = body.skip_dialogue === true;
+      const { selection } = editRulesState('review');
+      // 归档角色（archived=1）不再参与活跃实体扫描/诊断（CR-13）。
+      const characters = prepare('SELECT id, name, personality, mes_example FROM characters WHERE work_id = ? AND COALESCE(archived, 0) = 0 ORDER BY name ASC').all(workId);
+      const foreshadows = prepare("SELECT id, summary, foreshadow_status FROM story_events WHERE work_id = ? AND kind = 'foreshadow' ORDER BY id ASC").all(workId)
+        .map((f) => ({ ...f, status: f.foreshadow_status }));
+      // 题材 id 走统一解析（P3-04：原先只 SELECT id,title，genre 恒为 general）。
+      const diagnosisGenre = resolveWorkContract(work).genre_id || 'general';
+      const hasStoryShape = selection.abilities.includes('story-shape');
+      const scanAbilities = hasStoryShape ? selection.abilities : [...selection.abilities, 'story-shape'];
+      const detect = (text) => {
+        const redlineHits = scanAgainstRedlines(listRedlines(workId), text, { skip_dialogue: skipDialogue });
+        // 一次 scanEditing 同时服务：用户选中的编辑诊断 + 结构测量 + 叙事候选/风格诊断（CR-26）。
+        // 未启用 story-shape 时，从用户可见 findings 中剔除它，保持原有能力门控语义。
+        const fullScan = scanEditing(text, { abilities: scanAbilities, genre: selection.genre, task: 'review', characters, foreshadows });
+        const scanned = hasStoryShape ? fullScan : {
+          ...fullScan,
+          findings: fullScan.findings.filter((f) => !STORY_SHAPE_RULE_IDS.includes(f.rule_id)),
+          skipped: [...(Array.isArray(fullScan.skipped) ? fullScan.skipped : []), { id: 'story-shape', reason: 'disabled' }],
+        };
+        const narrative = hasStoryShape
+          ? narrativeCandidateSignals(text, { characters, genre: selection.genre, scan: fullScan })
+          : null;
+        const diagnosis = narrativeStyleDiagnosis(text, {
+          characters: characters.map((c) => ({ id: c.id, name: c.name })),
+          genre: diagnosisGenre,
+          scanned: fullScan,
+        });
+        return buildAiFlavorDetection({ text, redlineHits, editing: scanned, diagnosis, narrative });
+      };
+      const detection = detect(inputText);
+      const payload = {
+        ok: true,
+        work_id: workId,
+        chapter_id: chapterId || null,
+        source: typeof body.text === 'string' && body.text.trim() ? 'text' : 'chapter',
+        selection: { enabled: selection.enabled, tier: selection.tier, genre: selection.genre, abilities: [...selection.abilities] },
+        detection,
+      };
+      if (compareText.trim()) {
+        const revised = detect(compareText);
+        payload.revised = revised;
+        payload.comparison = compareAiFlavorDetections(detection, revised);
+      }
+      return sendJSON(res, 200, payload);
     }
     if (resource === 'novel' && segments[2] === 'editing' && method === 'GET') {
       const { selection, block } = editRulesState(asString(query.task, 'write'), asString(query.stage, ''));
@@ -10148,6 +10813,8 @@ if (resource === 'env' && segments[2] === 'dsh_repo' && method === 'PUT') {
       notifyChange('events', { workId, id: workId });
       notifyChange('story_memory', { workId, id: workId });
     }
+    // apply / reject 都会改变提案/事件/记忆状态，必须让上下文缓存失效（CR-26）。
+    touchWork(workId);
     return sendJSON(res, 200, result);
   }
   if (resource === 'novel' && segments[2] === 'consistency' && method === 'POST') {
@@ -10171,7 +10838,7 @@ if (resource === 'env' && segments[2] === 'dsh_repo' && method === 'PUT') {
     const recentEvents = allEvents.slice(0, 30).map((e) => ({ id: e.id, kind: e.kind, summary: e.summary, foreshadow_status: e.foreshadow_status }));
     // 出场角色按名字/别名整词命中；每个角色附上与它相关的最近事件，
     // 供 AI 判断“角色卡当前状态是否已被最近事件改变”（状态过时检测的依据）。
-    const allCharRows = prepare('SELECT * FROM characters WHERE work_id = ?').all(workId);
+    const allCharRows = prepare('SELECT * FROM characters WHERE work_id = ? AND COALESCE(archived, 0) = 0').all(workId);
     const charOverlayForCheck = cursor ? StoryState.Temporal.characterOverlayOf(cursor) : null;
     const presentCharacters = allCharRows
       .filter((c) => c.name && namesOfCharacter(c).some((nm) => countNameHits(nm, text) > 0))
@@ -10205,7 +10872,7 @@ if (resource === 'env' && segments[2] === 'dsh_repo' && method === 'PUT') {
     // registered_names 让模型能自己发现“我造了个设定库里没有的名字”，比事后靠人去抓早一步——
     // 第 5 章实测：工坊 AI 新造了郑涛（C级·铁骨）、裂背獴、裂缝事件统计，设定库里一个都没有。
     const registeredNames = {
-      characters: prepare('SELECT name FROM characters WHERE work_id = ?').all(workId).map((c) => c.name).filter(Boolean),
+      characters: prepare('SELECT name FROM characters WHERE work_id = ? AND COALESCE(archived, 0) = 0').all(workId).map((c) => c.name).filter(Boolean),
       world_entries: prepare('SELECT title FROM world_entries WHERE work_id = ?').all(workId).map((w) => w.title).filter(Boolean),
       terms: prepare('SELECT title FROM terms WHERE work_id = ?').all(workId).map((t) => t.title).filter(Boolean),
     };
@@ -11668,12 +12335,15 @@ setInterval(() => {
  * ⚠️ 必须定义在模块作用域（不是某个 handler 块内部）：它同时被 consistency 端点使用，
  * 放在 handler 里会变成非法嵌套（第一次改就是这么错的）。
  */
-function narrativeStyleDiagnosis(text, { characters = [], genre = 'general' } = {}) {
-  const scanned = scanEditing(String(text || ''), { abilities: ['story-shape'], genre, task: 'review', characters });
-  const pick = (id) => scanned.findings
+function narrativeStyleDiagnosis(text, { characters = [], genre = 'general', scanned = null } = {}) {
+  // 调用方已用含 story-shape 的能力集扫过同一文本时直接复用（CR-26），否则补跑一次。
+  const scan = scanned && typeof scanned === 'object' && scanned.scanned && Array.isArray(scanned.findings)
+    ? scanned
+    : scanEditing(String(text || ''), { abilities: ['story-shape'], genre, task: 'review', characters });
+  const pick = (id) => scan.findings
     .filter((f) => f.rule_id === id)
     .map((f) => ({ paragraph: f.paragraph, message: f.message, excerpt: f.excerpt }));
-  const ss = scanned.scanned.style_shape || {};
+  const ss = scan.scanned.style_shape || {};
   return {
     // 与能力开关无关的测量值：界面/工具可以直接显示，不需要作者先开能力。
     measurements: {
@@ -11793,6 +12463,85 @@ async function ocbAutopilotCallHarness({ run, chapterId, prompt, system, signal,
     duration_ms: Date.now() - t0,
     chapter_id: chapterId,
   };
+}
+
+/**
+ * 运行时 DSH 只读修复通道（T4）：
+ * 复用 `runHarnessTaskWithProgress` 调一次 dsh headless，但**不**复用写作任务那套工具面：
+ *   · 每任务一份隔离只读 taskPatch（禁用 tool-fs/tool-fs-search/openviking-memory-runtime/
+ *     novel-quality-auditor，system-prompt 覆盖为只读修复角色）；
+ *   · 临时空目录当 cwd（用后清理），子进程看不到仓库源码；
+ *   · 占一个 harness 并发槽位（槽满立刻 HARNESS_BUSY，不排队等待——调用方同轮回退模型修复）；
+ *   · env 保留 harnessChildEnv 继承来的 NOVELSTUDIO_AGENT_TOKEN，但**不**设 NOVELSTUDIO_PROPOSE_MODE。
+ *
+ * 为什么 usage 固定为 null：dsh headless 不回传 token 用量，引擎据此按基准模型保守估算并记
+ * `usage_available=0`（「实际费用未知」），绝不伪造成 0。宿主只负责执行调用，不在这里写库。
+ */
+async function ocbAutopilotCallDshRepair({ run, chapterId, prompt, system, signal, repairKind, reasoningEffort } = {}) {
+  if (process.env.NOVELSTUDIO_OCB_DSH_REPAIR === '0') {
+    const err = new Error('运行时 DSH 修复通道已关闭（NOVELSTUDIO_OCB_DSH_REPAIR=0）');
+    err.code = 'DSH_REPAIR_DISABLED';
+    throw err;
+  }
+  let available = false;
+  try { available = isHarnessAvailable(); } catch { available = false; }
+  if (!available) {
+    const err = new Error('运行时 DSH 修复不可用：未找到本地 DeepSeek Harness');
+    err.code = 'HARNESS_UNAVAILABLE';
+    throw err;
+  }
+  // 槽位满时**不等待、不排队**：引擎需要在本轮内尽快决定是否回退模型修复。
+  if (harnessLoad() >= HARNESS_CONCURRENCY) {
+    const err = new Error(`Harness 并发已满（上限 ${HARNESS_CONCURRENCY}），本次不走 DSH 修复`);
+    err.code = 'HARNESS_BUSY';
+    throw err;
+  }
+  return withHarnessSlot(async () => {
+    const t0 = Date.now();
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'novelstudio-dsh-repair-'));
+    try {
+      // 保留 NOVELSTUDIO_AGENT_TOKEN：harnessChildEnv 以 process.env 为底、options.env 覆盖其上，
+      // 这里不写该键，因此子进程仍拿到作者通道令牌（不会被服务端误判成作者直连）。
+      const env = {
+        NOVELSTUDIO_BASE_URL: `http://127.0.0.1:${PORT}`,
+        NOVELSTUDIO_WORK_ID: String(run?.work_id ?? ''),
+        NOVELSTUDIO_CHAPTER_ID: String(chapterId ?? ''),
+        NOVELSTUDIO_MODE: 'repair',
+      };
+      const fullPrompt = system ? `${system}\n\n${prompt}` : String(prompt || '');
+      const text = await runHarnessTaskWithProgress(fullPrompt, {
+        model: run?.model || undefined,
+        // CR-17：调用方显式指定的思考强度（如 JSON 提案纠正的 'off'）优先于 run 级默认值；
+        // 否则 high 思考会与 JSON 输出共用预算导致截断。maxTokens 由 dsh headless CLI 决定，
+        // runHarnessTaskWithProgress 没有该参数，这里不伪装转发；预算预占仍按引擎传入值计算。
+        reasoningEffort: reasoningEffort || run?.reasoning_effort || undefined,
+        timeout: LONG_AI_TIMEOUT_MS,
+        signal,
+        workId: run?.work_id,
+        chapterId,
+        env,
+        profile: DSH_PROFILE,
+        cwd: tempDir,
+        taskPatch: buildIsolatedRepairPatch(),
+      });
+      return {
+        text: String(text || ''),
+        usage: null,
+        finish_reason: null,
+        model: String(run?.model || ''),
+        channel: 'dsh',
+        provider: 'dsh (readonly repair)',
+        duration_ms: Date.now() - t0,
+        repair_kind: repairKind,
+      };
+    } finally {
+      try {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      } catch (e) {
+        log({ level: 'warn', layer: 'ai', kind: 'ocb_dsh_repair_cleanup_failed', message: `运行时 DSH 修复临时目录清理失败：${e.message}` });
+      }
+    }
+  });
 }
 
 /** 复用服务端唯一装配器：一次装配 → assembled / manifest / context_id / integrity。 */
@@ -11932,6 +12681,11 @@ async function ocbAutopilotBuildContext({ run, chapterId }) {
     mandatory: mandatoryInfo,
     target_words: targetWords,
     volume_id: chapter.volume_id === null ? null : Number(chapter.volume_id),
+    // 2026-12-19（契约 §3/§8）：题材契约 / 叙事块 / 作者反馈（G3 引擎在提示词里显式使用）。
+    // 与 buildNovelContext 同源；叙事模块不可用时 narrative_blocks 仍含 genre 块、其余为空串。
+    genre_contract: built.genre_contract || null,
+    narrative_blocks: built.narrative_blocks || emptyNarrativeBlocks(built.genre_contract?.block || ''),
+    canon_feedback: Array.isArray(built.canon_feedback) ? built.canon_feedback : [],
   };
 }
 
@@ -11966,6 +12720,9 @@ function ocbAutopilotContinuityCheck({ run, chapterId, text }) {
       severity: String(f.severity || 'warning'),
       message: String(f.message || f.detail || f.note || f.category || ''),
       chapter: f.chapter ?? null,
+      // 引擎据此把连续性告警（如 chapter_length_over 的 upper 上限）纳入长度验收；
+      // 丢掉 evidence 等于让修复端看不到真实上限，只能盲改。
+      evidence: f.evidence || null,
     }));
     const critical = findings.filter((f) => f.severity === 'critical').length;
     const checked = computed.result.checked || [];
@@ -12047,7 +12804,7 @@ function ocbAutopilotSaveBlueprint({ run, chapterId, blueprint, targetWords }) {
 function ocbAutopilotCommitChapter({
   run, chapterId, chapterNumber, text, gates,
   expected_content_sha256, consent_hash, context_id, context_sha256, contract_revision,
-  proposals, draft_id, expected_cursor,
+  proposals, draft_id, expected_cursor, canon_change_set_id, canonChangeSetId,
 }) {
   const chapter = prepare('SELECT * FROM chapters WHERE id = ?').get(Number(chapterId));
   if (!chapter || Number(chapter.work_id) !== Number(run.work_id)) {
@@ -12065,6 +12822,10 @@ function ocbAutopilotCommitChapter({
   const storedSha = OcbCore.sha256(html);
   const textSha = OcbCore.sha256(plain);
   const key = `${run.run_id}:chapter:${Number(chapterId)}`;
+  // 可选的设定变更集（契约 §8）：0/缺省 = 旧命令（不传该字段，commit.mjs 的 digest 逐字节不变）。
+  const canonIdRaw = canon_change_set_id !== undefined && canon_change_set_id !== null && canon_change_set_id !== ''
+    ? Number(canon_change_set_id) : Number(canonChangeSetId || 0);
+  const canonId = Number.isSafeInteger(canonIdRaw) && canonIdRaw > 0 ? canonIdRaw : 0;
   const proposalRefs = (Array.isArray(proposals) ? proposals : [])
     .map((p) => ({ type: p.type === 'memory' ? 'memory' : 'event', id: Number(p.id) }))
     .filter((p) => p.id > 0);
@@ -12092,6 +12853,8 @@ function ocbAutopilotCommitChapter({
     gates: gates || null,
     proposals: proposalRefs,
     draft_id: Number(draft_id) || 0,
+    // 只有非空才写入命令：旧命令（没有设定变更集）的 canonical/digest 逐字节不变。
+    ...(canonId > 0 ? { canon_change_set_id: canonId } : {}),
   };
   // 授权以**已持久化的本次运行 consent** 为准，不采信调用方传进来的布尔值。
   const persistedRun = ocbAutopilotStore.getRun(run.run_id) || run;
@@ -12190,6 +12953,29 @@ function ocbAutopilotCommitChapter({
         pending: Number(result?.pending) || 0,
       };
     },
+    // 设定变更集随正文/提案同事务应用（2026-12-19，契约 §8）：commit.mjs 在 withTx 内调用。
+    // 失败抛错（CanonError）→ commit.mjs 的 withTx 回滚整章提交（正文/版本/提案/游标都不落）。
+    applyCanonChangeSet: (c, canonIdArg) => {
+      const id = Number(canonIdArg || c.canon_change_set_id) || 0;
+      if (!id) {
+        const err = new Error('提交命令缺少 canon_change_set_id');
+        err.code = 'CANON_CHANGE_SET_ID_MISSING';
+        throw err;
+      }
+      const applied = canonStore.applyChangeSetTx(id, {
+        workId: Number(c.work_id), chapterId: Number(c.chapter_id),
+      });
+      return {
+        ok: true,
+        change_set_id: id,
+        change_set: applied.change_set || null,
+        applied: applied.applied || [],
+        skipped: applied.skipped || [],
+        idempotent: applied.idempotent === true,
+        revision: Number(applied.change_set?.revision) || 0,
+        status: applied.change_set?.status || 'applied',
+      };
+    },
     advanceCursor: (c) => {
       // 章节游标 = `ocb_runs.chapters_done`（**已提交章数**，不是计划章序：跳过的章不增加它）。
       // 必须按旧值做 CAS 再 +1：
@@ -12217,6 +13003,12 @@ function ocbAutopilotCommitChapter({
   const result = commitChapterAtomically(command, deps);
   // 提交后的旁路（压缩 / 通知重试）不属于事务：失败只记录，不回滚已提交正文。
   try { maybeAutoCompressMemory(Number(run.work_id)); } catch (_) { /* 压缩是旁路，不阻断提交 */ }
+  if (canonId > 0) {
+    try {
+      const committedSet = canonStore.getChangeSet(canonId);
+      if (committedSet) notifyCanonTargets(Number(run.work_id), committedSet);
+    } catch (_) { /* 同步是旁路 */ }
+  }
   return {
     sha256: textSha,
     stored_sha256: storedSha,
@@ -12225,25 +13017,68 @@ function ocbAutopilotCommitChapter({
     notification: result.notification,
     receipt: result.receipt,
     gates: { quality_ok: gates?.quality?.ok === true, continuity_status: gates?.continuity?.status || '' },
+    // 契约 §8：返回本次随正文应用的设定变更集 id（没有则为 null）。
+    canon_change_set_id: canonId > 0 ? canonId : null,
+    ...(canonId > 0 ? { canon: result.canon || null } : {}),
   };
 }
 
-/** 事件/记忆一律先落 pending 提案；自动提交只在 run-scoped 授权下、走既有 settleProposals。 */
-function ocbAutopilotProposeEvents({ run, chapterId, events }) {
+/**
+ * 事件提案落 pending（自动提交只在 run-scoped 授权下、走既有 settleProposals）。
+ *
+ * 不静默裁剪：旧写法 `.slice(0, 8)` 会把超限事件无声丢掉（引擎放宽到 10–20 条后尤其致命：
+ * 第 517–520 章每章恰好 8 条即与此吻合），summary/note 也被静默截断。现在超限/空字段一律抛错，
+ * 由引擎做一轮有界合并纠正或停下暴露协议漂移——绝不裁剪。
+ */
+function ocbAutopilotProposeEvents({ run, chapterId, events, maxEvents }) {
+  const list = Array.isArray(events) ? events : [];
+  const cap = Number.isInteger(maxEvents) && maxEvents > 0 ? maxEvents : STATE_PROPOSAL_MAX_EVENTS_CAP;
+  if (list.length > cap) {
+    const err = new Error(`状态提案事件 ${list.length} 条，超过上限 ${cap}：不做静默裁剪`);
+    err.code = 'STATE_PROPOSAL_TOO_LARGE';
+    err.detail = { reason: 'TOO_MANY_EVENTS', count: list.length, max: cap };
+    throw err;
+  }
   const refs = [];
   const allowedKinds = new Set(['event', 'foreshadow', 'relationship', 'state']);
-  for (const e of (Array.isArray(events) ? events : []).slice(0, 8)) {
-    const summary = String(e?.summary || '').replace(/\s+/g, ' ').trim().slice(0, 500);
-    if (!summary) continue;
-    const kind = allowedKinds.has(e?.kind) ? e.kind : 'event';
+  for (let index = 0; index < list.length; index += 1) {
+    const e = list[index];
+    if (!e || typeof e !== 'object' || Array.isArray(e)) {
+      const err = new Error(`状态提案第 ${index + 1} 条不是对象`);
+      err.code = 'STATE_PROPOSAL_INVALID';
+      err.detail = { reason: 'EVENT_NOT_OBJECT', index };
+      throw err;
+    }
+    const summary = String(e.summary || '').replace(/\s+/g, ' ').trim();
+    if (!summary) {
+      const err = new Error(`状态提案第 ${index + 1} 条缺少非空 summary`);
+      err.code = 'STATE_PROPOSAL_INVALID';
+      err.detail = { reason: 'EMPTY_SUMMARY', index };
+      throw err;
+    }
+    if (summary.length > STATE_PROPOSAL_MAX_SUMMARY_CHARS) {
+      const err = new Error(`状态提案第 ${index + 1} 条 summary ${summary.length} 字，超过上限 ${STATE_PROPOSAL_MAX_SUMMARY_CHARS}：不做静默裁剪`);
+      err.code = 'STATE_PROPOSAL_TOO_LARGE';
+      err.detail = { reason: 'SUMMARY_TOO_LONG', index, chars: summary.length, max: STATE_PROPOSAL_MAX_SUMMARY_CHARS };
+      throw err;
+    }
+    // note 归一化口径与 summary 一致（折叠空白 + trim），长度按归一化后的值判断并抛错。
+    const note = (typeof e.note === 'string' ? e.note : String(e.note ?? '')).replace(/\s+/g, ' ').trim();
+    if (note.length > STATE_PROPOSAL_MAX_NOTE_CHARS) {
+      const err = new Error(`状态提案第 ${index + 1} 条 note ${note.length} 字，超过上限 ${STATE_PROPOSAL_MAX_NOTE_CHARS}：不做静默裁剪`);
+      err.code = 'STATE_PROPOSAL_TOO_LARGE';
+      err.detail = { reason: 'NOTE_TOO_LONG', index, chars: note.length, max: STATE_PROPOSAL_MAX_NOTE_CHARS };
+      throw err;
+    }
+    const kind = allowedKinds.has(e.kind) ? e.kind : 'event';
     const dedup = `ocb:${run.run_id}:${chapterId}:${OcbCore.sha256(`${kind}:${summary}`).slice(0, 16)}`;
     // 崩溃恢复/重试可能回到同一阶段：同 dedup_key 的提案已存在就不再插一条。
     const existing = prepare('SELECT id FROM story_event_proposals WHERE work_id = ? AND dedup_key = ? LIMIT 1').get(Number(run.work_id), dedup);
     if (existing) { refs.push({ type: 'event', id: Number(existing.id) }); continue; }
     const created = addEventProposal(Number(run.work_id), {
       chapterId: Number(chapterId), kind, summary,
-      payload: { source: 'one_click_book', run_id: run.run_id, note: String(e?.note || '').slice(0, 300) },
-      foreshadowStatus: e?.foreshadow_status || (kind === 'foreshadow' ? 'open' : ''),
+      payload: { source: 'one_click_book', run_id: run.run_id, note },
+      foreshadowStatus: e.foreshadow_status || (kind === 'foreshadow' ? 'open' : ''),
       dedupKey: dedup,
       note: `one-click-book run ${run.run_id}`,
     });
@@ -12262,8 +13097,15 @@ function ocbAutopilotProposeEvents({ run, chapterId, events }) {
  */
 function ocbAutopilotProposeMemory({ run, chapterId, delta, summary }) {
   // 兼容旧调用（summary=章节摘要）：语义仍然是增量，所以两者都只进 delta 列。
-  const text = String(delta || summary || '').trim().slice(0, 4000);
+  // 不 slice(0, 4000)：超限就是协议放不下，抛错交给引擎有界纠正/阻断，绝不静默截掉记忆事实。
+  const text = String(delta || summary || '').trim();
   if (!text) return null;
+  if (text.length > STATE_PROPOSAL_MAX_MEMORY_CHARS) {
+    const err = new Error(`状态记忆提案 ${text.length} 字，超过上限 ${STATE_PROPOSAL_MAX_MEMORY_CHARS}：不做静默裁剪`);
+    err.code = 'STATE_PROPOSAL_TOO_LARGE';
+    err.detail = { reason: 'MEMORY_TOO_LONG', chars: text.length, max: STATE_PROPOSAL_MAX_MEMORY_CHARS };
+    throw err;
+  }
   const note = `one-click-book run ${run.run_id} · chapter ${chapterId}`;
   // 同一次运行/同一章的恢复重跑不重复开记忆提案（note 是运行内稳定标识）。
   const existing = prepare('SELECT id FROM story_memory_proposals WHERE work_id = ? AND note = ? AND status = ? LIMIT 1')
@@ -12290,6 +13132,249 @@ function ocbAutopilotSettleProposals({ run, chapterId, refs, allowEvents, allowM
     throw err;
   }
   return { ...result, chapter_id: Number(chapterId) };
+}
+
+/**
+ * CR-16：OCB 的 stage/append 幂等辅助。
+ * 崩溃窗口里外部副作用（建集/追加）可能已成功而步骤明细尚未落库；重试时宿主必须能识别：
+ *   · stage 按 (work_id, chapter_id, run_id, mode='one_click_book', status='draft') 复用同一草稿集；
+ *   · append 先按引擎传入的 idempotencyKey 查幂等映射，再按规范化变更内容与已有 items 去重。
+ */
+function findOcbDraftChangeSet(workId, chapterIdNum, runId) {
+  const expectedRun = String(runId || '');
+  try {
+    const list = canonStore.listChangeSets({ workId, chapterId: chapterIdNum, status: 'draft' });
+    return list.find((s) => s
+      && String(s.mode || '') === 'one_click_book'
+      && String(s.run_id || '') === expectedRun
+      && ((s.chapter_id === null || s.chapter_id === undefined)
+        ? chapterIdNum === null
+        : Number(s.chapter_id) === Number(chapterIdNum))) || null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function canonIdemKeyOf(prefix, key) {
+  const k = asString(key, '').trim();
+  return k ? `${prefix}${k.slice(0, 500)}` : '';
+}
+
+function canonIdemLookupSetId(key) {
+  if (!key) return 0;
+  try {
+    const raw = getAppSettingDb(key, '');
+    if (!raw) return 0;
+    const parsed = JSON.parse(raw);
+    return Number(parsed && parsed.change_set_id) || 0;
+  } catch (_) {
+    return 0;
+  }
+}
+
+function canonIdemRemember(key, changeSetId) {
+  if (!key || !(Number(changeSetId) > 0)) return;
+  try {
+    setAppSettingDb(key, JSON.stringify({ change_set_id: Number(changeSetId), at: now() }));
+  } catch (_) { /* 幂等映射写失败不阻断主流程：内容去重/按 run+chapter 复用仍兜底 */ }
+}
+
+/** 一条已存在的变更项是否已经覆盖了本次规范化变更（用于追加去重，忽略 reason/evidence 与输出顺序）。 */
+function canonItemCoversChange(item, change) {
+  if (!item || !change || typeof item !== 'object' || typeof change !== 'object') return false;
+  if (String(item.op) !== String(change.op) || String(item.target) !== String(change.target)) return false;
+  const changeId = Number(change.id) || 0;
+  if (changeId > 0) {
+    const ids = [Number(item.target_id) || 0, Number(item.applied_entity_id) || 0].filter((n) => n > 0);
+    if (!ids.includes(changeId)) return false;
+  }
+  if (change.name && item.name && String(item.name) !== String(change.name)) return false;
+  const lookup = change.lookup && typeof change.lookup === 'object' && !Array.isArray(change.lookup) ? change.lookup : {};
+  const itemLookup = item.lookup && typeof item.lookup === 'object' && !Array.isArray(item.lookup) ? item.lookup : {};
+  for (const [k, v] of Object.entries(lookup)) {
+    if (v === undefined || v === null || v === '') continue;
+    if (stableStringify(itemLookup[k]) !== stableStringify(v)) return false;
+  }
+  const data = change.data && typeof change.data === 'object' && !Array.isArray(change.data) ? change.data : {};
+  const after = item.effective_after && typeof item.effective_after === 'object'
+    ? item.effective_after
+    : (item.after && typeof item.after === 'object' ? item.after : {});
+  let compared = 0;
+  for (const [k, v] of Object.entries(data)) {
+    if (v === undefined) continue;
+    if (!Object.prototype.hasOwnProperty.call(after, k)) continue; // 定位字段（如 data.character）不落 after，由 lookup/name 比较
+    compared += 1;
+    if (stableStringify(after[k]) !== stableStringify(v)) return false;
+  }
+  // 有数据字段却一个都对不上 after（例如字段名被 store 改写）时保守判不覆盖，宁可诚实追加也不误吞变更。
+  if (Object.keys(data).filter((k) => data[k] !== undefined).length > 0 && compared === 0
+    && !['remove', 'resolve'].includes(String(change.op))) {
+    // add character 的 data.name 会进 after；只有全部字段都是定位别名时才会走到这里，按同名同 op 视为同一条。
+    return false;
+  }
+  return true;
+}
+
+/**
+ * 一键成书 · 蓝图阶段草稿设定变更（契约 §8）：changes 归一化 → 创建 one_click_book 模式的 draft
+ * change set（run_id + chapter_id），返回 `{change_set_id, items, block}`。
+ * 校验失败必须抛错（不得静默丢弃）：引擎会把它上抛为运行阻塞，正文不会在设定未登记时成文。
+ * CR-16：同一 run/chapter 的 draft 已存在（上次 stage 成功但步骤明细未落）时复用，避免孤儿 draft。
+ */
+function ocbAutopilotStageCanonChanges({ run, chapterId, changes, phase = 'pre', changesHash = '', idempotencyKey = '' }) {
+  const workId = Number(run?.work_id) || 0;
+  if (!workId) {
+    const err = new Error('stageCanonChanges 缺少 run.work_id');
+    err.code = 'CANON_WORK_REQUIRED';
+    throw err;
+  }
+  const norm = normalizeCanonChanges(changes);
+  if (!norm.ok) {
+    const err = new Error(`设定变更校验失败：${norm.errors.map((e) => e.message).join('；')}`);
+    err.code = 'CANON_CHANGES_INVALID';
+    err.detail = { errors: norm.errors };
+    throw err;
+  }
+  if (!norm.changes.length) return { change_set_id: 0, change_set: null, items: [], block: '', phase };
+  const chapterIdNum = Number(chapterId) > 0 ? Number(chapterId) : null;
+  const runId = String(run?.run_id || '');
+  const idemKey = canonIdemKeyOf('ocb_canon_idem:', idempotencyKey);
+  const existingDraft = findOcbDraftChangeSet(workId, chapterIdNum, runId);
+  if (existingDraft) {
+    canonIdemRemember(idemKey, existingDraft.id);
+    return {
+      change_set_id: existingDraft.id,
+      change_set: existingDraft,
+      items: existingDraft.items || [],
+      block: buildChangesBlock(norm.changes),
+      phase,
+      reused: true,
+    };
+  }
+  const created = canonStore.createChangeSet({
+    workId,
+    chapterId: chapterIdNum,
+    mode: 'one_click_book',
+    runId,
+    summary: norm.summary || (phase === 'pre' ? '本章蓝图草稿设定变更' : '本章设定变更'),
+    changes: norm.changes,
+  });
+  const changeSet = created.change_set;
+  if (!changeSet || !(Number(changeSet.id) > 0)) {
+    // 引擎据此阻断本章（契约：change_set_id 必须是有效正整数，否则 CANON_STAGE_INVALID）。
+    const err = new Error('stageCanonChanges 未返回有效的 change_set_id');
+    err.code = 'CANON_STAGE_INVALID';
+    throw err;
+  }
+  canonIdemRemember(idemKey, changeSet.id);
+  return {
+    change_set_id: changeSet.id,
+    change_set: changeSet,
+    items: changeSet.items || [],
+    block: buildChangesBlock(norm.changes),
+    phase,
+  };
+}
+
+/**
+ * 一键成书 · 成文后设定变更追加（契约 §8）：追加到同一 change set；changeSetId 为空/不可追加时新建。
+ * 空 changes 是合法 no-op（不新建空 set）。校验失败抛错（不静默丢弃）。
+ * CR-16 幂等：同一 idempotencyKey 已成功追加过 → 直接返回原 change set；
+ * 即使没有幂等映射（上次在写映射前崩溃），也按规范化内容与已有 items 去重，避免重复入账。
+ */
+function ocbAutopilotAppendCanonChanges({ run, chapterId, changeSetId, change_set_id, changes, phase = 'post', changesHash = '', idempotencyKey = '' }) {
+  const workId = Number(run?.work_id) || 0;
+  if (!workId) {
+    const err = new Error('appendCanonChanges 缺少 run.work_id');
+    err.code = 'CANON_WORK_REQUIRED';
+    throw err;
+  }
+  const norm = normalizeCanonChanges(changes === undefined ? [] : changes);
+  if (!norm.ok) {
+    const err = new Error(`设定变更校验失败：${norm.errors.map((e) => e.message).join('；')}`);
+    err.code = 'CANON_CHANGES_INVALID';
+    err.detail = { errors: norm.errors };
+    throw err;
+  }
+  const runId = String(run?.run_id || '');
+  const chapterIdNum = Number(chapterId) > 0 ? Number(chapterId) : null;
+  const idemKey = canonIdemKeyOf('ocb_canon_idem:', idempotencyKey);
+  let setId = Number(changeSetId ?? change_set_id ?? 0) || 0;
+  let createdNew = false;
+  // ① 幂等键映射：上一轮已经成功追加/建集（可能步骤明细没来得及落）→ 复用原集合，不重复写入。
+  if (idemKey) {
+    const mappedId = canonIdemLookupSetId(idemKey);
+    if (mappedId > 0) {
+      const mapped = canonStore.getChangeSet(mappedId);
+      if (mapped && Number(mapped.work_id) === workId) {
+        return {
+          change_set_id: mapped.id, change_set: mapped, items: mapped.items || [],
+          block: buildChangesBlock(norm.changes), appended: 0, created: false, skipped: true, duplicate: true, phase,
+        };
+      }
+    }
+  }
+  if (!norm.changes.length) {
+    const existing = setId > 0 ? canonStore.getChangeSet(setId) : null;
+    return { change_set_id: setId, change_set: existing, items: [], block: '', appended: 0, skipped: true, created: false };
+  }
+  if (setId > 0) {
+    const existing = canonStore.getChangeSet(setId);
+    if (existing && Number(existing.work_id) !== workId) {
+      const err = new Error(`设定变更集 #${setId} 不属于作品 #${workId}：拒绝跨作品追加`);
+      err.code = 'CANON_CHANGE_SET_WORK_MISMATCH';
+      err.status = 400;
+      throw err;
+    }
+    // 已 applied/discarded 的组不能再追加 → 新建一个 draft（调用方拿到新 id 并在提交时用新 id）。
+    if (!existing || !['draft', 'superseded'].includes(String(existing.status))) setId = 0;
+  }
+  // ② 没有给目标集合（或原集合不可追加）：优先复用本 run/chapter 已有的 draft，
+  // 避免「append 副作用已成功但步骤明细未落」时再建一个同章孤儿 draft。
+  if (!setId) {
+    const existingDraft = findOcbDraftChangeSet(workId, chapterIdNum, runId);
+    if (existingDraft) setId = Number(existingDraft.id) || 0;
+  }
+  // ③ 内容去重：同一批规范化变更已在集合里（按 op/target/定位/data 比对，忽略 reason/evidence）则不再追加。
+  let remainingChanges = norm.changes;
+  if (setId > 0) {
+    const existing = canonStore.getChangeSet(setId);
+    if (existing) {
+      const items = Array.isArray(existing.items) ? existing.items : [];
+      remainingChanges = norm.changes.filter((change) => !items.some((it) => canonItemCoversChange(it, change)));
+      if (!remainingChanges.length) {
+        canonIdemRemember(idemKey, setId);
+        return {
+          change_set_id: setId, change_set: existing, items, block: buildChangesBlock(norm.changes),
+          appended: 0, deduped: norm.changes.length, created: false, skipped: true, duplicate: true, phase,
+        };
+      }
+    }
+  }
+  let changeSet;
+  if (setId > 0) {
+    const res = canonStore.appendChanges(setId, { append_changes: remainingChanges });
+    changeSet = res.change_set;
+  } else {
+    const res = canonStore.createChangeSet({
+      workId, chapterId: chapterIdNum, mode: 'one_click_book', runId,
+      summary: norm.summary || '本章设定变更', changes: remainingChanges,
+    });
+    changeSet = res.change_set;
+    createdNew = true;
+  }
+  canonIdemRemember(idemKey, changeSet.id);
+  const allItems = Array.isArray(changeSet.items) ? changeSet.items : [];
+  return {
+    change_set_id: changeSet.id,
+    change_set: changeSet,
+    items: allItems.slice(-remainingChanges.length),
+    block: buildChangesBlock(norm.changes),
+    appended: remainingChanges.length,
+    deduped: norm.changes.length - remainingChanges.length,
+    created: createdNew,
+    phase,
+  };
 }
 
 /**
@@ -12400,6 +13485,10 @@ const autopilot = createOcbAutopilotService({
       }
     },
     callModel: ocbAutopilotCallModel,
+    // 运行时 DSH 只读修复通道（T4）：与 callModel 形状对齐，usage 恒 null（dsh 不回传 token）。
+    // 开关=0 时不注入：引擎据此完全跳过 DSH 尝试（不写失败 usage、不预占预算、不记 DSH_REPAIR_FAILED），
+    // 而不是先按“DSH 可用”发起尝试再抛 DSH_REPAIR_DISABLED（CR-18）。
+    ...(process.env.NOVELSTUDIO_OCB_DSH_REPAIR === '0' ? {} : { callDshRepair: ocbAutopilotCallDshRepair }),
     buildContext: ocbAutopilotBuildContext,
     scanRedlines: ocbAutopilotScanRedlines,
     continuityCheck: ocbAutopilotContinuityCheck,
@@ -12409,6 +13498,9 @@ const autopilot = createOcbAutopilotService({
     getChapterMeta: ocbAutopilotChapterMeta,
     workTitle: (workId) => prepare('SELECT title FROM works WHERE id = ?').get(Number(workId))?.title || '',
     commitChapter: ocbAutopilotCommitChapter,
+    // 题材内 AI 全权改设定（契约 §8）：蓝图阶段 stage（draft 变更集）+ 成文后 append（追加同一组）。
+    stageCanonChanges: ocbAutopilotStageCanonChanges,
+    appendCanonChanges: ocbAutopilotAppendCanonChanges,
     proposeEvents: ocbAutopilotProposeEvents,
     proposeMemory: ocbAutopilotProposeMemory,
     settleProposals: ocbAutopilotSettleProposals,

@@ -117,16 +117,22 @@ console.log('\n【6. 与调用点的一致性（静态）】');
   // 所以可以真并行；只有回退路径才需要串行化。
   ok('进互斥的条件是 willSerialize，而不是 needsSettingsSwitch（否则吞吐仍被无条件压成 1）',
     /return willSerialize \? withModelSwitch\(runTask\) : runTask\(\);/.test(src));
-  ok('willSerialize 只对"回退路径"为真（needsSettingsSwitch 且没建起每任务 settings）',
-    /const willSerialize = needsSettingsSwitch && !taskSettings;/.test(src));
+  // 2026-12-17：harness.js 增加 taskPatch（只读修复隔离层）后，taskSettings 可能只因 taskPatch 而存在；
+  // 模型覆盖是否真的由 --patch 承担改由 taskSettings.modelOverride 表达（见 modelOverrideByPatch）。
+  // 回退条件仍等价于"需要切模型、且模型覆盖没建起来"，并行语义不变。
+  ok('willSerialize 只对"回退路径"为真（needsSettingsSwitch 且模型覆盖没建起每任务 settings）',
+    /const modelOverrideByPatch = Boolean\(taskSettings && taskSettings\.modelOverride\);/.test(src)
+    && /const willSerialize = needsSettingsSwitch && !modelOverrideByPatch;/.test(src));
   ok('决策发生在**上报排队之前**（否则会对不需要排队的任务谎报"在排队"）',
     src.indexOf('const willSerialize =') > 0
     && src.indexOf('const willSerialize =') < src.indexOf("onPhase('waiting-model'"));
   ok('排队判断走的是可单测的纯函数（不是内联条件）',
     /willWaitForModelSlot\(willSerialize\)/.test(src));
   ok('每任务 settings 建立失败时回退到全局改写（可用性不因这次优化变差）',
-    /materializeTaskSettings\(\{ model: options\.model, reasoningEffort \}\)/.test(src)
-    && /needsSettingsSwitch && !taskSettings && originalSettings != null/.test(src));
+    // 2026-12-17：物化调用开始带 profile（自定义/默认 profile 的补丁取值）与 taskPatch（隔离层合并进同一个 --patch）；
+    // 回退分支判断改为“模型覆盖没建起”，与旧的 !taskSettings 语义等价（见上一条）。
+    /materializeTaskSettings\(\{ model: options\.model, reasoningEffort, profile: targetProfile, taskPatch \}\)/.test(src)
+    && /needsSettingsSwitch && !modelOverrideByPatch && originalSettings != null/.test(src));
   ok('临时目录一定会被清理（里面是用户 settings 的副本）',
     /cleanupTaskSettings\(taskSettings\)/.test(src));
   ok('开跑时会再上报一次 running（界面据此切回正常）',

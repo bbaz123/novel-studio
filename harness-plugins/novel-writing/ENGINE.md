@@ -25,7 +25,7 @@ novel-studio（数据真相源）
 dsh headless / dsh 会话（工具与人设同源：harness-plugins/novel-writing/）
   ├─（确定性层）上下文/蓝图/目标字数/红线在 prompt 侧已装配 → 生成即守设定、不 AI 腔
   ├─（agent 层）novel_* 工具：上下文按需拉取、设定查证、伏笔闭环、蓝图保存、一致性核对、
-  │   产出自检、事件/记忆提案（headless）或直接入账（GUI）、正文写回
+  │   产出自检（红线扫描 / AI 味检测与改写复核）、事件/记忆提案（headless）或直接入账（GUI）、正文写回
   └─（收尾层）红线扫描结果随 /harness/run 响应返回；事件/记忆提案由作者在界面确认
 ```
 
@@ -286,6 +286,7 @@ profile 补丁层；**带 `--patch` 且该补丁覆盖 `agent-default-model` 时
 | 作者审批 | `GET/POST /api/novel/approvals` | 只读列出模型侧可用；**生成审批是作者动作**（模型侧写入必须先拿到 approval id） |
 | 披露派生视图 | `GET /api/novel/state/disclosure?work_id=&chapter_id=&character_id=&scene=` | 只读，模型侧可用（作者真相 / 读者披露 / 角色掌握三视图） |
 | 编辑规则 | `GET /api/novel/editing`、`GET /api/novel/editing/rules?task=`、`POST /api/novel/editing/scan` | 读与确定性扫描模型侧可用；**开 / 关与档位是作者动作** |
+| AI 味检测与改写复核 | `POST /api/novel/ai_flavor` | 只读（模型工具 `novel_ai_flavor` 的 detect/revise）；确定性、零模型调用、不写正文/状态；abilities 只读作者现有选择，写回仍走作者审批 + `novel_chapter_save` |
 | 作者样文与意图 | `GET/POST/PUT/DELETE /api/novel/style/samples`、`GET/POST /api/novel/style/profile`、`GET/PUT/DELETE /api/novel/author_intent` | 读只读可用；**写是作者动作（模型侧 403）** |
 | 剧情分支沙盘 | `GET/POST /api/novel/branch/sandboxes` + `:id` + `:id/cancel|reopen`、`GET/POST /api/novel/branch/candidates` + `:id` + `:id/adopt|discard`、`POST /api/novel/branch/compare` | 开沙盘 / 提候选 / 列表 / 单条 / 比较模型侧可用；**采纳 / 丢弃 / 取消 / 重开是作者动作（403）** |
 | 导入安全与重建 | `GET /api/import/guard`、`POST /api/import/rebuild/plan|record|confirm|cancel`、`GET /api/import/rebuild/status` | 规划与记录自己的抽取结果模型侧可用；**confirm 是作者动作（403）** |

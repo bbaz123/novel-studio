@@ -4,7 +4,13 @@
  *
  * 设计立场：预检**先**跑确定性检查，不先花钱问模型。每一检查项都返回
  * 「状态 / 严重级 / 说明 / 证据 / 建议 / 预计调用次数 / 是否需要确认」，
- * 界面据此跳转到对应补齐步骤。
+ * 界面据此跳转到对应补齐位置。
+ *
+ * `jump` 的目标是**主界面的设置位置**（不是向导步骤名）：已有作品向导只有
+ * work/preflight/style/automation/confirm 五步，没有 角色/设定/大纲 这些步骤，
+ * 旧值 basis/world/cast/plot 点了等于没反应（2026-12-15 作者截图报障）。
+ * 可用值由 public/one-click-book-view.js 的 SETTING_TITLES 解释，
+ * 再由 public/app.js 的 window.NovelStudioOpenSetting 负责切作品 + 切视图/页签。
  *
  * 三种状态的口径（不允许混用）：
  *   · PASS    —— 事实成立（用计数/结构直接证明）
@@ -68,6 +74,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
     message: work ? `作品 #${wid} 存在` : `作品 #${wid} 不存在`,
     evidence: work ? { work_id: wid, title: work.title } : { work_id: wid },
     suggestion: work ? '' : '从作品列表重新选择，或新建作品',
+    jump: 'works',
   }))
   if (work) {
     items.push(item({
@@ -76,7 +83,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
       message: String(work.title || '').trim() ? `名称：${clampText(work.title, 60)}` : '作品名称为空',
       evidence: { title: work.title || '' },
       suggestion: '在基础信息里填写作品名称',
-      jump: 'basis',
+      jump: 'work-info',
     }))
     items.push(item({
       id: 'work.description', group: 'metadata', label: '简介 / premise',
@@ -84,7 +91,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
       message: String(work.description || '').trim() ? `简介 ${String(work.description).length} 字` : '简介为空：模型缺少"这本书是什么"的总述',
       evidence: { chars: String(work.description || '').length },
       suggestion: '在基础信息里补一句 premise / 简介',
-      jump: 'basis',
+      jump: 'work-info',
     }))
     items.push(item({
       id: 'work.pov', group: 'metadata', label: '叙事视角',
@@ -92,7 +99,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
       message: String(work.narrative_pov || '').trim() ? `视角：${clampText(work.narrative_pov, 40)}` : '未设置叙事视角',
       evidence: { narrative_pov: work.narrative_pov || '' },
       suggestion: '填写叙事视角（第一人称 / 第三人称限知 等）',
-      jump: 'basis',
+      jump: 'work-info',
     }))
     const totalChapters = Number(work.total_chapters) || 0
     items.push(item({
@@ -101,7 +108,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
       message: totalChapters > 0 ? `目标 ${totalChapters} 章` : '未设置目标章节数（会按现有章节数运行）',
       evidence: { total_chapters: totalChapters },
       suggestion: '填写预计总章节数',
-      jump: 'basis',
+      jump: 'work-info',
     }))
     const words = Number(work.default_chapter_words) || 0
     items.push(item({
@@ -110,7 +117,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
       message: `每章 ${words || '未设置'} 字${words && (words < 500 || words > 20000) ? '（超出 500–20000 的合理区间）' : ''}`,
       evidence: { default_chapter_words: words },
       suggestion: '调整每章目标字数',
-      jump: 'basis',
+      jump: 'work-info',
     }))
     const styleChars = String(work.style_positive || '').trim().length
     const redlineCount = safeCount(db, 'SELECT COUNT(*) AS n FROM writing_redlines WHERE work_id IS NULL OR work_id = ?', [wid])
@@ -140,7 +147,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
       evidence: { volumes },
       suggestion: '创建一个默认卷，或保留平铺',
       fill: (volumes || 0) > 0 ? null : { kind: 'create_volumes', label: '创建默认卷' },
-      jump: 'basis',
+      jump: 'outline',
     }))
     const chapters = safeCount(db, 'SELECT COUNT(*) AS n FROM chapters WHERE work_id = ?', [wid])
     items.push(item({
@@ -150,7 +157,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
       evidence: { chapters },
       suggestion: '先创建章节骨架',
       fill: (chapters || 0) > 0 ? null : { kind: 'create_chapters', label: '按目标章节数创建空章' },
-      jump: 'basis',
+      jump: 'outline',
     }))
     const structure = db.prepare(`
       SELECT
@@ -169,6 +176,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
       message: `空章节 ${Number(structure.empty_content) || 0} / 共 ${Number(structure.total) || 0} 章（AI 模式会逐章填充空章）`,
       evidence: { empty_content: Number(structure.empty_content) || 0, with_content: Number(structure.with_content) || 0 },
       suggestion: '',
+      jump: 'outline',
     }))
     items.push(item({
       id: 'structure.chapter_titles', group: 'structure', label: '章节标题',
@@ -176,7 +184,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
       message: (Number(structure.empty_titles) || 0) === 0 ? '所有章节都有标题' : `${structure.empty_titles} 章标题为空`,
       evidence: { empty_titles: Number(structure.empty_titles) || 0 },
       suggestion: '补齐空标题（缺失时引擎会生成占位标题并记录）',
-      jump: 'basis',
+      jump: 'outline',
     }))
     items.push(item({
       id: 'structure.chapter_order', group: 'structure', label: '章节顺序',
@@ -186,7 +194,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
         : `position 有重复（唯一值 ${structure.positions} / 章节 ${structure.total}）：顺序不稳定`,
       evidence: { positions: Number(structure.positions) || 0, total: Number(structure.total) || 0 },
       suggestion: '在作品结构里重新排序章节',
-      jump: 'basis',
+      jump: 'outline',
     }))
     items.push(item({
       id: 'structure.blueprints', group: 'structure', label: '章节蓝图覆盖',
@@ -195,6 +203,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
       evidence: { with_blueprint: Number(structure.with_blueprint) || 0 },
       suggestion: '引擎会按 BOUNDED 流程生成蓝图，无需手工补齐',
       est_calls: Math.max(0, (Number(structure.total) || 0) - (Number(structure.with_blueprint) || 0)),
+      jump: 'writing',
     }))
     const contracts = safeCount(db, 'SELECT COUNT(*) AS n FROM chapter_contracts WHERE work_id = ?', [wid])
     items.push(item({
@@ -203,7 +212,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
       message: (contracts || 0) > 0 ? `${contracts} 份章节契约` : '没有章节契约（目标/必含情节点缺失时质量闸门会放宽）',
       evidence: { contracts },
       suggestion: '可在补齐向导里为每章填写目标与必含情节点',
-      jump: 'plot',
+      jump: 'detail',
     }))
     items.push(item({
       id: 'structure.target_words', group: 'structure', label: '章节目标字数',
@@ -211,7 +220,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
       message: (Number(structure.bad_targets) || 0) === 0 ? '章节目标字数在合理区间' : `${structure.bad_targets} 章目标字数异常（>20000 或 <0）`,
       evidence: { bad_targets: Number(structure.bad_targets) || 0 },
       suggestion: '修正异常的目标字数',
-      jump: 'basis',
+      jump: 'detail',
     }))
     const versions = safeCount(db, 'SELECT COUNT(*) AS n FROM chapter_save_versions WHERE chapter_id IN (SELECT id FROM chapters WHERE work_id = ?)', [wid])
     items.push(item({
@@ -219,6 +228,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
       status: (versions || 0) >= 0 ? 'PASS' : 'PASS',
       message: `历史版本 ${versions ?? 0} 条（覆盖已有正文前会自动留版本）`,
       evidence: { versions },
+      jump: 'writing',
     }))
   }
 
@@ -234,7 +244,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
       fill: (world || 0) > 0 ? null : { kind: 'suggest_world', label: 'AI 生成世界观候选' },
       est_calls: (world || 0) > 0 ? 0 : 1,
       needs_confirm: true,
-      jump: 'world',
+      jump: 'st',
     }))
     const terms = safeCount(db, 'SELECT COUNT(*) AS n FROM terms WHERE work_id = ?', [wid])
     items.push(item({
@@ -246,7 +256,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
       fill: (terms || 0) > 0 ? null : { kind: 'suggest_terms', label: 'AI 生成术语候选' },
       est_calls: (terms || 0) > 0 ? 0 : 1,
       needs_confirm: true,
-      jump: 'world',
+      jump: 'terms',
     }))
     const characters = safeCount(db, 'SELECT COUNT(*) AS n FROM characters WHERE work_id = ?', [wid])
     items.push(item({
@@ -258,7 +268,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
       fill: (characters || 0) > 0 ? null : { kind: 'suggest_characters', label: 'AI 生成角色候选' },
       est_calls: (characters || 0) > 0 ? 0 : 1,
       needs_confirm: true,
-      jump: 'cast',
+      jump: 'characters',
     }))
     const relations = safeCount(db, 'SELECT COUNT(*) AS n FROM character_relations WHERE work_id = ?', [wid])
     items.push(item({
@@ -267,7 +277,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
       message: (relations || 0) > 0 ? `${relations} 条关系` : ((characters || 0) > 1 ? '有多个角色但没有关系网' : '关系网不适用'),
       evidence: { relations, characters },
       suggestion: '补人物关系（谁认识谁、谁与谁对立）',
-      jump: 'cast',
+      jump: 'characters',
     }))
     const knowledge = safeCount(db, 'SELECT COUNT(*) AS n FROM character_knowledge WHERE work_id = ?', [wid])
     items.push(item({
@@ -276,7 +286,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
       message: (knowledge || 0) > 0 ? `${knowledge} 条知识边界` : '没有角色知识边界（模型可能让角色知道不该知道的事）',
       evidence: { character_knowledge: knowledge },
       suggestion: '为关键角色登记"知道什么 / 不知道什么"',
-      jump: 'cast',
+      jump: 'characters',
     }))
     const categories = safeCount(db, 'SELECT COUNT(*) AS n FROM categories WHERE work_id = ?', [wid])
     items.push(item({
@@ -285,7 +295,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
       message: (categories || 0) > 0 ? `${categories} 个分类` : '没有题材分类（不影响生成，但影响检索与题材门控）',
       evidence: { categories },
       suggestion: '可选：建一个题材分类',
-      jump: 'basis',
+      jump: 'terms',
     }))
   }
 
@@ -301,7 +311,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
       fill: (plotlines || 0) > 0 ? null : { kind: 'suggest_plotlines', label: 'AI 生成剧情线候选' },
       est_calls: (plotlines || 0) > 0 ? 0 : 1,
       needs_confirm: true,
-      jump: 'plot',
+      jump: 'outline',
     }))
     const events = safeCount(db, 'SELECT COUNT(*) AS n FROM story_events WHERE work_id = ?', [wid])
     items.push(item({
@@ -309,6 +319,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
       status: 'PASS',
       message: `${events ?? 0} 条事件（AI 生成的事件会先落提案）`,
       evidence: { story_events: events },
+      jump: 'story-state',
     }))
     const memories = safeCount(db, 'SELECT COUNT(*) AS n FROM story_memories WHERE work_id = ?', [wid])
     items.push(item({
@@ -316,6 +327,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
       status: 'PASS',
       message: `${memories ?? 0} 条长期记忆`,
       evidence: { story_memories: memories },
+      jump: 'memory',
     }))
     const foreshadows = (() => {
       try {
@@ -335,6 +347,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
       status: 'PASS',
       message: `未闭合 ${Number(foreshadows.open_count) || 0} 条 / 已回收 ${Number(foreshadows.resolved_count) || 0} 条`,
       evidence: { open: Number(foreshadows.open_count) || 0, resolved: Number(foreshadows.resolved_count) || 0 },
+      jump: 'story-state',
     }))
     const pending = (safeCount(db, 'SELECT COUNT(*) AS n FROM story_event_proposals WHERE work_id = ? AND status = ?', [wid, 'pending']) || 0)
       + (safeCount(db, 'SELECT COUNT(*) AS n FROM story_memory_proposals WHERE work_id = ? AND status = ?', [wid, 'pending']) || 0)
@@ -345,7 +358,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
       message: pending === 0 ? '没有未处理提案' : `${pending} 条未处理提案（建议先处理，避免新旧状态混杂）`,
       evidence: { pending },
       suggestion: '先到故事状态页采纳/拒绝旧提案',
-      jump: 'preflight',
+      jump: 'story-state',
     }))
     const cfg = (() => {
       try { return db.prepare('SELECT * FROM story_state_config WHERE work_id = ?').get(wid) } catch { return null }
@@ -356,7 +369,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
       message: cfg && Number(cfg.enabled) ? '故事状态已启用（会走提案/快照/校验链路）' : '故事状态未启用：只有基础上下文，没有正典提案链',
       evidence: cfg ? { enabled: Number(cfg.enabled), temporal_enabled: Number(cfg.temporal_enabled) || 0 } : null,
       suggestion: '在故事状态页启用（或不启用并接受限制）',
-      jump: 'preflight',
+      jump: 'story-state',
     }))
     const snapshots = safeCount(db, 'SELECT COUNT(*) AS n FROM story_snapshots WHERE work_id = ?', [wid])
     items.push(item({
@@ -365,7 +378,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
       message: (snapshots || 0) > 0 ? `${snapshots} 个快照` : '没有快照：状态写入后回滚点不足',
       evidence: { snapshots },
       suggestion: '故事状态启用后会自动建快照',
-      jump: 'preflight',
+      jump: 'story-state',
     }))
     const validations = safeCount(db, 'SELECT COUNT(*) AS n FROM story_validations WHERE work_id = ?', [wid])
     items.push(item({
@@ -373,6 +386,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
       status: 'PASS',
       message: `${validations ?? 0} 条校验记录`,
       evidence: { validations },
+      jump: 'temporal-settings',
     }))
     const failedRepairs = safeCount(db, "SELECT COUNT(*) AS n FROM story_repair_runs WHERE work_id = ? AND status IN ('failed','blocked')", [wid])
     items.push(item({
@@ -381,7 +395,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
       message: (failedRepairs || 0) === 0 ? '没有失败的历史修复任务' : `${failedRepairs} 个失败修复任务`,
       evidence: { failed_repairs: failedRepairs },
       suggestion: '先清理/重试历史失败修复',
-      jump: 'preflight',
+      jump: 'temporal-settings',
     }))
   }
 
@@ -413,7 +427,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
         model: route.config?.model || '', has_api_key: route.has_api_key === true,
       } : (route ? { reason: route.reason || '', detail: route.detail || '', harness_fallback: harnessUsable } : null),
       suggestion: routeOk || harnessUsable ? '' : '到 AI 设置里为写作用途配置路由（只有一个可用配置时可直接使用）',
-      jump: 'preflight',
+      jump: 'ai',
     }))
     const usable = safeCount(db, "SELECT COUNT(*) AS n FROM api_configs WHERE TRIM(api_key) <> '' OR base_url LIKE 'http://127.0.0.1%' OR base_url LIKE 'http://localhost%'")
     items.push(item({
@@ -426,7 +440,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
           : '没有任何可用 API 配置（无 key 且非本地回环地址）',
       evidence: { usable_configs: usable, harness_fallback: harnessUsable },
       suggestion: (usable || 0) > 0 ? '' : (harnessUsable ? '确认 dsh profile 的模型设置可用；费用未知需在确认页显式接受' : '在 AI 设置里添加配置；本地假模型用 http://127.0.0.1:<port> 可免 key'),
-      jump: 'preflight',
+      jump: 'ai',
     }))
     items.push(item({
       id: 'ai.channel', group: 'ai', label: '执行通道',
@@ -436,7 +450,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
         : channel === 'direct' ? '直连流式通道' : '自动选择（按现有模型路由）',
       evidence: { channel, harness_available: harnessAvailable },
       suggestion: channel === 'harness' && !harnessAvailable ? '切回直连，或先安装/配置 DeepSeek Harness' : '',
-      jump: 'preflight',
+      jump: 'ai',
     }))
     const storyTools = safeCount(db, "SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN ('story_events','story_state_config','chapter_contracts')")
     items.push(item({
@@ -445,7 +459,7 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
       message: (storyTools || 0) >= 3 ? '事件 / 状态 / 契约表齐备' : '部分故事状态表缺失：提案链会降级',
       evidence: { matched_tables: storyTools },
       suggestion: '检查数据库迁移是否完整',
-      jump: 'preflight',
+      jump: 'story-state',
     }))
   }
 

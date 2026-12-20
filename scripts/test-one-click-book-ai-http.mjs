@@ -18,6 +18,8 @@ import crypto from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
+import { estimateRun } from '../ai/one-click-book/autopilot/wizard.mjs'
+import { builtinReferenceTable } from '../ai/one-click-book/autopilot/pricing.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const REPO = path.resolve(HERE, '..')
@@ -80,6 +82,79 @@ const providerLog = []
 // 章节计划生成的故障注入：'none' 正常；'all' 每个块都失败；'odd' 只让单次调用失败。
 let planCallMode = 'none'
 let planCallCount = 0
+// 状态提案测试模式（默认保持既有 1 条输出，旧断言不受影响）：
+//   default      既有行为：1 条事件 + memory
+//   ten          合法 10 条（目标 600 字 → cap 10：验证 10 条全部落库不截断）
+//   eleven_ok    首次 11 条超限 → 纠正合并成 10 条（covers 1..11 不重不漏）
+//   eleven_stuck 首次 11 条 → 纠正后仍 11 条（BLOCKED，不裁剪）
+//   summary_long 首次 summary 501 字 → 纠正为短摘要
+//   note_long    首次 note 301 字 → 纠正为短备注
+let proposalMode = 'default'
+function fakeProposalEvents(count, prefix) {
+  return Array.from({ length: count }, (_, i) => ({
+    kind: 'event',
+    summary: `${prefix}：林川在旧站台记录第 ${i + 1} 条可入账变化`,
+    foreshadow_status: '',
+    note: `正文第 ${(i % 7) + 1} 段`,
+  }))
+}
+// 把前 originalCount-resultCount+1 条合并成第 1 条，其余一对一保留；
+// covers 合并后恰好覆盖 1..originalCount 每个一次（不重不漏），可用来构造"纠正成功"与"纠正后仍超限"。
+function fakeMergedEvents(originalCount, resultCount) {
+  const events = []
+  const mergeFirst = Math.max(1, originalCount - resultCount + 1)
+  events.push({
+    kind: 'event',
+    summary: `合并后的状态事实：林川在旧站台确认了前 ${mergeFirst} 条同类变化`,
+    foreshadow_status: '',
+    note: '合并自原始事件',
+    covers: Array.from({ length: mergeFirst }, (_, i) => i + 1),
+  })
+  for (let index = mergeFirst + 1; events.length < resultCount; index += 1) {
+    events.push({
+      kind: 'event',
+      summary: `保留的状态事实：林川在旧站台记录第 ${index} 条可入账变化`,
+      foreshadow_status: '',
+      note: '保留原始事件',
+      covers: [index],
+    })
+  }
+  return events
+}
+function fakeProposalOutput(user, mode) {
+  const isCorrection = user.includes('covers')
+  const json = (events, memory = '') => JSON.stringify({ events, memory })
+  if (mode === 'ten') return json(fakeProposalEvents(10, '十条提案'))
+  if (mode === 'eleven_ok') {
+    if (!isCorrection) return json(fakeProposalEvents(11, '十一条提案'))
+    return json(fakeMergedEvents(11, 10))
+  }
+  if (mode === 'eleven_stuck') {
+    if (!isCorrection) return json(fakeProposalEvents(11, '仍超限提案'))
+    return json(fakeMergedEvents(11, 11))
+  }
+  if (mode === 'summary_long') {
+    if (!isCorrection) {
+      return json([{ kind: 'event', summary: '长'.repeat(501), foreshadow_status: '', note: '证据见第三段' }])
+    }
+    return json([{ kind: 'event', summary: '被纠正后的简短摘要：林川进入旧站台', foreshadow_status: '', note: '正文第三段', covers: [1] }])
+  }
+  if (mode === 'note_long') {
+    if (!isCorrection) {
+      return json([{ kind: 'event', summary: '林川记录了一条备注超长的状态', foreshadow_status: '', note: '注'.repeat(301) }])
+    }
+    return json([{ kind: 'event', summary: '林川记录了一条备注超长的状态', foreshadow_status: '', note: '被纠正后的短备注', covers: [1] }])
+  }
+  if (mode === 'stray_note') {
+    // 2026-12-18 实测：模型输出合法 events/memory，却在顶层多带一个 note（旧解析直接 INVALID 阻塞整本书）。
+    return JSON.stringify({
+      events: [{ kind: 'event', summary: '林川在旧站台确认了顶层字段回归', foreshadow_status: '', note: '正文第三段' }],
+      memory: '林川确认了顶层字段不再阻塞。',
+      note: '模型多带的顶层备注',
+    })
+  }
+  return json([{ kind: 'event', summary: '林川进入旧站台并拍下登记簿', note: '正文第三段' }], '林川发现旧站台登记簿上有一个新名字。')
+}
 const provider = http.createServer((req, res) => {
   if (req.method !== 'POST' || !String(req.url).includes('/chat/completions')) {
     res.writeHead(404, { 'Content-Type': 'application/json' })
@@ -95,10 +170,11 @@ const provider = http.createServer((req, res) => {
     // user 正文也留一份：P2-01 要证明"同一份必达约束只注入一次"，只能数真实请求里的区块头。
     providerLog.push({ model: parsed.model, stream: parsed.stream === true, chars: user.length, user })
     let content
-    if (user.includes('结构编辑')) {
+    if (user.includes('状态记录员')) {
+      // 状态提案抽取 / 提案纠正共用同一个 system（状态记录员）；纠正提示词带 covers 要求，用它区分。
+      content = fakeProposalOutput(user, proposalMode)
+    } else if (user.includes('结构编辑')) {
       content = JSON.stringify({ goal: '进入旧站台', beats: ['压票', '听轨', '进门'], must_include: ['车票'], hook: '登记簿', target_words: 600 })
-    } else if (user.includes('状态记录员')) {
-      content = JSON.stringify({ events: [{ kind: 'event', summary: '林川进入旧站台并拍下登记簿', note: '正文第三段' }], memory: '林川发现旧站台登记簿上有一个新名字。' })
     } else if (user.includes('大纲编辑')) {
       // T5b：按剧情线逐块生成章节计划。故意**不改章号、不增不减**，并回可解析的 JSON 数组。
       planCallCount += 1
@@ -194,6 +270,9 @@ try {
       // 本机/CI 的 Edge 无头打印在受限 shell 里可能挂到超时：显式关闭 PDF，
       // 让"不支持"分支被真实覆盖（不生成空文件，也不把导出标成成功）。
       NOVELSTUDIO_DISABLE_PDF: '1',
+      // 离线套件绝不允许触发真实 dsh 子进程（付费且需登录）：显式关闭运行时 DSH 修复通道，
+      // 让"DSH 不可用 → 回退模型纠正"的真实分支被覆盖，而不是真的去 spawn dsh。
+      NOVELSTUDIO_OCB_DSH_REPAIR: '0',
       TEMP: TMPDIR,
       TMP: TMPDIR,
     },
@@ -1048,6 +1127,41 @@ try {
     return `有目标 → 201 且 run.plan 带 goal+plotline_id；无目标 → 409（3 章/示例章号）→ 勾选 → 201（consent 留痕）`
   })
 
+  await step('H3b 已有作品：细纲/章节契约里的本章目标算数，确认后进 run.plan', async () => {
+    const work = await api('POST', '/api/works', { title: '细纲有目标之书', description: '已有目标测试', default_chapter_words: 600 })
+    assertEqual(work.status, 201, `建作品 HTTP ${work.status}`)
+    const workId = work.json.id
+    const chIds = []
+    for (let i = 0; i < 2; i += 1) {
+      const ch = await api('POST', '/api/chapters', { work_id: workId, title: `第${i + 1}章`, content: '', position: i })
+      assertEqual(ch.status, 201, `建章 HTTP ${ch.status}`)
+      chIds.push(ch.json.id)
+    }
+    // 第 1 章在细纲里写了「人物目标」——属于已有作品自己的本章目标
+    const saved = await api('PUT', `/api/chapters/${chIds[0]}`, { detail_json: JSON.stringify({ goal: '在旧站台找回丢失的车票' }) })
+    assertEqual(saved.status, 200, `写细纲 HTTP ${saved.status}`)
+    const wiz = await api('POST', '/api/one-click-book/wizard', { mode: 'existing', work_id: workId, channel: 'direct', config_id: configId })
+    const wid = wiz.json.wizard.wizard_id
+    await api('POST', `/api/one-click-book/wizard/${wid}/step`, { step: 'automation', data: { ...PLAN_STEPS_BASE, api_call_limit: 20 } })
+    const pre = await api('POST', `/api/one-click-book/wizard/${wid}/preflight`)
+    assertEqual(pre.status, 200, '预检')
+    await api('POST', `/api/one-click-book/wizard/${wid}/preflight`, { accepted_warning_ids: pre.json.preflight.warning_ids || [] })
+    const est = await api('POST', `/api/one-click-book/wizard/${wid}/estimate`)
+    assertEqual(est.status, 200, `估算 HTTP ${est.status}`)
+    assertEqual(est.json.placeholder_chapters.missing, 1, '细纲有目标的第 1 章不能再被算成缺目标')
+    const noAck = await api('POST', `/api/one-click-book/wizard/${wid}/confirm`, { confirmed: true, consent_hash: est.json.consent.hash, accept_warnings: true })
+    assertEqual(noAck.status, 409, '第 2 章缺目标仍未确认 → 409')
+    assertEqual(noAck.json.code, 'PLACEHOLDER_CHAPTERS_NOT_ACKED', '错误码')
+    assertEqual(noAck.json.detail.missing_count, 1, '缺目标只算第 2 章')
+    const ok = await api('POST', `/api/one-click-book/wizard/${wid}/confirm`, { confirmed: true, consent_hash: est.json.consent.hash, accept_warnings: true, accept_placeholder_chapters: true })
+    assertEqual(ok.status, 201, `确认 HTTP ${ok.status} ${ok.text.slice(0, 200)}`)
+    const detail = await api('GET', `/api/one-click-book/runs/${ok.json.run.run_id}`)
+    const row1 = detail.json.run.plan.chapters.find((c) => Number(c.index) === 1) || {}
+    assertEqual(String(row1.goal || ''), '在旧站台找回丢失的车票', '细纲目标必须进 run.plan')
+    await api('POST', `/api/one-click-book/runs/${ok.json.run.run_id}/cancel`)
+    return '细纲目标算数（2 章缺 1）→ 未确认 409 → 确认后 run.plan 带 goal'
+  })
+
   const FROZEN_OUTLINE_SHA = 'b59bf34bf90a91b636e5f0e77426f2833d451b701a03bed5ddb3bbd1aa5b1799'
   await step('H5 大纲层逐字节冻结基线：不传 chapterPlan 时输出与 HEAD 版本完全相同（sha256）', async () => {
     // 这个常量由 `git worktree add <tmp> HEAD` 拉出旧版本、用**旧 server.js** 跑同一夹具后取出
@@ -1186,6 +1300,392 @@ try {
     assertEqual(r.status, 409, `篡改后必须 409，实际 ${r.status}`)
     assertEqual(r.json.code, 'EXPORT_HASH_MISMATCH', '错误码')
     return '409 EXPORT_HASH_MISMATCH'
+  })
+
+  // ── 4. T5：自动修复/提案纠正接线（估算 / 提案不截断 / 纠正 / 预览 / 自动修复记录 / 重试）──
+  function withDb(fn) {
+    const testDb = new DatabaseSync(path.join(DATA_DIR, 'novel.db'))
+    try { return fn(testDb) } finally { testDb.close() }
+  }
+  function countEventProposals(workId) {
+    return withDb((testDb) => Number(testDb.prepare('SELECT COUNT(*) AS n FROM story_event_proposals WHERE work_id = ?').get(workId)?.n) || 0)
+  }
+  async function estimateProposalRun({ title, proposeEvents }) {
+    const work = await api('POST', '/api/works', { title, description: '估算口径测试', default_chapter_words: 600 })
+    assertEqual(work.status, 201, `建作品 HTTP ${work.status} ${work.text.slice(0, 200)}`)
+    const workId = work.json.id
+    const ch = await api('POST', '/api/chapters', { work_id: workId, title: '第1章', content: '', position: 0, target_words: 600 })
+    assertEqual(ch.status, 201, `建章 HTTP ${ch.status}`)
+    const wiz = await api('POST', '/api/one-click-book/wizard', { mode: 'existing', work_id: workId, channel: 'direct', config_id: configId })
+    assertEqual(wiz.status, 201, `建向导 HTTP ${wiz.status}`)
+    const wid = wiz.json.wizard.wizard_id
+    const save = await api('POST', `/api/one-click-book/wizard/${wid}/step`, {
+      step: 'automation',
+      data: {
+        generate_empty_chapters: true, skip_existing_content: true, overwrite_existing_content: false,
+        auto_propose_events: proposeEvents, auto_propose_memory: false, auto_commit_events: false, auto_commit_memory: false,
+        auto_repair: true, max_repairs_per_chapter: 2, review_enabled: false, pause_near_budget: true,
+        enter_export_ready: true, budget_cny: 2, api_call_limit: 60, words_hint: 600,
+      },
+    })
+    assertEqual(save.status, 200, `保存自动化 HTTP ${save.status} ${save.text.slice(0, 200)}`)
+    const est = await api('POST', `/api/one-click-book/wizard/${wid}/estimate`)
+    assertEqual(est.status, 200, `估算 HTTP ${est.status} ${est.text.slice(0, 300)}`)
+    return { workId, wid, estimate: est.json.estimate, chapters: est.json.chapters }
+  }
+  async function makeProposalRun({ title, mode, automation = {} }) {
+    proposalMode = mode
+    const work = await api('POST', '/api/works', { title, description: `提案纠正测试 ${mode}`, default_chapter_words: 600 })
+    assertEqual(work.status, 201, `建作品 HTTP ${work.status} ${work.text.slice(0, 200)}`)
+    const workId = work.json.id
+    const ch = await api('POST', '/api/chapters', { work_id: workId, title: '第1章', content: '', position: 0, target_words: 600 })
+    assertEqual(ch.status, 201, `建章 HTTP ${ch.status} ${ch.text.slice(0, 200)}`)
+    const chapterId = ch.json.id
+    const saved = await api('PUT', `/api/chapters/${chapterId}`, { detail_json: JSON.stringify({ goal: '查清旧站台登记簿上的新名字' }) })
+    assertEqual(saved.status, 200, `写细纲 HTTP ${saved.status}`)
+    const wiz = await api('POST', '/api/one-click-book/wizard', { mode: 'existing', work_id: workId, channel: 'direct', config_id: configId })
+    assertEqual(wiz.status, 201, `建向导 HTTP ${wiz.status} ${wiz.text.slice(0, 200)}`)
+    const wid = wiz.json.wizard.wizard_id
+    const auto = {
+      generate_empty_chapters: true, skip_existing_content: true, overwrite_existing_content: false,
+      auto_propose_events: true, auto_propose_memory: false, auto_commit_events: false, auto_commit_memory: false,
+      auto_repair: true, max_repairs_per_chapter: 1, review_enabled: false, pause_near_budget: true,
+      enter_export_ready: true, budget_cny: 2, api_call_limit: 80, words_hint: 600,
+      ...automation,
+    }
+    const stepSave = await api('POST', `/api/one-click-book/wizard/${wid}/step`, { step: 'automation', data: auto })
+    assertEqual(stepSave.status, 200, `保存自动化 HTTP ${stepSave.status} ${stepSave.text.slice(0, 200)}`)
+    const pre = await api('POST', `/api/one-click-book/wizard/${wid}/preflight`)
+    assertEqual(pre.status, 200, `预检 HTTP ${pre.status}`)
+    await api('POST', `/api/one-click-book/wizard/${wid}/preflight`, { accepted_warning_ids: pre.json.preflight.warning_ids || [] })
+    const est = await api('POST', `/api/one-click-book/wizard/${wid}/estimate`)
+    assertEqual(est.status, 200, `估算 HTTP ${est.status} ${est.text.slice(0, 200)}`)
+    const ok = await api('POST', `/api/one-click-book/wizard/${wid}/confirm`, {
+      confirmed: true, consent_hash: est.json.consent.hash, accept_warnings: true, accept_placeholder_chapters: true,
+    })
+    assertEqual(ok.status, 201, `确认 HTTP ${ok.status} ${ok.text.slice(0, 300)}`)
+    const runId = ok.json.run.run_id
+    const detail = await waitRun(runId)
+    return { runId, workId, chapterId, wid, detail }
+  }
+
+  await step('T5-E1 估算：propose 开启时 max 调用数每章 +1（提案纠正）、max 费用加一次提案形态、uncertainty 说明 DSH 费用未知', async () => {
+    const on = await estimateProposalRun({ title: '估算开启提案', proposeEvents: true })
+    const off = await estimateProposalRun({ title: '估算关闭提案', proposeEvents: false })
+    assertEqual(on.chapters, 1, 'propose 开启：1 个可运行章')
+    assertEqual(off.chapters, 1, 'propose 关闭：1 个可运行章')
+    assertEqual(off.estimate.calls.max, 4, `propose 关闭 max 调用数应为 4（实际 ${off.estimate.calls.max}）`)
+    assertEqual(on.estimate.calls.max, 6, `propose 开启 max 调用数应为 6（旧口径 5 + 纠错 1；实际 ${on.estimate.calls.max}）`)
+    assertEqual(Number(on.estimate.calls.p50) - Number(off.estimate.calls.p50), 1, 'P50 只多提案抽取 1 次（纠正只在 MAX 预留）')
+    const oracle = (automation) => estimateRun({
+      chapters: 1, wordsPerChapter: 600, model: 'deepseek-flash', priceTable: builtinReferenceTable(), automation,
+    })
+    const baseAuto = { auto_propose_memory: false, review_enabled: false }
+    const oracleOn = oracle({ ...baseAuto, auto_propose_events: true, auto_repair: true, max_repairs_per_chapter: 2 })
+    const oracleOff = oracle({ ...baseAuto, auto_propose_events: false, auto_repair: true, max_repairs_per_chapter: 2 })
+    assertEqual(on.estimate.calls.max, oracleOn.calls.max, 'HTTP 估算与纯估算 calls.max 一致（propose 开）')
+    assertEqual(off.estimate.calls.max, oracleOff.calls.max, 'HTTP 估算与纯估算 calls.max 一致（propose 关）')
+    assertEqual(Number(on.estimate.cost_micros.max), Number(oracleOn.cost_micros.max), 'HTTP 估算与纯估算 cost_micros.max 一致（propose 开）')
+    assertEqual(Number(off.estimate.cost_micros.max), Number(oracleOff.cost_micros.max), 'HTTP 估算与纯估算 cost_micros.max 一致（propose 关）')
+    // 无修复时 MAX − P50 正好是一次提案形态费用（P50 只有抽取、MAX 是抽取 + 纠正）。
+    // P3-07：纠正预留以 auto_repair=true 为前提（即使 max_repairs_per_chapter=0 只预留纠正、不预留正文修复）。
+    const noRepairOn = oracle({ ...baseAuto, auto_propose_events: true, auto_repair: true, max_repairs_per_chapter: 0 })
+    const proposalShape = Number(noRepairOn.cost_micros.max) - Number(noRepairOn.cost_micros.p50)
+    assert(proposalShape > 0, `MAX−P50 必须等于一次提案形态费用（实际 ${proposalShape}）`)
+    // auto_repair=false 时引擎不发起纠正调用：估算不得多算这一次调用/费用。
+    const noAutoRepairOn = oracle({ ...baseAuto, auto_propose_events: true, auto_repair: false })
+    assertEqual(noAutoRepairOn.calls.max, 3, `auto_repair=false 时 propose 开启 max 调用数应为 3（蓝图+正文+抽取，无纠正；实际 ${noAutoRepairOn.calls.max}）`)
+    assertEqual(String(noAutoRepairOn.cost_micros.max), String(noAutoRepairOn.cost_micros.p50), 'auto_repair=false 时 MAX 与 P50 费用应相同（无修复/无纠正预留）')
+    const baseNoRepair = oracle({ ...baseAuto, auto_propose_events: false, auto_repair: false })
+    const repairPairShape = Number(oracleOff.cost_micros.max) - Number(baseNoRepair.cost_micros.max)
+    assert(repairPairShape > 0, `修复预算本身也必须计入 MAX（实际 ${repairPairShape}）`)
+    assertEqual(
+      Number(oracleOn.cost_micros.max),
+      Number(baseNoRepair.cost_micros.max) + proposalShape * 2 + repairPairShape,
+      'MAX 费用 = 蓝图+正文 + 2 次提案形态（抽取+纠正）+ 2 次修复',
+    )
+    assert(Array.isArray(on.estimate.uncertainty) && on.estimate.uncertainty.some((s) => s.includes('自动修复/提案纠正可能调用本地 DSH 子进程，usage 不可得、实际费用未知')), 'uncertainty 必须含 DSH 子进程费用未知说明')
+    assert(off.estimate.uncertainty.some((s) => s.includes('自动修复/提案纠正可能调用本地 DSH 子进程，usage 不可得、实际费用未知')), 'propose 关闭也必须提示自动修复可能调用 DSH')
+    return `max 调用数 ${off.estimate.calls.max}→${on.estimate.calls.max}；提案形态 ${proposalShape} 微元 ×2 已计入 MAX；uncertainty 已含 DSH 费用未知`
+  })
+
+  await step('T5-P1 10 条状态提案全部落库不截断（提示词 0–10、refs=10、宿主不再 slice 8、preview auto_fix 默认对象）', async () => {
+    const run = await makeProposalRun({ title: '十条提案之书', mode: 'ten' })
+    assertEqual(run.detail.run.status, 'EXPORT_READY', `十条提案应正常完成（实际 ${run.detail.run.status} / ${run.detail.run.failure_code || ''} / ${run.detail.run.failure_message || ''}）`)
+    const stateStep = run.detail.steps.find((s) => s.chapter_id === run.chapterId && s.step === 'STATE_PROPOSALS')
+    assert(stateStep, '必须有 STATE_PROPOSALS 步骤')
+    assertEqual(stateStep.status, 'DONE', 'STATE_PROPOSALS 必须 DONE')
+    assertEqual(Number(stateStep.detail?.proposals), 10, `proposals 必须计 10 条（实际 ${stateStep.detail?.proposals}）`)
+    assertEqual(Array.isArray(stateStep.detail?.refs) ? stateStep.detail.refs.length : -1, 10, 'refs 必须 10 条（与事件一一对应）')
+    assertEqual(Number(stateStep.detail?.events_count), 10, 'events_count 必须 10')
+    assertEqual(Number(stateStep.detail?.max_events), 10, '目标 600 字 → max_events 必须 10')
+    assertEqual(Number(stateStep.detail?.corrections) || 0, 0, '未超限不应触发纠正')
+    const stored = withDb((testDb) => testDb.prepare('SELECT summary FROM story_event_proposals WHERE work_id = ? ORDER BY id ASC').all(run.workId).map((r) => String(r.summary)))
+    assertEqual(stored.length, 10, `故事事件提案必须落库 10 条（实际 ${stored.length}）`)
+    assert(stored.some((s) => s.includes('第 10 条')), '第 10 条提案必须落库（不得被 slice(0,8) 静默丢弃）')
+    const promptHit = providerLog.some((x) => String(x.user || '').includes('十条提案之书') && String(x.user || '').includes('事件 0–10 条'))
+    assert(promptHit, '状态提案提示词必须写明 0–10 条额度')
+    const preview = await api('GET', `/api/one-click-book/runs/${run.runId}/preview`)
+    assertEqual(preview.status, 200, '预览 HTTP')
+    const ch = preview.json.chapters.find((c) => c.chapter_id === run.chapterId)
+    assert(ch && ch.status === 'COMMITTED', '章节必须 COMMITTED')
+    assert(ch.auto_fix && typeof ch.auto_fix === 'object' && !Array.isArray(ch.auto_fix), `preview.auto_fix 必须是对象（实际 ${JSON.stringify(ch.auto_fix)}）`)
+    assertEqual(Number(ch.auto_fix.attempts) || 0, 0, '未修复章节 auto_fix.attempts = 0')
+    assert(Array.isArray(ch.auto_fix.resolved_codes) && Array.isArray(ch.auto_fix.remaining_codes) && Array.isArray(ch.auto_fix.exception_codes), 'auto_fix 必须带 resolved/remaining/exception 数组')
+    assertEqual(ch.quality_exception, '', '未带风格例外：quality_exception 必须是空串')
+    assert(Array.isArray(ch.style_exception_codes) && ch.style_exception_codes.length === 0, '未带风格例外：style_exception_codes 必须是空数组')
+    const detail = await api('GET', `/api/one-click-book/runs/${run.runId}`)
+    assert(Array.isArray(detail.json.auto_fix_log), 'runDetail 必须带 auto_fix_log 数组')
+    // 2026-12-18 实测死锁：EXPORT_READY 不是终态（active_work_id 仍占着作品，新运行会被 WORK_RUN_ACTIVE 拒绝），
+    // 但旧 can.cancel 为 false → 已提交章节被删后导出 409 NO_COMMITTED_CHAPTERS，运行既导出不了也取消不了。
+    // 现在 EXPORT_READY 必须可取消，取消后回到终态释放作品锁，作者才能重新发起。
+    assertEqual(run.detail.can?.cancel, true, 'EXPORT_READY 运行必须可取消（can.cancel=true）')
+    const cancelled = await api('POST', `/api/one-click-book/runs/${run.runId}/cancel`)
+    assertEqual(cancelled.status, 200, `取消 EXPORT_READY HTTP ${cancelled.status} ${cancelled.text.slice(0, 200)}`)
+    assertEqual(cancelled.json.run?.status, 'CANCELLED', '取消后状态必须 CANCELLED（终态释放 active_work_id）')
+    return '10 条全部落库；prompt 0–10；preview.auto_fix 默认对象；auto_fix_log 为数组；EXPORT_READY 可取消并释放作品'
+  })
+
+  await step('T5-P2 11 条事件 → 一轮纠正（DSH 开关关闭时不发起尝试，直接走模型）covers 校验通过后落库 10 条', async () => {
+    const run = await makeProposalRun({ title: '纠正成功之书', mode: 'eleven_ok' })
+    assertEqual(run.detail.run.status, 'EXPORT_READY', `纠正成功后应完成（实际 ${run.detail.run.status} / ${run.detail.run.failure_code || ''} / ${run.detail.run.failure_message || ''}）`)
+    const stateStep = run.detail.steps.find((s) => s.chapter_id === run.chapterId && s.step === 'STATE_PROPOSALS')
+    assertEqual(stateStep?.status, 'DONE', 'STATE_PROPOSALS 必须 DONE')
+    const d = stateStep.detail || {}
+    assertEqual(Number(d.corrections), 1, '纠正次数必须为 1')
+    assertEqual(Number(d.before_events), 11, 'before_events 必须 11（首次输出条数）')
+    assertEqual(Number(d.after_events), 10, 'after_events 必须 10（合并后条数）')
+    assertEqual(Number(d.proposals), 10, 'proposals 必须 10')
+    assertEqual(Number(d.events_count), 10, 'events_count 必须 10')
+    assertEqual(d.proposal_correction_used, true, 'proposal_correction_used 必须 true')
+    assert(Number(d.proposal_correction_calls) >= 1, 'proposal_correction_calls >= 1')
+    const decisions = run.detail.decisions.map((x) => x.decision)
+    assert(decisions.includes('STATE_PROPOSAL_CORRECTION_RETRY'), '必须有 STATE_PROPOSAL_CORRECTION_RETRY 决策')
+    // CR-18：NOVELSTUDIO_OCB_DSH_REPAIR=0 时宿主不注入 callDshRepair → 引擎不发起 DSH 尝试，
+    // 不写 DSH 失败 usage、不记 DSH_REPAIR_REQUESTED/FAILED；直接走一次模型纠正。
+    assert(!decisions.includes('DSH_REPAIR_REQUESTED'), 'DSH 开关关闭时不得发起 DSH 尝试（不记 DSH_REPAIR_REQUESTED）')
+    assert(!decisions.includes('DSH_REPAIR_FAILED'), 'DSH 开关关闭时不得记 DSH_REPAIR_FAILED（未发起调用）')
+    assert(!decisions.includes('DSH_REPAIR_APPLIED'), 'DSH 开关关闭时不得记 DSH_REPAIR_APPLIED')
+    assertEqual(Number(d.dsh_repair_attempts) || 0, 0, 'DSH 开关关闭时 dsh_repair_attempts 必须为 0')
+    const dshUsageRows = withDb((testDb) => testDb.prepare("SELECT COUNT(*) AS n FROM ocb_usage WHERE run_id = ? AND stage = 'DSH_REPAIR'").get(run.runId)?.n || 0)
+    assertEqual(dshUsageRows, 0, 'DSH 开关关闭时不得写入 DSH_REPAIR 失败 usage 行（不白耗额度/预算预占）')
+    const correctionPromptHit = providerLog.some((x) => String(x.user || '').includes('纠正成功之书') && String(x.user || '').includes('covers'))
+    assert(correctionPromptHit, '纠正提示词必须交给模型（带 covers 要求）')
+    const stored = withDb((testDb) => testDb.prepare('SELECT summary FROM story_event_proposals WHERE work_id = ? ORDER BY id ASC').all(run.workId).map((r) => String(r.summary)))
+    assertEqual(stored.length, 10, '合并后的 10 条提案必须落库')
+    assert(stored.some((s) => s.includes('合并后的状态事实')), '合并事件必须落库')
+    const log = run.detail.auto_fix_log || []
+    const corr = log.find((x) => x.decision === 'STATE_PROPOSAL_CORRECTION_RETRY' && x.chapter_id === run.chapterId)
+    assert(corr, 'auto_fix_log 必须包含该章的 STATE_PROPOSAL_CORRECTION_RETRY')
+    assert(typeof corr.reason === 'string' && corr.reason.length > 0, 'auto_fix_log 条目必须带 reason')
+    assert(typeof corr.created_at === 'string' && corr.created_at.length >= 10, 'auto_fix_log 条目必须带 created_at')
+    const logText = JSON.stringify(log)
+    assert(!logText.includes('林川把车票压在掌心'), 'auto_fix_log 不得包含正文')
+    assert(!logText.includes('sk-test-secret'), 'auto_fix_log 不得包含密钥')
+    return '11→10 条合并落库；corrections=1；DSH 开关关闭时零 DSH 尝试/usage，直接模型纠正；auto_fix_log 含纠正记录'
+  })
+
+  await step('T5-P3 summary 超 500 字 → 宿主/引擎抛 STATE_PROPOSAL_TOO_LARGE → 纠正为短摘要后落库', async () => {
+    const run = await makeProposalRun({ title: '摘要超长之书', mode: 'summary_long' })
+    assertEqual(run.detail.run.status, 'EXPORT_READY', `摘要纠正后应完成（实际 ${run.detail.run.status} / ${run.detail.run.failure_code || ''} / ${run.detail.run.failure_message || ''}）`)
+    const stateStep = run.detail.steps.find((s) => s.chapter_id === run.chapterId && s.step === 'STATE_PROPOSALS')
+    assertEqual(stateStep?.status, 'DONE', 'STATE_PROPOSALS 必须 DONE')
+    const d = stateStep.detail || {}
+    assertEqual(Number(d.corrections), 1, 'summary 超长必须触发 1 次纠正')
+    assertEqual(d.proposal_correction_used, true, 'proposal_correction_used 必须 true')
+    assertEqual(Number(d.before_events), 1, 'before_events 必须 1')
+    assertEqual(Number(d.after_events), 1, 'after_events 必须 1')
+    const stored = withDb((testDb) => testDb.prepare('SELECT summary FROM story_event_proposals WHERE work_id = ?').all(run.workId).map((r) => String(r.summary)))
+    assertEqual(stored.length, 1, '纠正后的 1 条提案必须落库')
+    assert(stored[0].includes('被纠正后的简短摘要'), `落库的必须是纠正后的摘要（实际 ${stored[0].slice(0, 40)}）`)
+    assert(stored[0].length <= 500, '落库 summary 必须 ≤ 500 字（不静默裁剪）')
+    return 'summary 501 → 纠正后落库；corrections=1'
+  })
+
+  await step('T5-P4 note 超 300 字 → 宿主/引擎抛 STATE_PROPOSAL_TOO_LARGE → 纠正为短备注后落库', async () => {
+    const run = await makeProposalRun({ title: '备注超长之书', mode: 'note_long' })
+    assertEqual(run.detail.run.status, 'EXPORT_READY', `备注纠正后应完成（实际 ${run.detail.run.status} / ${run.detail.run.failure_code || ''} / ${run.detail.run.failure_message || ''}）`)
+    const stateStep = run.detail.steps.find((s) => s.chapter_id === run.chapterId && s.step === 'STATE_PROPOSALS')
+    assertEqual(stateStep?.status, 'DONE', 'STATE_PROPOSALS 必须 DONE')
+    const d = stateStep.detail || {}
+    assertEqual(Number(d.corrections), 1, 'note 超长必须触发 1 次纠正')
+    assertEqual(d.proposal_correction_used, true, 'proposal_correction_used 必须 true')
+    const rows = withDb((testDb) => testDb.prepare('SELECT summary, payload FROM story_event_proposals WHERE work_id = ?').all(run.workId))
+    assertEqual(rows.length, 1, '纠正后的 1 条提案必须落库')
+    const payload = JSON.parse(String(rows[0].payload || '{}'))
+    assertEqual(payload.note, '被纠正后的短备注', `落库 note 必须来自纠正后的短备注（实际 ${String(payload.note).slice(0, 20)}）`)
+    return 'note 301 → 纠正后落库；payload.note 为短备注'
+  })
+
+  let stuckRun = null
+  await step('T5-P5 纠正后仍超限 → BLOCKED（message 含「首次 11 条，上限 10，纠正 1 次后仍超限」），绝不裁剪', async () => {
+    const run = await makeProposalRun({ title: '纠正仍超限之书', mode: 'eleven_stuck' })
+    stuckRun = run
+    assertEqual(run.detail.run.status, 'BLOCKED', `纠正仍超限必须 BLOCKED（实际 ${run.detail.run.status}）`)
+    assertEqual(run.detail.run.failure_code, 'STATE_PROPOSAL_TOO_LARGE', `失败码 ${run.detail.run.failure_code}`)
+    assert(String(run.detail.run.failure_message || '').includes('首次 11 条，上限 10，纠正 1 次后仍超限'), `失败文案必须写明首次/上限/纠正后仍超限（实际 ${run.detail.run.failure_message}）`)
+    const stateStep = run.detail.steps.find((s) => s.chapter_id === run.chapterId && s.step === 'STATE_PROPOSALS')
+    assertEqual(stateStep?.status, 'FAILED', 'STATE_PROPOSALS 必须是 FAILED 步骤（失败可见）')
+    const d = stateStep.detail || {}
+    assertEqual(d.error_code, 'STATE_PROPOSAL_TOO_LARGE', 'step detail.error_code')
+    assertEqual(Number(d.max_events), 10, 'step detail.max_events 必须 10')
+    assertEqual(Number(d.before_events), 11, 'step detail.before_events 必须 11')
+    assertEqual(Number(d.events_count), 11, 'step detail.events_count（首次条数）必须 11')
+    assertEqual(Number(d.corrections), 1, 'step detail.corrections 必须 1')
+    assertEqual(countEventProposals(run.workId), 0, '任何一条提案都不得落库（不裁剪、不部分写入）')
+    const preview = await api('GET', `/api/one-click-book/runs/${run.runId}/preview`)
+    const ch = preview.json.chapters.find((c) => c.chapter_id === run.chapterId)
+    assertEqual(ch.status, 'DRAFT_ONLY', '未提交章必须是 DRAFT_ONLY')
+    assertEqual(ch.auto_fix, null, '非提交章节 auto_fix 必须是 null')
+    assertEqual(ch.quality_exception, '', '非提交章节 quality_exception 必须是空串')
+    assert(Array.isArray(ch.style_exception_codes) && ch.style_exception_codes.length === 0, '非提交章节 style_exception_codes 必须是空数组')
+    return 'BLOCKED STATE_PROPOSAL_TOO_LARGE；step FAILED；落库 0 条；preview 默认值正确'
+  })
+
+  await step('T5-P6 作者重试：事件文案更新、PROSE_GENERATION/STATE_PROPOSALS 修复与纠正计数重置', async () => {
+    assert(stuckRun, '前置：T5-P5 的阻塞运行存在')
+    const { runId, workId, chapterId } = stuckRun
+    // 先注入非零计数，证明重试真的清零（而不是本来就为 0）。
+    withDb((testDb) => {
+      const row = testDb.prepare("SELECT detail_json FROM ocb_steps WHERE run_id = ? AND chapter_id = ? AND step = 'PROSE_GENERATION'").get(runId, chapterId)
+      assert(row, '前置：PROSE_GENERATION 步骤必须存在')
+      const detail = JSON.parse(row.detail_json || '{}')
+      detail.repairs_used = 2
+      detail.dsh_repair_attempts = 1
+      detail.advisory_repair_used = true
+      detail.dsh_attempted_fingerprints = ['fp-attempt-1']
+      detail.dsh_applied_fingerprints = ['fp-applied-1']
+      testDb.prepare("UPDATE ocb_steps SET detail_json = ? WHERE run_id = ? AND chapter_id = ? AND step = 'PROSE_GENERATION'").run(JSON.stringify(detail), runId, chapterId)
+      const propRow = testDb.prepare("SELECT detail_json FROM ocb_steps WHERE run_id = ? AND chapter_id = ? AND step = 'STATE_PROPOSALS'").get(runId, chapterId)
+      assert(propRow, '前置：STATE_PROPOSALS 步骤必须存在')
+      const propDetail = JSON.parse(propRow.detail_json || '{}')
+      propDetail.proposal_correction_used = true
+      propDetail.proposal_correction_calls = 9
+      propDetail.dsh_repair_attempts = 7
+      testDb.prepare("UPDATE ocb_steps SET detail_json = ? WHERE run_id = ? AND chapter_id = ? AND step = 'STATE_PROPOSALS'").run(JSON.stringify(propDetail), runId, chapterId)
+    })
+    const retry = await api('POST', `/api/one-click-book/runs/${runId}/retry`)
+    assertEqual(retry.status, 200, `重试 HTTP ${retry.status} ${retry.text.slice(0, 300)}`)
+    assertEqual(retry.json.repair_budget_reset, true, '响应 repair_budget_reset 必须为 true')
+    const after = await waitRun(runId)
+    assertEqual(after.run.status, 'BLOCKED', '同一模型输出下重试仍应 BLOCKED（证明重试真的重新调用了）')
+    const retryEvent = after.events.filter((e) => e.type === 'retry').pop()
+    assert(retryEvent, '必须有 retry 事件')
+    assertEqual(retryEvent.payload?.message, '作者重试：已完成步骤不重跑；阻塞步骤重试会重新调用并可能计费', 'retry 事件文案')
+    assertEqual(retryEvent.payload?.repair_budget_reset, true, 'retry 事件 payload.repair_budget_reset 必须为 true')
+    assert(!JSON.stringify(retryEvent.payload || {}).includes('不会重复付费'), '旧文案必须消失')
+    const proseStep = after.steps.find((s) => s.chapter_id === chapterId && s.step === 'PROSE_GENERATION')
+    assertEqual(Number(proseStep.detail?.repairs_used), 0, 'repairs_used 必须重置为 0')
+    assertEqual(Number(proseStep.detail?.dsh_repair_attempts), 0, 'dsh_repair_attempts 必须重置为 0')
+    assertEqual(proseStep.detail?.advisory_repair_used, false, 'advisory_repair_used 必须重置为 false')
+    assert(Array.isArray(proseStep.detail?.dsh_attempted_fingerprints) && proseStep.detail.dsh_attempted_fingerprints.length === 0, 'dsh_attempted_fingerprints 必须重置为 []')
+    assert(Array.isArray(proseStep.detail?.dsh_applied_fingerprints) && proseStep.detail.dsh_applied_fingerprints.length === 0, 'dsh_applied_fingerprints 必须重置为 []')
+    // STATE_PROPOSALS 被重新执行且再次做了纠正：若 proposal_correction_used 没被重置，引擎会跳过纠正（corrections=0）。
+    const stateStep = after.steps.find((s) => s.chapter_id === chapterId && s.step === 'STATE_PROPOSALS')
+    assertEqual(stateStep?.status, 'FAILED', '重试后 STATE_PROPOSALS 仍是 FAILED')
+    assertEqual(stateStep?.detail?.proposal_correction_used, true, '重试后必须再次标记 proposal_correction_used=true')
+    assertEqual(Number(stateStep?.detail?.corrections), 1, '重试后必须再次执行 1 轮纠正')
+    // CR-18：本套件以 NOVELSTUDIO_OCB_DSH_REPAIR=0 启动，重试后不得产生 DSH 尝试计数（应从注入的 7 清零，而不是记 1）。
+    assertEqual(Number(stateStep?.detail?.dsh_repair_attempts) || 0, 0, '重试后 dsh_repair_attempts 必须从注入值 7 清零为 0（DSH 关闭时未发起尝试）')
+    const corrDecisions = after.decisions.filter((x) => x.decision === 'STATE_PROPOSAL_CORRECTION_RETRY' && Number(x.chapter_id) === chapterId).length
+    assert(corrDecisions >= 2, `STATE_PROPOSAL_CORRECTION_RETRY 决策应至少出现 2 次（实际 ${corrDecisions}）`)
+    assertEqual(countEventProposals(workId), 0, '重试仍超限：仍不得落库任何提案')
+    return 'retry 文案已更新；PROSE 计数清零；STATE_PROPOSALS 再纠正 1 次（corrections=1 / dsh_repair_attempts=0，DSH 开关关闭）；落库 0 条'
+  })
+
+  await step('T5-P7 顶层多余元数据字段（note）不再反复阻塞：剥离入账并留痕（step detail/决策/auto_fix_log），events/memory 原样落库', async () => {
+    const run = await makeProposalRun({ title: '顶层备注之书', mode: 'stray_note' })
+    assertEqual(run.detail.run.status, 'EXPORT_READY',
+      `顶层 note 不应阻塞（实际 ${run.detail.run.status} / ${run.detail.run.failure_code || ''} / ${run.detail.run.failure_message || ''}）`)
+    const stateStep = run.detail.steps.find((s) => s.chapter_id === run.chapterId && s.step === 'STATE_PROPOSALS')
+    assertEqual(stateStep?.status, 'DONE', 'STATE_PROPOSALS 必须 DONE')
+    assertEqual(JSON.stringify(stateStep.detail?.undeclared_fields), JSON.stringify(['note']),
+      `step detail.undeclared_fields 必须记录被剥离的顶层字段（实际 ${JSON.stringify(stateStep.detail?.undeclared_fields)}）`)
+    assertEqual(Number(stateStep.detail?.events_count), 1, '1 条事件全部入账（不裁剪）')
+    assertEqual(countEventProposals(run.workId), 1, '1 条事件必须落库')
+    assert(run.detail.decisions.some((x) => x.decision === 'STATE_PROPOSAL_UNDECLARED_FIELDS_DROPPED' && Number(x.chapter_id) === run.chapterId),
+      '必须留 STATE_PROPOSAL_UNDECLARED_FIELDS_DROPPED 决策（非静默）')
+    const warn = run.detail.events.find((e) => e.type === 'warning' && String(e.payload?.message || '').includes('未声明字段'))
+    assert(warn, '必须有警告事件（界面事件日志可见）')
+    const log = run.detail.auto_fix_log || []
+    assert(log.some((x) => x.decision === 'STATE_PROPOSAL_UNDECLARED_FIELDS_DROPPED' && Number(x.chapter_id) === run.chapterId),
+      'auto_fix_log 必须包含该剥离记录（自动修复记录卡可见）')
+    const logText = JSON.stringify(log)
+    assert(!logText.includes('林川把车票压在掌心'), 'auto_fix_log 不得含正文')
+    return '顶层 note 剥离并入账；undeclared_fields/决策/警告事件/auto_fix_log 均留痕；1 条提案落库'
+  })
+
+  await step('T5-A1 未授权自动修复（auto_repair=false）：提案超限不发起任何纠正调用，直接 BLOCKED', async () => {
+    const logStart = providerLog.length
+    const run = await makeProposalRun({ title: '未授权修复之书', mode: 'eleven_ok', automation: { auto_repair: false } })
+    assertEqual(run.detail.run.status, 'BLOCKED', `auto_repair=false 超限必须直接 BLOCKED（实际 ${run.detail.run.status}）`)
+    assertEqual(run.detail.run.failure_code, 'STATE_PROPOSAL_TOO_LARGE', '失败码')
+    assert(!String(run.detail.run.failure_message || '').includes('纠正 1 次后仍超限'), '未授权时不得声称做过纠正')
+    const stateStep = run.detail.steps.find((s) => s.chapter_id === run.chapterId && s.step === 'STATE_PROPOSALS')
+    assertEqual(stateStep?.status, 'FAILED', 'STATE_PROPOSALS 必须 FAILED')
+    assertEqual(Number(stateStep.detail?.corrections) || 0, 0, '未授权时 corrections 必须为 0')
+    assertEqual(countEventProposals(run.workId), 0, '不得落库任何提案')
+    const newCalls = providerLog.slice(logStart).filter((x) => String(x.user || '').includes('未授权修复之书'))
+    assert(!newCalls.some((x) => String(x.user || '').includes('covers')), '未授权时不得发起纠正调用（无论 DSH 还是模型）')
+    assertEqual(newCalls.filter((x) => String(x.user || '').includes('状态记录员')).length, 1, '只应有 1 次状态抽取调用')
+    assert(!run.detail.decisions.some((x) => x.decision === 'STATE_PROPOSAL_CORRECTION_RETRY'), '不得记录 STATE_PROPOSAL_CORRECTION_RETRY')
+    assert(!run.detail.decisions.some((x) => x.decision === 'DSH_REPAIR_REQUESTED'), '未授权时不得发起 DSH 修复')
+    return 'auto_repair=false：仅 1 次抽取，无纠正/DSH 调用，BLOCKED 且 0 提案落库'
+  })
+
+  await step('T5-C1 旧运行兼容：COMMIT 明细无 auto_fix 字段时 preview 给 null / 空串 / 空数组', async () => {
+    const before = await api('GET', `/api/one-click-book/runs/${existingRunId}/preview`)
+    assertEqual(before.status, 200, '预览 HTTP')
+    const beforeCh = before.json.chapters[0]
+    assert(beforeCh && beforeCh.chapter_id, '前置：旧运行必须有一章')
+    // 直接删掉 COMMIT 明细里的新字段，模拟本轮改动之前落库的旧运行。
+    withDb((testDb) => {
+      const row = testDb.prepare("SELECT detail_json FROM ocb_steps WHERE run_id = ? AND chapter_id = ? AND step = 'COMMIT'").get(existingRunId, beforeCh.chapter_id)
+      assert(row, '前置：COMMIT 步骤必须存在')
+      const detail = JSON.parse(row.detail_json || '{}')
+      delete detail.auto_fix
+      delete detail.quality_exception
+      delete detail.style_exception_codes
+      const info = testDb.prepare("UPDATE ocb_steps SET detail_json = ? WHERE run_id = ? AND chapter_id = ? AND step = 'COMMIT'").run(JSON.stringify(detail), existingRunId, beforeCh.chapter_id)
+      assertEqual(Number(info.changes), 1, 'COMMIT 明细必须被改写（模拟旧运行）')
+    })
+    const after = await api('GET', `/api/one-click-book/runs/${existingRunId}/preview`)
+    assertEqual(after.status, 200, '预览 HTTP（旧运行）')
+    const ch = after.json.chapters[0]
+    assertEqual(ch.auto_fix, null, '旧运行 auto_fix 必须是 null')
+    assertEqual(ch.quality_exception, '', '旧运行 quality_exception 必须是空串')
+    assert(Array.isArray(ch.style_exception_codes) && ch.style_exception_codes.length === 0, '旧运行 style_exception_codes 必须是空数组')
+    return '旧运行章节：auto_fix=null / quality_exception="" / style_exception_codes=[]'
+  })
+
+  await step('T5-L1 自动修复记录：auto_fix_log 只收相关决策、四字段白名单、最多 100 条、不含 prompt/正文/密钥', async () => {
+    const detail = await api('GET', `/api/one-click-book/runs/${stuckRun.runId}`)
+    const log = detail.json.auto_fix_log
+    assert(Array.isArray(log) && log.length >= 2, `auto_fix_log 必须是数组且有记录（实际 ${Array.isArray(log) ? log.length : typeof log}）`)
+    const allDecisions = detail.json.decisions.map((d) => d.decision)
+    assert(allDecisions.includes('RUN_BLOCKED'), '前置：decisions 里应有常规决策 RUN_BLOCKED')
+    assert(log.every((x) => !String(x.decision).startsWith('RUN_BLOCKED')), '常规决策 RUN_BLOCKED 不得进入 auto_fix_log')
+    const allowed = new Set(['decision', 'chapter_id', 'reason', 'created_at'])
+    assert(log.every((x) => Object.keys(x).every((k) => allowed.has(k))), 'auto_fix_log 只能含 decision/chapter_id/reason/created_at 四个字段')
+    assert(log.every((x) => typeof x.decision === 'string' && x.decision.length > 0), '每条记录必须有 decision')
+    assert(log.every((x) => x.chapter_id === null || Number.isInteger(x.chapter_id)), 'chapter_id 必须是整数或 null')
+    const text = JSON.stringify(log)
+    assert(!text.includes('sk-test-secret'), 'auto_fix_log 不得含密钥')
+    assert(!text.includes('林川把车票压在掌心'), 'auto_fix_log 不得含正文原文')
+    assert(log.some((x) => String(x.decision).startsWith('STATE_PROPOSAL_CORRECTION_')), '应含 STATE_PROPOSAL_CORRECTION_* 记录')
+    // 上限 100：注入 150 条有效前缀决策后，只保留最近 100 条。
+    withDb((testDb) => {
+      const insert = testDb.prepare("INSERT INTO ocb_decisions (run_id, chapter_id, decision, reason, automation_scope, evidence_refs, input_hash, output_hash, created_at) VALUES (?, ?, 'DSH_REPAIR_REQUESTED', ?, 'one_run', '[]', '', '', ?)")
+      const at = new Date().toISOString()
+      for (let i = 0; i < 150; i += 1) insert.run(stuckRun.runId, stuckRun.chapterId, `上限测试记录 ${i + 1}`, at)
+    })
+    const capped = await api('GET', `/api/one-click-book/runs/${stuckRun.runId}`)
+    const cappedLog = capped.json.auto_fix_log
+    assertEqual(cappedLog.length, 100, `auto_fix_log 上限必须是 100 条（实际 ${cappedLog.length}）`)
+    assert(cappedLog.every((x) => x.decision === 'DSH_REPAIR_REQUESTED'), '超上限时应保留最近的 100 条相关决策')
+    assert(JSON.stringify(cappedLog).includes('上限测试记录 150'), '最近一条必须保留')
+    assert(!JSON.stringify(cappedLog).includes('上限测试记录 1"'), '最早的记录应被上限裁掉')
+    return '仅收修复/纠正/例外决策；字段白名单；上限 100 保留最近记录；无 prompt/正文/密钥'
   })
 } catch (e) {
   console.error('E2E 初始化失败：', e && e.message)

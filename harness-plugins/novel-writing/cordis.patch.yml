@@ -64,7 +64,8 @@
       上下文含【本章蓝图】时按蓝图执行，产出后核对要点是否达成。
       3) 成文后调用 novel_consistency 核对一致性（未闭合伏笔/角色状态/事件账本），
       再用 novel_scan 自检红线（任务响应已附 scan 报告时不必重复扫描），
-      命中多则主动改写。
+      命中多则主动改写；需要更完整的 AI 味检测与改写前后复核时用 novel_ai_flavor
+      （detect → 只改确认的问题 → revise 复核；只读不写正文，写回仍走作者批准 + novel_chapter_save）。
       4) 正文确认采纳后，用 novel_event_add 记录关键剧情/伏笔/状态变化
       （新埋伏笔 kind=foreshadow，回收旧伏笔传 resolves_event_id；作者确认废弃/恢复
       伏笔时用 novel_foreshadow_update 改状态；角色状态变化用 kind="character" +

@@ -1,0 +1,10 @@
+﻿# T8 验证矩阵最终结果（lead 复跑，2026-12-17）
+test-one-click-book-ai | exit=0 | 通过 96 / 未通过 0
+test-one-click-book-ai-http | exit=0 | 通过 41 / 未通过 0
+test-one-click-book-runtime-fix | exit=0 | 通过 23 / 未通过 0
+frontend-test | exit=1 | 740 PASS / 1 FAIL（唯一失败为基线既有 QC-36，本轮未改）
+ci-offline-checks | exit=1 | 通过 83 / 未通过 1（唯一失败为既有 QC-36 对应的前端执行验证）
+test-task-settings | exit=0 | 通过 50 / 失败 0
+test-model-switch-gate | exit=0 | 通过 36 / 失败 0
+verify-phase-map | exit=0 | --write 重生成后文档与阶段数据一致（129087 字节）
+check-utf8 | exit=0 | 非法 UTF-8 0

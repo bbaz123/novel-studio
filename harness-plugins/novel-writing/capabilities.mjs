@@ -59,6 +59,8 @@ export const TOOL_CAPABILITIES = Object.freeze({
   novel_style_contract: CAPABILITY.READ_ONLY,
   novel_consistency: CAPABILITY.READ_ONLY,      // POST 传参，但只读分析
   novel_scan: CAPABILITY.READ_ONLY,
+  // AI 味检测 + 改写复核：只读分析（POST 传参，不写正文/状态，不调模型）。
+  novel_ai_flavor: CAPABILITY.READ_ONLY,
   novel_preflight: CAPABILITY.READ_ONLY,
   novel_validate: CAPABILITY.READ_ONLY,
   novel_review: CAPABILITY.READ_ONLY,           // 产出审稿结论，不改正式状态

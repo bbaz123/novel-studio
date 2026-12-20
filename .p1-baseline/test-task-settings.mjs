@@ -201,9 +201,14 @@ console.log('\n【7. 接线：harness.js 真的用了它，且不写全局文件
   const src = fs.readFileSync('harness.js', 'utf8');
   ok('导入了本模块', /from '\.\/ai\/task-settings\.mjs'/.test(src));
   ok('spawn 参数走纯函数组装（不在调用点手拼顺序）', /buildTaskArgs\(\{/.test(src));
+  // 2026-12-17：harness.js 增加 taskPatch（只读修复隔离层）后，模型覆盖是否由 --patch 承担
+  // 不能再看"taskSettings 是否存在"（只有 taskPatch、没有模型覆盖时 taskSettings 也非空），
+  // 改为看显式的 modelOverrideByPatch；三处回退判断与原来一一对应，语义不变。
+  ok('每任务模型覆盖由 --patch 承担时才跳过全局改写（modelOverrideByPatch 来自模型覆盖是否真的建起）',
+    /const modelOverrideByPatch = Boolean\(taskSettings && taskSettings\.modelOverride\);/.test(src));
   ok('只有回退路径才改写全局配置文件',
-    (src.match(/needsSettingsSwitch && !taskSettings/g) || []).length >= 3,
-    `出现 ${(src.match(/needsSettingsSwitch && !taskSettings/g) || []).length} 次`);
+    (src.match(/needsSettingsSwitch && !modelOverrideByPatch/g) || []).length >= 3,
+    `出现 ${(src.match(/needsSettingsSwitch && !modelOverrideByPatch/g) || []).length} 次`);
   ok('临时目录在 finally 里清理', /cleanupTaskSettings\(taskSettings\);/.test(src));
   ok('每任务补丁走的是覆盖 agent-default-model 的补丁层',
     /override-default-model\.patch\.yml/.test(src));
