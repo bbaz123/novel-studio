@@ -53,6 +53,50 @@ const STAGE_STATUS = Object.freeze({
 
 const PROMPT_VERSION = 'ocb-prompts-v1'
 
+/**
+ * R4-07：appendCanonChanges 的「确定性业务拒绝」错误码——在写入任何变更行之前/事务回滚后抛出
+ *（参数校验、题材边界复验、集合归属不符）。重试时重放同一批 changes 只会撞回同一个错误，
+ * 因此这类失败要把 canon_append 标记成 failed（清空重放用的 changes），让重试**重新抽取**。
+ * 不在此列表的错误（超时/崩溃/未知异常）可能副作用已发生，仍按 NR-06 用同一幂等键重放，不能重复追加。
+ */
+export const DETERMINISTIC_CANON_APPEND_CODES = Object.freeze([
+  'CANON_WORK_REQUIRED', 'CANON_CHANGES_INVALID', 'CANON_CHANGE_SET_WORK_MISMATCH',
+  'CHANGES_INVALID', 'GENRE_BOUNDARY_VIOLATION', 'WORK_ID_REQUIRED', 'WORK_NOT_FOUND',
+  'CHAPTER_NOT_FOUND', 'CROSS_WORK_CHAPTER', 'INVALID_CHAPTER_ID', 'INVALID_MODE',
+  'CHANGE_SET_NOT_FOUND', 'CHANGE_SET_NOT_EDITABLE',
+  // R5-01：宿主 append 在写库前（事务内、回滚后抛出）会由 canon store 抛出的确定性校验码——
+  // 例如 AI 给出不存在的角色定位（ENTITY_NOT_FOUND）或非法字段（MISSING_FIELDS / INVALID_STATE）；
+  // 漏掉这些码会让重试永久重放同一批无效 changes（R4-07 只覆盖了题材/格式拒绝）。
+  'ENTITY_NOT_FOUND', 'AMBIGUOUS_ENTITY', 'MISSING_FIELDS', 'MISSING_LOCATOR', 'MISSING_NAME',
+  'EMPTY_FIELD', 'EMPTY_MEMORY', 'INVALID_STATE', 'INVALID_FORESHADOW_STATUS',
+  'INVALID_RESOLVE_TARGET', 'INVALID_RESOLVES_REF', 'INVALID_CATEGORY_ID', 'INVALID_ID',
+  'TARGET_KIND_MISMATCH', 'UNKNOWN_TARGET', 'UNSUPPORTED_OP', 'CHANGE_SET_WORK_MISMATCH',
+])
+
+/**
+ * 把 step detail / 宿主返回的提案引用统一成 `{ type, id }` 列表（去重；只接受 event/memory 正整数 id）。
+ * 同时兼容对象形态（proposal_refs）与旧字符串形态（authorized/pending 里的 `event:12`）。
+ */
+function normalizeProposalRefList(list) {
+  const out = []
+  for (const raw of Array.isArray(list) ? list : []) {
+    let type = ''
+    let id = 0
+    if (typeof raw === 'string') {
+      const m = /^(event|memory):(\d+)$/.exec(raw.trim())
+      if (m) { type = m[1]; id = Number(m[2]) }
+    } else if (raw && typeof raw === 'object') {
+      type = String(raw.type || '')
+      id = Number(raw.id)
+    }
+    if ((type === 'event' || type === 'memory') && Number.isSafeInteger(id) && id > 0
+      && !out.some((r) => r.type === type && r.id === id)) {
+      out.push({ type, id })
+    }
+  }
+  return out
+}
+
 /** 状态提案 item 级 schema：容器形状合法 ≠ 每一条都能入账（见 parseProposalOutput）。 */
 const PROPOSAL_KINDS = new Set(['event', 'foreshadow', 'relationship', 'state'])
 const PROPOSAL_FORESHADOW_STATUS = new Set(['', 'open', 'resolved'])
@@ -66,6 +110,17 @@ const PAID_PREFLIGHT_CODES = new Set([
   'API_CALL_LIMIT_REACHED', 'BUDGET_REACHED', 'BUDGET_EXCEEDED', 'COST_UNVERIFIABLE',
   'RUN_NOT_FOUND', 'DSH_REPAIR_UNAVAILABLE',
 ])
+/**
+ * NR-08：DSH 通道「根本没发起调用」的三种前置不可用错误（未安装/未构建 dsh、并发槽满、开关关闭）。
+ * 它们没有花掉任何调用：不写失败 usage、不预占预算、不占 api_call_limit 次数、
+ * 不增加 dsh_repair_attempts、不记 DSH_REPAIR_FAILED —— 引擎同轮直接回退模型修复
+ * （与 CR-18「关闭开关时不白耗额度」同一口径）。
+ */
+const DSH_UNAVAILABLE_CODES = new Set(['HARNESS_UNAVAILABLE', 'HARNESS_BUSY', 'DSH_REPAIR_DISABLED'])
+const isDshUnavailableError = (e) => !!e && (
+  DSH_UNAVAILABLE_CODES.has(String(e.code || ''))
+  || DSH_UNAVAILABLE_CODES.has(String(e?.detail?.cause_code || ''))
+)
 
 export class AutopilotBlock extends Error {
   constructor(code, message, detail = null) {
@@ -2096,14 +2151,24 @@ export class AutopilotEngine {
           usedCall = dshRes
         } catch (e) {
           const preflightGate = PAID_PREFLIGHT_CODES.has(String(e?.code || ''))
-          if (!preflightGate) dshRepairAttempts += 1
+          // NR-08：DSH 通道不可用/槽满 → 根本没发起调用：不记尝试次数、不写失败 usage（#callPaid 已跳过记账）、
+          // 不记 DSH_REPAIR_FAILED，同轮静默回退模型修复；连 attempted 指纹也撤回（下次仍可尝试真实 DSH）。
+          const dshUnavailable = !preflightGate && isDshUnavailableError(e)
+          if (dshUnavailable) {
+            const fpIdx = dshAttemptedFingerprints.indexOf(fingerprint)
+            if (fpIdx >= 0) dshAttemptedFingerprints.splice(fpIdx, 1)
+          } else if (!preflightGate) {
+            dshRepairAttempts += 1
+          }
           // 门禁类错误（预算/次数/定价/run 不存在/取消）原样上抛，不回落模型——回退等于绕过硬闸门。
           if (preflightGate || e?.name === 'AbortError' || this.#stopReason(runId)) throw e
-          this.store.addDecision({
-            runId, chapterId, decision: 'DSH_REPAIR_FAILED',
-            reason: `第 ${planned.index} 章 DSH 运行时修复调用失败（${String(e?.detail?.cause_code || e?.code || '')}: ${String(e?.message || e).slice(0, 160)}）：回退模型修复`,
-            automationScope: 'one_run', evidenceRefs: [`draft:${draftId}`, `call:${String(e?.detail?.call_id || '')}`],
-          })
+          if (!dshUnavailable) {
+            this.store.addDecision({
+              runId, chapterId, decision: 'DSH_REPAIR_FAILED',
+              reason: `第 ${planned.index} 章 DSH 运行时修复调用失败（${String(e?.detail?.cause_code || e?.code || '')}: ${String(e?.message || e).slice(0, 160)}）：回退模型修复`,
+              automationScope: 'one_run', evidenceRefs: [`draft:${draftId}`, `call:${String(e?.detail?.call_id || '')}`],
+            })
+          }
         }
         if (dshRes) {
           try {
@@ -2265,9 +2330,16 @@ export class AutopilotEngine {
             advisoryCall = dshRes
           } catch (e) {
             const preflightGate = PAID_PREFLIGHT_CODES.has(String(e?.code || ''))
-            if (!preflightGate) dshRepairAttempts += 1
+            // NR-08：DSH 通道不可用/槽满 = 没发起调用：不记尝试、不写 usage、不记 FAILED，直接回退模型修复。
+            const dshUnavailable = !preflightGate && isDshUnavailableError(e)
+            if (dshUnavailable) {
+              const fpIdx = dshAttemptedFingerprints.indexOf(advisoryFingerprint)
+              if (fpIdx >= 0) dshAttemptedFingerprints.splice(fpIdx, 1)
+            } else if (!preflightGate) {
+              dshRepairAttempts += 1
+            }
             if (preflightGate || e?.name === 'AbortError' || this.#stopReason(runId)) hardStop = e
-            else {
+            else if (!dshUnavailable) {
               this.store.addDecision({
                 runId, chapterId, decision: 'DSH_REPAIR_FAILED',
                 reason: `第 ${planned.index} 章 DSH 运行时修复调用失败（建议修复，${String(e?.detail?.cause_code || e?.code || '')}: ${String(e?.message || e).slice(0, 160)}）：回退模型修复`,
@@ -2487,6 +2559,38 @@ export class AutopilotEngine {
       const priorDetail = proposalStep?.detail || {}
       const correctionAlreadyUsed = priorDetail.proposal_correction_used === true
       let dshAttempts = Number(priorDetail.dsh_repair_attempts) || 0
+      // NR-06：上次 STATE_PROPOSALS 已把 post 批次 append 落库（status=pending/appended）却没能走到 DONE。
+      // 重试时不得重新付费抽取（重抽结果若不同会生成新 changesHash/幂等键 → 服务端内容去重不命中 →
+      // 同一草稿被追加两批设定变更）：直接复用步骤明细里持久化的同一批 changes 重放 append。
+      const priorAppend = (
+        canonActive
+        && priorDetail.canon_append && typeof priorDetail.canon_append === 'object'
+        && ['pending', 'appended'].includes(String(priorDetail.canon_append.status || ''))
+        && Array.isArray(priorDetail.canon_append.changes) && priorDetail.canon_append.changes.length > 0
+      ) ? priorDetail.canon_append : null
+      const replayedCanonAppend = Boolean(priorAppend)
+      if (!replayedCanonAppend) {
+        // R5-05：上次失败若已创建过 pending 提案（确定性 append 拒绝 / proposeMemory 失败等），
+        // 重抽前先按 refs 拒绝它们。否则同章重试会留下新旧两批待确认提案；
+        // 记忆提案还按 run+chapter 的 note 去重，不先拒绝旧行时重抽只能拿回旧文本的 ref，新记忆根本不会创建。
+        const staleRefs = normalizeProposalRefList([
+          ...(Array.isArray(priorDetail.orphaned_proposal_refs) ? priorDetail.orphaned_proposal_refs : []),
+          ...(priorDetail.canon_append && typeof priorDetail.canon_append === 'object'
+            && !['pending', 'appended'].includes(String(priorDetail.canon_append.status || ''))
+            ? (Array.isArray(priorDetail.canon_append.proposal_refs) ? priorDetail.canon_append.proposal_refs : [])
+            : []),
+        ])
+        if (staleRefs.length) {
+          const cleanup = await this.#rejectPendingProposals({
+            runId, chapterId, refs: staleRefs, reason: 'RETRY_AFTER_FAILED_PROPOSALS',
+          })
+          if (!cleanup.ok) {
+            throw new AutopilotBlock('PROPOSAL_CLEANUP_FAILED',
+              `上次失败留下的待确认提案未能清理（${cleanup.error || '清理失败'}）：为避免新旧提案并存，本次不重新抽取`,
+              { refs: staleRefs, error: cleanup.error || '' })
+          }
+        }
+      }
       // 调用前先把步骤落成 RUNNING：失败/取消时界面与审计才能看到"这一步开始过、花了几次调用"。
       this.store.beginStep({
         runId, chapterId, step: 'STATE_PROPOSALS',
@@ -2503,34 +2607,47 @@ export class AutopilotEngine {
       })
       let calls = 0
       let extraction = null
-      try {
-        extraction = await this.#callPaid({
-          runId, chapterId, stage: 'STATE_PROPOSALS', signal,
-          prompt: buildProposalPrompt({
-            text: prose, chapter: chapterCtx, wants, maxEvents: proposalCap,
-            canonEnabled: canonActive,
-          }),
-          system: '你是小说状态记录员，只输出 JSON。',
-          // 带 canon_changes 的输出更长：给足预算（旧路径保持 2200，不改变旧调用参数）。
-          maxTokens: canonActive ? 3600 : 2200,
-          // 与蓝图同理：JSON 结构阶段关闭思考，避免思考 token 吃掉输出预算导致被截断。
-          reasoningEffort: 'off',
-        })
-        calls += 1
-      } catch (e) {
-        // 前置门禁（次数/预算/定价/run 不存在）在真正发起调用前就抛错，没有花掉调用；
-        // 其余错误（模型失败/取消）已记一行失败 usage，本步调用数要算上；原样 rethrow（AbortError 也不吞）。
-        if (!PAID_PREFLIGHT_CODES.has(String(e?.code || ''))) calls += 1
-        this.#finishProposalFailed(runId, chapterId, {
-          error_code: String(e?.code || e?.name || 'STATE_PROPOSAL_FAILED'),
-          error: String(e?.message || e).slice(0, 300),
-          reason: 'EXTRACTION_CALL_FAILED',
-          max_events: proposalCap, events_count: 0, memory_chars: 0,
-          before_events: 0, after_events: 0, before_memory_chars: 0, after_memory_chars: 0,
-          corrections: 0, proposal_correction_used: correctionAlreadyUsed, proposal_correction_calls: 0,
-          dsh_repair_attempts: dshAttempts, calls,
-        })
-        throw e
+      if (replayedCanonAppend) {
+        // NR-06：重放上次已持久化的抽取结果（不再发起付费抽取，也不重复 proposeEvents/proposeMemory）。
+        // N-04：events/memory 原始输出也随标记持久化——重放时还原，successDetail 的 events_count /
+        // memory_chars 与首次一致（提案引用从 priorAppend.proposal_refs 恢复，见下）。
+        const replayEvents = Array.isArray(priorAppend.events) ? priorAppend.events : []
+        const replayMemory = typeof priorAppend.memory === 'string' ? priorAppend.memory : ''
+        extraction = {
+          text: JSON.stringify({ events: replayEvents, memory: replayMemory, canon_changes: priorAppend.changes }),
+          call_id: String(priorAppend.call_id || ''),
+          input_hash: String(priorAppend.input_hash || ''),
+        }
+      } else {
+        try {
+          extraction = await this.#callPaid({
+            runId, chapterId, stage: 'STATE_PROPOSALS', signal,
+            prompt: buildProposalPrompt({
+              text: prose, chapter: chapterCtx, wants, maxEvents: proposalCap,
+              canonEnabled: canonActive,
+            }),
+            system: '你是小说状态记录员，只输出 JSON。',
+            // 带 canon_changes 的输出更长：给足预算（旧路径保持 2200，不改变旧调用参数）。
+            maxTokens: canonActive ? 3600 : 2200,
+            // 与蓝图同理：JSON 结构阶段关闭思考，避免思考 token 吃掉输出预算导致被截断。
+            reasoningEffort: 'off',
+          })
+          calls += 1
+        } catch (e) {
+          // 前置门禁（次数/预算/定价/run 不存在）在真正发起调用前就抛错，没有花掉调用；
+          // 其余错误（模型失败/取消）已记一行失败 usage，本步调用数要算上；原样 rethrow（AbortError 也不吞）。
+          if (!PAID_PREFLIGHT_CODES.has(String(e?.code || ''))) calls += 1
+          this.#finishProposalFailed(runId, chapterId, {
+            error_code: String(e?.code || e?.name || 'STATE_PROPOSAL_FAILED'),
+            error: String(e?.message || e).slice(0, 300),
+            reason: 'EXTRACTION_CALL_FAILED',
+            max_events: proposalCap, events_count: 0, memory_chars: 0,
+            before_events: 0, after_events: 0, before_memory_chars: 0, after_memory_chars: 0,
+            corrections: 0, proposal_correction_used: correctionAlreadyUsed, proposal_correction_calls: 0,
+            dsh_repair_attempts: dshAttempts, calls,
+          })
+          throw e
+        }
       }
       const original = looseProposalStats(extraction.text)
       const originalCanonChanges = Array.isArray(original.loose?.canon_changes) ? original.loose.canon_changes : []
@@ -2664,14 +2781,18 @@ export class AutopilotEngine {
             dshAttempts += 1
           } catch (e) {
             const preflightGate = PAID_PREFLIGHT_CODES.has(String(e?.code || ''))
-            if (!preflightGate) { calls += 1; correctionCalls += 1; dshAttempts += 1 }
+            // NR-08：DSH 通道不可用/槽满 = 没发起调用：不占调用次数/纠正次数/DSH 尝试、不写 usage、不记 FAILED。
+            const dshUnavailable = !preflightGate && isDshUnavailableError(e)
+            if (!preflightGate && !dshUnavailable) { calls += 1; correctionCalls += 1; dshAttempts += 1 }
             if (preflightGate || e?.name === 'AbortError' || this.#stopReason(runId)) finishAndRethrow(e)
-            // 调用本身失败（DSH 不可用/并发槽忙/超时/退出，已包成 MODEL_CALL_FAILED）：记失败后转模型回退。
-            this.store.addDecision({
-              runId, chapterId, decision: 'DSH_REPAIR_FAILED',
-              reason: `DSH 运行时修复调用失败（${String(e?.detail?.cause_code || e?.code || '')}: ${String(e?.message || e).slice(0, 160)}）：回退一次普通模型纠正`,
-              automationScope: 'one_run', evidenceRefs: [`chapter:${chapterId}`],
-            })
+            // 调用本身失败（超时/退出等，已包成 MODEL_CALL_FAILED）：记失败后转模型回退。
+            if (!dshUnavailable) {
+              this.store.addDecision({
+                runId, chapterId, decision: 'DSH_REPAIR_FAILED',
+                reason: `DSH 运行时修复调用失败（${String(e?.detail?.cause_code || e?.code || '')}: ${String(e?.message || e).slice(0, 160)}）：回退一次普通模型纠正`,
+                automationScope: 'one_run', evidenceRefs: [`chapter:${chapterId}`],
+              })
+            }
           }
           if (dshRes) {
             const stats = looseProposalStats(dshRes.text)
@@ -2787,7 +2908,19 @@ export class AutopilotEngine {
         calls,
         undeclared_fields: undeclaredFields,
       }
-      if (wants.events && parsed.events.length) {
+      if (replayedCanonAppend) {
+        // N-04：重放路径恢复首轮已创建的 events/memory 提案引用（随 pending 标记一起持久化）。
+        // 旧实现把 events/memory 置空后 refs 恒为空 → COMMIT 丢提案、step detail 丢 pending/authorized；
+        // 这里不再重复调用 proposeEvents/proposeMemory（副作用首轮已发生）。
+        const savedRefs = Array.isArray(priorAppend.proposal_refs) ? priorAppend.proposal_refs : []
+        for (const r of savedRefs) {
+          const type = String(r?.type || '')
+          const id = Number(r?.id)
+          if ((type === 'event' || type === 'memory') && Number.isSafeInteger(id) && id > 0) {
+            refs.push({ type, id })
+          }
+        }
+      } else if (wants.events && parsed.events.length) {
         let created = null
         try {
           // 宿主按 maxEvents 校验并落库；旧宿主静默 slice(0,8) 会被下面的 refs 数量校验抓出来。
@@ -2805,8 +2938,14 @@ export class AutopilotEngine {
         }
         if (!Array.isArray(created) || created.length !== parsed.events.length) {
           const message = `状态提案入账引用数不符：解析出 ${parsed.events.length} 条事件，宿主只返回 ${Array.isArray(created) ? created.length : '非数组'} 个引用：拒绝把丢失/多出的提案当成功`
+          // R5-05：宿主可能已经落了部分/多余提案；重抽前拒绝本次返回的全部有效 refs，避免残留待确认项。
+          const createdRefs = normalizeProposalRefList(Array.isArray(created) ? created : [])
+          const cleanup = createdRefs.length
+            ? await this.#rejectPendingProposals({ runId, chapterId, refs: createdRefs, reason: 'PROPOSAL_REFS_MISMATCH' })
+            : null
           this.#finishProposalFailed(runId, chapterId, {
             ...successDetail,
+            ...(createdRefs.length ? { orphaned_proposal_refs: createdRefs, proposal_cleanup: cleanup } : {}),
             error_code: 'PROPOSAL_REFS_MISMATCH',
             error: message,
             reason: 'REFS_MISMATCH',
@@ -2817,14 +2956,20 @@ export class AutopilotEngine {
         }
         for (const item of created) refs.push(item)
       }
-      if (wants.memory && parsed.memory.trim()) {
+      if (!replayedCanonAppend && wants.memory && parsed.memory.trim()) {
         let created = null
         try {
           // 单章记忆是**增量**（delta）：宿主把它合并进既有长期摘要，而不是替换整份摘要。
           created = await this.deps.proposeMemory({ run: this.store.getRun(runId), chapterId, delta: parsed.memory })
         } catch (e) {
+          // R5-05：events 已落 pending、memory 失败 → 本步重试会重抽；先拒绝本轮已创建的 refs（失败时留 refs 给重试前再清）。
+          const orphanRefs = normalizeProposalRefList(refs)
+          const cleanup = orphanRefs.length
+            ? await this.#rejectPendingProposals({ runId, chapterId, refs: orphanRefs, reason: 'PROPOSE_MEMORY_FAILED' })
+            : null
           this.#finishProposalFailed(runId, chapterId, {
             ...successDetail,
+            ...(orphanRefs.length ? { orphaned_proposal_refs: orphanRefs, proposal_cleanup: cleanup } : {}),
             error_code: String(e?.code || 'PROPOSAL_MEMORY_FAILED'),
             error: String(e?.message || e).slice(0, 300),
             reason: 'PROPOSE_MEMORY_FAILED',
@@ -2836,13 +2981,26 @@ export class AutopilotEngine {
       // 成文后设定/伏笔提取结果：追加到同一 change set（pre 阶段没建则由宿主创建）。
       // append 失败必须阻断本章——不能正文入账而设定没入账（正文与设定同一事务提交）。
       if (canonActive && canonChanges.length) {
-        const appendChangesHash = canonChangesHash(canonChanges)
-        const appendIdempotencyKey = canonIdempotencyKey({
-          runId, chapterId, phase: 'post', changesHash: appendChangesHash,
-        })
+        // NR-06：重放路径沿用持久化的 changesHash / 幂等键 / 目标 change_set_id（与首次完全一致）。
+        const appendChangesHash = (replayedCanonAppend && String(priorAppend.changes_hash || ''))
+          || canonChangesHash(canonChanges)
+        const appendIdempotencyKey = (replayedCanonAppend && String(priorAppend.idempotency_key || ''))
+          || canonIdempotencyKey({ runId, chapterId, phase: 'post', changesHash: appendChangesHash })
+        if (replayedCanonAppend && Number(priorAppend.change_set_id) > 0) changeSetId = Number(priorAppend.change_set_id)
         const pendingAppendMarker = {
           phase: 'post', changes_hash: appendChangesHash, idempotency_key: appendIdempotencyKey,
           changes_count: canonChanges.length, change_set_id: changeSetId || 0, status: 'pending',
+          // NR-06：把本次抽取出的 changes 一起落进步骤明细（append 副作用后崩溃/抛错时，
+          // 重试直接复用同一批 changes 与同一把幂等键重放 append，而不是付费重抽导致追加第二批）。
+          changes: canonChanges,
+          // N-04：events/memory 原始输出与首轮已返回的提案引用一并持久化，重放时恢复
+          // （否则重试后 COMMIT 拿不到提案引用、step detail 丢失 pending/authorized）。
+          events: parsed.events,
+          memory: parsed.memory,
+          proposal_refs: refs.map((r) => ({ type: String(r?.type || ''), id: Number(r?.id) || 0 }))
+            .filter((r) => (r.type === 'event' || r.type === 'memory') && r.id > 0),
+          call_id: String(extraction.call_id || ''),
+          input_hash: String(extraction.input_hash || ''),
         }
         // 调用前先落 pending 标记（含 phase/changes_hash/幂等键/目标 change_set_id，CR-16）：
         // 若 append 的副作用成功而 finishStep 前崩溃/抛错，重试时用同一幂等键/哈希让宿主去重，
@@ -2861,12 +3019,36 @@ export class AutopilotEngine {
             phase: 'post', changesHash: appendChangesHash, idempotencyKey: appendIdempotencyKey,
           })
         } catch (e) {
+          const appendErrorCode = String(e?.code || 'CANON_APPEND_FAILED')
+          // R4-07：确定性业务拒绝 = 没写入任何变更（校验/题材边界/归属），重放同一批 changes 只会撞回同一错误。
+          // 把标记置为 failed 并清空重放载荷，下一次重试重新走抽取（events/memory 提案按 dedup/note 幂等去重）；
+          // 其余错误保留 pending 标记 + changes，按 NR-06 用同一幂等键重放（可能副作用已发生，不能重抽导致追加两批）。
+          // 宿主直接调用 canonStore（withTx 包裹）：CanonError 一定来自事务内校验失败、事务已回滚，
+          // 没有任何变更行落库——按确定性拒绝处理（即使它带的是列表之外的新错误码）。
+          const deterministic = e?.name === 'CanonError'
+            || DETERMINISTIC_CANON_APPEND_CODES.includes(appendErrorCode)
+          const failedAppendMarker = deterministic
+            ? {
+              ...pendingAppendMarker,
+              status: 'failed',
+              changes: [],
+              failed_code: appendErrorCode,
+            }
+            : pendingAppendMarker
+          if (deterministic && refs.length) {
+            // R5-05：确定性拒绝不会提交本章，本次已创建的 pending 提案都已过时；
+            // 立即按 refs 拒绝（失败时 proposal_refs 仍在 failed 标记里，重试前会再清一次）。
+            const cleanup = await this.#rejectPendingProposals({
+              runId, chapterId, refs, reason: `CANON_APPEND_DETERMINISTIC:${appendErrorCode}`,
+            })
+            failedAppendMarker.proposal_cleanup = cleanup
+          }
           this.#finishProposalFailed(runId, chapterId, {
             ...successDetail,
             canon_changes_count: canonChanges.length,
             change_set_id: changeSetId || 0,
-            canon_append: pendingAppendMarker,
-            error_code: String(e?.code || 'CANON_APPEND_FAILED'),
+            canon_append: failedAppendMarker,
+            error_code: appendErrorCode,
             error: String(e?.message || e).slice(0, 300),
             reason: 'APPEND_CANON_CHANGES_FAILED',
           })
@@ -2953,6 +3135,7 @@ export class AutopilotEngine {
           // 断点恢复依据：change_set_id 必须进 step detail（旧路径不写，保持旧 detail 形状兼容）。
           ...(canonActive ? { change_set_id: changeSetId || 0, canon_changes_count: canonAppended } : {}),
           ...(canonAppendMarker ? { canon_append: canonAppendMarker } : {}),
+          ...(replayedCanonAppend ? { replayed_canon_append: true } : {}),
           ...successDetail,
         },
       })
@@ -3546,6 +3729,47 @@ export class AutopilotEngine {
   }
 
   /**
+   * R5-05：拒绝本轮/上次失败残留的 pending 提案（只动仍为 pending 的行，幂等）。
+   * 旧宿主未接线 rejectPendingProposals 时返回 unsupported 而不阻断（保持向后兼容）；
+   * 已接线但执行失败时返回 ok=false，由调用方决定是记录后继续（首次失败仍抛原始错误）还是阻断重抽（重试前清理失败）。
+   */
+  async #rejectPendingProposals({ runId, chapterId, refs, reason }) {
+    const list = normalizeProposalRefList(refs)
+    if (!list.length) return { attempted: 0, rejected: 0, ok: true }
+    if (typeof this.deps.rejectPendingProposals !== 'function') {
+      return { attempted: list.length, rejected: 0, ok: true, unsupported: true }
+    }
+    try {
+      const res = await this.deps.rejectPendingProposals({
+        run: this.store.getRun(runId), chapterId, refs: list, reason: String(reason || ''),
+      })
+      const rejected = Number(res?.rejected) || 0
+      if (rejected > 0) {
+        try {
+          this.store.addDecision({
+            runId, chapterId, decision: 'PROPOSAL_PENDING_REJECTED',
+            reason: `清理 ${rejected} 条过期待确认提案（${String(reason || 'PROPOSAL_STEP_FAILED')}）：避免重试后旧提案与新提案并存`,
+            automationScope: 'one_run', evidenceRefs: list.map((r) => `proposal:${r.type}:${r.id}`),
+          })
+        } catch { /* 决策留痕失败不影响清理结果与原始流程 */ }
+      }
+      return { attempted: list.length, rejected, ok: true }
+    } catch (e) {
+      const message = String(e?.message || e).slice(0, 200)
+      this.logger('warn', 'ocb_proposal_cleanup_failed',
+        `清理过期待确认提案失败（${reason}）：${message}`, { run_id: runId, chapter_id: chapterId })
+      try {
+        this.store.addDecision({
+          runId, chapterId, decision: 'PROPOSAL_PENDING_REJECT_FAILED',
+          reason: `清理过期待确认提案失败（${reason}）：${message}`,
+          automationScope: 'one_run', evidenceRefs: list.map((r) => `proposal:${r.type}:${r.id}`),
+        })
+      } catch { /* 决策留痕失败不掩盖清理失败结果 */ }
+      return { attempted: list.length, rejected: 0, ok: false, error: message }
+    }
+  }
+
+  /**
    * 所有付费调用的唯一出口：预算/次数/定价前置校验 → 调用 → 记账 → 事件。
    * 任何失败也记一行（success=0），因为“失败重试”同样消耗调用次数。
    *
@@ -3618,7 +3842,8 @@ export class AutopilotEngine {
       this.store.recordUsage({
         call_id: callId, run_id: runId, work_id: run.work_id, chapter_id: chapterId, stage,
         channel, provider, model: result?.model || billingModel,
-        reasoning_effort: run.reasoning_effort, started_at: startedAt, finished_at: new Date().toISOString(),
+        // NR-24：账本记实际调用参数（本次显式 reasoningEffort 优先，其次 run 级默认），不是只记 run 级默认。
+        reasoning_effort: reasoningEffort || run.reasoning_effort || '', started_at: startedAt, finished_at: new Date().toISOString(),
         duration_ms: duration, success: true, retry_index: retryIndex,
         ...usage,
         finish_reason: String(result?.finish_reason || ''),
@@ -3640,13 +3865,17 @@ export class AutopilotEngine {
         executor, channel,
       }
     } catch (e) {
+      // NR-08：DSH 通道不可用/槽满/关闭 = 根本没发起付费调用 → 不写失败 usage、不预占预算、不占调用次数；
+      // 原样回抛给调用方（按「DSH 未尝试」处理：不计 attempts、不记 FAILED，直接回退模型修复）。
+      if (executor === 'dsh' && DSH_UNAVAILABLE_CODES.has(String(e?.code || ''))) throw e
       const duration = Math.max(0, this.clock() - t0)
       const usage = normalizeUsage(null)
       const failureChannel = executor === 'dsh' ? 'dsh' : run.channel
       const failureProvider = executor === 'dsh' ? 'dsh' : ''
       this.store.recordUsage({
         call_id: callId, run_id: runId, work_id: run.work_id, chapter_id: chapterId, stage,
-        channel: failureChannel, provider: failureProvider, model: billingModel, reasoning_effort: run.reasoning_effort,
+        channel: failureChannel, provider: failureProvider, model: billingModel,
+        reasoning_effort: reasoningEffort || run.reasoning_effort || '',
         started_at: startedAt, finished_at: new Date().toISOString(), duration_ms: duration,
         success: false, retry_index: retryIndex, ...usage,
         finish_reason: '', usage_unknown_reason: 'CALL_FAILED',

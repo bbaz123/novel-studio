@@ -28,6 +28,10 @@ export const OP_LABELS = { add: '新增', update: '修改', remove: '删除', re
 
 export const MAX_CHANGES = 200;
 export const MAX_TEXT_CHARS = 4000;
+/** 主键文本字段（角色名 / 标题 / 伏笔摘要 / 事实键）的字符上限（与 raw.name 与作者 edit 上限对齐，NR-28）。 */
+export const MAX_KEY_TEXT_CHARS = 200;
+/** 其余可写文本字段（背景 / 内容 / 备注 / 记忆摘要 / payload 等）的字符上限（NR-28）。 */
+export const MAX_FIELD_TEXT_CHARS = 20000;
 
 /** 各 target 可写字段（校验 update 是否真的有字段可改；store 也按这份白名单写库）。 */
 export const WRITABLE_FIELDS = Object.freeze({
@@ -59,15 +63,28 @@ const isPlainObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const hasOwn = (obj, key) => !!obj && typeof obj === 'object' && Object.prototype.hasOwnProperty.call(obj, key);
 const textOf = (v) => (v === undefined || v === null ? '' : String(v).trim());
 const hasAnyField = (data, fields) => fields.some((f) => hasOwn(data, f) && data[f] !== undefined && data[f] !== null && data[f] !== '');
-const positiveIntOrNull = (v) => {
-  if (v === undefined || v === null || v === '') return null;
-  const n = Number(v);
-  return Number.isSafeInteger(n) && n > 0 ? n : null;
-};
+/**
+ * 正整数解析（NR-27）：只接受 number 安全正整数或纯数字字符串（可带首尾空白）。
+ * 旧实现 `Number(v)` 会把 true/[1]/'1e2' 强转成 1/1/100 并落库，畸形 AI 输出可能误改实体；
+ * 这里拒绝 boolean / 数组 / 对象 / 空串 / 科学计数法。
+ */
+export function strictPositiveIntOrNull(v) {
+  if (typeof v === 'number') return Number.isSafeInteger(v) && v > 0 ? v : null;
+  if (typeof v === 'string') {
+    const text = v.trim();
+    if (!/^\d+$/.test(text)) return null;
+    const n = Number(text);
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+  }
+  return null;
+}
+const positiveIntOrNull = strictPositiveIntOrNull;
 
-// 数据键必须白名单化：__proto__ 赋值会改对象原型，constructor/prototype 也会污染下游读取；
-// 统一在 sanitize 阶段拒绝（fail-closed），而不是交给各调用点各自防。
-const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+// 数据键必须白名单化：__proto__ 赋值会改对象原型（任何深度都拒绝，fail-closed）。
+// constructor / prototype 作为**顶层** data/lookup/decision 键拒绝（不是合法可写字段/定位键），
+// 但允许出现在自由 JSON（如 payload: { prototype: '机甲原型' }）里——那里只是普通数据（NR-26）。
+const UNSAFE_KEYS = new Set(['__proto__']);
+const TOP_LEVEL_UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 /** JSON 可序列化检查 + 深拷贝（拒绝函数/undefined/NaN/循环引用/危险键；深度上限 8）。 */
 function sanitizeJsonValue(value, depth = 0, seen = new Set()) {
@@ -92,7 +109,7 @@ function sanitizeJsonValue(value, depth = 0, seen = new Set()) {
     }
     const out = {};
     for (const [k, v] of Object.entries(value)) {
-      if (UNSAFE_KEYS.has(k)) return { ok: false };
+      if (UNSAFE_KEYS.has(k) || (depth === 0 && TOP_LEVEL_UNSAFE_KEYS.has(k))) return { ok: false };
       if (v === undefined) return { ok: false };
       const r = sanitizeJsonValue(v, depth + 1, seen);
       if (!r.ok) return r;
@@ -189,8 +206,8 @@ function normalizeOneChange(raw, index, errors) {
 
   let id = null;
   if (raw.id !== undefined && raw.id !== null && raw.id !== '') {
-    const n = Number(raw.id);
-    if (!Number.isSafeInteger(n) || n <= 0) {
+    const n = positiveIntOrNull(raw.id);
+    if (n === null) {
       pushError(errors, index, 'INVALID_ID', `${at}：id 必须是正整数（收到 ${JSON.stringify(raw.id)}）`);
       return null;
     }
@@ -233,6 +250,26 @@ function normalizeOneChange(raw, index, errors) {
   for (const field of KEY_TEXT_FIELDS[target] || []) {
     if (hasOwn(data, field) && data[field] !== undefined && textOf(data[field]) === '') {
       pushError(errors, index, 'EMPTY_FIELD', `${at}（${TARGET_LABELS[target]}）：data.${field} 不能为空`);
+    }
+  }
+  // 文本长度上限（NR-28）：主键字段 ≤200（与 raw.name / 作者 edit 上限一致），其余可写文本 ≤20k。
+  // 旧实现只限 raw.name，data.name/background 可以写 5000 / 200000 字进库。
+  const keyFieldSet = new Set(target === 'story_memory' ? [] : (KEY_TEXT_FIELDS[target] || []));
+  for (const field of WRITABLE_FIELDS[target] || []) {
+    if (!hasOwn(data, field) || data[field] === undefined || data[field] === null) continue;
+    const max = keyFieldSet.has(field) ? MAX_KEY_TEXT_CHARS : MAX_FIELD_TEXT_CHARS;
+    const value = data[field];
+    let textLen = 0;
+    if (typeof value === 'string') textLen = value.length;
+    else if (Array.isArray(value) && (field === 'aliases' || field === 'tags' || field === 'keywords')) {
+      textLen = value.map((x) => textOf(x)).filter(Boolean).join(',').length;
+    } else if (field === 'payload') {
+      try { textLen = typeof value === 'string' ? value.length : JSON.stringify(value).length; } catch (_) { textLen = 0; }
+    } else {
+      continue;
+    }
+    if (textLen > max) {
+      pushError(errors, index, 'FIELD_TOO_LONG', `${at}（${TARGET_LABELS[target]}）：data.${field} 过长（${textLen} 字，上限 ${max} 字）`);
     }
   }
   // 引用型 id 字段的类型/正整数校验（存在性与同作品校验在 store 里用数据库做，见 CR-11）。
@@ -437,8 +474,8 @@ export function normalizeDecision(raw, index = 0) {
     return { ok: false, errors, decision: null };
   }
   const itemIdRaw = raw.item_id !== undefined ? raw.item_id : raw.id;
-  const itemId = Number(itemIdRaw);
-  if (!Number.isSafeInteger(itemId) || itemId <= 0) {
+  const itemId = positiveIntOrNull(itemIdRaw);
+  if (itemId === null) {
     pushError(errors, index, 'INVALID_ITEM_ID', `${at}：item_id 必须是正整数（收到 ${JSON.stringify(itemIdRaw)}）`);
   }
   let action = textOf(raw.action).toLowerCase();
@@ -599,6 +636,23 @@ function validateEditField(target, field, value, errors) {
   const numLike = (v) => (typeof v === 'number' ? Number.isFinite(v) : (typeof v === 'string' && /^-?\d+(\.\d+)?$/.test(v.trim())));
   const boolLike = (v) => v === true || v === false || v === 0 || v === 1 || v === '0' || v === '1' || v === 'true' || v === 'false';
   const payloadLike = (v) => v === null || typeof v === 'string' || isPlainObject(v);
+  // NR-28：作者编辑同样设长度上限（主键 ≤200、其余文本 ≤20k），与创建/追加口径对齐。
+  const checkLength = (field, value) => {
+    const keyFields = KEY_TEXT_FIELDS[target] || [];
+    const isKey = target !== 'story_memory' && keyFields.includes(field);
+    const max = isKey ? MAX_KEY_TEXT_CHARS : MAX_FIELD_TEXT_CHARS;
+    let len = 0;
+    if (typeof value === 'string') len = value.length;
+    else if (Array.isArray(value) && value.every((x) => x === null || typeof x === 'string' || typeof x === 'number')) {
+      len = value.map((x) => String(x ?? '')).join(',').length;
+    } else if (field === 'payload' && isPlainObject(value)) {
+      try { len = JSON.stringify(value).length; } catch (_) { len = 0; }
+    } else {
+      return;
+    }
+    if (len > max) push('FIELD_TOO_LONG', `${field} 不能超过 ${max} 字（当前 ${len} 字）`);
+  };
+  checkLength(field, value);
 
   if (target === 'character') {
     if (field === 'name') {

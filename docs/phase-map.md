@@ -2182,7 +2182,7 @@
   - ai/editing/regex-safety.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19/AF/OCB2）import——撤掉会打断线上路径
 - **说明**：**目的**：① 题材契约（唯一内容硬门禁）与统一设定变更集（角色/关系/知识/世界观/词条/剧情线/伏笔/事件/记忆的增删改、归档、回滚）；② 手动 AI 写作：成文前设定判断 → 成文 → 成文后提取 → 设定修改审阅面板（接受/编辑/拒绝并记录反馈）→ 按作者修改重生成 → 采纳时与正文同事务入账；③ 一键成书：题材内全权修改设定并自动入账，蓝图/提案携带 `canon_changes`，随章节原子提交，下一章可见；④ 网文手感/多线织入/自埋伏笔纯模块（有功能的闲笔、玩梗、腹黑、支线触点，不设配额）；⑤ 全网检索取证的红线目录（36 来源 / 130 条 sourced 规则，来源台账可回查）+ `format` 扫描 + 旧库只追加迁移 + sourced 只做建议级（legacy 命中门槛不变）。**回滚**：删新增目录/文件与 5 个新测试脚本；撤 `db.js` 末尾新增迁移与新表、`server.js` 的 genre/canon/redline 接线段、`public/app.js` 的设定判断/审阅/红线 UI 段、`ai/one-click-book/autopilot/` 的 canon 接线段、策略与提示词改动；用户原有未提交改动按基线快照（仓库外 `C:\Users\a1941\Desktop\DeepSeek\novel-studio-baseline-20261219\`）逐文件核对恢复；再跑 `node .p1-baseline/verify-phase-map.mjs --write` 重生成阶段映射。
 - **验收证据**：`ai/genre/contract.mjs`、`ai/canon/store.mjs`、`ai/narrative/index.mjs`、`ai/editing/redline-catalog.mjs`、`docs/ai-flavor-redline-sources.md`、`scripts/test-canon-boundary.mjs`
-- **本阶段认领的文件**（19 个）：
+- **本阶段认领的文件**（20 个）：
   - `ai/canon/changes.mjs`
   - `ai/canon/schema.mjs`
   - `ai/canon/store.mjs`
@@ -2191,6 +2191,7 @@
   - `ai/editing/ai-flavor-redlines.mjs`
   - `ai/editing/redline-catalog.mjs`
   - `ai/editing/regex-safety.mjs`
+  - `ai/genre/clues.mjs`
   - `ai/genre/contract.mjs`
   - `ai/narrative/foreshadow.mjs`
   - `ai/narrative/index.mjs`
@@ -2205,7 +2206,7 @@
 
 ## 三、归属核对
 
-- 真实改动集：**1044** 个文件
+- 真实改动集：**1045** 个文件
 - 未被任何阶段认领：**0** 个
 
 ✓ 全部改动都有归属。

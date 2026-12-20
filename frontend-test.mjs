@@ -9832,13 +9832,14 @@ P.traceStopStream();
     }
     const reviewPrompt = String((reviewJobs[0] && reviewJobs[0].job && reviewJobs[0].job.prompt) || '');
     const reviewInfo = P.state.pendingReview && P.state.pendingReview.info;
-    check('CR-05 「先审稿再应用」resolve 结果 Promise：互斥释放、停止条隐藏、activeCanonDraft 清空（管线不再永久挂死）',
+    check('CR-05/NR-10 「先审稿再应用」resolve 结果 Promise：互斥释放、停止条隐藏、activeCanonDraft 清空；设定决策随 info 显式透传、不留全局残留',
       opened && settled === 'resolved'
         && afterPipeline.running === false && afterPipeline.barHidden === true && afterPipeline.activeDraft === null
         && afterPipeline.pendingFinal === null
-        && afterPipeline.selection && afterPipeline.selection.changeSetId === 77 && afterPipeline.selection.chapterId === 107
+        // NR-10：不再把选择放进全局 pendingCanonSelection（生命周期泄漏源）；审稿链靠 info 里的 canonChangeSet/canonDecisions 透传
+        && afterPipeline.selection === null
         && rec.discards.length === 0,
-      JSON.stringify({ opened, settled, ...afterPipeline, selection: afterPipeline.selection && { id: afterPipeline.selection.changeSetId, ch: afterPipeline.selection.chapterId }, discards: rec.discards }));
+      JSON.stringify({ opened, settled, ...afterPipeline, discards: rec.discards }));
     check('CR-06 审稿 prompt 注入本次草稿正典（含作者决策/备注）；审稿 info 与 pendingReview 带同一份决策',
       reviewDone && reviewPrompt.includes('本次草稿设定变更（草稿正典，审稿以此为准')
         && reviewPrompt.includes('新同学') && reviewPrompt.includes('作者改为') && reviewPrompt.includes('作者备注：改成这样')
@@ -9953,8 +9954,10 @@ P.traceStopStream();
     P.state.pendingCanonSelection = { changeSetId: 77, decisions: [{ item_id: 701, action: 'note', note: '备注甲' }], chapterId: 108 };
     P.state.pendingProposalSelection = { workId: 2, ids: [71], refs: ['event:71'] };
     sandbox.openModal = () => {};
+    // NR-10：设定决策必须显式透传（不再从全局 pendingCanonSelection 兜底捡取）。
     P.showReviewDiff(article, article.replace(p1, '第一段：陈默撑着伞走进雨里。'), {
       chapterId: 108, applied: 1, patches, coverage, proposalIds: [71], proposalRefs: ['event:71'],
+      canonChangeSetId: 77, canonDecisions: [{ item_id: 701, action: 'note', note: '备注甲' }],
     });
     sandbox.openModal = savedOpen;
     const before = P.state.pendingReviewDiff || {};
@@ -10251,6 +10254,824 @@ P.traceStopStream();
         && restored && Number(restored.archived) === 0 && toastMsgs.some((t) => t.includes('已恢复角色')),
       restoreErr || JSON.stringify({ def: htmlDefault.includes('归档角色乙'), withA: htmlWithArchived.includes('归档角色乙'), restoreBtn: htmlSelectedArchived.includes('恢复角色'), calls: calls.map((c) => `${c.method} ${c.url}`), restored: restored && restored.archived }));
     P.state.showArchivedCharacters = false;
+  }
+
+  // ---------- NR-10：放弃「先审稿再应用」后设定选择不残留；普通审稿差异不带旧 canon ----------
+  {
+    const rec = setupPipeline({ useRealResult: true });
+    sandbox.runHarnessJob = async () => ({ output: JSON.stringify({ summary: '总评', issues: ['问题一'], strengths: [], deferred: [] }), job_id: 'job-rev-nr10' });
+    containers['#modal-root'].innerHTML = '';
+    const px = P.performToolbarAIWrite('续写本章');
+    let opened = false;
+    for (let i = 0; i < 300 && !opened; i += 1) { await sleep(10); opened = String(containers['#modal-root'].innerHTML).includes('AI 写作结果'); }
+    const savedQSA = sandbox.document.querySelectorAll;
+    sandbox.document.querySelectorAll = (sel) => (sel === '[data-canon-item]' ? [{
+      dataset: { itemId: '701' },
+      querySelector: (s) => ({ '[data-canon-action]': { value: 'accept' }, '[data-canon-note]': { value: '' }, '[data-canon-value]': { value: '{}' } }[s]),
+    }] : []);
+    await P.handleAction('ai-writing-review', { dataset: { action: 'ai-writing-review' } }, {});
+    sandbox.document.querySelectorAll = savedQSA;
+    await Promise.race([px, sleep(1500)]);
+    let reviewDone = false;
+    for (let i = 0; i < 300 && !reviewDone; i += 1) { await sleep(10); reviewDone = !!(P.state.pendingReview && P.state.pendingReview.review); }
+    const selAfter = P.state.pendingCanonSelection;
+    P.closeModal(); // 作者放弃审稿（关掉审稿报告弹窗）
+    await sleep(20);
+    const abandonedDraftDiscarded = rec.discards.includes(77) && P.state.reviewReportAbandon === null;
+    const savedOpenN10 = sandbox.openModal;
+    sandbox.openModal = () => {};
+    P.showReviewDiff('普通审稿原文。', '普通审稿改后。', { chapterId: 107 });
+    sandbox.openModal = savedOpenN10;
+    const leaked = P.state.pendingReviewDiff ? P.state.pendingReviewDiff.canonChangeSetId : 'none';
+    check('NR-10/N-07 放弃 AI 草稿审稿后：pendingCanonSelection 不残留、对应设定草稿被 discard、之后同章普通审稿差异预览不带旧 canon 变更集',
+      reviewDone && !selAfter && leaked === null && abandonedDraftDiscarded,
+      JSON.stringify({ opened, reviewDone, selAfter: !!selAfter, leaked, discards: rec.discards, abandonFlag: P.state.reviewReportAbandon }));
+    P.closeModal(); P.state.pendingReviewDiff = null; P.state.pendingReview = null; containers['#modal-root'].innerHTML = '';
+  }
+
+  // ---------- NR-10：adopt 失败还原的设定选择带章号，且不被其他章节的差异预览捡走 ----------
+  {
+    setupPipeline();
+    sandbox.flushEditorSaves = async () => {};
+    const savedApiN10 = sandbox.api;
+    sandbox.api = async (url, o = {}) => {
+      const u = String(url);
+      if (u.includes('/novel/adopt')) { const e = new Error('模拟写入失败'); e.status = 500; throw e; }
+      if (u.includes('/chapters/107')) return { id: 107, content: '<p>原文</p>', content_hash: 'H1', updated_at: 'T1' };
+      if (u.includes('/novel/draft')) return { ok: true };
+      if (u.includes('/novel/scan')) return { ok: true, total: 0, hits: [] };
+      return { ok: true };
+    };
+    P.state.currentChapterId = 107;
+    P.state.pendingCanonSelection = { changeSetId: 77, decisions: [{ item_id: 701, action: 'note', note: '保留备注' }] };
+    await P.applyAIWritingArticle('append', '<p>新正文段落。</p>', 107);
+    sandbox.api = savedApiN10;
+    const restored = P.state.pendingCanonSelection;
+    const savedOpenN10b = sandbox.openModal;
+    sandbox.openModal = () => {};
+    P.showReviewDiff('另一章原文。', '另一章改后。', { chapterId: 999 });
+    sandbox.openModal = savedOpenN10b;
+    const diffN10 = P.state.pendingReviewDiff || {};
+    check('NR-10 adopt 失败还原的设定选择带章号（107），且不会被另一章（999）的差异预览捡走',
+      !!restored && restored.changeSetId === 77 && Number(restored.chapterId) === 107
+        && Number(diffN10.chapterId) === 999 && diffN10.canonChangeSetId === null,
+      JSON.stringify({ restored: restored && { id: restored.changeSetId, ch: restored.chapterId }, diffChapter: diffN10.chapterId, diffCanon: diffN10.canonChangeSetId }));
+    P.closeModal(); P.state.pendingReviewDiff = null; P.state.pendingCanonSelection = null; P.state.currentChapterId = 107;
+  }
+
+  // ---------- NR-10：结果弹窗期间切到非写作视图点替换（正文未写入）→ 清理设定草稿与残留选择 ----------
+  {
+    const rec = setupPipeline({ applyImpl: (...a) => P.applyAIWritingArticle(...a) });
+    sandbox.flushEditorSaves = async () => {};
+    const realEditorN10 = containers['#editor-content'];
+    sandbox.showAIWritingResult = async (a, s, p, t, j, m) => {
+      rec.results.push({ meta: m });
+      P.state.pendingCanonSelection = { ok: true, changeSetId: 77, decisions: [{ item_id: 701, action: 'accept' }] };
+      delete containers['#editor-content']; // 模拟切到总览/设定视图
+      registered.delete('#editor-content');
+      return 'replace';
+    };
+    containers['#modal-root'].innerHTML = '';
+    try { await P.performToolbarAIWrite('续写本章'); } catch (_) { /* 早退不抛也应清理 */ }
+    containers['#editor-content'] = realEditorN10;
+    registered.set('#editor-content', realEditorN10);
+    const selLeft = P.state.pendingCanonSelection;
+    check('NR-10 非写作视图点替换（正文未写入）：设定草稿被清理、不残留 pendingCanonSelection',
+      rec.applies.length === 1 && rec.applies[0][0] === 'replace' && rec.discards.includes(77) && !selLeft,
+      JSON.stringify({ applies: rec.applies.length, discards: rec.discards, selectionLeft: selLeft && selLeft.changeSetId }));
+    containers['#modal-root'].innerHTML = '';
+  }
+
+  // ---------- N-07：adopt 失败重开结果弹窗（真实重试入口）+ 取消丢弃草稿 / 面板回填设定决策 ----------
+  {
+    // ① 面板回填：adopt 失败重开后，作者上次的 accept/reject/edit + 编辑值 + 备注必须回填进逐条控件
+    const csN07 = csFor(77);
+    const htmlPrefill = P.canonChangeSetPanelHtml(csN07, {
+      canonDecisions: [
+        { item_id: 701, action: 'edit', value: { name: '新同学（作者定）' }, note: '改成这样' },
+        { item_id: 702, action: 'reject', note: '不要这条' },
+      ],
+    });
+    check('N-07 canonChangeSetPanelHtml 按上次决策回填：edit 选中并回填编辑值、reject 选中、备注保留',
+      /<option value="edit" selected>/.test(htmlPrefill)
+        && htmlPrefill.includes('新同学（作者定）')
+        && /<option value="reject" selected>/.test(htmlPrefill)
+        && htmlPrefill.includes('value="改成这样"') && htmlPrefill.includes('value="不要这条"'),
+      JSON.stringify({ editSelected: /<option value="edit" selected>/.test(htmlPrefill), rejectSelected: /<option value="reject" selected>/.test(htmlPrefill), hasValue: htmlPrefill.includes('新同学（作者定）'), hasNote: htmlPrefill.includes('value="改成这样"') }));
+  }
+  {
+    // ② 管线：adopt 失败 → 不 return 丢弃草稿，而是重开同一结果弹窗（带上次设定决策）；
+    //    作者关掉重开的弹窗 → 草稿被 discard、全局选择不残留。
+    let applyCalls = 0;
+    const rec = setupPipeline({
+      resultModes: ['replace', null],
+      applyImpl: () => {
+        applyCalls += 1;
+        // 模拟 applyAIWritingArticle 失败时还原的设定决策（带章号）
+        P.state.pendingCanonSelection = {
+          changeSetId: 77,
+          decisions: [{ item_id: 701, action: 'edit', value: { name: '新同学（作者定）' }, note: '改成这样' }],
+          chapterId: 107,
+        };
+        return { applied: false, reason: 'adopt_failed' };
+      },
+    });
+    containers['#modal-root'].innerHTML = '';
+    let errN07 = '';
+    try { await P.performToolbarAIWrite('续写本章'); } catch (e) { errN07 = e.message; }
+    const reopened = rec.results.length === 2 && rec.results[1].meta && rec.results[1].meta.reopen === true
+      && Number(rec.results[1].meta.canonChangeSet && rec.results[1].meta.canonChangeSet.id) === 77;
+    check('N-07 adopt 失败重开同一结果弹窗作为真实重试入口（reopen=true、同一设定草稿）；关闭后 discard 草稿且不残留 pendingCanonSelection',
+      !errN07 && applyCalls === 1 && reopened && rec.discards.includes(77)
+        && P.state.pendingCanonSelection === null && P.state.reviewReportAbandon === null
+        && P.state.aiWritePipelineRunning === false && stopBar.hidden === true,
+      JSON.stringify({ errN07, applyCalls, resultCount: rec.results.length, reopen: rec.results[1] && rec.results[1].meta && rec.results[1].meta.reopen, discards: rec.discards, selLeft: !!P.state.pendingCanonSelection }));
+    containers['#modal-root'].innerHTML = '';
+  }
+  {
+    // ③ closeModal 的放弃审稿钩子：叠加弹窗关闭不误触发；根弹窗关闭才 discard
+    const rec = setupPipeline();
+    P.state.reviewReportAbandon = { changeSetId: 77 };
+    containers['#modal-root'].innerHTML = '<div class="modal-backdrop"></div>';
+    P.state.currentModal = { title: '审稿报告', body: '', footer: '' };
+    P.state.modalStack = [{ title: '对照视图', body: '', footer: '' }];
+    P.closeModal(); // 关闭叠加层 → 回到报告，不得 discard
+    await sleep(20);
+    const keptHook = P.state.reviewReportAbandon && P.state.reviewReportAbandon.changeSetId === 77 && !rec.discards.includes(77);
+    P.state.currentModal = { title: '审稿报告', body: '', footer: '' };
+    P.closeModal(); // 关闭报告本身 → discard
+    await sleep(20);
+    check('N-07 closeModal 放弃审稿钩子：关闭叠加弹窗不误删草稿；关闭审稿报告本身才 discard 对应设定草稿',
+      keptHook && rec.discards.includes(77) && P.state.reviewReportAbandon === null,
+      JSON.stringify({ keptHook, discards: rec.discards, hookLeft: P.state.reviewReportAbandon }));
+    containers['#modal-root'].innerHTML = '';
+  }
+
+  // ---------- R4-08：先审稿再应用 → 按清单修稿之后，放弃预览 / 修稿失败的 canon 草稿清理 ----------
+  {
+    // ① 差异预览点「放弃修改」（closeModal 根关闭）→ 随候选保留的设定草稿 discard
+    // R5-04：这里必须走真实 openModal —— 桩掉它会抹掉「关掉的是差异预览弹窗」这个身份
+    // （kind='diff-preview'），测到的就只是"无条件 closeModal 都 discard"，掩盖了无关弹窗误伤（见下方 R5-04）。
+    const rec = setupPipeline();
+    P.state.currentModal = null; P.state.modalStack = [];
+    containers['#modal-root'].innerHTML = '';
+    P.showReviewDiff('原文一段。', '改后一段。', { chapterId: 107, canonChangeSetId: 77, canonDecisions: [] });
+    const diffModalKind = P.state.currentModal && P.state.currentModal.kind;
+    const beforeClose = P.state.pendingReviewDiff && Number(P.state.pendingReviewDiff.canonChangeSetId) === 77;
+    P.closeModal();
+    await sleep(20);
+    check('R4-08 差异预览关闭（非合并）→ discard 关联设定草稿 77，并清空 pendingReviewDiff',
+      diffModalKind === 'diff-preview' && beforeClose && rec.discards.includes(77) && P.state.pendingReviewDiff === null,
+      JSON.stringify({ diffModalKind, beforeClose, discards: rec.discards, diffLeft: !!P.state.pendingReviewDiff }));
+    containers['#modal-root'].innerHTML = '';
+  }
+  {
+    // ② 合并冲突框/重放路径用 keepReviewCanon 保留候选：不得提前 discard；之后再真正放弃才 discard
+    // R5-04：同样走真实 openModal，并断言 keepReviewCanon 关窗后候选本身仍在（旧实现会把它清掉，靠 closeMergeDialog 手工保回来）。
+    const rec = setupPipeline();
+    P.state.currentModal = null; P.state.modalStack = [];
+    containers['#modal-root'].innerHTML = '';
+    P.showReviewDiff('原文一段。', '改后一段。', { chapterId: 107, canonChangeSetId: 77, canonDecisions: [] });
+    const savedPending = P.state.pendingReviewDiff;
+    P.closeModal({ keepReviewCanon: true });
+    await sleep(20);
+    const kept = !rec.discards.includes(77) && P.state.pendingReviewDiff === savedPending;
+    // 之后再真正关闭差异预览（重新打开 → 点放弃修改/✕）：此时才 discard
+    P.showReviewDiff('原文一段。', '改后一段。', { chapterId: 107, canonChangeSetId: 77, canonDecisions: [] });
+    P.closeModal();
+    await sleep(20);
+    check('R4-08 closeModal({keepReviewCanon:true})（合并冲突框/重放）不 discard 设定草稿；真正关闭预览才 discard',
+      kept && rec.discards.includes(77) && P.state.pendingReviewDiff === null,
+      JSON.stringify({ kept, discards: rec.discards, diffLeft: !!P.state.pendingReviewDiff }));
+    containers['#modal-root'].innerHTML = '';
+  }
+  {
+    // ③ refineByChecklist 修稿请求失败/取消出口 → discard 设定草稿（不再只 toast 留下孤儿 draft）
+    const rec = setupPipeline();
+    P.state.aiTaskRunning = false;
+    P.state.longTextSettings = { request_chars: 200000, output_reserve_chars: 1000, protocol_chars: 100, max_segment_chars: 120000, min_segment_chars: 100 };
+    const savedQsa40 = sandbox.document.querySelectorAll;
+    const savedHarness40 = sandbox.runHarnessJob;
+    const savedToast40 = sandbox.toast;
+    const toasts40 = [];
+    sandbox.toast = (m) => { toasts40.push(String(m)); rec.toasts.push(String(m)); };
+    sandbox.document.querySelectorAll = () => [{ dataset: { reviewIssue: '0' } }];
+    sandbox.runHarnessJob = async () => { throw new Error('模拟修稿请求失败'); };
+    const article40 = '第一段：陈默走进雨里。\n\n第二段：他站着没动。';
+    P.state.pendingReview = {
+      info: { article: article40, chapterId: 107, canonChangeSet: { id: 77, items: [] } },
+      review: { review_id: 6001, issues: ['把「第二段：他站着没动。」改掉'] },
+    };
+    containers['#modal-root'].innerHTML = '';
+    await P.refineByChecklist();
+    sandbox.document.querySelectorAll = savedQsa40;
+    sandbox.runHarnessJob = savedHarness40;
+    sandbox.toast = savedToast40;
+    check('R4-08 refineByChecklist 修稿失败出口 → discard 关联设定草稿 77（失败也收口，不留孤儿 draft）',
+      rec.discards.includes(77) && toasts40.some((t) => t.includes('修稿失败')),
+      JSON.stringify({ discards: rec.discards, toasts: toasts40.slice(-2) }));
+    P.state.pendingReview = null;
+    containers['#modal-root'].innerHTML = '';
+  }
+
+  // ---------- R5-04：审稿工作区/差异预览关闭的生命周期（closeModal 不得误伤待合并候选） ----------
+  {
+    const savedR504 = {
+      pendingRevisionClosure: P.state.pendingRevisionClosure,
+      pendingReviewDiff: P.state.pendingReviewDiff,
+      pendingReview: P.state.pendingReview,
+      reviewWorkspace: P.state.reviewWorkspace,
+      view: P.state.view,
+      currentModal: P.state.currentModal,
+      modalStack: P.state.modalStack,
+      modalBaseline: P.state.modalBaseline,
+      modalProtected: P.state.modalProtected,
+      pendingCanonSelection: P.state.pendingCanonSelection,
+      pendingCanonRevise: P.state.pendingCanonRevise,
+      reviewReportAbandon: P.state.reviewReportAbandon,
+      sidebarCollapsed: P.state.sidebarCollapsed,
+      editorLayout: P.state.editorLayout,
+    };
+    const savedRenderR504 = sandbox.render;
+    const savedFlagR504 = sandbox.localStorage.getItem('ns_review_workspace_v124');
+    const savedHashR504 = sandbox.location.hash;
+    const runStoreR504 = sandbox.NovelRevisionRunStore;
+    const runRawR504 = sandbox.localStorage.getItem(runStoreR504.storageKey(2, 107));
+    const runIdxR504 = sandbox.localStorage.getItem(runStoreR504.indexKey(2, 107));
+    const makeCtxR504 = (canonId) => ({
+      article: '原文正文',
+      patched: { text: '改后正文', applied: [] },
+      chapterId: 107,
+      selectedIssueIds: ['B01'],
+      diffArgs: {
+        oldText: '原文正文', newText: '改后正文', chapterId: 107, checklist: 1,
+        ...(canonId > 0 ? { canonChangeSetId: canonId, canonDecisions: [{ item_id: 701, action: 'note', note: '保留' }] } : {}),
+      },
+      finalized: {
+        status: 'AWAITING_SEMANTIC',
+        rows: [{ issue_id: 'B01', final_status: 'AWAITING_SEMANTIC', title: '问题一', patch_count: 1 }],
+        findings: [{ id: 'B01', title: '问题一', evidence: [{ role: 'candidate_edit', quote: '原文' }] }],
+        closure: null,
+      },
+      findings: [{ id: 'B01', title: '问题一', evidence: [{ role: 'candidate_edit', quote: '原文' }] }],
+      semanticRuns: 0,
+      canonChangeSet: canonId > 0 ? { id: canonId } : null,
+      canonDecisions: canonId > 0 ? [{ item_id: 701, action: 'note', note: '保留' }] : [],
+    });
+    // 真实点击路径：带 data-close-modal 的 ✕ /「关闭」由 app.js 全局 click 委托统一走 closeModal()。
+    const clickDataCloseModal = async () => {
+      for (const fn of (docListeners.get('click') || [])) {
+        try { await fn({ target: { closest: (sel) => (sel === '[data-close-modal]' ? {} : null) } }); } catch (_) { /* 无关监听器 */ }
+      }
+    };
+
+    // A. 默认工作区（review_workspace_v124 默认开）持有 pendingReviewDiff：开关无关弹窗不得清候选/不得 discard
+    {
+      const rec = setupPipeline();
+      P.setRevisionFeature('review_workspace_v124', true);
+      sandbox.render = async () => {};
+      P.state.pendingRevisionClosure = makeCtxR504(77);
+      P.state.pendingReviewDiff = null;
+      P.state.pendingReview = null;
+      P.state.reviewWorkspace = null;
+      P.state.currentModal = null;
+      P.state.modalStack = [];
+      P.state.view = 'writing';
+      containers['#modal-root'].innerHTML = '';
+      const wsOpened = P.openReviewWorkspace(P.state.pendingRevisionClosure.diffArgs);
+      await sleep(20);
+      const held = P.state.pendingReviewDiff;
+      const heldBefore = Boolean(held) && Number(held.canonChangeSetId) === 77 && !rec.discards.includes(77);
+
+      // ① 「作品级质量规则档案」弹窗 → 真实 data-close-modal 关闭（等价点「关闭」/✕）
+      P.openQualityProfileModal();
+      const qpOpened = !!(P.state.currentModal && String(P.state.currentModal.title || '').includes('质量规则档案'));
+      await clickDataCloseModal();
+      await sleep(20);
+      const keptAfterQuality = P.state.pendingReviewDiff === held && !rec.discards.includes(77);
+
+      // ② 工作区底栏「修稿存档 · 查看/回退」（review-archive-history）→ 打开历史版本面板 → 真实关闭
+      await P.handleAction('review-archive-history', { dataset: { chapter: '107' } }, {});
+      const archiveOpened = !!(P.state.currentModal && String(P.state.currentModal.title || '').includes('历史保存记录'));
+      await clickDataCloseModal();
+      await sleep(20);
+      const keptAfterArchive = P.state.pendingReviewDiff === held && !rec.discards.includes(77);
+
+      // ③ 任意其他带 data-close-modal 的弹窗 → 真实关闭
+      P.openModal({ title: '无关提示', body: '只是看一眼', footer: '<button class="btn" data-close-modal>关闭</button>' });
+      await clickDataCloseModal();
+      await sleep(20);
+      const keptAfterOther = P.state.pendingReviewDiff === held && !rec.discards.includes(77);
+
+      check('R5-04 工作区持有待合并候选时，打开/关闭无关弹窗（质量档案/修稿存档/任意 data-close-modal）不得清 pendingReviewDiff、不得 discard 设定草稿',
+        wsOpened && heldBefore && qpOpened && keptAfterQuality && archiveOpened && keptAfterArchive && keptAfterOther && !rec.discards.includes(77),
+        JSON.stringify({ wsOpened, heldBefore, qpOpened, keptAfterQuality, archiveOpened, keptAfterArchive, keptAfterOther, discards: rec.discards, diffLeft: !!P.state.pendingReviewDiff, view: P.state.view }));
+
+      // ④ 返回写作台（保留候选语义）：不删候选、不 discard；review-open 能重新打开且仍带同一草稿 77
+      await P.reviewWorkspaceBack();
+      await sleep(20);
+      const backKept = P.state.view === 'writing' && P.state.pendingReviewDiff === held && !rec.discards.includes(77);
+      await P.handleAction('review-open', { dataset: { action: 'review-open' } }, {});
+      await sleep(20);
+      const reopened = P.state.pendingReviewDiff;
+      const reopenKept = P.state.view === 'review' && !!reopened && reopened !== held
+        && Number(reopened.canonChangeSetId) === 77 && !rec.discards.includes(77);
+      check('R5-04 工作区「返回写作台」保留候选（不清 pendingReviewDiff/不 discard），随后 review-open 重开仍可用同一设定草稿继续合并',
+        backKept && reopenKept,
+        JSON.stringify({ backKept, reopenKept, view: P.state.view, diffLeft: !!P.state.pendingReviewDiff, discards: rec.discards }));
+      P.closeModal(); // 工作区里没有差异预览弹窗，closeModal 不得动候选（再确认一次）
+      await sleep(10);
+      const closeWithNoModalKept = P.state.pendingReviewDiff === reopened && !rec.discards.includes(77);
+      check('R5-04 工作区路径下没有差异预览弹窗在屏时调用 closeModal() 不得把候选当"被放弃"清掉',
+        closeWithNoModalKept,
+        JSON.stringify({ closeWithNoModalKept, diffLeft: !!P.state.pendingReviewDiff, currentModal: P.state.currentModal && P.state.currentModal.kind, discards: rec.discards }));
+      containers['#modal-root'].innerHTML = '';
+    }
+
+    // B. 旧弹窗模式：只有真实关闭差异预览弹窗（kind='diff-preview'）才 discard，并同步清理 diffArgs/运行上下文/本地恢复记录里的 canon 引用
+    {
+      const rec = setupPipeline();
+      P.setRevisionFeature('review_workspace_v124', false);
+      sandbox.render = async () => {};
+      P.state.pendingRevisionClosure = makeCtxR504(77);
+      P.state.pendingReviewDiff = null;
+      P.state.reviewWorkspace = null;
+      P.state.currentModal = null;
+      P.state.modalStack = [];
+      P.state.view = 'writing';
+      // 让"刷新后恢复运行记录"这条链有可核对的底稿（restore 会按当前章正文重算底稿指纹）
+      P.state.chapters = [{ id: 107, title: '第107章', target_words: 2500, content: '原文正文' }];
+      containers['#modal-root'].innerHTML = '';
+      P.revisionRunStoreClear(107);
+      runStoreR504.save(sandbox.localStorage, runStoreR504.serialize({
+        runId: 'run-r504', workId: 2, chapterId: 107,
+        baseHash: P.textFingerprint('原文正文'), candidateText: '改后正文',
+        patches: [], semanticByIssue: {}, semanticRuns: 0, status: 'AWAITING_SEMANTIC', rows: [],
+        canonChangeSetId: 77, canonDecisions: [{ item_id: 701, action: 'note', note: '保留' }], at: '2026-12-20T00:00:00Z',
+      }));
+      const viaOldModal = P.presentRevisionResult(P.state.pendingRevisionClosure.diffArgs);
+      const oldKind = P.state.currentModal && P.state.currentModal.kind;
+      const oldPendingBefore = !!(P.state.pendingReviewDiff && Number(P.state.pendingReviewDiff.canonChangeSetId) === 77);
+      P.closeModal(); // 等价点「放弃修改」/✕：真正关闭差异预览弹窗
+      await sleep(30);
+      const recAfter = P.revisionRunStoreLoad(107);
+      const ctxNow = P.state.pendingRevisionClosure;
+      const diffArgsCleared = !!(ctxNow && ctxNow.diffArgs) && ctxNow.diffArgs.canonChangeSetId == null
+        && Array.isArray(ctxNow.diffArgs.canonDecisions) && ctxNow.diffArgs.canonDecisions.length === 0;
+      const ctxCanonCleared = !!ctxNow && ctxNow.canonChangeSet == null
+        && (!Array.isArray(ctxNow.canonDecisions) || ctxNow.canonDecisions.length === 0);
+      const runStoreCleared = !!recAfter && Number(recAfter.canon_change_set_id) === 0
+        && Array.isArray(recAfter.canon_decisions) && recAfter.canon_decisions.length === 0;
+      check('R5-04 旧弹窗模式：真正关闭差异预览（kind=diff-preview）才 discard 草稿 77、清空 pendingReviewDiff，并清掉 diffArgs/上下文/本地运行记录里的 canon 引用（刷新恢复不复活已丢弃草稿）',
+        viaOldModal === false && oldKind === 'diff-preview' && oldPendingBefore
+          && rec.discards.includes(77) && P.state.pendingReviewDiff === null
+          && diffArgsCleared && ctxCanonCleared && runStoreCleared,
+        JSON.stringify({ viaOldModal, oldKind, oldPendingBefore, discards: rec.discards, diffLeft: !!P.state.pendingReviewDiff, diffArgsCleared, ctxCanonCleared, runStoreCleared, storeId: recAfter && recAfter.canon_change_set_id }));
+
+      // 刷新收口：清空内存态 → 从被清理过的本地运行记录恢复（等价刷新页面后点「恢复」/命中深链接）
+      // → 恢复出来的 diffArgs 与 prime 出来的候选都不得再带已丢弃的 canon 77。
+      P.state.pendingRevisionClosure = null;
+      P.state.pendingReviewDiff = null;
+      P.state.currentModal = null;
+      P.state.modalStack = [];
+      let restoreErr = '';
+      let restoreOk = false;
+      try { restoreOk = await P.reviewWorkspaceRestoreRun(); } catch (e) { restoreErr = e && e.message ? e.message : String(e); }
+      await sleep(20);
+      const restoredCtx = P.state.pendingRevisionClosure || {};
+      const restoredDiffArgs = restoredCtx.diffArgs || {};
+      const restoredPending = P.state.pendingReviewDiff || {};
+      const refreshRestoreClean = !restoreErr && restoreOk === false /* 旧弹窗模式 → presentRevisionResult 返回 false */
+        && String(restoredDiffArgs.newText || '') === '改后正文'
+        && restoredDiffArgs.canonChangeSetId == null
+        && (!Array.isArray(restoredDiffArgs.canonDecisions) || restoredDiffArgs.canonDecisions.length === 0)
+        && restoredPending.canonChangeSetId === null
+        && (!Array.isArray(restoredPending.canonDecisions) || restoredPending.canonDecisions.length === 0)
+        && !rec.discards.slice(1).length;
+      check('R5-04 刷新收口：放弃后从本地运行记录恢复，diffArgs 与重开候选仍不带已丢弃的 canonChangeSetId/canonDecisions（恢复不会复活旧 id）',
+        refreshRestoreClean,
+        restoreErr || JSON.stringify({ restoreOk, diff: { text: restoredDiffArgs.newText, id: restoredDiffArgs.canonChangeSetId, dec: (restoredDiffArgs.canonDecisions || []).length }, pending: { id: restoredPending.canonChangeSetId, dec: (restoredPending.canonDecisions || []).length }, discards: rec.discards }));
+      P.closeModal(); // 关掉恢复打开的差异预览（无 canon 引用 → 不应再 discard）
+      await sleep(20);
+
+      // 放弃后经由 review-open 重开（旧弹窗模式与工作区模式两条入口）都不得再带旧 canon
+      await P.handleAction('review-open', { dataset: { action: 'review-open' } }, {});
+      await sleep(20);
+      const reopenedOld = P.state.pendingReviewDiff || {};
+      const reopenedOldClean = String(reopenedOld.newText || '') === '改后正文'
+        && reopenedOld.chapterId === 107 && reopenedOld.canonChangeSetId === null
+        && Array.isArray(reopenedOld.canonDecisions) && reopenedOld.canonDecisions.length === 0;
+      P.closeModal(); // 关闭重开的差异预览（已无 canon 引用，不应再 discard）
+      await sleep(20);
+      const discardsAfterReopen = rec.discards.length;
+      P.setRevisionFeature('review_workspace_v124', true);
+      await P.handleAction('review-open', { dataset: { action: 'review-open' } }, {});
+      await sleep(20);
+      const reopenedWs = P.state.pendingReviewDiff || {};
+      const reopenedWsClean = P.state.view === 'review' && String(reopenedWs.newText || '') === '改后正文'
+        && reopenedWs.canonChangeSetId === null
+        && Array.isArray(reopenedWs.canonDecisions) && reopenedWs.canonDecisions.length === 0;
+      check('R5-04 放弃差异预览后 review-open/重开（旧弹窗与工作区两条入口）不再把旧 canonChangeSetId/canonDecisions 带进候选（adopt 不会带已丢弃草稿 id）',
+        reopenedOldClean && discardsAfterReopen === rec.discards.length && reopenedWsClean,
+        JSON.stringify({ old: { text: reopenedOld.newText, id: reopenedOld.canonChangeSetId, dec: (reopenedOld.canonDecisions || []).length }, ws: { view: P.state.view, text: reopenedWs.newText, id: reopenedWs.canonChangeSetId, dec: (reopenedWs.canonDecisions || []).length }, discardsAfterReopen, discards: rec.discards }));
+      containers['#modal-root'].innerHTML = '';
+    }
+
+    // C. 新一轮覆盖 / 刷新 / 清理收口：旧候选被新候选覆盖时旧草稿要 discard；刷新可恢复的旧记录不盲目 discard
+    {
+      // C1：工作区旧候选（第107章，草稿 77）被新一轮同章候选（草稿 78）覆盖：
+      //     新轮次 persistRevisionRun 覆盖本地记录 → presentRevisionResult 覆盖 pendingReviewDiff。
+      //     旧草稿必须 discard 恰一次，旧引用不残留，新候选完整保留自己的草稿 78。
+      //     上一个子用例留下的本地记录先清掉（在新建 rec 之前，避免它的收口 discard 混进本用例计数）。
+      P.revisionRunStoreClear(107);
+      const rec = setupPipeline();
+      P.setRevisionFeature('review_workspace_v124', true);
+      sandbox.render = async () => {};
+      P.state.pendingRevisionClosure = makeCtxR504(77);
+      P.state.pendingReviewDiff = null;
+      P.state.pendingReview = null;
+      P.state.reviewWorkspace = null;
+      P.state.currentModal = null;
+      P.state.modalStack = [];
+      P.state.view = 'writing';
+      containers['#modal-root'].innerHTML = '';
+      runStoreR504.save(sandbox.localStorage, runStoreR504.serialize({
+        runId: 'run-old-77', workId: 2, chapterId: 107,
+        baseHash: P.textFingerprint('原文正文'), candidateText: '改后正文',
+        patches: [], semanticByIssue: {}, semanticRuns: 0, status: 'AWAITING_SEMANTIC', rows: [],
+        canonChangeSetId: 77, canonDecisions: [{ item_id: 701, action: 'note', note: '旧决策' }], at: '2026-12-20T00:00:00Z',
+      }));
+      const openedOldC1 = P.openReviewWorkspace(P.state.pendingRevisionClosure.diffArgs);
+      await sleep(20);
+      const oldPending77C1 = !!(P.state.pendingReviewDiff && Number(P.state.pendingReviewDiff.canonChangeSetId) === 77);
+      const newCtx78 = makeCtxR504(78);
+      newCtx78.diffArgs.newText = '二轮改后正文';
+      newCtx78.patched = { text: '二轮改后正文', applied: [] };
+      newCtx78.diffArgs.canonDecisions = [{ item_id: 702, action: 'edit', note: '新决策' }];
+      newCtx78.canonDecisions = [{ item_id: 702, action: 'edit', note: '新决策' }];
+      P.state.pendingRevisionClosure = newCtx78;
+      const savedNewC1 = P.revisionRunStoreSave(newCtx78, newCtx78.finalized);
+      const openedNewC1 = P.presentRevisionResult(newCtx78.diffArgs);
+      await sleep(30);
+      const pendingNewC1 = P.state.pendingReviewDiff || {};
+      const recAfterC1 = P.revisionRunStoreLoad(107);
+      const c1Ok = openedOldC1 && oldPending77C1 && !!(savedNewC1 && savedNewC1.ok) && openedNewC1 === true
+        && JSON.stringify(rec.discards) === JSON.stringify([77])
+        && Number(pendingNewC1.canonChangeSetId) === 78
+        && Array.isArray(pendingNewC1.canonDecisions) && pendingNewC1.canonDecisions[0] && pendingNewC1.canonDecisions[0].note === '新决策'
+        && Number(pendingNewC1.chapterId) === 107 && String(pendingNewC1.newText) === '二轮改后正文'
+        && newCtx78.diffArgs.canonChangeSetId === 78 && !!(newCtx78.canonChangeSet && newCtx78.canonChangeSet.id === 78)
+        && !!recAfterC1 && Number(recAfterC1.canon_change_set_id) === 78
+        && Array.isArray(recAfterC1.canon_decisions) && recAfterC1.canon_decisions[0] && recAfterC1.canon_decisions[0].note === '新决策';
+      check('R5-04 新一轮覆盖（同章）：旧候选（草稿 77）被新候选（草稿 78）覆盖 → 旧草稿 discard 恰一次、旧引用不残留，新候选与本地记录保留自己的草稿 78',
+        c1Ok,
+        JSON.stringify({ openedOldC1, oldPending77C1, savedNewOk: !!(savedNewC1 && savedNewC1.ok), openedNewC1, discards: rec.discards, pendingCanon: pendingNewC1.canonChangeSetId, newCtxCanon: newCtx78.diffArgs.canonChangeSetId, recCanon: recAfterC1 && recAfterC1.canon_change_set_id, recDec: recAfterC1 && recAfterC1.canon_decisions && recAfterC1.canon_decisions[0] }));
+      containers['#modal-root'].innerHTML = '';
+    }
+    {
+      // C2：跨章覆盖：旧候选（第107章，草稿 77）被另一章的新候选（无 canon）覆盖
+      P.revisionRunStoreClear(107); // 先清掉 C1 留下的记录（在新建 rec 之前，避免其收口 discard 混入本用例计数）
+      const rec = setupPipeline();
+      P.setRevisionFeature('review_workspace_v124', true);
+      sandbox.render = async () => {};
+      P.state.pendingRevisionClosure = makeCtxR504(77);
+      P.state.pendingReviewDiff = null;
+      P.state.pendingReview = null;
+      P.state.reviewWorkspace = null;
+      P.state.currentModal = null;
+      P.state.modalStack = [];
+      P.state.view = 'writing';
+      P.state.chapters = [{ id: 107, title: '第107章' }, { id: 108, title: '第108章' }];
+      containers['#modal-root'].innerHTML = '';
+      runStoreR504.save(sandbox.localStorage, runStoreR504.serialize({
+        runId: 'run-old-77', workId: 2, chapterId: 107,
+        baseHash: P.textFingerprint('原文正文'), candidateText: '改后正文',
+        patches: [], semanticByIssue: {}, semanticRuns: 0, status: 'AWAITING_SEMANTIC', rows: [],
+        canonChangeSetId: 77, canonDecisions: [{ item_id: 701, action: 'note', note: '旧决策' }], at: '2026-12-20T00:00:00Z',
+      }));
+      const openedOldC2 = P.openReviewWorkspace(P.state.pendingRevisionClosure.diffArgs);
+      await sleep(20);
+      const oldPending77C2 = !!(P.state.pendingReviewDiff && Number(P.state.pendingReviewDiff.canonChangeSetId) === 77);
+      const newArgs108 = { oldText: '第108章原文', newText: '第108章改后正文', chapterId: 108 };
+      const newCtx108 = {
+        article: '第108章原文', patched: { text: '第108章改后正文', applied: [] }, chapterId: 108,
+        selectedIssueIds: [], diffArgs: newArgs108,
+        finalized: { status: 'AWAITING_SEMANTIC', rows: [], findings: [], closure: null },
+        findings: [], semanticRuns: 0, canonChangeSet: null, canonDecisions: [],
+      };
+      P.state.pendingRevisionClosure = newCtx108;
+      const openedNewC2 = P.presentRevisionResult(newArgs108);
+      await sleep(30);
+      const pendingNewC2 = P.state.pendingReviewDiff || {};
+      const recOld107 = P.revisionRunStoreLoad(107);
+      const c2Ok = openedOldC2 && oldPending77C2 && openedNewC2 === true
+        && JSON.stringify(rec.discards) === JSON.stringify([77])
+        && Number(pendingNewC2.chapterId) === 108 && pendingNewC2.canonChangeSetId === null
+        && Array.isArray(pendingNewC2.canonDecisions) && pendingNewC2.canonDecisions.length === 0
+        && String(pendingNewC2.newText) === '第108章改后正文'
+        && !!recOld107 && String(recOld107.candidate_text) === '改后正文'
+        && Number(recOld107.canon_change_set_id) === 0
+        && Array.isArray(recOld107.canon_decisions) && recOld107.canon_decisions.length === 0;
+      check('R5-04 新一轮覆盖（跨章）：旧候选（第107章，草稿 77）被另一章无 canon 新候选覆盖 → 旧草稿 discard，旧章本地记录的 canon 引用清零（候选本身保留），新候选 canon=null 正常',
+        c2Ok,
+        JSON.stringify({ openedOldC2, oldPending77C2, openedNewC2, discards: rec.discards, newChapter: pendingNewC2.chapterId, newCanon: pendingNewC2.canonChangeSetId, oldRec: recOld107 && { canon: recOld107.canon_change_set_id, dec: (recOld107.canon_decisions || []).length, candidate: recOld107.candidate_text } }));
+      containers['#modal-root'].innerHTML = '';
+    }
+    {
+      // C3：反向守卫——同 id 重建（撤销一处/复验重开）与「同章新候选无显式 canon 沿用旧候选」都不得误 discard
+      P.revisionRunStoreClear(107);
+      const rec = setupPipeline();
+      P.setRevisionFeature('review_workspace_v124', true);
+      sandbox.render = async () => {};
+      P.state.pendingRevisionClosure = makeCtxR504(77);
+      P.state.pendingReviewDiff = null;
+      P.state.pendingReview = null;
+      P.state.reviewWorkspace = null;
+      P.state.currentModal = null;
+      P.state.modalStack = [];
+      P.state.view = 'writing';
+      containers['#modal-root'].innerHTML = '';
+      P.openReviewWorkspace(P.state.pendingRevisionClosure.diffArgs);
+      await sleep(20);
+      const firstPendingC3 = P.state.pendingReviewDiff;
+      const rebuiltSame = P.openReviewWorkspace({
+        oldText: '原文正文', newText: '改后正文（重建）', chapterId: 107,
+        canonChangeSetId: 77, canonDecisions: [{ item_id: 701, action: 'note', note: '保留' }],
+      });
+      await sleep(20);
+      const pendingRebuilt = P.state.pendingReviewDiff || {};
+      const noDiscardOnRebuild = rec.discards.length === 0 && rebuiltSame === true
+        && Number(pendingRebuilt.canonChangeSetId) === 77 && String(pendingRebuilt.newText) === '改后正文（重建）';
+      const inheritedNew = P.openReviewWorkspace({ oldText: '原文正文', newText: '改后正文（同章无显式 canon）', chapterId: 107 });
+      await sleep(20);
+      const pendingInherited = P.state.pendingReviewDiff || {};
+      const inheritKept = inheritedNew === true && rec.discards.length === 0
+        && Number(pendingInherited.canonChangeSetId) === 77
+        && Array.isArray(pendingInherited.canonDecisions) && pendingInherited.canonDecisions.length === 1
+        && pendingInherited.canonDecisions[0].note === '保留';
+      check('R5-04 新一轮覆盖的反向守卫：同 id 重建（撤销一处/复验重开）与同章无 canon 新候选沿用旧候选草稿时都不得误 discard',
+        !!firstPendingC3 && noDiscardOnRebuild && inheritKept,
+        JSON.stringify({ discards: rec.discards, rebuiltCanon: pendingRebuilt.canonChangeSetId, inheritedCanon: pendingInherited.canonChangeSetId }));
+      containers['#modal-root'].innerHTML = '';
+    }
+    {
+      // C4：刷新收口——本地记录仍可恢复旧候选时保留草稿（恢复不 discard）；仅当记录被新轮次成功覆盖才 discard
+      P.revisionRunStoreClear(107);
+      const rec = setupPipeline();
+      P.setRevisionFeature('review_workspace_v124', true);
+      sandbox.render = async () => {};
+      P.state.pendingRevisionClosure = null;
+      P.state.pendingReviewDiff = null;
+      P.state.pendingReview = null;
+      P.state.reviewWorkspace = null;
+      P.state.currentModal = null;
+      P.state.modalStack = [];
+      P.state.view = 'writing';
+      P.state.chapters = [{ id: 107, title: '第107章', target_words: 2500, content: '原文正文' }];
+      containers['#modal-root'].innerHTML = '';
+      runStoreR504.save(sandbox.localStorage, runStoreR504.serialize({
+        runId: 'run-refresh-77', workId: 2, chapterId: 107,
+        baseHash: P.textFingerprint('原文正文'), candidateText: '改后正文',
+        patches: [], semanticByIssue: {}, semanticRuns: 0, status: 'AWAITING_SEMANTIC', rows: [],
+        canonChangeSetId: 77, canonDecisions: [{ item_id: 701, action: 'note', note: '保留' }], at: '2026-12-20T00:00:00Z',
+      }));
+      let restoredOkC4 = false;
+      try { restoredOkC4 = await P.reviewWorkspaceRestoreRun(); } catch (_) { restoredOkC4 = false; }
+      await sleep(20);
+      const restoredPendingC4 = P.state.pendingReviewDiff || {};
+      const refreshKept = restoredOkC4 === true && Number(restoredPendingC4.canonChangeSetId) === 77
+        && rec.discards.length === 0;
+      const refreshDiscardsC4 = rec.discards.slice(); // 刷新恢复当下的 discard 记录（后面覆盖轮次会再追加）
+      // 再模拟一次刷新（内存态清空、旧记录 77 仍在），开新一轮（草稿 78）
+      P.state.pendingRevisionClosure = null;
+      P.state.pendingReviewDiff = null;
+      P.state.currentModal = null;
+      P.state.modalStack = [];
+      P.state.view = 'writing';
+      const newCtx78C4 = makeCtxR504(78);
+      // ① 落盘失败：旧记录仍可恢复 → 不得 discard 旧草稿
+      const realSetItem = sandbox.localStorage.setItem;
+      let failOnce = 0;
+      sandbox.localStorage.setItem = function (k, v) {
+        if (String(k).includes('ns_revision_run:2:107') && failOnce === 0) { failOnce += 1; throw new Error('模拟配额不足'); }
+        return realSetItem.call(this, k, v);
+      };
+      const saveFailC4 = P.revisionRunStoreSave(newCtx78C4, newCtx78C4.finalized);
+      sandbox.localStorage.setItem = realSetItem;
+      const recStillOld = P.revisionRunStoreLoad(107);
+      const failKept = !!(saveFailC4 && saveFailC4.ok !== true) && rec.discards.length === 0
+        && !!recStillOld && Number(recStillOld.canon_change_set_id) === 77;
+      // ② 落盘成功覆盖旧记录：旧候选不再可恢复 → discard 旧草稿 77，新记录带 78
+      const saveOkC4 = P.revisionRunStoreSave(newCtx78C4, newCtx78C4.finalized);
+      P.presentRevisionResult(newCtx78C4.diffArgs);
+      await sleep(30);
+      const recNowC4 = P.revisionRunStoreLoad(107);
+      const pendingNowC4 = P.state.pendingReviewDiff || {};
+      const overwriteSettled = !!(saveOkC4 && saveOkC4.ok) && JSON.stringify(rec.discards) === JSON.stringify([77])
+        && !!recNowC4 && Number(recNowC4.canon_change_set_id) === 78
+        && Number(pendingNowC4.canonChangeSetId) === 78;
+      check('R5-04 刷新收口：本地运行记录仍可恢复旧候选时保留草稿（恢复不 discard）；仅当新轮次覆盖记录成功（落盘失败则保留旧记录）才 discard 旧草稿 77',
+        refreshKept && failKept && overwriteSettled,
+        JSON.stringify({ restoredOkC4, refreshDiscards: refreshDiscardsC4, refreshRestoredCanon: restoredPendingC4.canonChangeSetId, saveFailOk: saveFailC4 && saveFailC4.ok, failOnce, failKept, saveOk: saveOkC4 && saveOkC4.ok, overwriteSettled, discards: rec.discards, recCanon: recNowC4 && recNowC4.canon_change_set_id, pendingCanon: pendingNowC4.canonChangeSetId }));
+      containers['#modal-root'].innerHTML = '';
+    }
+    {
+      // C5：清理收口——本地运行记录被清掉（内存里没有候选在消费该草稿）→ 旧草稿 discard + 上下文旧引用清零
+      P.revisionRunStoreClear(107); // 先清掉 C4 留下的记录（在新建 rec 之前，避免其收口 discard 混入本用例计数）
+      const rec = setupPipeline();
+      sandbox.render = async () => {};
+      P.state.pendingRevisionClosure = makeCtxR504(77);
+      P.state.pendingReviewDiff = null;
+      P.state.pendingReview = null;
+      P.state.reviewWorkspace = null;
+      P.state.currentModal = null;
+      P.state.modalStack = [];
+      P.state.view = 'writing';
+      containers['#modal-root'].innerHTML = '';
+      runStoreR504.save(sandbox.localStorage, runStoreR504.serialize({
+        runId: 'run-clear-77', workId: 2, chapterId: 107,
+        baseHash: P.textFingerprint('原文正文'), candidateText: '改后正文',
+        patches: [], semanticByIssue: {}, semanticRuns: 0, status: 'AWAITING_SEMANTIC', rows: [],
+        canonChangeSetId: 77, canonDecisions: [{ item_id: 701, action: 'note', note: '保留' }], at: '2026-12-20T00:00:00Z',
+      }));
+      const clearedC5 = P.revisionRunStoreClear(107);
+      await sleep(20);
+      const ctxAfterC5 = P.state.pendingRevisionClosure || {};
+      const ctxRefsClearedC5 = (!ctxAfterC5.diffArgs || ctxAfterC5.diffArgs.canonChangeSetId == null)
+        && ctxAfterC5.canonChangeSet == null
+        && (!Array.isArray(ctxAfterC5.canonDecisions) || ctxAfterC5.canonDecisions.length === 0);
+      check('R5-04 清理收口：本地运行记录被清掉（无内存候选消费该草稿）→ 旧草稿 77 discard，上下文里的旧 canon 引用一并清零',
+        clearedC5 === true && P.revisionRunStoreLoad(107) === null
+          && JSON.stringify(rec.discards) === JSON.stringify([77]) && ctxRefsClearedC5,
+        JSON.stringify({ clearedC5, recLeft: P.revisionRunStoreLoad(107), discards: rec.discards, ctxRefsClearedC5, diffArgsCanon: ctxAfterC5.diffArgs && ctxAfterC5.diffArgs.canonChangeSetId }));
+      containers['#modal-root'].innerHTML = '';
+    }
+
+    // D. 合并冲突框 / 明确覆盖确认被 ✕ / Esc 关闭时，等着的 Promise 必须收口（不得悬挂）
+    {
+      const rec = setupPipeline();
+      P.state.currentModal = null;
+      P.state.modalStack = [];
+      P.state.modalBaseline = null;
+      containers['#modal-root'].innerHTML = '';
+      P.state.pendingReviewDiff = {
+        newText: '候选正文', oldText: '原文正文', chapterId: 107,
+        canonChangeSetId: 77, canonDecisions: [{ item_id: 701, action: 'note', note: '保留' }],
+        patches: [], coverage: [], proposalIds: [], proposalRefs: [], operationKey: 'merge-r504-close',
+        verifiedContentHash: '', unresolvedIssueIds: [],
+      };
+      const pendingKeptRef = P.state.pendingReviewDiff;
+      const gate = {
+        verdict: 'BASE_STALE', reasons: ['BASE_CHANGED_SINCE_PREVIEW'], currentHash: 'H1',
+        candidateHash: P.contentHashOf('候选正文'), currentText: '库里已改', updatedAt: 'T2',
+      };
+      const conflictP = P.showMergeConflictDialog({ gate, pending: pendingKeptRef, chapterId: 107 });
+      const conflictOpened = !!(P.state.pendingMergeConflict && P.state.currentModal
+        && String(P.state.currentModal.title || '').includes('被改过'));
+      P.closeModal(); // 等价于点 ✕ / Esc：不是差异预览弹窗，候选不得被消费
+      const conflictChoice = await Promise.race([conflictP, sleep(80).then(() => 'timeout')]);
+      const conflictSettled = conflictChoice === 'cancel' && P.state.pendingMergeConflict === null
+        && P.state.pendingReviewDiff === pendingKeptRef && Number(pendingKeptRef.canonChangeSetId) === 77
+        && rec.discards.length === 0;
+      const forceP = P.showForceOverwriteConfirm({ gate, chapterId: 107 });
+      const forceOpened = !!(P.state.pendingMergeForce && P.state.currentModal
+        && String(P.state.currentModal.title || '').includes('替换当前正文'));
+      P.closeModal(); // 等价于点 ✕ / Esc
+      const forceChoice = await Promise.race([forceP, sleep(80).then(() => 'timeout')]);
+      const forceSettled = forceChoice === false && P.state.pendingMergeForce === null
+        && P.state.pendingReviewDiff === pendingKeptRef && rec.discards.length === 0;
+      check('R5-04 合并冲突框/明确覆盖确认被 ✕/Esc 关闭（closeModal）时 Promise 以"取消"收口（不悬挂），且保留待合并候选、不 discard 设定草稿',
+        conflictOpened && conflictSettled && forceOpened && forceSettled,
+        JSON.stringify({ conflictOpened, conflictChoice, conflictSettled, forceOpened, forceChoice, forceSettled, discards: rec.discards, pendingLeft: !!P.state.pendingReviewDiff, pendingConflict: !!P.state.pendingMergeConflict, pendingForce: !!P.state.pendingMergeForce }));
+      containers['#modal-root'].innerHTML = '';
+    }
+
+    // 恢复
+    if (savedFlagR504 == null) sandbox.localStorage.removeItem('ns_review_workspace_v124');
+    else sandbox.localStorage.setItem('ns_review_workspace_v124', savedFlagR504);
+    if (runRawR504 == null) sandbox.localStorage.removeItem(runStoreR504.storageKey(2, 107));
+    else sandbox.localStorage.setItem(runStoreR504.storageKey(2, 107), runRawR504);
+    if (runIdxR504 == null) sandbox.localStorage.removeItem(runStoreR504.indexKey(2, 107));
+    else sandbox.localStorage.setItem(runStoreR504.indexKey(2, 107), runIdxR504);
+    sandbox.location.hash = savedHashR504;
+    sandbox.render = savedRenderR504;
+    Object.assign(P.state, savedR504);
+    containers['#modal-root'].innerHTML = '';
+  }
+
+  // ---------- NR-11：流式断流回退 harness 成功后取消，落草稿不得用陈旧 partial 覆盖完整稿 ----------
+  {
+    const rec = setupPipeline({ useRealResult: true });
+    const partial = '半截旧稿内容。'.repeat(60);
+    sandbox.streamAIDirectWrite = async () => { const e = new Error('流式断流'); e.partialText = partial; throw e; };
+    sandbox.runHarnessJob = async () => ({ output: '完整正文：他推开门，雨声灌进来。'.repeat(60) });
+    containers['#modal-root'].innerHTML = '';
+    const px = P.performToolbarAIWrite('续写本章');
+    let opened = false;
+    for (let i = 0; i < 300 && !opened; i += 1) { await sleep(10); opened = String(containers['#modal-root'].innerHTML).includes('AI 写作结果'); }
+    await P.handleAction('ai-write-stop', { dataset: { action: 'ai-write-stop' } }, {});
+    await Promise.race([px, sleep(1500)]);
+    await sleep(80);
+    const posts = rec.api
+      .filter((x) => x.u.includes('/novel/draft') && x.body && typeof x.body.content === 'string' && x.body.content.length > 0)
+      .map((x) => String(x.body.content));
+    const last = posts[posts.length - 1] || '';
+    check('NR-11 流式断流回退 harness 成功 → 结果弹窗取消：/novel/draft 最后一次写入是完整稿，不被陈旧 partial 覆盖',
+      opened && posts.length >= 1 && last !== partial && last.startsWith('完整正文'),
+      JSON.stringify({ opened, posts: posts.map((d) => d.length), lastHead: last.slice(0, 12), partialLen: partial.length }));
+    containers['#modal-root'].innerHTML = '';
+  }
+
+  // ---------- NR-19：质检修复提示词与草稿正典口径一致 + repair_full 透传作者 decisions ----------
+  {
+    const cs = { id: 9, items: [{ id: 1, op: 'add', target: 'character', name: '新同学', after_json: '{"name":"新同学"}' }] };
+    const decisions = [{ item_id: 1, action: 'note', note: '保留新同学' }];
+    const repairWith = P.buildAIWriteRepairPrompt('正文内容', ['与草稿正典冲突'], { scene_goal: '目标' }, 2000, { canonChangeSet: cs, canonDecisions: decisions });
+    const repairWithout = P.buildAIWriteRepairPrompt('正文内容', ['与草稿正典冲突'], { scene_goal: '目标' }, 2000, {});
+    const meta = P.longTextKindMeta('repair_full', { issues: ['与草稿正典冲突'], blueprint: { scene_goal: '目标' }, targetWords: 2000, canonChangeSet: cs, canonDecisions: decisions });
+    const probeText = String((meta && typeof meta.probe === 'function' ? meta.probe('正文内容') : []).map((m) => m && m.content).join('\n'));
+    check('NR-19 质检修复提示词：有草稿正典时改用「以草稿正典为准」口径（不再与固定禁令自相矛盾）并透传作者决策；repair_full 同口径；无正典保持旧禁令',
+      repairWith.includes('本次草稿设定变更（草稿正典') && repairWith.includes('以本次草稿正典为准')
+        && !repairWith.includes('不得新增正文与设定里没有的事实或设定')
+        && repairWith.includes('作者备注：保留新同学')
+        && repairWithout.includes('不得新增正文与设定里没有的事实或设定')
+        && !repairWithout.includes('本次草稿设定变更（草稿正典') && !repairWithout.includes('修稿只修下面列出的问题：以本次草稿正典为准')
+        && probeText.includes('本次草稿设定变更（草稿正典') && probeText.includes('以本次草稿正典为准') && probeText.includes('作者备注：保留新同学')
+        && !probeText.includes('不得新增正文与设定里没有的事实或设定'),
+      JSON.stringify({ withBlock: repairWith.includes('本次草稿设定变更（草稿正典'), withFixedBan: repairWith.includes('不得新增正文与设定里没有的事实或设定'), probeHasNote: probeText.includes('作者备注：保留新同学'), without: repairWithout.includes('不得新增正文与设定里没有的事实或设定') }));
+  }
+
+  // ---------- NR-20：按已保存蓝图生成 → 重新生成：仍沿用该蓝图，不重新规划/不重复弹蓝图确认 ----------
+  {
+    const rec = setupPipeline();
+    let confirmCalls = 0;
+    sandbox.showBlueprintConfirm = async (b) => { confirmCalls += 1; return { ...b, skip: false, target_words: 2500 }; };
+    sandbox.showAIWritingResult = async (a, s, p, t, j, m) => { rec.results.push({ meta: m }); return rec.results.length === 1 ? 'regenerate' : null; };
+    let errE = '';
+    try { await P.performToolbarAIWrite(null, { blueprint: bpStub }); } catch (e) { errE = e.message; }
+    check('NR-20 按已保存蓝图生成→重新生成：第二轮仍沿用已保存蓝图（蓝图确认只弹 1 次、不重新规划）',
+      confirmCalls === 1 && rec.results.length === 2,
+      JSON.stringify({ confirmCalls, rounds: rec.results.length, err: errE }));
+    containers['#modal-root'].innerHTML = '';
+  }
+
+  // ---------- NR-21：修订后重开弹窗的备注回填不被重复提交为 action:note ----------
+  {
+    const savedArticleN21 = P.state.pendingAIArticle;
+    const savedQSA = sandbox.document.querySelectorAll;
+    P.state.pendingAIArticle = { canonChangeSet: { id: 78, items: [{ id: 12, op: 'add', target: 'character', name: '新同学', author_action: 'note', author_note: '保留这个设定', after_json: '{"name":"新同学"}' }] } };
+    const modalHtmlN21 = P.canonChangeSetPanelHtml(P.state.pendingAIArticle.canonChangeSet);
+    sandbox.document.querySelectorAll = (sel, noteOverride) => (sel === '[data-canon-item]' ? [{
+      dataset: { itemId: '12' },
+      querySelector: (s) => ({
+        '[data-canon-action]': { value: 'accept' },
+        '[data-canon-note]': { value: (/data-canon-note[^>]*value="([^"]*)"/.exec(modalHtmlN21) || [])[1] || '' },
+        '[data-canon-value]': { value: '{}' }
+      }[s])
+    }] : []);
+    const selUnchanged = P.captureCanonSelection();
+    sandbox.document.querySelectorAll = (sel) => (sel === '[data-canon-item]' ? [{
+      dataset: { itemId: '12' },
+      querySelector: (s) => ({ '[data-canon-action]': { value: 'accept' }, '[data-canon-note]': { value: '保留这个设定（改过）' }, '[data-canon-value]': { value: '{}' } }[s])
+    }] : []);
+    const selChanged = P.captureCanonSelection();
+    sandbox.document.querySelectorAll = savedQSA;
+    P.state.pendingAIArticle = savedArticleN21;
+    check('NR-21 修订后重开的备注未改动时提交 accept（不重复发 action:note 写第二条反馈）；备注被改过仍发 action:note',
+      /data-canon-note[^>]*value="保留这个设定"/.test(modalHtmlN21)
+        && selUnchanged.ok && selUnchanged.decisions[0].action === 'accept' && !('note' in selUnchanged.decisions[0])
+        && selChanged.ok && selChanged.decisions[0].action === 'note' && selChanged.decisions[0].note === '保留这个设定（改过）',
+      JSON.stringify({ unchanged: selUnchanged.decisions[0], changed: selChanged.decisions[0] }));
+  }
+
+  // ---------- NR-22：修稿运行记录持久化 canon 选择并向后兼容旧记录 ----------
+  {
+    const S = sandbox.NovelRevisionRunStore;
+    const recNew = S.serialize({
+      runId: 'r1', workId: 2, chapterId: 107, reviewId: 5, baseHash: 'H1', candidateText: '候选正文',
+      patches: [], semanticByIssue: {}, semanticRuns: 0, status: 'VERIFIED_CANDIDATE', rows: [], at: '2026-12-20T00:00:00Z',
+      canonChangeSetId: 77, canonDecisions: [{ item_id: 701, action: 'note', note: '备注甲' }],
+    });
+    const restoredNew = S.restore(recNew, { currentText: '同一正文', hashOf: () => 'H1' });
+    const legacyRec = { ...recNew };
+    delete legacyRec.canon_change_set_id; delete legacyRec.canon_decisions;
+    const restoredOld = S.restore(legacyRec, { currentText: '同一正文', hashOf: () => 'H1' });
+    // 走 P.revisionRunStoreSave：ctx.canonChangeSet/canonDecisions 必须写进本地记录
+    P.state.workId = 2; P.state.work = { id: 2, title: '第2部' };
+    const ctx22 = {
+      patched: { text: '候选正文', applied: [] }, chapterId: 107, reviewId: 5, semanticByIssue: {}, semanticRuns: 0,
+      canonChangeSet: { id: 77 }, canonDecisions: [{ item_id: 701, action: 'note', note: '备注甲' }],
+    };
+    P.revisionRunStoreClear(107);
+    P.revisionRunStoreSave(ctx22, { candidate: { original_hash: 'H1' }, status: 'VERIFIED_CANDIDATE', rows: [] });
+    const loaded22 = P.revisionRunStoreLoad(107);
+    check('NR-22 修稿运行记录持久化 canonChangeSetId/canonDecisions（刷新恢复仍带 canon），旧记录缺字段按 0/[] 兼容',
+      recNew.canon_change_set_id === 77 && Array.isArray(recNew.canon_decisions) && recNew.canon_decisions[0].note === '备注甲'
+        && restoredNew.ok && restoredNew.canonChangeSetId === 77 && restoredNew.canonDecisions[0].item_id === 701
+        && restoredOld.ok && restoredOld.canonChangeSetId === 0 && Array.isArray(restoredOld.canonDecisions) && restoredOld.canonDecisions.length === 0
+        && loaded22 && Number(loaded22.canon_change_set_id) === 77 && Array.isArray(loaded22.canon_decisions) && loaded22.canon_decisions[0].note === '备注甲',
+      JSON.stringify({ newId: recNew.canon_change_set_id, restoredId: restoredNew.canonChangeSetId, oldId: restoredOld.canonChangeSetId, loadedId: loaded22 && loaded22.canon_change_set_id }));
+    P.revisionRunStoreClear(107);
   }
 
   // ---------- 恢复全局/状态 ----------

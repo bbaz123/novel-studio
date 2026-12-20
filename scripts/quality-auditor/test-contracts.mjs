@@ -521,6 +521,31 @@ const goodFinal = () => ({
     JSON.stringify({ ready: q && q.ready, version: env.data && env.data.dsh && env.data.dsh.version, launcher: env.data && env.data.dsh && env.data.dsh.launcher && env.data.dsh.launcher.kind, inst: inst.data && { ready: inst.data.ready, dry: inst.data.dry_run, changed: inst.data.changed }, pkgSame: pkgBefore === pkgAfter }));
 }
 
+// ── CT-14（NR-30）：质量审计上下文含【角色】段（真实列），归档角色不进入 ─────────
+{
+  await jfetch(base, '/api/characters', { method: 'POST', body: { work_id: workId, name: '上下文角色甲', identity: '记者', personality: '冷静克制', status: '在职' } });
+  await jfetch(base, '/api/characters', { method: 'POST', body: { work_id: workId, name: '已归档角色乙', identity: '旧人', status: '离职' } });
+  // 归档角色乙（canon remove 走 archived=1；直接 UPDATE 模拟旧数据）
+  {
+    const db = openDb();
+    db.prepare("UPDATE characters SET archived = 1 WHERE work_id = ? AND name = '已归档角色乙'").run(workId);
+    db.close();
+  }
+  const cAudit = await jfetch(base, '/api/novel/quality-audits', {
+    method: 'POST',
+    body: { kind: 'review', chapter_id: chapterId, review_id: reviewId, base_hash: 'sha256:fixture-base', start: false, idempotency_key: 'idem-ct-14' },
+  });
+  const ctxRes = cAudit.data && cAudit.data.audit_id
+    ? await jfetch(base, `/api/novel/quality-audits/${cAudit.data.audit_id}/resources/context`, { headers: { 'x-audit-token': cAudit.data.token } })
+    : { status: 0, data: null };
+  const ctxText = String((ctxRes.data && (ctxRes.data.text || ctxRes.data.content || ctxRes.data.resource)) || JSON.stringify(ctxRes.data || ''));
+  check('CT-14', 'NR-30 质量审计上下文含【角色】段（identity/personality/status 可见），不含归档角色',
+    cAudit.status === 201 && ctxRes.status === 200
+      && ctxText.includes('【角色】') && ctxText.includes('上下文角色甲') && ctxText.includes('记者')
+      && ctxText.includes('冷静克制') && !ctxText.includes('已归档角色乙'),
+    JSON.stringify({ audit: cAudit.status, res: ctxRes.status, head: ctxText.slice(0, 160) }));
+}
+
 // ── CT-10 / CT-12 需要重启：先标一条"运行中且租约过期"的 run ──────────────────
 let restartId = '';
 {

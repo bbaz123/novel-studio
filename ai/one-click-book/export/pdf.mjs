@@ -116,7 +116,7 @@ export function pdfRenderTimeoutMs(env = process.env) {
 }
 
 /** @returns {{buffer: Buffer, tool_version: string}} */
-export function renderPdf({ html, workDir, title = 'book' }) {
+export function renderPdf({ html, workDir, title = 'book', spawn = spawnSync }) {
   // 显式环境开关：无头 CI / 受限 shell 里 Edge 可能根本无法启动（会挂到超时）。
   // 语义与"找不到 Edge"相同（UNSUPPORTED_EXPORT）——调用方如实登记 unsupported，绝不生成空文件。
   if (String(process.env.NOVELSTUDIO_DISABLE_PDF || '') === '1') {
@@ -146,7 +146,9 @@ export function renderPdf({ html, workDir, title = 'book' }) {
     // spawnSync 在 process 退出时立即返回，超时则杀掉进程并按"超时"报错，不再拖成假死。
     const timeoutMs = pdfRenderTimeoutMs()
     const startedAt = Date.now()
-    const result = spawnSync(edge, [
+    // `spawn` 默认就是 spawnSync；只在测试里注入假浏览器（真实创建 --user-data-dir 后退出），
+    // 用来验证失败路径对 Edge profile 目录的清理（NR-32）。
+    const result = spawn(edge, [
       '--headless=new',
       '--disable-gpu',
       '--no-first-run',

@@ -19,6 +19,20 @@
  *     xuanhuan 默认四项皆 light；realistic 下 meme 默认 light（仍受时代与题材约束）。
  */
 
+// R4-03：世界模式线索与题材越界判定共用 ai/genre/clues.mjs（与 contract.mjs 同一实现），
+// 精确题材别名也复用 contract.mjs 的 normalizeGenreToken/presetOfGenre——
+// 不再在这里维护第二份 HIGH_FANTASY_RE/异能/未来 清单（「近未来悬疑 / 都市异能」结论相反的根因）。
+// R5-03：题材分类/别名正则表整张收敛到 contract.mjs 的 resolveGenreKey；这里 import 后再导出，
+// 保持 rhythm.mjs 既有公开导出 API（ai/narrative/index.mjs、foreshadow.mjs 仍在用）。
+import { worldModeFromClues } from '../genre/clues.mjs'
+import {
+  inferToneForGenre,
+  normalizeGenreToken,
+  presetOfGenre,
+  resolveGenreKey,
+} from '../genre/contract.mjs'
+export { resolveGenreKey }
+
 /** 手感四键：搞笑、玩梗、打趣/腹黑、松弛闲笔。顺序固定，方便调用方按下标/键读写。 */
 export const TONE_KEYS = ['humor', 'meme', 'teasing', 'slack']
 
@@ -28,25 +42,15 @@ export const TONE_LEVELS = ['off', 'light', 'medium', 'high']
 /** 无题材偏好时的默认强度：四项都 light（轻手感：有笑点但不喧宾夺主）。 */
 export const DEFAULT_TONE = Object.freeze({ humor: 'light', meme: 'light', teasing: 'light', slack: 'light' })
 
-/** 契约定义的题材 canonical key（也接受中文题材文本，映射见 GENRE_ALIASES）。 */
+/** 契约定义的题材 canonical key（也接受中文题材文本，映射见 contract.resolveGenreKey）。 */
 export const GENRE_KEYS = ['romance', 'urban', 'xuanhuan', 'mystery', 'history', 'comedy', 'general']
 
 /** 契约定义的世界模式。空字符串表示「未指定」，由 inferWorldMode 从题材文本推断。 */
 export const WORLD_MODES = ['realistic', 'low_fantasy', 'high_fantasy']
 
-/**
- * 题材文本 → canonical key 的别名表。
- * 为什么按这个顺序：越「具体/强设定」的越靠前——「都市异能」要落到 xuanhuan（力量体系题材），
- * 而不是 urban；「古代言情」先命中 romance（言情手感），时代由 detectEra 单独判断（古代）。
- */
-const GENRE_ALIASES = [
-  ['xuanhuan', /玄幻|仙侠|修仙|修真|奇幻|高武|魔法|异能|异世界|转生|宗门|御兽|系统文|xuanhuan|high[_ -]?fantasy/i],
-  ['mystery', /悬疑|推理|侦探|惊悚|刑侦|罪案|探案|mystery|thriller/i],
-  ['comedy', /喜剧|搞笑|沙雕|爆笑|comedy|comedic/i],
-  ['romance', /言情|爱情|恋爱|甜宠|婚恋|现言|古言|romance|romantic/i],
-  ['history', /历史|古代|古装|宫廷|朝堂|权谋|武侠|江湖|宫斗|history|historical/i],
-  ['urban', /都市|现实|现代|校园|职场|商战|娱乐圈|生活|日常|urban/i],
-]
+// 题材文本 → canonical key 的别名/分类表已整表迁到 contract.mjs 的 resolveGenreKey（R5-03）：
+// 契约块与节奏块共用同一函数，避免「近未来悬疑 / 古代异能 / 都市异能 / 魔法」在两边得到不同 key 与默认 tone。
+// 这里不再保留第二份 GENRE_ALIASES / EXACT_GENRE_ALIASES。
 
 const GENRE_LABELS = {
   romance: '言情',
@@ -76,9 +80,7 @@ const GENRE_HINTS = {
   general: '人物与剧情优先，按题材与本章需要拿捏轻重。',
 }
 
-const HIGH_FANTASY_RE = /玄幻|仙侠|修仙|修真|奇幻|魔法|法术|异能|灵气|灵力|丹药|法力|元力|斗气|神兽|高武|宗门|异世界|系统面板|技能面板|赛博|机甲|xuanhuan|high[_ -]?fantasy/i
-const LOW_FANTASY_RE = /低魔|低幻想|轻奇幻|武侠|江湖|灵异|怪谈|都市传说|low[_ -]?fantasy/i
-const REALISTIC_GENRES = new Set(['romance', 'urban', 'mystery', 'history', 'comedy'])
+// （世界模式默认值由 contract.mjs 口径决定：未命中任何幻想线索即 realistic；见 inferWorldMode。）
 
 function isPlainObject(value) {
   return !!value && typeof value === 'object' && !Array.isArray(value)
@@ -119,20 +121,6 @@ export function normalizeTone(raw) {
   return out
 }
 
-/** 题材文本 → canonical genre key。未知题材落到 general（通用），不抛错。 */
-export function resolveGenreKey(genre) {
-  const text = String(genre ?? '').trim()
-  if (!text) return 'general'
-  const lower = text.toLowerCase()
-  for (const key of GENRE_KEYS) {
-    if (lower === key) return key
-  }
-  for (const [key, re] of GENRE_ALIASES) {
-    if (re.test(text)) return key
-  }
-  return 'general'
-}
-
 /**
  * 世界模式归一化：接受契约值（realistic / low_fantasy / high_fantasy）以及常见中文写法；
  * 认不出来返回 ''（交给推断），不猜。
@@ -151,16 +139,20 @@ export function normalizeWorldMode(worldMode) {
  * 为什么这么保守：realistic 是内容硬边界（G1 会按它禁止超自然词表），推断宁可偏向现实；
  * 只有题材文本里出现明确的高幻想/低幻想标记才放开，否则题材 key 能确定现实类就给 realistic。
  * 赛博/机甲按契约只在高幻想允许，因此归 high_fantasy。
+ * R4-03：线索与契约块共用 clues.mjs 的 worldModeFromClues（同一套线索 + 同一套普通词语境排除），
+ * 保证「近未来悬疑 / 都市异能 / 古代异能」等自定义题材在两模块得到同一个世界模式结论。
  */
 export function inferWorldMode(genre, worldMode) {
   const given = normalizeWorldMode(worldMode)
   if (given) return given
   const text = String(genre ?? '').trim()
   if (!text) return ''
-  if (HIGH_FANTASY_RE.test(text)) return 'high_fantasy'
-  if (LOW_FANTASY_RE.test(text)) return 'low_fantasy'
-  const key = resolveGenreKey(text)
-  return REALISTIC_GENRES.has(key) ? 'realistic' : ''
+  // 与 contract.mjs resolveWorkContract({genre:text}) 完全同一路径：
+  // 精确别名 → 契约 preset id；线索/越界词判定 → worldModeFromClues；都没命中 → realistic。
+  // R7：genre 参数本身是作品自述题材；与 contract 一样作为 genreField 传入（不做指称掩码），
+  // 复合/带装饰标签（都市系统文 / 【系统文】）才不会在 stripOrdinaryHintMentions 里被抹掉。
+  const presetId = presetOfGenre(normalizeGenreToken(text)).id
+  return worldModeFromClues(text, { genreId: presetId, genreField: text }) || 'realistic'
 }
 
 /**
@@ -172,10 +164,9 @@ export function inferWorldMode(genre, worldMode) {
 export function defaultToneFor(input = {}) {
   const args = isPlainObject(input) ? input : {}
   const key = resolveGenreKey(args.genre)
-  if (key === 'mystery' || key === 'history') {
-    return { humor: 'light', meme: 'off', teasing: 'light', slack: 'light' }
-  }
-  return { ...DEFAULT_TONE }
+  // R5-03：默认手感与契约块 inferToneForGenre 共用同一函数（mystery/history meme=off，其余四项 light），
+  // 不再在两边各写一遍规则；返回新对象，调用方随便改。
+  return { ...inferToneForGenre(key) }
 }
 
 /**

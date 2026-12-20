@@ -132,6 +132,7 @@ try {
 process.env.NOVELSTUDIO_DATA_DIR = STORE_DIR;
 process.env.NOVELSTUDIO_OV_DISABLED = '1';
 const genre = await import('../ai/genre/contract.mjs');
+const rhythmMod = await import('../ai/narrative/rhythm.mjs');
 const changesMod = await import('../ai/canon/changes.mjs');
 const storeMod = await import('../ai/canon/store.mjs');
 const dbMod = await import('../db.js');
@@ -145,7 +146,8 @@ console.log('【B. 题材契约：规范化 / 推断 / 边界】');
 try {
   const urban = genre.resolveWorkContract({ title: '都市职场故事', description: '一个现代职场里的成长故事' });
   ok('B1 都市文本推断 → urban + realistic', urban.genre === 'urban' && urban.world_mode === 'realistic' && urban.inferred === true, `${urban.genre}/${urban.world_mode}`);
-  ok('B2 现实模式越界词命中（魔法/异能/系统）', ['他学会了魔法', '他觉醒了异能', '系统提示音响起'].every((t) => genre.genreViolationOf(urban, t)?.code === 'GENRE_BOUNDARY_VIOLATION'));
+  // N-01：系统提示音单独出现是现实常见表达（手机系统提示音），改为高置信系统文形态（绑定系统/系统面板）
+  ok('B2 现实模式越界词命中（魔法/异能/绑定系统）', ['他学会了魔法', '他觉醒了异能', '他绑定了系统'].every((t) => genre.genreViolationOf(urban, t)?.code === 'GENRE_BOUNDARY_VIOLATION'));
   ok('B3 现实模式禁赛博/机甲', genre.genreViolationOf(urban, '义体与机甲在街头对峙')?.terms.includes('机甲') === true);
   ok('B4 现实模式正常生活文本不误报', genre.genreViolationOf(urban, '他走进写字楼，把方案放在主管桌上，长长舒了一口气。') === null);
 
@@ -171,9 +173,11 @@ try {
   const block = genre.buildGenreBlock(urban);
   ok('B14 buildGenreBlock 写入题材/允许/禁止/越界词/手感',
     block.includes('题材边界') && block.includes('允许：') && block.includes('禁止：') && block.includes('越界检测词') && block.includes('叙事手感') && block.includes('魔法'));
-  ok('B15 未知自定义题材保留原文并据文本推断世界模式',
+  // N-02：末世/废土 与 rhythm.mjs 同口径归 high_fantasy（自定义题材文本仍原样保留）
+  ok('B15 未知自定义题材保留原文并据文本推断世界模式（末世异能/废土 → high_fantasy，与叙事块一致）',
     genre.resolveWorkContract({ genre: '末世异能', description: '丧尸横行的废土' }).genre === '末世异能'
-    && genre.resolveWorkContract({ genre: '末世异能', description: '丧尸横行的废土' }).world_mode === 'low_fantasy');
+    && genre.resolveWorkContract({ genre: '末世异能', description: '丧尸横行的废土' }).world_mode === 'high_fantasy'
+    && rhythmMod.inferWorldMode('末世异能', '') === 'high_fantasy');
 } catch (e) {
   ok('B 题材契约', false, e.stack || e.message);
 }
@@ -491,6 +495,15 @@ try {
     '她终于觉醒，决定为自己活一次', '轨道交通系统与公交系统联动调度',
     'The operating system crashed; the system administrator rebooted it.',
     'She opened the System settings and updated the software.',
+    // NR-01：普通现实词（系统类名词 / 普通比喻 / 景区名）不再误杀
+    '这套司法系统存在漏洞', '社会系统与教育系统都在变化', '酒店的评价系统失真',
+    '公司上了 ERP 系统', '他花了一下午重装系统', '核心系统升级了', '冷链物流系统升级了',
+    '这是一个神经系统的疾病', '他一直在用 Linux 系统开发', 'Windows系统更新后蓝屏了',
+    '外婆过的真是神仙日子', '街边小卖部卖小妖精主题的奶茶', '他最近像着了魔一样工作',
+    '妖魔化对手是不对的', '她是個覺醒者，決定離婚', '他靠勤奋当上了主管，这是他的金手指',
+    '超能力般的记忆力让他成名', '仙女湖是本地景点', '他的世界观系统而完整',
+    // 繁体普通词（系統架構師 / 作業系統 / 妖嬈 / 捷運系統）
+    '他是一名系統架構師', '他花了半天重灌作業系統', '她生得妖嬈動人', '捷運系統正在升級',
   ];
   const safeRealHits = safeRealTexts.filter((t) => genre.genreViolationOf(realisticUrban, t) !== null);
   ok('R1 CR-01 现实普通词不误杀（系统管理员/地铁系统/魔术师/魔都/妖娆/魔力/作妖 等）',
@@ -501,7 +514,7 @@ try {
     ['修仙', '他毅然踏上修仙之路'],
     ['灵力', '她催动灵力御剑'],
     ['繁体靈力', '她催動靈力'],
-    ['系統', '系統提示音響起'],
+    ['系統面板', '系統面板亮起'],
     ['超能力', '他拥有超能力'],
     ['金手指', '主角自带金手指'],
     ['绑定系统', '他绑定了系统'],
@@ -509,6 +522,12 @@ try {
     ['神兽', '神兽出没'],
     ['妖魔', '妖魔横行'],
     ['妖术', '她施展妖术'],
+    ['妖怪', '他是个妖怪'],
+    ['仙界仙女', '她原来是仙界下凡的仙女'],
+    ['恶魔', '恶魔在午夜现身'],
+    ['系统+脑海共现', '系统提示音在脑海响起'],
+    ['签到系统', '他的金手指是签到系统'],
+    ['繁体系統+腦海共現', '系統提示音在腦海響起'],
     ['英文 System', 'He was bound to the System and could not refuse.'],
     ['英文 the System told', 'The System told him to complete the daily quest.'],
   ];
@@ -524,10 +543,478 @@ try {
     mustKeepTerms.every((w) => realisticUrban.forbidden_terms.includes(w)) && realisticUrban.forbidden_terms.length >= 20,
     `len=${realisticUrban.forbidden_terms.length} missing=${mustKeepTerms.filter((w) => !realisticUrban.forbidden_terms.includes(w)).join(',')}`);
   const inferredSafe = genre.inferWorkContract({ title: '魔都夜行', description: '她在魔都打拼，妖娆动人，管理着地铁系统。' });
-  const inferredLow = genre.inferWorkContract({ title: '末世异能', description: '丧尸横行的废土。' });
-  ok('R4 CR-01 推断不被普通词误导（魔都/妖娆/系统管理员 → realistic；末世异能 → low_fantasy）',
+  const inferredLow = genre.inferWorkContract({ title: '都市异能', description: '他觉醒了异能，能听见别人心声。' });
+  ok('R4 CR-01 推断不被普通词误导（魔都/妖娆/系统管理员 → realistic；都市异能 → low_fantasy）',
     inferredSafe.world_mode === 'realistic' && inferredLow.world_mode === 'low_fantasy',
     `${inferredSafe.world_mode}/${inferredLow.world_mode}`);
+  // NR-01：普通词不得把未写 world_mode 的现实作品推断成 low_fantasy（否则现实硬门禁被静默关闭）
+  const ordinaryInferWorks = [
+    { title: '都市法官', description: '他在司法系统中坚持正义，面对复杂的社会系统。' },
+    { title: '都市故事', description: '女主重装系统时遇到了他。' },
+    { title: '都市爱情', description: '她着了魔一样地爱他，他却笑她妖魔化爱情。' },
+    { title: '都市家庭', description: '外婆过着神仙日子，家里养了只小妖精。' },
+    { title: '都市职场', description: '公司上了 ERP 系统，评价系统却不公，他的世界观系统而完整。' },
+    { title: '都市现实', description: '他每天早上挤地铁，在公司管理系统里打卡，超能力般的记忆力让他出名。' },
+    // N-01：系统提示音/系统空间/系统通知/系统警告/系统说/仙女/仙人 均为现实常见表达，不得翻转推断
+    { title: '都市生活', description: '手机弹出系统提示音，提示系统空间不足。' },
+    { title: '都市日常', description: '手机弹出一条系统通知：流量已用尽；他关掉了系统警告提示。' },
+    { title: '都市校园', description: '系统说无法访问该文件夹，她笑起来像仙女一样好看。' },
+    { title: '都市旅行', description: '这块石头像仙人指路一样立在路口。' },
+  ];
+  const ordinaryInferFlips = [];
+  for (const w of ordinaryInferWorks) {
+    const c = genre.resolveWorkContract(w);
+    const v = genre.genreViolationOf(c, '他施展魔法，召唤灵力');
+    if (c.world_mode !== 'realistic' || c.genre_id !== 'urban' || !(v && v.code === 'GENRE_BOUNDARY_VIOLATION')) {
+      ordinaryInferFlips.push(`${w.description.slice(0, 12)}→${c.genre_id}/${c.world_mode}/${v ? v.code : 'null'}`);
+    }
+  }
+  ok('R4b NR-01 普通现实词不翻转世界模式推断，且推断后现实硬门禁仍生效（魔法/灵力 仍被拦）',
+    ordinaryInferFlips.length === 0, ordinaryInferFlips.join(' | '));
+  const strongInfer = genre.inferWorkContract({ title: '修真少年', description: '他觉醒灵力，突破元婴。' });
+  ok('R4c NR-01 高置信线索仍推断 low/high fantasy（灵力/元婴 → fantasy）',
+    strongInfer.world_mode === 'low_fantasy' || strongInfer.world_mode === 'high_fantasy',
+    strongInfer.world_mode);
+  // N-01：普通现实词不误杀；高置信系统文形态（绑定系统/系统面板/脑海里的系统）仍命中；
+  // 现实作品描述含普通词时不翻转世界模式、推断后现实硬门禁仍生效（魔法/灵力仍被拦）。
+  const n01SafeReal = [
+    '手机弹出一条系统通知：流量已用尽。',
+    '他关掉了系统警告提示。',
+    '系统空间不足，请清理缓存。',
+    '系统说无法访问该文件夹。',
+    '手机响起系统提示音。',
+    '她笑起来像仙女一样好看。',
+    '这块石头像仙人指路一样立在路口。',
+  ];
+  const n01SafeHits = n01SafeReal.filter((t) => genre.genreViolationOf(realisticUrban, t) !== null);
+  const n01Strong = ['他绑定了系统', '系统面板弹出任务', '脑海里的系统开口了', '她原来是仙界下凡的仙女'];
+  const n01StrongMiss = n01Strong.filter((t) => genre.genreViolationOf(realisticUrban, t)?.code !== 'GENRE_BOUNDARY_VIOLATION');
+  const n01Work = genre.resolveWorkContract({ title: '都市生活', description: '手机弹出系统提示音，提示系统空间不足。' });
+  const n01Gate = genre.genreViolationOf(n01Work, '他施展魔法，召唤灵力。');
+  ok('N-01 普通现实词不误杀；系统文高置信形态仍命中；作品描述含普通词不翻转世界模式且现实硬门禁仍生效',
+    n01SafeHits.length === 0 && n01StrongMiss.length === 0
+    && n01Work.genre_id === 'urban' && n01Work.world_mode === 'realistic'
+    && n01Work.forbidden_terms.includes('魔法') && n01Work.forbidden_terms.includes('机甲')
+    && n01Gate && n01Gate.code === 'GENRE_BOUNDARY_VIOLATION',
+    JSON.stringify({ safeHits: n01SafeHits, strongMiss: n01StrongMiss, work: `${n01Work.genre_id}/${n01Work.world_mode}`, gate: n01Gate && n01Gate.code }));
+  // N-02：科幻/星际/未来/太空/末世/废土/赛博朋克及英文题材 → xuanhuan/high_fantasy，
+  // 与 rhythm.mjs 同结论；机甲/赛博/魔法不再被现实硬门禁误拦。
+  const scifiGenres = ['科幻', '星际', '未来', '太空', '末世', '废土', '赛博朋克', 'cyberpunk', 'sci-fi', 'science fiction', 'futuristic'];
+  const scifiBad = [];
+  for (const g of scifiGenres) {
+    const c = genre.resolveWorkContract({ genre: g, description: '人类探索宇宙的故事' });
+    const v = genre.genreViolationOf(c, '他驾驶机甲穿越星海，启动赛博义体并施展魔法。');
+    const rhythmMode = rhythmMod.inferWorldMode(g, '');
+    const rhythmKey = rhythmMod.resolveGenreKey(g);
+    if (c.world_mode !== 'high_fantasy' || c.genre_id !== 'xuanhuan' || v !== null
+      || rhythmMode !== c.world_mode || rhythmKey !== c.genre_id) {
+      scifiBad.push(`${g}→${c.genre_id}/${c.world_mode}/viol=${v ? v.terms.join('+') : 'null'}/rhythm=${rhythmKey}/${rhythmMode}`);
+    }
+  }
+  ok('N-02 科幻/星际/未来/太空/末世/废土/赛博朋克及英文题材 → high_fantasy（与 rhythm 一致），机甲/赛博/魔法不被误拦',
+    scifiBad.length === 0, scifiBad.join(' | '));
+
+  // R4-01 / R4-02 / R4-03：世界模式线索与越界判定共用 clues.mjs（第四轮审查回归）
+  const r401Works = ['妖怪', '妖魔', '妖精', '恶魔', '魔王'].map((g) => ({ g, c: genre.resolveWorkContract({ genre: g, description: '' }) }));
+  const r401Bad = r401Works.filter(({ c }) => !['low_fantasy', 'high_fantasy'].includes(c.world_mode)
+    || genre.genreViolationOf(c, '一只妖怪出现了') !== null);
+  const r401Work = genre.resolveWorkContract({ title: '都市妖怪故事', description: '都市里妖怪出没，主角一路降妖除魔。' });
+  ok('R4-01 高置信幻想词进入推断线索：妖怪/妖魔/妖精/恶魔/魔王 不再被推断为现实并自阻断；越界正例仍命中',
+    r401Bad.length === 0
+    && ['low_fantasy', 'high_fantasy'].includes(r401Work.world_mode)
+    && genre.genreViolationOf(r401Work, '都市里妖怪出没，主角一路降妖除魔。') === null
+    && genre.genreViolationOf(realisticUrban, '妖魔横行')?.code === 'GENRE_BOUNDARY_VIOLATION'
+    && genre.genreViolationOf(realisticUrban, '恶魔在午夜现身')?.code === 'GENRE_BOUNDARY_VIOLATION',
+    JSON.stringify({ bad: r401Bad.map(({ g, c }) => `${g}:${c.world_mode}/${genre.genreViolationOf(c, '一只妖怪出现了')?.terms}`), work: `${r401Work.genre_id}/${r401Work.world_mode}` }));
+  const r402Safe = [
+    '手机系统给我弹了一条提醒', '系统告诉我文件已损坏',
+    'The system told me the file was corrupted.', 'The system notified me that the update failed.',
+    '他住在仙山脚下', '仙岛湖风景很好', '仙翁茶是本地特产',
+    '恶魔蛋糕很好吃', '魔王汉堡店今天打折', '妖怪村是旅游景点',
+  ];
+  const r402Hits = r402Safe.filter((t) => genre.genreViolationOf(realisticUrban, t) !== null);
+  const r402Work = genre.resolveWorkContract({ title: '都市生活', description: '手机系统给我弹了一条提醒，恶魔蛋糕很好吃，妖怪村是旅游景点。' });
+  ok('R4-02 现实普通句不再误杀（系统给我/系统告诉/英文小写 system/仙山/仙岛/仙翁/恶魔蛋糕/魔王汉堡/妖怪村），且不翻转世界模式、现实硬门禁仍生效',
+    r402Hits.length === 0 && r402Work.world_mode === 'realistic' && r402Work.genre_id === 'urban'
+    && genre.genreViolationOf(r402Work, '他施展魔法，召唤灵力。')?.code === 'GENRE_BOUNDARY_VIOLATION',
+    JSON.stringify({ hits: r402Hits.map((t) => `${t}=>${genre.genreViolationOf(realisticUrban, t)?.terms}`), work: `${r402Work.genre_id}/${r402Work.world_mode}` }));
+  const r403Cases = [
+    ['近未来悬疑', 'realistic'], ['未来悬疑', 'realistic'], ['近未来都市', 'realistic'],
+    ['都市异能', 'low_fantasy'], ['古代异能', 'low_fantasy'],
+  ];
+  const r403Bad = [];
+  for (const [g, expectMode] of r403Cases) {
+    const c = genre.resolveWorkContract({ genre: g, description: '' });
+    const rm = rhythmMod.inferWorldMode(g, '');
+    if (c.world_mode !== expectMode || rm !== c.world_mode) r403Bad.push(`${g}: contract=${c.world_mode}/rhythm=${rm}`);
+  }
+  const r403NearFuture = genre.resolveWorkContract({ genre: '悬疑', description: '故事发生在近未来的沿海都市。' });
+  ok('R4-03 自定义题材在两模块同一世界模式（近未来悬疑/未来悬疑/近未来都市→realistic；都市异能/古代异能→low_fantasy），描述里的「近未来」不翻高幻想',
+    r403Bad.length === 0 && r403NearFuture.world_mode === 'realistic'
+    && rhythmMod.inferWorldMode('悬疑', '') === 'realistic',
+    JSON.stringify({ bad: r403Bad, near: r403NearFuture.world_mode }));
+
+  // ── R5-02：现实普通语境（文化指称/表演/装扮/食品/风景/英文 System 复合词）不再误判越界，
+  //    且越界检测与世界模式推断仍是同一套口径（普通句 0 命中不翻转；高置信句仍命中并推断为幻想）。──
+  const r502SafeZh = [
+    '奶奶给我讲了一个妖怪的故事',
+    '他在戏里扮魔王',
+    '孩子们戴着恶魔角发箍',
+    '他画的仙山很有意境',
+    '这家店的金手指饼干很脆',
+    '妖怪的传说在当地流传已久',
+    '她穿了件恶魔图案的T恤',
+    '仙山云雾缭绕的风景照片',
+    // 同类生产性语境（不是逐句白名单）：文化/表演/周边/食品/风景指称
+    '当地流传着关于妖怪的传说',
+    '万圣节那天孩子们扮成小恶魔',
+    '景区门口卖的妖怪面具很受欢迎',
+    '电影里的恶魔最后被感化了',
+    '他收藏了一个魔王手办',
+    '这家店的招牌是金手指曲奇',
+    '他看了电影《金手指》',
+    '导游指着远处的仙山介绍景点',
+  ];
+  const r502SafeEn = [
+    'The System administrator reset his user account.',
+    'He activated the System update before leaving.',
+    'The System user account is locked.',
+    'The System clock is five minutes fast.',
+    'A System service failed to start.',
+    'The System operator answered the call.',
+    'Open the System tray and click the clock.',
+    'She selected the System service from the list.',
+    'The selected System user account was disabled.',
+    'He hosted the System update on the server.',
+    'The administrator was bound to the System clock.',
+    'She was chosen for the System operator role.',
+    'She selected System from the dropdown.',
+    'He activated the System service.',
+    'The System service notified users of the update.',
+  ];
+  const r502SafeHits = [];
+  for (const t of [...r502SafeZh, ...r502SafeEn]) {
+    const v = genre.genreViolationOf(realisticUrban, t);
+    const c = genre.resolveWorkContract({ genre: 'urban', description: t });
+    if (v !== null || c.world_mode !== 'realistic') {
+      r502SafeHits.push(`${t} => ${v ? v.terms.join('+') : 'null'}/${c.world_mode}`);
+    }
+  }
+  ok('R5-02 现实普通语境不再误杀（故事/演戏/发箍/仙山/金手指饼干/恶魔图案/英文 System 复合词），且 world_mode 不翻转',
+    r502SafeHits.length === 0, r502SafeHits.join(' | '));
+  // R5-02 补充：品牌/店铺/食品商品名 + 幻想词（审查附录 genre-residual 探针：「这个牌子的恶魔铁板烧很辣」）
+  const r502BrandSafe = [
+    '这个牌子的恶魔铁板烧很辣',
+    '这个品牌的魔王烤串很香',
+    '这家店的招牌妖怪小吃卖得很好',
+    '店里的恶魔菜名很奇怪',
+    '招牌魔王铁板烧很受欢迎',
+    '烧烤摊的妖怪烤串排队很长',
+    '超市里卖的魔王零食很便宜',
+    '菜单上的恶魔烤串很辣',
+    '这道菜叫恶魔',
+    '这个牌子叫魔王',
+    '这家店的招牌菜是妖怪铁板烧',
+    '小恶魔铁板烧是这家店的新品',
+    '这个牌子的恶魔很辣',
+    '店里的魔王很好吃',
+    '这个品牌的招牌小恶魔蛋糕很受欢迎',
+    '菜单上有一道菜名叫魔王',
+    '招牌菜名叫妖怪',
+    '这家店的招牌是恶魔烤串',
+    '超市里的魔王奶茶很好喝',
+  ];
+  const r502BrandHits = [];
+  for (const t of r502BrandSafe) {
+    const v = genre.genreViolationOf(realisticUrban, t);
+    const c = genre.resolveWorkContract({ genre: 'urban', description: t });
+    if (v !== null || c.world_mode !== 'realistic') {
+      r502BrandHits.push(`${t} => ${v ? v.terms.join('+') : 'null'}/${c.world_mode}`);
+    }
+  }
+  ok('R5-02 品牌/店铺/食品商品名语境不再误杀（牌子/品牌/招牌/店里/菜单 + 恶魔/魔王/妖怪 + 铁板烧/烤串/小吃/菜名），world_mode 不翻转',
+    r502BrandHits.length === 0, r502BrandHits.join(' | '));
+  const r502BrandGuards = [
+    '这家店的老板是妖怪',
+    '这家店的老板是个妖怪',
+    '店里的恶魔在午夜现身',
+    '店里的妖怪在午夜出没',
+    '这个牌子的恶魔出现在午夜',
+  ];
+  const r502BrandGuardMiss = [];
+  for (const t of r502BrandGuards) {
+    const v = genre.genreViolationOf(realisticUrban, t);
+    const c = genre.resolveWorkContract({ title: '都市生活', description: t });
+    if (!(v && v.code === 'GENRE_BOUNDARY_VIOLATION') || !['low_fantasy', 'high_fantasy'].includes(c.world_mode)) {
+      r502BrandGuardMiss.push(`${t} => ${v ? v.code : 'null'}/${c.world_mode}`);
+    }
+  }
+  ok('R5-02 品牌/店铺框架不吞掉高置信越界（老板是妖怪 / 店里恶魔在午夜现身 / 恶魔出现在午夜），推断仍翻转',
+    r502BrandGuardMiss.length === 0, r502BrandGuardMiss.join(' | '));
+  const r502Strong = [
+    '妖魔横行', '恶魔在午夜现身', '他是个妖怪', '一只妖怪出现了', '降妖除魔',
+    '主角自带金手指', '金手指是签到系统', '绑定系统', '系统面板',
+    'He was bound to the System and could not refuse.',
+    'The System told him to complete the daily quest.',
+  ];
+  const r502StrongMiss = [];
+  for (const t of r502Strong) {
+    const v = genre.genreViolationOf(realisticUrban, t);
+    const c = genre.resolveWorkContract({ title: '都市生活', description: t });
+    if (!(v && v.code === 'GENRE_BOUNDARY_VIOLATION') || !['low_fantasy', 'high_fantasy'].includes(c.world_mode)) {
+      r502StrongMiss.push(`${t} => ${v ? v.code : 'null'}/${c.world_mode}`);
+    }
+  }
+  ok('R5-02 高置信越界正例仍命中且推断同步（越界检测与世界模式推断同一口径，不漂移）',
+    r502StrongMiss.length === 0, r502StrongMiss.join(' | '));
+  // R5-02 二期 A：作品/表演/品牌/穿戴框架不得吞掉高置信正例（ACTION_GUARD + 副词 + 翅膀尾巴 + X妖 + 系统文句式）
+  const r502HighA = [
+    '传说中的妖怪真的出现了。',
+    '故事里的妖怪跑出来了。',
+    '梦里的恶魔走了出来。',
+    '电影里的恶魔真的存在。',
+    '戏里的魔王真的降临了。',
+    '画里的妖怪突然活了。',
+    '舞台上的恶魔是真的。',
+    '店里的魔王突然出现了',
+    '招牌恶魔终于降临了',
+    '店里的恶魔突然现身了',
+    '这家店的魔王真的出现了',
+    '他画的恶魔突然活了。',
+    '恶魔的翅膀展开。',
+    '恶魔的尾巴展开。',
+    '他画的恶魔的翅膀展开。',
+    '村口出现了一个女妖。',
+    '一只狐妖化作人形。',
+    '山里有蛇妖作祟。',
+    '花妖在夜里哭泣。',
+    '那只猫妖抓伤了他。',
+    '树妖拦住了去路。',
+    '系统：叮的一声，脑海里响起一个声音：系统已激活。',
+    '系统发布了新任务。',
+    '【系统】任务完成，奖励已发放。',
+    '系统：检测到宿主生命体征。',
+    '宿主，系统已上线。',
+    '他眼前出现了一个系统。',
+    '《西游记》里的妖怪跑出来了',
+    '她一直相信故事里的妖怪。',
+    '叮的一声，脑海里响起一个声音：系统已激活。',
+  ];
+  const r502HighAMiss = [];
+  for (const t of r502HighA) {
+    const v = genre.genreViolationOf(realisticUrban, t);
+    const c = genre.resolveWorkContract({ title: '都市生活', description: t });
+    if (!(v && v.code === 'GENRE_BOUNDARY_VIOLATION') || !['low_fantasy', 'high_fantasy'].includes(c.world_mode)) {
+      r502HighAMiss.push(`${t} => ${v ? v.code : 'null'}/${c.world_mode}`);
+    }
+  }
+  ok('R5-02 高置信正例不被作品/表演/品牌/穿戴框架吞掉（副词插入 / 翅膀尾巴 / X妖 / 系统文句式），推断仍翻转',
+    r502HighAMiss.length === 0, r502HighAMiss.join(' | '));
+  // R5-02 二期 B：普通语境成片残留（魔鬼比喻 / 作品类型 / 书名号 / 作品讨论与关于 / 游戏金手指 / 系统安全句）
+  const r502SafeB = [
+    '魔鬼身材', '魔鬼的步伐', '魔鬼藏在细节里', '魔鬼教练',
+    '她最近在追一部仙侠剧', '她喜欢看仙侠小说', '她爱看修仙小说', '专写修仙小说',
+    '她喜欢看魔法小说', '她爱看武侠小说', '他爱看科幻小说', '她喜欢看系统文',
+    '她最近在看赛博朋克电影',
+    '《西游记》里的妖怪',
+    '歌德写的《魔王》是一首著名的叙事曲',
+    '《妖怪手表》这部动画',
+    '《大话西游》里的牛魔王',
+    '他喜欢看《大话西游》，里面有个牛魔王',
+    '这本小说讲的是妖怪和人类共存的世界',
+    '老师让大家写一篇关于妖怪的作文',
+    '他打游戏用金手指作弊',
+    // 系统文安全句不得被新句式重新误杀
+    '手机弹出一条系统通知：流量已用尽。',
+    '他关掉了系统警告提示。',
+    '系统空间不足，请清理缓存。',
+    '系统说无法访问该文件夹。',
+    '手机响起系统提示音。',
+    '手机系统给我弹了一条提醒',
+    '系统告诉我文件已损坏',
+    '系统通知：流量已用尽',
+  ];
+  const r502SafeBHits = [];
+  for (const t of r502SafeB) {
+    const v = genre.genreViolationOf(realisticUrban, t);
+    const c = genre.resolveWorkContract({ genre: 'urban', description: t });
+    if (v !== null || c.world_mode !== 'realistic') {
+      r502SafeBHits.push(`${t} => ${v ? v.terms.join('+') : 'null'}/${c.world_mode}`);
+    }
+  }
+  ok('R5-02 普通语境二期不再误杀（魔鬼比喻 / 仙侠剧小说 / 书名号与作品讨论 / 游戏金手指 / 系统安全句），world_mode 不翻转',
+    r502SafeBHits.length === 0, r502SafeBHits.join(' | '));
+  // 正反成对：同一框架下普通语境放行、真实超自然用法仍命中且推断翻转。
+  const r502Pairs = [
+    ['电影里的恶魔最后被感化了', false],
+    ['电影里的恶魔真的存在', true],
+    ['故事里的妖怪住在森林里', false],
+    ['故事里的妖怪跑出来了', true],
+    ['他画的魔鬼很有神韵', false],
+    ['他画的妖怪突然活了', true],
+    ['这个牌子的恶魔铁板烧很辣', false],
+    ['店里的魔王突然出现了', true],
+    ['招牌妖怪小吃', false],
+    ['招牌恶魔终于降临了', true],
+    ['她喜欢看仙侠小说', false],
+    ['他要修仙', true],
+    ['《西游记》里的妖怪', false],
+    ['《西游记》里的妖怪跑出来了', true],
+    ['系统通知：流量已用尽', false],
+    ['系统发布了新任务', true],
+  ];
+  const r502PairBad = [];
+  for (const [t, expectHit] of r502Pairs) {
+    const v = genre.genreViolationOf(realisticUrban, t);
+    const c = genre.resolveWorkContract({ genre: 'urban', description: t });
+    const hit = Boolean(v && v.code === 'GENRE_BOUNDARY_VIOLATION');
+    const fantasy = ['low_fantasy', 'high_fantasy'].includes(c.world_mode);
+    if (expectHit) {
+      if (!hit || !fantasy) r502PairBad.push(`应命中却漏：${t} => ${v ? v.code : 'null'}/${c.world_mode}`);
+    } else if (hit || c.world_mode !== 'realistic') {
+      r502PairBad.push(`应放行却误杀：${t} => ${v ? v.terms.join('+') : 'null'}/${c.world_mode}`);
+    }
+  }
+  ok('R5-02 正反对照：作品/表演/品牌/标题框架下普通句放行，真实超自然句仍命中并翻转推断',
+    r502PairBad.length === 0, r502PairBad.join(' | '));
+
+  // ── R5-03：题材分类/别名表收敛到 contract.resolveGenreKey 单一共享实现（rhythm 复用并保持导出 API）──
+  const r503Cases = ['近未来悬疑', '古代异能', '都市异能', '魔法', '未来悬疑', '近未来都市', '末世异能', '都市爱情'];
+  const r503Bad = [];
+  for (const g of r503Cases) {
+    const c = genre.resolveWorkContract({ genre: g, description: '' });
+    const key = rhythmMod.resolveGenreKey(g);
+    const mode = rhythmMod.inferWorldMode(g, '');
+    const tone = rhythmMod.defaultToneFor({ genre: g });
+    if (c.genre_id !== key || c.world_mode !== mode || JSON.stringify(c.tone) !== JSON.stringify(tone)) {
+      r503Bad.push(`${g}: contract=${c.genre_id}/${c.world_mode}/${JSON.stringify(c.tone)} rhythm=${key}/${mode}/${JSON.stringify(tone)}`);
+    }
+  }
+  ok('R5-03 契约块与节奏块对自定义题材得到一致 genre_id / world_mode / 四键 tone（近未来悬疑/古代异能/都市异能/魔法）',
+    r503Bad.length === 0, r503Bad.join(' | '));
+  const r503Near = genre.resolveWorkContract({ genre: '近未来悬疑', description: '' });
+  const r503Ancient = genre.resolveWorkContract({ genre: '古代异能', description: '' });
+  const r503Urban = genre.resolveWorkContract({ genre: '都市异能', description: '' });
+  const r503Magic = genre.resolveWorkContract({ genre: '魔法', description: '' });
+  ok('R5-03 自定义题材期望落点：近未来悬疑→mystery/realistic/meme off；古代异能→history/low_fantasy/meme off；都市异能→urban/low_fantasy/light；魔法→xuanhuan/high_fantasy/light（原题材文本保留）',
+    r503Near.genre_id === 'mystery' && r503Near.world_mode === 'realistic' && r503Near.tone.meme === 'off' && r503Near.genre === '近未来悬疑'
+    && r503Ancient.genre_id === 'history' && r503Ancient.world_mode === 'low_fantasy' && r503Ancient.tone.meme === 'off' && r503Ancient.genre === '古代异能'
+    && r503Urban.genre_id === 'urban' && r503Urban.world_mode === 'low_fantasy' && r503Urban.tone.meme === 'light' && r503Urban.genre === '都市异能'
+    && r503Magic.genre_id === 'xuanhuan' && r503Magic.world_mode === 'high_fantasy' && r503Magic.tone.meme === 'light' && r503Magic.genre === '魔法',
+    JSON.stringify({
+      near: `${r503Near.genre_id}/${r503Near.world_mode}/${r503Near.tone.meme}`,
+      ancient: `${r503Ancient.genre_id}/${r503Ancient.world_mode}/${r503Ancient.tone.meme}`,
+      urban: `${r503Urban.genre_id}/${r503Urban.world_mode}/${r503Urban.tone.meme}`,
+      magic: `${r503Magic.genre_id}/${r503Magic.world_mode}/${r503Magic.tone.meme}`,
+    }));
+  const r503ProtoKeys = ['constructor', '__proto__', 'toString', 'hasOwnProperty'];
+  ok('R5-03 resolveGenreKey 为单一共享实现且原型安全（constructor/__proto__/toString → general，rhythm 复用同一函数）',
+    typeof genre.resolveGenreKey === 'function'
+    && genre.resolveGenreKey === rhythmMod.resolveGenreKey
+    && r503ProtoKeys.every((g) => genre.resolveGenreKey(g) === 'general' && rhythmMod.resolveGenreKey(g) === 'general')
+    && genre.presetOfGenre('__proto__').id === 'general'
+    && genre.resolveWorkContract({ genre: 'constructor', world_mode: 'realistic' }).genre_id === 'general',
+    JSON.stringify({ same: genre.resolveGenreKey === rhythmMod.resolveGenreKey, proto: r503ProtoKeys.map((g) => genre.resolveGenreKey(g)) }));
+  // 既有文本推断口径不得被别名收敛破坏：无显式 genre 时「都市爱情」标题/描述仍推断为 urban/realistic（R4b）。
+  const r503LoveInfer = genre.inferWorkContract({ title: '都市爱情', description: '她着了魔一样地爱他，他却笑她妖魔化爱情。' });
+  ok('R5-03 既有「都市爱情」文本推断不回归（仍 urban / realistic）',
+    r503LoveInfer.genre_id === 'urban' && r503LoveInfer.world_mode === 'realistic',
+    `${r503LoveInfer.genre_id}/${r503LoveInfer.world_mode}`);
+
+  // ── R6-02 / R5-02 残留：题材自述不被指称掩码误抹；普通语境（混世魔王/小魔王/金手指葡萄/英文被动）0 命中且不翻转 ──
+  const r602GenreLabels = ['系统文', '重生文', '穿越文', '转生文', '御兽文', '武侠小说', '灵异小说'];
+  const r602LabelBad = [];
+  for (const g of r602GenreLabels) {
+    const c = genre.resolveWorkContract({ genre: g, description: '' });
+    const mode = rhythmMod.inferWorldMode(g, '');
+    const key = rhythmMod.resolveGenreKey(g);
+    if (c.world_mode !== 'low_fantasy' || mode !== 'low_fantasy' || c.genre_id !== key) {
+      r602LabelBad.push(`${g} => contract=${c.genre_id}/${c.world_mode} rhythm=${key}/${mode}`);
+    }
+  }
+  const r602Desc = genre.resolveWorkContract({ description: '这是一部系统文' });
+  ok('R6-02 题材标签/自述（genre=系统文/重生文/穿越文/转生文/御兽文/武侠小说/灵异小说、简介「这是一部系统文」）判 low_fantasy 且契约与节奏一致',
+    r602LabelBad.length === 0 && r602Desc.world_mode === 'low_fantasy' && r602Desc.genre_id === 'general',
+    [...r602LabelBad, `desc=${r602Desc.genre_id}/${r602Desc.world_mode}`].join(' | '));
+  const r602MentionSafe = ['她喜欢看系统文', '她爱看修仙小说', '她喜欢看魔法小说', '她爱看武侠小说', '他爱看科幻小说'];
+  const r602MentionBad = [];
+  for (const t of r602MentionSafe) {
+    const v = genre.genreViolationOf(realisticUrban, t);
+    const c = genre.resolveWorkContract({ genre: 'urban', description: t });
+    if (v !== null || c.world_mode !== 'realistic') {
+      r602MentionBad.push(`${t} => ${v ? v.terms.join('+') : 'null'}/${c.world_mode}`);
+    }
+  }
+  ok('R6-02 对照：「她喜欢看系统文」「她爱看修仙小说」等作品指称仍 0 命中且不翻转 world_mode',
+    r602MentionBad.length === 0, r602MentionBad.join(' | '));
+  // R7：复合/带装饰题材标签的契约与节奏世界模式一致；genre 字段低幻想线索不得压过标题/简介的高幻想线索
+  const r7CompositeLabels = ['都市系统文', '都市重生文', '穿越文言情', '都市灵异小说', '都市武侠小说', '系统文+都市', '【系统文】', '系统文。'];
+  const r7CompositeBad = [];
+  for (const g of r7CompositeLabels) {
+    const c = genre.resolveWorkContract({ genre: g, description: '' });
+    const mode = rhythmMod.inferWorldMode(g, '');
+    const key = rhythmMod.resolveGenreKey(g);
+    const block = rhythmMod.buildRhythmBlock({ genre: g });
+    if (c.world_mode !== 'low_fantasy' || mode !== 'low_fantasy' || c.genre_id !== key || !block.includes('低幻想（low_fantasy）')) {
+      r7CompositeBad.push(`${g} => contract=${c.genre_id}/${c.world_mode} rhythm=${key}/${mode}`);
+    }
+  }
+  ok('R7 复合/带装饰题材标签（都市系统文/穿越文言情/都市灵异小说/【系统文】等）契约与节奏均判 low_fantasy 且一致',
+    r7CompositeBad.length === 0, r7CompositeBad.join(' | '));
+  const r7HighDescCases = [
+    { genre: '系统文', description: '修真界里灵气复苏，主角一路飞升成仙。' },
+    { genre: '重生文', description: '这是一个魔法世界，魔法学院林立，星际舰队穿越虫洞。' },
+    { genre: '穿越文', description: '赛博朋克都市，义体改造与机甲对战。' },
+    { genre: '武侠小说', description: '星际殖民时代，宇宙飞船穿越虫洞。' },
+  ];
+  const r7HighDescBad = [];
+  for (const w of r7HighDescCases) {
+    const c = genre.resolveWorkContract(w);
+    const v = genre.genreViolationOf(c, '赛博义体与机甲在城市中穿行。');
+    if (c.world_mode !== 'high_fantasy' || c.forbidden_terms.length !== 0 || v !== null) {
+      r7HighDescBad.push(`${w.genre} => ${c.genre_id}/${c.world_mode}/terms=${c.forbidden_terms.join(',')}/viol=${v ? v.terms.join('+') : 'null'}`);
+    }
+  }
+  ok('R7 题材标签是低幻想线索、但标题/简介含高幻想或赛博线索时，世界模式取 high_fantasy（不被 genre 字段提前压成 low_fantasy，也不误拦机甲/赛博）',
+    r7HighDescBad.length === 0, r7HighDescBad.join(' | '));
+  const r7LabelKeepLow = genre.resolveWorkContract({ genre: '系统文', description: '' });
+  ok('R7 对照：genre=系统文 且没有高幻想描述时仍判 low_fantasy',
+    r7LabelKeepLow.world_mode === 'low_fantasy' && rhythmMod.inferWorldMode('系统文', '') === 'low_fantasy',
+    `${r7LabelKeepLow.world_mode}/${rhythmMod.inferWorldMode('系统文', '')}`);
+  const r502ResidualSentences = [
+    '他还是个孩子，人称混世魔王。',
+    '家里有个小魔王，天天把客厅弄得一团糟。',
+    '她买了一串金手指葡萄。',
+    'He was selected by the System for an interview.',
+  ];
+  const r502ResidualTitles = ['我家的小魔王', '混世魔王今天上小学', '金手指葡萄种植笔记'];
+  const r502ResidualBad = [];
+  for (const t of r502ResidualSentences) {
+    const v = genre.genreViolationOf(realisticUrban, t);
+    const c = genre.resolveWorkContract({ genre: 'urban', description: t });
+    if (v !== null || c.world_mode !== 'realistic') {
+      r502ResidualBad.push(`${t} => ${v ? v.terms.join('+') : 'null'}/${c.world_mode}`);
+    }
+  }
+  for (const title of r502ResidualTitles) {
+    const c = genre.resolveWorkContract({ genre: '都市', title });
+    if (c.world_mode !== 'realistic' || !c.forbidden_terms.includes('魔法') || c.genre_id !== 'urban') {
+      r502ResidualBad.push(`title=${title} => ${c.genre_id}/${c.world_mode}/terms=${c.forbidden_terms.length}`);
+    }
+  }
+  ok('R5-02 残留：混世魔王/小魔王/金手指葡萄/selected by the System for… 0 命中不翻转，3 个现实标题不翻转且现实硬门禁仍在',
+    r502ResidualBad.length === 0, r502ResidualBad.join(' | '));
+  const r602StrongKept = ['混世魔王突然降临了', '小魔王突然出现了', '小恶魔在午夜现身', '主角自带金手指'];
+  const r602StrongMiss = [];
+  for (const t of r602StrongKept) {
+    const v = genre.genreViolationOf(realisticUrban, t);
+    const c = genre.resolveWorkContract({ genre: 'urban', description: t });
+    if (!(v && v.code === 'GENRE_BOUNDARY_VIOLATION') || !['low_fantasy', 'high_fantasy'].includes(c.world_mode)) {
+      r602StrongMiss.push(`${t} => ${v ? v.code : 'null'}/${c.world_mode}`);
+    }
+  }
+  ok('R6-02 共现判定不吞高置信正例（混世魔王突然降临/小魔王突然出现/小恶魔在午夜现身/主角自带金手指 仍命中并翻转）',
+    r602StrongMiss.length === 0, r602StrongMiss.join(' | '));
 
   // ── CR-02：apply 期题材复验只扫本次写入差异（remove/resolve/同名 add/update/story_memory 不被旧文本拦住）──
   const wBound = insertWork('都市日常', '一个现代都市里的普通生活故事');
@@ -978,6 +1465,255 @@ try {
     JSON.stringify({ calls: listed26Calls, filter: listed26FilterCalls, empty: listed26EmptyCalls, sets: listed26.map((s) => `${s.id}:${s.items.length}`) }));
 } catch (e) {
   ok('C2 审查回归', false, e.stack || e.message);
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// C3. 2026-12-20 第二轮审查回归（NR-02/03/04/05/23/25/26/27/28/29）
+// ════════════════════════════════════════════════════════════════════════════
+console.log('【C3. 第二轮审查回归：引用校验 / 同集复活 / 改名落库 / 创建期边界差异 / superseded revise / 记忆 delta / 长度与 id / tone 继承】');
+try {
+  const w2 = insertWork('第二轮回归作品', '一个现代都市里的普通生活故事');
+  const ch2a = insertChapter(w2, '第一章', '');
+  const ch2b = insertChapter(w2, '第二章', '');
+  const w2Other = insertWork('另一部作品', '现代都市职场故事');
+  const ch2Other = insertChapter(w2Other, '第一章', '');
+
+  // ── NR-02：resolves_event_id 引用校验 ──
+  db.prepare("INSERT INTO story_events (work_id, chapter_id, kind, summary, payload) VALUES (?, ?, 'event', '回收事件甲', '{}')").run(w2, ch2a);
+  const evOwn = db.prepare("SELECT * FROM story_events WHERE work_id = ? AND summary = '回收事件甲'").get(w2);
+  db.prepare("INSERT INTO story_events (work_id, chapter_id, kind, summary, payload) VALUES (?, ?, 'event', '别家事件', '{}')").run(w2Other, ch2Other);
+  const evOther = db.prepare("SELECT * FROM story_events WHERE work_id = ? AND summary = '别家事件'").get(w2Other);
+  db.prepare("INSERT INTO story_events (work_id, chapter_id, kind, summary, payload, foreshadow_status) VALUES (?, ?, 'foreshadow', '伏笔甲', '{}', 'open')").run(w2, ch2a);
+  const fsOwn = db.prepare("SELECT * FROM story_events WHERE work_id = ? AND summary = '伏笔甲'").get(w2);
+  const capErr = (fn) => { try { fn(); return null; } catch (e) { return e; } };
+  const eCrossAdd = capErr(() => store.createChangeSet({ workId: w2, chapterId: ch2a, changes: [{ op: 'add', target: 'foreshadow', data: { summary: '跨作品引用伏笔', resolves_event_id: Number(evOther.id) } }] }));
+  const eSelfUpd = capErr(() => store.createChangeSet({ workId: w2, chapterId: ch2a, changes: [{ op: 'update', target: 'foreshadow', name: '伏笔甲', data: { resolves_event_id: Number(fsOwn.id) } }] }));
+  const eKindFtF = capErr(() => store.createChangeSet({ workId: w2, chapterId: ch2a, changes: [{ op: 'resolve', target: 'foreshadow', name: '伏笔甲', data: { resolves_event_id: Number(fsOwn.id) } }] }));
+  const eKindEv = capErr(() => store.createChangeSet({ workId: w2, chapterId: ch2a, changes: [{ op: 'update', target: 'story_event', id: Number(evOwn.id), data: { resolves_event_id: Number(evOwn.id) } }] }));
+  // story_event 的 resolves_event_id 必须指向伏笔：指向事件应被拒
+  const newEv = (() => { const s = store.createChangeSet({ workId: w2, chapterId: ch2a, changes: [{ op: 'add', target: 'story_event', data: { kind: 'event', summary: '新事件乙' } }] }); store.applyChangeSet(s.change_set.id); return db.prepare("SELECT * FROM story_events WHERE work_id = ? AND summary = '新事件乙'").get(w2); })();
+  const eKindEv3 = capErr(() => store.createChangeSet({ workId: w2, chapterId: ch2a, changes: [{ op: 'update', target: 'story_event', id: Number(newEv.id), data: { resolves_event_id: Number(evOwn.id) } }] }));
+  // 正例：同作品事件（foreshadow 指向事件）通过
+  const okRef = store.createChangeSet({ workId: w2, chapterId: ch2a, changes: [{ op: 'add', target: 'foreshadow', data: { summary: '合法引用伏笔', resolves_event_id: Number(evOwn.id) } }] });
+  store.applyChangeSet(okRef.change_set.id);
+  const okRefRow = db.prepare("SELECT * FROM story_events WHERE work_id = ? AND summary = '合法引用伏笔'").get(w2);
+  ok('NR-02 resolves_event_id：跨作品/自引用/伏笔指向伏笔/事件指向事件均拒绝；同作品事件引用通过',
+    eCrossAdd && eCrossAdd.code === 'ENTITY_NOT_FOUND'
+    && eSelfUpd && (eSelfUpd.code === 'INVALID_RESOLVES_REF' || eSelfUpd.code === 'ENTITY_NOT_FOUND')
+    && eKindFtF && eKindFtF.code === 'INVALID_RESOLVES_REF'
+    && eKindEv && eKindEv.code === 'INVALID_RESOLVES_REF'
+    && eKindEv3 && eKindEv3.code === 'INVALID_RESOLVES_REF'
+    && okRefRow && Number(okRefRow.resolves_event_id) === Number(evOwn.id),
+    JSON.stringify({ cross: eCrossAdd && eCrossAdd.code, self: eSelfUpd && eSelfUpd.code, ftf: eKindFtF && eKindFtF.code, ev: eKindEv && eKindEv.code, ev3: eKindEv3 && eKindEv3.code }));
+
+  // ── NR-03：同集 remove → add 同名：预览与实际落库一致（复活/重开） ──
+  db.prepare("INSERT INTO characters (work_id, name, background) VALUES (?, '复活甲', '旧背景')").run(w2);
+  const respawnSet = store.createChangeSet({ workId: w2, chapterId: ch2a, changes: [
+    { op: 'remove', target: 'character', name: '复活甲' },
+    { op: 'add', target: 'character', data: { name: '复活甲', background: '新背景' } },
+  ] });
+  store.applyChangeSet(respawnSet.change_set.id);
+  const respawnRow = db.prepare("SELECT * FROM characters WHERE work_id = ? AND name = '复活甲'").get(w2);
+  db.prepare("INSERT INTO story_events (work_id, chapter_id, kind, summary, payload, foreshadow_status) VALUES (?, ?, 'foreshadow', '复活伏笔', '{}', 'open')").run(w2, ch2a);
+  const respawnFs = store.createChangeSet({ workId: w2, chapterId: ch2a, changes: [
+    { op: 'remove', target: 'foreshadow', name: '复活伏笔' },
+    { op: 'add', target: 'foreshadow', data: { summary: '复活伏笔', payload: '{"x":1}' } },
+  ] });
+  store.applyChangeSet(respawnFs.change_set.id);
+  const respawnFsRow = db.prepare("SELECT * FROM story_events WHERE work_id = ? AND summary = '复活伏笔'").get(w2);
+  ok('NR-03 同批 remove→add 同名角色/伏笔：预览与落库一致（archived=0 / foreshadow_status=open）',
+    Number(respawnRow.archived) === 0 && respawnRow.background === '新背景'
+    && respawnSet.change_set.items[1].after.archived === 0
+    && respawnFs.change_set.items[1].after.foreshadow_status === 'open'
+    && respawnFsRow.foreshadow_status === 'open' && respawnFsRow.payload === '{"x":1}',
+    JSON.stringify({ archived: respawnRow.archived, bg: respawnRow.background, fs: respawnFsRow.foreshadow_status }));
+
+  // ── NR-04：作者编辑新增角色 name → 落库使用新名 ──
+  const editNameSet = store.createChangeSet({ workId: w2, chapterId: ch2a, changes: [{ op: 'add', target: 'character', data: { name: '原甲', identity: '学生' } }] });
+  const editNameRev = store.revise(editNameSet.change_set.id, { decisions: [{ item_id: editNameSet.change_set.items[0].id, action: 'edit', value: { name: '新乙' } }] });
+  store.applyChangeSet(editNameRev.change_set.id);
+  const directRenameSet = store.createChangeSet({ workId: w2, chapterId: ch2a, changes: [{ op: 'add', target: 'character', data: { name: '直甲', identity: '职员' } }] });
+  store.applyChangeSet(directRenameSet.change_set.id, { decisions: [{ item_id: directRenameSet.change_set.items[0].id, action: 'edit', value: { name: '直乙' } }] });
+  ok('NR-04 新增角色项的作者改名生效：revise 与直接 apply（edit name）都按新名落库',
+    Boolean(db.prepare("SELECT id FROM characters WHERE work_id = ? AND name = '新乙'").get(w2))
+    && !db.prepare("SELECT id FROM characters WHERE work_id = ? AND name = '原甲'").get(w2)
+    && Boolean(db.prepare("SELECT id FROM characters WHERE work_id = ? AND name = '直乙'").get(w2))
+    && !db.prepare("SELECT id FROM characters WHERE work_id = ? AND name = '直甲'").get(w2));
+
+  // ── N-03：同批新增角色被作者改名后，同批关系 / 知识项按旧名引用也要能应用 ──
+  db.prepare("INSERT INTO characters (work_id, name) VALUES (?, '关系终点甲')").run(w2);
+  const capTry = (fn) => { try { return { ok: true, val: fn() }; } catch (e) { return { ok: false, err: e }; } };
+  const n03RevSet = store.createChangeSet({ workId: w2, chapterId: ch2a, changes: [
+    { op: 'add', target: 'character', data: { name: '改名起点甲', identity: '学生' } },
+    { op: 'add', target: 'character_relation', lookup: { from: '改名起点甲', to: '关系终点甲' }, data: { relation: '同桌关系', description: '同桌' } },
+  ] });
+  const n03Rev = capTry(() => store.revise(n03RevSet.change_set.id, { decisions: [{ item_id: n03RevSet.change_set.items[0].id, action: 'edit', value: { name: '改名新甲' } }] }));
+  const n03Apply = n03Rev.ok ? capTry(() => store.applyChangeSet(n03Rev.val.change_set.id)) : n03Rev;
+  const n03RelRow = db.prepare("SELECT cr.relation, c1.name AS from_name, c2.name AS to_name FROM character_relations cr JOIN characters c1 ON c1.id = cr.from_character_id JOIN characters c2 ON c2.id = cr.to_character_id WHERE cr.work_id = ? AND cr.relation = '同桌关系'").get(w2);
+  const n03DirectSet = store.createChangeSet({ workId: w2, chapterId: ch2a, changes: [
+    { op: 'add', target: 'character', data: { name: '改名直起点', identity: '学生' } },
+    { op: 'add', target: 'character_relation', lookup: { from: '改名直起点', to: '关系终点甲' }, data: { relation: '搭档关系', description: '搭档' } },
+  ] });
+  const n03Direct = capTry(() => store.applyChangeSet(n03DirectSet.change_set.id, { decisions: [{ item_id: n03DirectSet.change_set.items[0].id, action: 'edit', value: { name: '改名直新名' } }] }));
+  const n03DirectRow = db.prepare("SELECT cr.relation, c1.name AS from_name FROM character_relations cr JOIN characters c1 ON c1.id = cr.from_character_id WHERE cr.work_id = ? AND cr.relation = '搭档关系'").get(w2);
+  const n03KnowSet = store.createChangeSet({ workId: w2, chapterId: ch2a, changes: [
+    { op: 'add', target: 'character', data: { name: '改名知识起点', identity: '学生' } },
+    { op: 'add', target: 'character_knowledge', lookup: { character: '改名知识起点' }, data: { fact_key: '改名知识事实', state: 'known', note: '知道' } },
+  ] });
+  const n03Know = capTry(() => store.applyChangeSet(n03KnowSet.change_set.id, { decisions: [{ item_id: n03KnowSet.change_set.items[0].id, action: 'edit', value: { name: '改名知识新名' } }] }));
+  const n03KnowRow = db.prepare("SELECT ck.fact_key, c.name FROM character_knowledge ck JOIN characters c ON c.id = ck.character_id WHERE ck.work_id = ? AND ck.fact_key = '改名知识事实'").get(w2);
+  const n03UpdSet = store.createChangeSet({ workId: w2, chapterId: ch2a, changes: [
+    { op: 'add', target: 'character', data: { name: '改名更新起点', identity: '学生' } },
+    { op: 'update', target: 'character', name: '改名更新起点', data: { status: '受伤' } },
+  ] });
+  const n03Upd = capTry(() => store.applyChangeSet(n03UpdSet.change_set.id, { decisions: [{ item_id: n03UpdSet.change_set.items[0].id, action: 'edit', value: { name: '改名更新新名' } }] }));
+  const n03UpdRow = db.prepare("SELECT name, status FROM characters WHERE work_id = ? AND name = '改名更新新名'").get(w2);
+  ok('N-03 同批新增角色被作者改名后，同批 character_relation / character_knowledge / character update 引用按旧定位名解析到新名并成功应用（update 不把旧名写回）',
+    n03Rev.ok && n03Apply.ok && n03Apply.val.ok === true
+    && n03RelRow && n03RelRow.from_name === '改名新甲' && n03RelRow.to_name === '关系终点甲'
+    && n03Direct.ok && n03Direct.val.ok === true
+    && n03DirectRow && n03DirectRow.from_name === '改名直新名'
+    && n03Know.ok && n03Know.val.ok === true
+    && n03KnowRow && n03KnowRow.name === '改名知识新名'
+    && n03Upd.ok && n03Upd.val.ok === true
+    && n03UpdRow && n03UpdRow.status === '受伤'
+    && !db.prepare("SELECT id FROM characters WHERE work_id = ? AND name = '改名更新起点'").get(w2),
+    JSON.stringify({ rev: n03Rev.err && n03Rev.err.message, apply: n03Apply.err && n03Apply.err.message, rel: n03RelRow, direct: n03Direct.err && n03Direct.err.message, directRow: n03DirectRow, know: n03Know.err && n03Know.err.message, knowRow: n03KnowRow, upd: n03Upd.err && n03Upd.err.message, updRow: n03UpdRow }));
+
+  // ── R4-06：同批改名后旧名被新角色复用：别名只作用于「引用既有实体」，不得把 add character 合并到已改名实体 ──
+  db.prepare("INSERT INTO characters (work_id, name, identity) VALUES (?, '改名复用旧甲', '旧身份')").run(w2);
+  db.prepare("INSERT INTO characters (work_id, name, identity) VALUES (?, '改名复用终点', '学生')").run(w2);
+  const r406Set = store.createChangeSet({ workId: w2, chapterId: ch2a, changes: [
+    { op: 'update', target: 'character', name: '改名复用旧甲', data: { name: '改名复用新乙' } },
+    { op: 'add', target: 'character', data: { name: '改名复用旧甲', identity: '新出场' } },
+  ] });
+  const r406 = capTry(() => store.applyChangeSet(r406Set.change_set.id));
+  const r406Rows = db.prepare("SELECT name, identity, archived FROM characters WHERE work_id = ? AND name IN ('改名复用旧甲','改名复用新乙') ORDER BY id ASC").all(w2);
+  const r406bSet = store.createChangeSet({ workId: w2, chapterId: ch2a, changes: [
+    { op: 'add', target: 'character', data: { name: '改名复用丙原', identity: '学生' } },
+    { op: 'add', target: 'character_relation', lookup: { from: '改名复用丙原', to: '改名复用终点' }, data: { relation: '旧名关系', description: '同批关系' } },
+    { op: 'add', target: 'character', data: { name: '改名复用丙原', identity: '同批新角色' } },
+  ] });
+  const r406b = capTry(() => store.applyChangeSet(r406bSet.change_set.id, {
+    decisions: [{ item_id: r406bSet.change_set.items[0].id, action: 'edit', value: { name: '改名复用丙新' } }],
+  }));
+  const r406bRows = db.prepare("SELECT name, identity, archived FROM characters WHERE work_id = ? AND name IN ('改名复用丙原','改名复用丙新') ORDER BY id ASC").all(w2);
+  const r406bRel = db.prepare("SELECT c1.name AS from_name FROM character_relations cr JOIN characters c1 ON c1.id = cr.from_character_id WHERE cr.work_id = ? AND cr.relation = '旧名关系'").get(w2);
+  const r406Applied = r406.ok && r406.val.applied ? r406.val.applied : [];
+  ok('R4-06 同批改名 + 新角色复用旧名：两个角色都存在、字段不被覆盖，同批引用仍解析到改名后的实体',
+    r406.ok && r406.val.ok === true && r406Applied.length === 2
+    && r406Applied[0].entity_id !== r406Applied[1].entity_id
+    && r406Rows.length === 2
+    && r406Rows.some((r) => r.name === '改名复用新乙' && r.identity === '旧身份')
+    && r406Rows.some((r) => r.name === '改名复用旧甲' && r.identity === '新出场')
+    && r406b.ok && r406b.val.ok === true && r406bRows.length === 2
+    && r406bRows.some((r) => r.name === '改名复用丙新' && r.identity === '学生')
+    && r406bRows.some((r) => r.name === '改名复用丙原' && r.identity === '同批新角色')
+    && r406bRel && r406bRel.from_name === '改名复用丙新',
+    JSON.stringify({ err1: r406.err && r406.err.message, rows: r406Rows, applied: r406Applied, err2: r406b.err && r406b.err.message, rows2: r406bRows, rel: r406bRel }));
+
+  // ── NR-05：创建期边界复验只扫差异（同名 add upsert / update 回显旧禁词字段不被拒） ──
+  db.prepare("INSERT INTO characters (work_id, name, identity, background, appearance) VALUES (?, '旧禁词', '工程师', '他年轻时修炼魔法', '旧外观')").run(w2);
+  const echoAdd = store.createChangeSet({ workId: w2, chapterId: ch2a, changes: [{ op: 'add', target: 'character', data: { name: '旧禁词', background: '他年轻时修炼魔法', appearance: '新外观' } }] });
+  const echoUpd = store.createChangeSet({ workId: w2, chapterId: ch2a, changes: [{ op: 'update', target: 'character', name: '旧禁词', data: { appearance: '新外观2', background: '他年轻时修炼魔法' } }] });
+  const newBad = capErr(() => store.createChangeSet({ workId: w2, chapterId: ch2a, changes: [{ op: 'update', target: 'character', name: '旧禁词', data: { background: '他觉醒了超能力' } }] }));
+  const newAddBad = capErr(() => store.createChangeSet({ workId: w2, chapterId: ch2a, changes: [{ op: 'add', target: 'character', data: { name: '新人', background: '他会魔法' } }] }));
+  ok('NR-05 创建期边界复验只扫本次差异：回显旧禁词字段成功建集；新禁词仍拒绝',
+    Boolean(echoAdd.change_set.id) && Boolean(echoUpd.change_set.id)
+    && newBad && newBad.code === 'GENRE_BOUNDARY_VIOLATION'
+    && newAddBad && newAddBad.code === 'GENRE_BOUNDARY_VIOLATION',
+    JSON.stringify({ newBad: newBad && newBad.code, newAddBad: newAddBad && newAddBad.code }));
+
+  // ── NR-23：superseded 旧集再次 revise → 409，不产生新集/新反馈 ──
+  const revBase = store.createChangeSet({ workId: w2, chapterId: ch2a, changes: [{ op: 'update', target: 'character', name: '新乙', data: { identity: '大学生' } }] });
+  store.revise(revBase.change_set.id, { decisions: [{ item_id: revBase.change_set.items[0].id, action: 'accept' }] });
+  const setsBefore = Number(db.prepare('SELECT COUNT(*) AS n FROM setting_change_sets WHERE work_id = ?').get(w2).n);
+  const fbBefore = store.listFeedback({ workId: w2, limit: 200 }).length;
+  const reReviseErr = capErr(() => store.revise(revBase.change_set.id, { decisions: [{ item_id: revBase.change_set.items[0].id, action: 'reject', note: '重复提交' }] }));
+  const setsAfter = Number(db.prepare('SELECT COUNT(*) AS n FROM setting_change_sets WHERE work_id = ?').get(w2).n);
+  const fbAfter = store.listFeedback({ workId: w2, limit: 200 }).length;
+  ok('NR-23 对 superseded 旧集再次 revise → 409 CHANGE_SET_NOT_EDITABLE，不产生同 revision 新集与重复反馈',
+    reReviseErr && reReviseErr.code === 'CHANGE_SET_NOT_EDITABLE' && reReviseErr.status === 409
+    && setsAfter === setsBefore && fbAfter === fbBefore,
+    JSON.stringify({ err: reReviseErr && [reReviseErr.code, reReviseErr.status], sets: [setsBefore, setsAfter], fb: [fbBefore, fbAfter] }));
+
+  // ── NR-25：story_memory 项对象 edit 传 delta 不混入未应用预览基底 ──
+  db.prepare('INSERT INTO story_memories (work_id, summary) VALUES (?, ?)').run(w2, '旧记忆基底');
+  const memSet = store.createChangeSet({ workId: w2, chapterId: ch2a, changes: [{ op: 'add', target: 'story_memory', data: { delta: 'AI 第一次进展' } }] });
+  const memRev = store.revise(memSet.change_set.id, { decisions: [{ item_id: memSet.change_set.items[0].id, action: 'edit', value: { delta: '作者编辑的进展' } }] });
+  store.applyChangeSet(memRev.change_set.id);
+  const memRow = db.prepare('SELECT summary FROM story_memories WHERE work_id = ?').get(w2);
+  ok('NR-25 story_memory 项 edit {delta} 写入「作者 delta + 当前记忆」，不混入未应用预览基底、不嵌套重复',
+    memRow.summary === '作者编辑的进展\n\n【此前进度】旧记忆基底',
+    JSON.stringify(memRow.summary));
+
+  // ── N-09：作者把 delta 显式编辑为空串/空白 → 不再回放 AI delta，保留当前记忆 ──
+  const wMemN09 = insertWork('记忆空增量作品', '一个现代都市里的普通生活故事');
+  const chMemN09 = insertChapter(wMemN09, '第一章', '');
+  db.prepare('INSERT INTO story_memories (work_id, summary) VALUES (?, ?)').run(wMemN09, '旧记忆基底');
+  const n09Set = store.createChangeSet({ workId: wMemN09, chapterId: chMemN09, changes: [{ op: 'add', target: 'story_memory', data: { delta: 'AI 第一次进展' } }] });
+  const n09Rev = store.revise(n09Set.change_set.id, { decisions: [{ item_id: n09Set.change_set.items[0].id, action: 'edit', value: { delta: '' } }] });
+  store.applyChangeSet(n09Rev.change_set.id);
+  const n09SummaryRev = String(db.prepare('SELECT summary FROM story_memories WHERE work_id = ?').get(wMemN09).summary || '');
+  const n09Set2 = store.createChangeSet({ workId: wMemN09, chapterId: chMemN09, changes: [{ op: 'add', target: 'story_memory', data: { delta: 'AI 第二次进展' } }] });
+  store.applyChangeSet(n09Set2.change_set.id, { decisions: [{ item_id: n09Set2.change_set.items[0].id, action: 'edit', value: { delta: '   ' } }] });
+  const n09SummaryBlank = String(db.prepare('SELECT summary FROM story_memories WHERE work_id = ?').get(wMemN09).summary || '');
+  const n09Set3 = store.createChangeSet({ workId: wMemN09, chapterId: chMemN09, changes: [{ op: 'add', target: 'story_memory', data: { delta: 'AI 第三次进展' } }] });
+  store.applyChangeSet(n09Set3.change_set.id, { decisions: [{ item_id: n09Set3.change_set.items[0].id, action: 'edit', value: { delta: '作者保留的进展' } }] });
+  const n09SummaryPos = String(db.prepare('SELECT summary FROM story_memories WHERE work_id = ?').get(wMemN09).summary || '');
+  const n09Set4 = store.createChangeSet({ workId: wMemN09, chapterId: chMemN09, changes: [{ op: 'add', target: 'story_memory', data: { delta: 'AI 第四次进展' } }] });
+  store.applyChangeSet(n09Set4.change_set.id, { decisions: [{ item_id: n09Set4.change_set.items[0].id, action: 'edit', value: { delta: '', summary: '作者新基底' } }] });
+  const n09SummaryBase = String(db.prepare('SELECT summary FROM story_memories WHERE work_id = ?').get(wMemN09).summary || '');
+  ok('N-09 story_memory 作者 edit 空 delta（空串/纯空白）不回放 AI delta、保留当前记忆；非空作者 delta / 新 summary 基底仍正常写入',
+    n09SummaryRev === '旧记忆基底' && n09SummaryBlank === '旧记忆基底'
+    && n09SummaryPos === '作者保留的进展\n\n【此前进度】旧记忆基底'
+    && n09SummaryBase === '作者新基底',
+    JSON.stringify({ rev: n09SummaryRev, blank: n09SummaryBlank, pos: n09SummaryPos, base: n09SummaryBase }));
+
+  // ── NR-26：payload 中的 prototype/constructor 是普通自由 JSON；__proto__ 仍拒绝 ──
+  const protoPayload = changesMod.normalizeChanges([JSON.parse('{"op":"add","target":"foreshadow","data":{"summary":"原型词伏笔","payload":{"prototype":"机甲原型","nested":{"constructor":"x"}}}}')]);
+  const protoDeep = JSON.parse('{"op":"add","target":"character","name":"x","data":{"name":"x","payload":{"__proto__":{"polluted":1}}}}');
+  const protoDeepNorm = changesMod.normalizeChanges([protoDeep]);
+  ok('NR-26 payload 内 prototype/constructor 作为普通 JSON 被接受；任意深度 __proto__ 仍拒绝',
+    protoPayload.ok === true && protoPayload.changes[0].data.payload.prototype === '机甲原型'
+    && protoDeepNorm.ok === false && protoDeepNorm.errors.some((e) => e.code === 'INVALID_DATA'));
+
+  // ── NR-27：数字 id 严格解析（拒绝 boolean / 数组 / 科学计数法） ──
+  const idTrue = changesMod.normalizeChanges([{ op: 'remove', target: 'character', id: true }]);
+  const idArr = changesMod.normalizeChanges([{ op: 'remove', target: 'character', id: [1] }]);
+  const idSci = changesMod.normalizeChanges([{ op: 'remove', target: 'character', id: '1e2' }]);
+  const chTrue = changesMod.normalizeChanges([{ op: 'add', target: 'foreshadow', data: { summary: 'S', chapter_id: true } }]);
+  const catArr = changesMod.normalizeChanges([{ op: 'add', target: 'term', data: { title: 'T', category_id: [1] } }]);
+  const decTrue = changesMod.normalizeDecisions([{ item_id: true, action: 'accept' }]);
+  const decArr = changesMod.normalizeDecisions([{ item_id: [5], action: 'accept' }]);
+  const idTrim = changesMod.normalizeChanges([{ op: 'remove', target: 'character', id: ' 2 ' }]);
+  ok('NR-27 id/chapter_id/category_id/item_id 拒绝 boolean/数组/科学计数法；纯数字字符串可接受',
+    idTrue.ok === false && idArr.ok === false && idSci.ok === false && chTrue.ok === false && catArr.ok === false
+    && decTrue.ok === false && decArr.ok === false && idTrim.ok === true && idTrim.changes[0].id === 2);
+
+  // ── NR-28：可写文本字段长度上限（主键 ≤200，其余 ≤20k；作者 edit 同样受限） ──
+  const longName = changesMod.normalizeChanges([{ op: 'add', target: 'character', data: { name: '名'.repeat(201) } }]);
+  const longBg = changesMod.normalizeChanges([{ op: 'add', target: 'character', data: { name: '长背景', background: '背'.repeat(20001) } }]);
+  const okLen = changesMod.normalizeChanges([{ op: 'add', target: 'character', data: { name: '名'.repeat(200), background: '背'.repeat(20000) } }]);
+  const editLongSet = store.createChangeSet({ workId: w2, chapterId: ch2a, changes: [{ op: 'update', target: 'character', name: '新乙', data: { status: '在读' } }] });
+  const editLongErr = capErr(() => store.revise(editLongSet.change_set.id, { decisions: [{ item_id: editLongSet.change_set.items[0].id, action: 'edit', value: { background: '背'.repeat(20001) } }] }));
+  ok('NR-28 data 可写字段长度上限（主键 ≤200 / 其余 ≤20k），作者 edit 同口径拒绝超长',
+    longName.ok === false && longName.errors.some((e) => e.code === 'FIELD_TOO_LONG')
+    && longBg.ok === false && longBg.errors.some((e) => e.code === 'FIELD_TOO_LONG')
+    && okLen.ok === true
+    && editLongErr && editLongErr.code === 'DECISION_INVALID' && (editLongErr.errors || []).some((e) => e.code === 'FIELD_TOO_LONG'),
+    JSON.stringify({ edit: editLongErr && editLongErr.code }));
+
+  // ── NR-29：tone 只读自有属性（继承属性不采信） ──
+  const inheritedTone = genre.normalizeTone(Object.create({ humor: 'high' }));
+  const inheritedContract = genre.resolveWorkContract({ genre: 'urban', world_mode: 'realistic', tone: Object.create({ humor: 'high' }) });
+  const inheritedInput = genre.normalizeGenreInput({ tone: Object.create({ humor: 'high' }) });
+  ok('NR-29 tone 继承属性不采信（normalizeTone / resolveWorkContract / normalizeGenreInput 回默认 light）',
+    inheritedTone.humor === 'light' && inheritedContract.tone.humor === 'light'
+    && inheritedInput.ok === true && inheritedInput.value.tone.humor === 'light',
+    JSON.stringify({ n: inheritedTone, c: inheritedContract.tone, i: inheritedInput.value && inheritedInput.value.tone }));
+} catch (e) {
+  ok('C3 第二轮审查回归', false, e.stack || e.message);
 }
 
 // ════════════════════════════════════════════════════════════════════════════

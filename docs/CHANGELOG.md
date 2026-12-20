@@ -5,6 +5,41 @@
 
 ---
 
+### 🛠 第七轮代码审查修复（未发布 / Unreleased · 2026-12-20）
+
+> 只修第七轮审查指出的 R6-02 修复引入的两处世界模式推断回归；只改 `ai/genre/clues.mjs`、`ai/narrative/rhythm.mjs`、`scripts/test-canon-core.mjs` 与本记录，不改版本号、不提交/不推送。
+
+- **R7-02 高幻想优先级**：`worldModeFromClues` 不再于 `genreField` 命中低幻想时提前返回——改为合并 genre 字段线索（不做指称掩码）与作品文本线索，任一来源为 `high_fantasy` 则取高幻想；`genre=系统文/重生文/穿越文/武侠小说` 搭配含修真/魔法/赛博/星际描述时判 `high_fantasy`，不再把赛博/机甲误列为越界词；纯 `genre=系统文` 仍为 `low_fantasy`。
+- **R7-04 复合/带装饰题材标签一致**：`rhythm.inferWorldMode` 与契约同一路径，把 `genre` 参数作为 `genreField` 传入 `worldModeFromClues`；`都市系统文`、`都市重生文`、`穿越文言情`、`都市灵异小说`、`都市武侠小说`、`系统文+都市`、`【系统文】`、`系统文。` 在契约与节奏均判 `low_fantasy`。`scripts/test-canon-core.mjs` 新增复合标签与高幻想描述断言（184/0）。
+
+---
+
+### 🛠 第六轮代码审查修复（未发布 / Unreleased · 2026-12-20）
+
+> 承接第五轮工作区（HEAD 仍为 `v1.3.3`）；按第六轮报告修复 R6-01 / R6-02 / R5-02 残留 / R6-03，只改代码与测试/文档，不改版本号、不提交/不推送。
+
+- **R6-01 正则安全**：`ai/editing/regex-safety.mjs` 的边界描述（`mergeDescriptors` / `groupAtom.last`）保留精确字符类码元区间，`atomOverlap` 改用与分支互斥同一套精确片元（literal / 字符类区间），不再退化为样本字符；`(?:[a-z]|0)+m+(?:[a-z]|0)+Z` 等组间边界重叠形态被拒绝（保存入口 400），`(?:[a-z]|0)+Z`、`(?:[a-z]|0)+[!?]+Z` 等不重叠正例与目录 regex 仍放行。`scripts/test-redline-scan.mjs` 新增 A14f/A14g 与 B22b2 用例（76/0）。
+- **R6-02 题材自述**：`ai/genre/clues.mjs` 的 `worldModeFromClues` 增加 `genreField`（作品自述题材不做作品指称掩码）；整段文本是题材标签或「这是一部系统文 / 类型：系统文」等自述框架也不再被 `GENRE_FICTION_REF` 掩码抹掉；`EXTRA_SUPERNATURAL_HINTS` 补 `穿越文`。`genre=系统文/重生文/穿越文/转生文/御兽文/武侠小说/灵异小说` 与简介 `这是一部系统文` 判 `low_fantasy`，契约块与节奏块一致；`她喜欢看系统文`、`她爱看修仙小说` 仍 0 命中不翻转（这些标签的 genre key 仍为 general/history，低幻想由世界模式定位）。`ai/genre/contract.mjs` 把 genre 字段单独传给世界模式推断。
+- **R5-02 残留（共现判定）**：`混世小?/小/老 + 魔王/恶魔/妖怪…` 仅在无后续超自然动作时按昵称/成语放行（`混世魔王突然降临` / `小魔王突然出现` 仍命中）；`金手指` 改为强信号共现（自带/绑定/拥有/获得… + 金手指、主角金手指、金手指是系统/面板、金手指出现/觉醒…），`她买了一串金手指葡萄` 与标题《金手指葡萄种植笔记》不再误杀；英文 System 移除被动 `chosen/selected by the System` 与主语 `The System selected/chose`（`He was selected by the System for an interview.` 0 命中），`bound to the System` / `The System told` 仍命中。`scripts/test-canon-core.mjs` 新增 R6-02 与 R5-02 残留断言（181/0）。
+- **R6-03 测试健壮性**：`scripts/test-canon-boundary.mjs` D10b 后在读取 `draftCh2.chapter_id` 前判空 `draftCh2`/`appliedCh1`，缺失时抛出含 `run.status/failure_code/progress`、`sets3a` 摘要与 `cs3a.status/text` 的诊断错误，不再以 `TypeError` 掩盖真实失败。
+- **合并提醒（未变）**：`ai/genre/clues.mjs` 仍是未跟踪新文件，提交/合并时须显式 `git add ai/genre/clues.mjs`；发布元数据仍为 v1.3.3，待发布轮统一更新。
+
+---
+
+### 🛠 第五轮代码审查修复（未发布 / Unreleased · 2026-12-20）
+
+> 承接 `v1.3.3`（HEAD `cf61bc4`）之后工作区的第五轮审查 `R5-01`–`R5-05`；只修代码与测试/文档，不改版本号、不提交/不推送。
+
+- **R5-01 正则安全**：`ai/editing/regex-safety.mjs` 不再以“分支固定同长”作为稳定枚举依据；字符类按 UTF-16 码元区间精确判交，只有首字符两两可证明不相交才按稳定枚举（`(a|a)+`、`(?:ab|ab)+`、`(?:ab|a.)+`、`(?:[ab]|a)+`、`(?:[a-z]|[m])+`、`(?:a|a){2,}b` 等一律拒绝；`(?:……|——)+`、`(a|b)+`、`(?:ab|cd)+` 与目录 regex 仍放行）；嵌套组歧义不再受 `{1}` 包裹影响向父级传播；ES2025 内联修饰组 `(?ims-ims:...)` 被正确解析并携带 `ignoreCase` 作用域（`(?i:a|a)+`、`(?i:a|A)+`、`(?i:[a-z]|[m])+` 等拒绝，`(?i:deepseek)` 等无歧义写法放行，未知 `(?...` 拒绝）。测试 `scripts/test-redline-scan.mjs` 新增 A14a–e 与 B22b2 用例（74/0）。
+- **R5-02 题材线索**：`ai/genre/clues.mjs` 用共享语境框架排除现实普通义（故事/传说/表演/装扮/图案/食品商品名/景区照片/作品类型/作品讨论/书名号/魔鬼比喻/游戏作弊金手指等，含审查全部例句与“这牌子的恶魔铁板烧很辣”等品牌/菜品变体）；英文 `System` 只认人物主语的 LitRPG/系统文句式并排除技术复合词；普通句零命中且不翻转 `world_mode`，高置信正例（含作品/表演框架下仍进入现实的句子、X妖、系统文句式）仍命中并翻转推断。
+- **R5-03 题材分类/手感统一**：`contract.mjs` 导出 `GENRE_KEY_PATTERNS` / `resolveGenreKey`，契约与 `rhythm.mjs` 共用同一分类与 `inferToneForGenre`；`近未来悬疑`、`古代异能`、`都市异能`、`魔法` 等自定义题材在契约块与节奏块得到一致 `genre_id`/`world_mode`/四键 `tone`（`test-canon-core` 177/0、`test-narrative-core` 21/0、`test-canon-boundary` 128/0）。
+- **R5-04 审稿工作区生命周期**：`public/app.js` 给差异预览弹窗明确 `kind='diff-preview'`，`closeModal` 仅真正关闭差异预览才放弃候选并 discard 设定草稿；关闭质量档案/历史版本等无关弹窗不再误清 `pendingReviewDiff`；新增 `clearRevisionCanonRefs`/`abandonPendingReviewDiff`，放弃/合并/新一轮覆盖/本地记录覆盖或清理时同步清掉旧 canon 引用，刷新可恢复时保留草稿；合并冲突框/明确覆盖框被关闭时 Promise 收口。`frontend-test.mjs` 新增/加强 R4-08、R5-04 C1–C5/D 断言（823 PASS / 0 FAIL）。
+- **R5-05 状态提案清理**：引擎在确定性 `appendCanonChanges` 拒绝、`proposeMemory` 失败、refs 数量不符时调用宿主 `rejectPendingProposals` 拒绝本轮已创建的 pending 提案；失败明细保留 refs 与 `proposal_cleanup`，重试重抽前按 failed 标记补清（补清仍失败则 `PROPOSAL_CLEANUP_FAILED` 阻断）；服务端 `ocbAutopilotRejectPendingProposals` 只拒绝仍 pending 的行（终态 `reject`、保留审计），`ocbAutopilotProposeEvents` 整批校验与写入同事务且事件 dedup 只复用 `status='pending'` 行（同摘要重抽新建 pending 行，不复用已 reject 行）。`test-one-click-book-ai` 126/0、`test-one-click-book-ai-http` 44/0。
+- **验证（零计费离线 + 真实生成冒烟，只信退出码）**：`node scripts/ci-offline-checks.mjs` **89/89**（真实库三件套哨兵未触碰）；`frontend-test.mjs` 823 PASS / 0 FAIL；`verify-phase-map`、`check-utf8`（2016 文件 0 非法）通过；各分套件全绿（见上）。另在隔离临时数据目录做两轮 1 章 600 字真实 DeepSeek 生成冒烟（作者授权 ≤5 元，向导预算上限 1.5 元、调用上限 6）：两轮均 `EXPORT_READY`、8 个步骤全部 DONE；首轮 4 次调用 / 17,927 tokens / ¥0.0398（750 字，3 事件+1 记忆 pending），收敛后终验轮 3 次调用 / 14,433 tokens / ¥0.0166（440 字，4 事件+1 记忆 pending），合计计费 ¥0.0564；真实 `data/novel.db` 尺寸/mtime 未变化，临时目录已清理。
+- **合并提醒**：`ai/genre/clues.mjs` 仍是未跟踪新文件，提交/合并时须显式 `git add ai/genre/clues.mjs`；发布版本元数据（package.json / README 徽章）仍为 v1.3.3，待发布轮统一更新。
+
+---
+
 ### 🚀 v1.3.3（2026-12-20）
 
 > 承接 `v1.3.2`。本版是一轮累计改动（2026-12-14 → 12-19 的工作树，详见下方各条 Unreleased 记录）：题材内自由发挥 + 设定/伏笔自动入典 + 网文手感 + 来源红线、细纲生成读取本作大纲与设定、写作台常驻停止按钮、状态提案顶层多余字段容错、一键成书自动修复闭环与导出卡死修复，以及插件 0.18.0（`novel_ai_flavor`）。

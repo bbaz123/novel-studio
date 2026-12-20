@@ -216,6 +216,16 @@ console.log('\n【8. 装配：假 deps 离线跑通（含"字数口径只有一�
   ok('库里正文以 HTML 存：装配后按**纯文本**计字（"他 说：「系统。」" → 8 字）', plainLen(input.text) === 8, `${plainLen(input.text)} / ${input.text}`);
   const r = computeContinuityGuard(fake, { workId: 18, chapterId: 119 });
   ok('computeContinuityGuard 端到端可用', r.ok === true && Array.isArray(r.result.findings));
+  // NR-12：归档角色（archived=1）不得进入连续性装配——characters 查询必须带归档过滤
+  const archivedOnlyFake = {
+    ...fake,
+    all: (sql) => (/FROM characters/.test(sql)
+      ? (/COALESCE\(archived, 0\) = 0/.test(sql) ? [] : [{ id: 67, name: '已归档角色', status: '第一卷末：全城追查', identity: '' }])
+      : fake.all(sql)),
+  };
+  const archivedInput = gatherContinuityInput(archivedOnlyFake, { workId: 18, chapterId: 119 });
+  ok('NR-12 归档角色不进入连续性装配（characters 查询带 COALESCE(archived, 0) = 0 过滤）',
+    Array.isArray(archivedInput.characters) && archivedInput.characters.length === 0);
   ok('作品不存在 → ok:false（调用方据此返回 404，而不是抛异常）',
     computeContinuityGuard({ all: () => [], get: () => null }, { workId: 999 }).ok === false);
   ok('app_settings 键前缀常量与报告一致（零迁移的落点）', CONTINUITY_EXEMPTIONS_PREFIX === 'continuity_exemptions:');

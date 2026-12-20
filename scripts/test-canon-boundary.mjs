@@ -189,8 +189,16 @@ try {
   const mustBan = ['魔法', '法术', '灵力', '修真', '修仙', '系统', '异能', '技能面板', '妖', '仙', '魔', '神兽', '灵气', '丹药', '法力', '元力', '斗气'];
   const missed = mustBan.filter((w) => !realisticRomance.forbidden_terms.includes(w));
   ok('A2 现实模式禁词覆盖契约列出的常见超自然词', missed.length === 0, missed.join('、'));
+  // NR-01：单字 妖/仙/魔 与通用词 系统 只在强信号幻想/系统文形态下命中（现实普通词如 妖娆/妖魔化/神仙日子/
+  // 司法系统/重装系统/系统提示 默认放行），因此这里用每个禁词的代表性强信号文本验证"每个契约词仍可命中"。
+  const mustBanExample = {
+    系统: '他绑定了系统。',
+    妖: '他遇到了妖怪。',
+    仙: '他要修仙。',
+    魔: '他学会了魔法。',
+  };
   const notRejected = mustBan.filter((w) => {
-    const v = genre.genreViolationOf(realisticRomance, `这段文字里出现了${w}的痕迹。`);
+    const v = genre.genreViolationOf(realisticRomance, mustBanExample[w] || `这段文字里出现了${w}的痕迹。`);
     return !(v && v.ok === false && v.code === 'GENRE_BOUNDARY_VIOLATION' && Array.isArray(v.terms) && v.terms.length > 0);
   });
   ok('A3 现实言情里每个禁词都触发 GENRE_BOUNDARY_VIOLATION', notRejected.length === 0, notRejected.join('、'));
@@ -916,6 +924,30 @@ try {
     && Array.isArray(ctx1.json.canon_feedback) && ctx1.json.canon_feedback.length >= 3
     && typeof ctx1.json.assembled === 'string' && !ctx1.json.assembled.includes('"narrative_blocks"'),
     JSON.stringify({ g: ctx1.json?.genre_contract?.genre, fb: ctx1.json?.canon_feedback?.length }));
+  // NR-07：真实生产装配下题材契约块只出现一次（narrative_blocks.genre 一份，rhythm 不重复追加）
+  const genreBlockBody = String(ctx1.json?.genre_contract?.block || '');
+  const rhythmBody = String(ctx1.json?.narrative_blocks?.rhythm || '');
+  ok('F6b NR-07 真实上下文：题材契约块只在 narrative_blocks.genre 出现一份，不再重复附进 rhythm',
+    genreBlockBody.length > 50 && String(ctx1.json?.narrative_blocks?.genre || '') === genreBlockBody
+    && !rhythmBody.includes(genreBlockBody) && !rhythmBody.includes('【题材契约'));
+
+  // NR-18：空 HTML 壳（<p></p>）不算正文：支线最近触达不得把它当已写章节
+  const wShell = await manualApi('POST', '/api/works', { title: '空壳章测试', description: '现代都市生活故事。' });
+  const wShellId = Number(wShell.json?.id) || 0;
+  const plShellMain = await manualApi('POST', '/api/plotlines', { work_id: wShellId, title: '主线', kind: 'main', summary: '主线', position: 0 });
+  const plShellMainId = Number(plShellMain.json?.id) || 0;
+  const plShell = await manualApi('POST', '/api/plotlines', { work_id: wShellId, title: '支线空壳', kind: 'side', summary: '一条支线', position: 1 });
+  const plShellId = Number(plShell.json?.id) || 0;
+  const chShell1 = await manualApi('POST', '/api/chapters', { work_id: wShellId, title: '第一章', content: '<p></p>', plotline_id: plShellId });
+  const chShell2 = await manualApi('POST', '/api/chapters', { work_id: wShellId, title: '第二章', content: '', plotline_id: plShellMainId });
+  const shellCtx = await manualApi('GET', `/api/novel/context?work_id=${wShellId}&chapter_id=${Number(chShell2.json?.id) || 0}`);
+  const shellThreads = String(shellCtx.json?.narrative_blocks?.threads || '');
+  ok('NR-18 空 HTML 壳章（<p></p>）不算正文：支线最近触达按「从未触及」推断',
+    plShellId > 0 && chShell1.status === 201 && chShell2.status === 201
+    && shellCtx.status === 200 && shellThreads.includes('支线空壳') && shellThreads.includes('从未触及')
+    && !/最近触达：第 1 章/.test(shellThreads),
+    JSON.stringify({ status: shellCtx.status, threads: shellThreads.slice(0, 260) }));
+
   // OCB 构建上下文同源字段由 D 段 HTTP 实例覆盖（stageCanonChanges 需要完整宿主）。
 } catch (e) {
   ok('C 手动链路', false, e.stack || e.message);
@@ -1177,6 +1209,18 @@ try {
     && sets3a.length === 2 && Boolean(draftCh2) && draftCh2.items.length === 1 && draftCh2.items[0].after?.name === '周敏'
     && Boolean(appliedCh1) && appliedCh1.items.length === 2,
     `status=${detail3a.run.status} code=${detail3a.run.failure_code || ''} done=${detail3a.progress.chapters_done} sets=${sets3a.map((s) => `${s.status}:${s.items.length}`).join(',')}`);
+  // R6-03：下面 CR-16 夹具直接读取 draftCh2.chapter_id；D10b 失败时如果继续读 undefined.chapter_id，
+  // 只会抛 TypeError，掩盖真实失败详情（运行状态/失败码/进度/变更集/接口响应）。
+  if (!draftCh2 || !appliedCh1) {
+    const setsSummary = sets3a.map((s) => `${s.id}:${s.status}:${(s.items || []).length}:${s.chapter_id ?? ''}`).join(', ');
+    throw new Error(
+      `D10b 前置夹具缺失：draftCh2=${Boolean(draftCh2)} appliedCh1=${Boolean(appliedCh1)}`
+      + ` run.status=${detail3a.run.status} failure_code=${detail3a.run.failure_code || ''}`
+      + ` progress=${JSON.stringify(detail3a.progress || {})}`
+      + ` sets=[${setsSummary}]`
+      + ` cs3a.status=${cs3a.status} cs3a.text=${String(cs3a.text || '').slice(0, 300)}`,
+    );
+  }
   // CR-16 服务端幂等夹具：
   // ① 抹掉 BLUEPRINT 明细里的 change_set_id / canon_stage（模拟 stage 副作用已成功、步骤明细未落就崩溃）：
   //    重试时引擎会再次调用 stageCanonChanges；宿主必须按 run/chapter 复用既有 draft，而不是再建孤儿 draft。

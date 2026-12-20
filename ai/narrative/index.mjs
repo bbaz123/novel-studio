@@ -46,9 +46,15 @@ function firstNonEmpty(...values) {
   return ''
 }
 
-/** 只接受字符串型契约块，避免把对象 String 成 "[object Object]" 塞进 prompt。 */
-function pickContractText(args, work, contract) {
-  const candidates = [args.contractText, args.genreBlock, work.genre_block, work.genreBlock, contract && contract.block]
+/**
+ * 只接受字符串型契约块，避免把对象 String 成 "[object Object]" 塞进 prompt。
+ * NR-07：不再自动取 `contract.block`（works 行的 genre_contract.block）——生产路径（server.js
+ * buildNarrativeBlocksFor / OCB 上下文）已经把同一份契约块作为 narrative_blocks.genre 顶层单独下发，
+ * 自动再附进 rhythm 末尾会让题材契约在提示词里出现两次（urban 多 ~678 字）。只认显式传入的
+ * contractText / genreBlock / work.genre_block / work.genreBlock。
+ */
+function pickContractText(args, work, _contract) {
+  const candidates = [args.contractText, args.genreBlock, work.genre_block, work.genreBlock]
   for (const value of candidates) {
     if (typeof value === 'string' && value.trim()) return value.trim()
   }
@@ -118,8 +124,9 @@ function enrichOpenForeshadows(openForeshadows, chapters) {
  * genre 块（题材契约）由 G1 单独生成，不在本函数返回里。
  *
  * 额外可选入参（都有默认值，不改变契约签名）：
- *   contractText / genreBlock   G1 生成的题材契约文本（附在 rhythm 末尾，声明其优先级）
- *   genreContract               work.genre_contract 缺失时的兜底契约对象 {genre, world_mode, tone, block}
+ *   contractText / genreBlock   G1 生成的题材契约文本（**显式传入**时附在 rhythm 末尾，声明其优先级；
+ *                               不再自动取 work.genre_contract.block——契约块由 G1 单独下发，避免重复，NR-07）
+ *   genreContract               work.genre_contract 缺失时的兜底契约对象 {genre, world_mode, tone, block}（只读 genre/world_mode/tone）
  */
 export function buildNarrativeBlocks(input = {}) {
   const args = isPlainObject(input) ? input : {}

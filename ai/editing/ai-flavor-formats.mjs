@@ -124,13 +124,30 @@ function isTitleCaseText(rawText) {
 }
 
 const COLON_TITLE_RE = /^\s*(?:>\s*)*[^:\n:：]+[:：]\s*\S/;
+// NR-13：无 `#` 的冒号分支只认「标题式」行——排除含引号的对白/引语、句末带标点的句子，
+// 并要求冒号左侧本身是 Title Case 短语（`He said` / `One rule` / `The sign read` 都不是）。
+const QUOTE_MARKS_RE = /["“”「」『』]/;
+const SENTENCE_END_RE = /[.!?。！？…,，;；:：]\s*$/;
+
+/** 冒号左侧是否像标题短语（英文词为主、实词 ≥75% 首字母大写）。 */
+function colonHeadLeftOk(raw) {
+  const idx = raw.search(/[:：]/);
+  if (idx < 0) return false;
+  const text = raw.slice(0, idx).replace(/[*_`#]/g, ' ').trim();
+  const tokens = text.match(/[A-Za-z][A-Za-z'’-]*/g) || [];
+  if (!tokens.length) return false;
+  const major = tokens.filter((w, i) => !(i > 0 && SMALL_TITLE_WORDS.has(w.toLowerCase())));
+  const capitalized = major.filter((w) => /^[A-Z]/.test(w)).length;
+  return capitalized >= Math.ceil(major.length * 0.75);
+}
 
 /**
  * `format:title-case-heading`：章节标题使用 Title Case。
  * 判定：标题至少 3 个英文词，去除首词与虚词后的实词 ≥2 个，其中 ≥75% 首字母大写。
  * 例：`## Strategic Negotiations And Global Partnerships` 命中；
  *     `## Strategic negotiations and global partnerships` 不命中；
- * 来源 S26 的无 `#` 冒号标题（`Global Context: Critical Mineral Demand`）同样命中（CR-22）。
+ * 来源 S26 的无 `#` 冒号标题（`Global Context: Critical Mineral Demand`）同样命中（CR-22）；
+ * NR-13：普通英文对白/冒号句（`He said: "Yes, I Am."`、`One rule: Never Look Back.`）不再误报。
  */
 function runTitleCaseHeading(text) {
   const hits = [];
@@ -139,8 +156,10 @@ function runTitleCaseHeading(text) {
     let candidate = '';
     if (m) {
       candidate = m[2];
-    } else if (COLON_TITLE_RE.test(line.raw) && !BULLET_LINE_RE.test(line.raw)) {
-      // 无 `#` 的冒号标题：整行参与判断；纯正文句子因实词大写比例不足而不会命中。
+    } else if (COLON_TITLE_RE.test(line.raw) && !BULLET_LINE_RE.test(line.raw)
+      && !QUOTE_MARKS_RE.test(line.raw) && !SENTENCE_END_RE.test(line.raw)
+      && colonHeadLeftOk(line.raw)) {
+      // 无 `#` 的冒号标题：整行参与判断；纯正文句子/对白因左侧非标题式、含引号或句末标点而不会命中。
       candidate = line.raw;
     } else {
       continue;
@@ -224,14 +243,15 @@ function runOrdinalSequenceCn(text) {
  */
 function runListOfThreeEn(text) {
   const hits = [];
-  // 只匹配恰好三项（CR-22）：
+  // 只匹配恰好三项（CR-22 / NR-14）：
   //  · 前面不能紧邻 `, `——避免从 `apples, bananas, oranges, and pears` 中间截出后三项；
-  //  · 最后一项不能是「冠词 + 名词」的开头（`a notebook`）——避免 `pens, paper and a`
-  //    这种把第三个词当成冠词的半截匹配；`a/an/the` 作为完整项（后面不是另一个词）仍允许。
+  //  · 第二/第三项允许可选冠词（`a map, a compass, and a flashlight` / `pens, paper and a notebook`），
+  //    旧实现把冠词当"半截第三项"排除，导致合法三项并列漏报；
+  //  · 第三项后不得紧跟 `,` 或 ` and `——避免 `A, B and C and D` / 四项并列误报前三项。
   const word = "[A-Za-z][A-Za-z'’\\-]*";
-  const third = "(?!(?:a|an|the)\\s+[A-Za-z])" + word;
+  const article = "(?:(?:a|an|the)\\s+)?";
   const re = new RegExp(
-    `(?<!,\\s)\\b${word},\\s+${word}(?:,\\s+and\\s+|\\s+and\\s+)${third}\\b`,
+    `(?<!,\\s)\\b${word},\\s+${article}${word}(?:,\\s+and\\s+|\\s+and\\s+)${article}${word}\\b(?!\\s*(?:,|\\band\\b))`,
     'g',
   );
   for (const m of text.matchAll(re)) {

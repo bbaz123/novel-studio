@@ -322,18 +322,25 @@ run('层规格常量单点核对（entityCap / continuation 上限）', process.
       const m = src.match(new RegExp(`const ${name} = \\[([^\\]]*)\\]`));
       return m ? [...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]) : [];
     };
-    // 合法**输入**只有这三张路由表。
+    // 合法**输入** = 三张路由表 + render() 直接处理的顶层视图（writing/review）。
     // ⚠️ 不能把 `state.view = 'xxx'` 也算进来——那是 goView 的**输出**：
     // goView 内部就有 `state.view = 'ai-board'` 一行，早先把它当作合法输入，
     // 于是 goView('ai-board') 这个错误写法被判为合法，检查形同虚设（阴性对照抓到的）。
-    const known = new Set([...listOf('SETTINGS_VIEWS'), ...listOf('AI_VIEWS'), ...listOf('HOME_AI_VIEWS')]);
+    // 第五轮：`goView('writing')` / `goView('review')` 走 goView 的 else 分支直接切到
+    // render() 的顶层视图（render switch 的 case 'writing' / case 'review'）——它们是
+    // 真实存在的合法视图，之前的白名单漏列导致 verify-all 误报；这里显式列出（不是放宽，
+    // 'ai-board' 等输出名依然会被判错）。
+    const TOP_LEVEL_VIEWS = ['writing', 'review'].filter((v) => new RegExp(`case '${v}':`).test(src));
+    const known = new Set([
+      ...listOf('SETTINGS_VIEWS'), ...listOf('AI_VIEWS'), ...listOf('HOME_AI_VIEWS'), ...TOP_LEVEL_VIEWS,
+    ]);
     const called = [...new Set([...src.matchAll(/goView\('([^']+)'\)/g)].map((m) => m[1]))];
     const unknown = called.filter((v) => !known.has(v));
     results.push({
       label: '前端视图路由一致（goView 的视图名都有定义）',
       status: unknown.length ? FAIL : OK,
       evidence: unknown.length
-        ? `未在 SETTINGS_VIEWS/AI_VIEWS/HOME_AI_VIEWS 中: ${unknown.join(', ')}`
+        ? `未在 SETTINGS_VIEWS/AI_VIEWS/HOME_AI_VIEWS/TOP_LEVEL_VIEWS 中: ${unknown.join(', ')}`
         : `${called.length} 个视图名均有定义`,
       cmd: `grep -n "goView('" public/app.js`,
     });

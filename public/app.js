@@ -185,6 +185,9 @@ const state = {
   // 与 pendingProposalSelection 分开：设定决策要随 adopt 原子提交，或交给 revise 生成新变更集。
   pendingCanonSelection: null,
   pendingCanonRevise: null,
+  // N-07：当前审稿报告弹窗对应的设定草稿 id（来自「AI 写作结果 → 先审稿再应用」）。
+  // 关掉报告弹窗（放弃审稿）时由 closeModal 统一 discard；继续修稿前先撤销该标记。
+  reviewReportAbandon: null,
   // 蓝图确认框的可选/额外字段（new_foreshadow、side_touches 与模型多输出的字段）：确认时原样保留。
   pendingBlueprintExtras: null,
   // 本次写作进行中的草稿设定变更（供质检/修复提示词引用；写作收尾时清空）。
@@ -859,10 +862,12 @@ function enhanceModalGenFill() {
  * 仍要"点外面就关"的弹窗（纯信息/预览类）显式传 `protectedBackdrop: false` ——
  * 关闭判定见全局 click 处理器里的 data-modal-backdrop 分支。
  */
-function openModal({ title, body, footer = '', large = false, protectedBackdrop = true, stack = false } = {}) {
+function openModal({ title, body, footer = '', large = false, protectedBackdrop = true, stack = false, kind = '' } = {}) {
   const root = $('#modal-root');
   if (!Array.isArray(state.modalStack)) state.modalStack = [];
-  const opts = { title, body, footer, large, protectedBackdrop };
+  // R5-04：`kind` 是弹窗身份（目前只有差异预览用 'diff-preview'）。closeModal 靠它区分
+  // 「真正关掉差异预览 → 放弃候选 / discard 设定草稿」与「关掉无关弹窗 → 什么都不动」。
+  const opts = { title, body, footer, large, protectedBackdrop, kind: String(kind || '') };
   // 叠加弹窗（2026-10-18 报障）：点「模型/人工/结构对照」不能再把审稿报告顶掉。
   // 只有显式 stack:true 的调用才入栈；其余弹窗仍是"替换"语义（避免旧弹窗在关闭后突然复活）。
   if (stack && root && root.innerHTML.trim() && state.currentModal) state.modalStack.push(state.currentModal);
@@ -906,7 +911,15 @@ function modalDirty() {
   try { return JSON.stringify(collectModalData(root)) !== state.modalBaseline; } catch (_) { return false; }
 }
 
-function closeModal() {
+function closeModal(opts = {}) {
+  // R4-08：合并相关弹窗（冲突框/明确覆盖确认/重放预览）在 closeModal 之后还要保留 pendingReviewDiff，
+  // 传 keepReviewCanon=true 表示「这份候选与它的设定草稿仍在用」，不得在这里 discard。
+  // R5-04：更根本的判据是「关掉的是哪个弹窗」——只有 showReviewDiff 打开的差异预览弹窗
+  // （kind='diff-preview'）被真正关闭，才算放弃待合并候选；默认审稿工作区里候选活在内存中、
+  // 根本没有差异预览弹窗，关掉质量档案/修稿存档/任意其他弹窗都不得清候选或 discard 设定草稿。
+  const keepReviewCanon = !!(opts && opts.keepReviewCanon === true);
+  const closingModal = state.currentModal;
+  const closingDiffPreview = !!(closingModal && closingModal.kind === 'diff-preview');
   if (state.pendingAIInstruction) {
     const resolve = state.pendingAIInstruction;
     state.pendingAIInstruction = null;
@@ -944,7 +957,11 @@ function closeModal() {
   // N6：这两个此前漏在 closeModal 之外——取消后残留闭包（pendingAIApply 还攥着已脱离文档的 editor）。
   // 所有 pending* 都必须在同一个边界收口，否则"某条路径忘了清"就变成长期泄漏。
   state.pendingAIApply = null;
-  state.pendingReviewDiff = null;
+  // R4-08：关闭差异预览（「放弃修改」/✕/Esc）且**没有**合并成功时，随候选保留的设定草稿
+  // 已没有任何消费入口 → 立即 discard，不再留下孤儿 draft。合并成功时 consumePendingDiff 已先清空
+  // pendingReviewDiff（草稿随 adopt 应用/落库），这里自然不触发。
+  // R5-04：这段弃置必须放在叠加层判定之后，且只认「被关掉的是差异预览弹窗」——
+  // 旧实现无条件在 closeModal 开头清 pendingReviewDiff，工作区开着时关任何无关弹窗都会误伤候选。
   // 采纳冲突确认框被 ✕ / 点遮罩关掉时，等在那里的 Promise 必须有个结局，
   // 否则这条采纳流程会永远挂着（作者看不到任何后续提示）。按"先不写"处理。
   if (state.pendingAdoptConflict) {
@@ -960,6 +977,19 @@ function closeModal() {
     state.pendingOldContent = null;
     try { if (pendingOld.resolve) pendingOld.resolve(true); } catch (_) { /* 收口失败不影响关弹窗 */ }
   }
+  // R5-04 补充：合并冲突框 / 明确覆盖确认被 ✕ / Esc / 遮罩关闭时，等在框上的 Promise 也必须收口为「取消」，
+  // 否则 mergeReviewDiff 会永远挂在 await 上（作者看到"点了没反应"、也没有任何提示）。
+  // 这里只收口 Promise，不消费候选：这两个弹窗不是差异预览弹窗，pendingReviewDiff 原样保留，可再次点合并。
+  if (state.pendingMergeConflict) {
+    const waitConflict = state.pendingMergeConflict;
+    state.pendingMergeConflict = null;
+    try { if (waitConflict.resolve) waitConflict.resolve('cancel'); } catch (_) { /* 收口失败不影响关弹窗 */ }
+  }
+  if (state.pendingMergeForce) {
+    const waitForce = state.pendingMergeForce;
+    state.pendingMergeForce = null;
+    try { if (waitForce.resolve) waitForce.resolve(false); } catch (_) { /* 收口失败不影响关弹窗 */ }
+  }
   // 弹窗关闭闸的状态同理：必须在同一处清空，否则下一个弹窗会继承上一个的快照/保护位。
   state.modalBaseline = null;
   state.modalProtected = false;
@@ -971,6 +1001,28 @@ function closeModal() {
     state.currentModal = previous;
     paintModal(previous);
     return;
+  }
+  // N-07：放弃审稿（关掉审稿报告弹窗）时，随「先审稿再应用」链保留的设定草稿已无人消费 → 立即 discard，
+  // 避免 draft 变更集成孤儿、待确认选择残留（继续修稿的 refineByChecklist 会在关窗前先撤销该标记）。
+  const abandon = state.reviewReportAbandon;
+  state.reviewReportAbandon = null;
+  if (abandon) {
+    const abandonId = Number(abandon.changeSetId) || 0;
+    const closingDiff = state.pendingReviewDiff;
+    if (abandonId > 0 && !(closingDiff && Number(closingDiff.canonChangeSetId) === abandonId)) {
+      discardCanonDraftSet(abandonId);
+      // R5-04：若运行上下文/本地可恢复记录里还挂着这份被放弃的草稿，一并清掉引用（否则 review-open / 刷新恢复又会带回旧 id）。
+      clearRevisionCanonRefs(abandonId);
+    }
+    state.pendingReview = null;
+    state.pendingCanonSelection = null;
+    state.pendingCanonRevise = null;
+  }
+  // R4-08 / R5-04：只有**真正关闭差异预览弹窗**才放弃待合并候选（并 discard 随候选保留的设定草稿）；
+  // keepReviewCanon（合并冲突框/明确覆盖/重放/「撤销一处」重建）表示候选仍在用，跳过。
+  // 返回写作台（reviewWorkspaceBack）与关闭任何其他弹窗都不走这里：候选与草稿原样保留。
+  if (closingDiffPreview && !keepReviewCanon) {
+    abandonPendingReviewDiff();
   }
   state.currentModal = null;
   $('#modal-root').innerHTML = '';
@@ -4189,14 +4241,28 @@ function revisionRunStoreSave(ctx, finalized) {
     const TR = revisionTraceModule();
     const at = new Date().toISOString();
     const trace = TR ? TR.buildTraceEvents(finalized, { round: revisionRepairRoundOf(ctx), timestamp: at }) : [];
+    const chapterId = Number(ctx.chapterId) || 0;
+    const workId = Number(state.workId || (state.work && state.work.id)) || 0;
+    const canonChangeSetId = Number((ctx.canonChangeSet && ctx.canonChangeSet.id) || (ctx.diffArgs && ctx.diffArgs.canonChangeSetId) || 0) || 0;
+    // R5-04（新一轮覆盖 / 刷新收口）：这次落盘会覆盖同一章的上一条运行记录。旧记录还挂着另一份设定草稿时：
+    //   · 内存里的待合并候选正在用旧草稿 → 不在这里 discard（等新一轮 prime 覆盖旧候选时统一收口，避免重复 discard）；
+    //   · 否则只有**落盘真的成功**（旧记录被覆盖、旧候选从此不可恢复）才 discard 旧草稿并清旧引用；
+    //   · 落盘失败（配额/过大）时旧记录仍在、刷新还能恢复旧候选 → 旧草稿必须保留（不盲目 discard）。
+    const oldRec = chapterId ? revisionRunStoreLoad(chapterId) : null;
+    const oldCanonId = Number(oldRec && oldRec.canon_change_set_id) || 0;
     const rec = S.serialize({
       runId: finalized.candidate && finalized.candidate.revision_run_id,
-      workId: Number(state.workId || (state.work && state.work.id)) || 0,
-      chapterId: Number(ctx.chapterId) || 0,
+      workId,
+      chapterId,
       reviewId: Number(ctx.reviewId) || null,
       baseHash: finalized.candidate && finalized.candidate.original_hash,
       candidateText: ctx.patched.text,
       patches: ctx.patched.applied,
+      // NR-22：草稿设定变更集与作者决策一起落本地记录——刷新恢复后的合并仍携带 canon（不静默丢失）。
+      canonChangeSetId,
+      canonDecisions: Array.isArray(ctx.canonDecisions)
+        ? ctx.canonDecisions
+        : (Array.isArray(ctx.diffArgs && ctx.diffArgs.canonDecisions) ? ctx.diffArgs.canonDecisions : []),
       semanticByIssue: ctx.semanticByIssue || {},
       semanticRuns: Number(ctx.semanticRuns) || 0,
       status: finalized.status,
@@ -4204,7 +4270,13 @@ function revisionRunStoreSave(ctx, finalized) {
       trace,
       at,
     });
-    return S.save(localStorage, rec);
+    const saved = S.save(localStorage, rec);
+    if (saved && saved.ok === true && oldCanonId > 0 && oldCanonId !== canonChangeSetId
+      && !pendingReviewDiffHoldsCanon(oldCanonId)) {
+      discardCanonDraftSet(oldCanonId);
+      clearRevisionCanonRefs(oldCanonId, chapterId);
+    }
+    return saved;
   } catch (_) { return { ok: false, reason: 'EXCEPTION' }; }
 }
 
@@ -4218,8 +4290,18 @@ function revisionRunStoreLoad(chapterId) {
 function revisionRunStoreClear(chapterId) {
   const S = revisionRunStoreModule();
   if (!S) return false;
+  const cid = Number(chapterId) || 0;
   const workId = Number(state.workId || (state.work && state.work.id)) || 0;
-  return S.clear(localStorage, workId, chapterId);
+  // R5-04（清理收口）：清掉本地恢复记录 = 这份旧候选不再可恢复。记录挂着的设定草稿若没有内存候选
+  // 在用，就一并 discard 并清旧引用；内存候选还在用同一草稿时保留（等差异预览关闭收口）。
+  const oldRec = cid ? S.load(localStorage, workId, cid) : null;
+  const oldCanonId = Number(oldRec && oldRec.canon_change_set_id) || 0;
+  const ok = S.clear(localStorage, workId, cid);
+  if (ok && oldCanonId > 0 && !pendingReviewDiffHoldsCanon(oldCanonId)) {
+    discardCanonDraftSet(oldCanonId);
+    clearRevisionCanonRefs(oldCanonId, cid);
+  }
+  return ok;
 }
 
 function revisionArchiveModule() {
@@ -4393,7 +4475,9 @@ async function archiveReviewVersions(ctx, input = {}) {
  * 安全边界（与 §11.2 一致）：
  *   · 底稿变了 → `BASE_STALE`，**不复用候选**，也不复活任何授权（只提示"重新修稿"）；
  *   · 已用掉的付费复验额度随记录一起恢复（`semanticRuns`），刷新不给新额度；
- *   · 恢复后仍要重跑一次统一终审（用存下来的语义结论 + 当前底稿），所以结论不会被"存档"固化。
+ *   · 恢复后仍要重跑一次统一终审（用存下来的语义结论 + 当前底稿），所以结论不会被"存档"固化；
+ *   · R5-04：恢复只读本地记录、**不** discard 关联设定草稿——记录仍可恢复旧候选，恢复后的合并还要用这份草稿
+ *     （真正收口只发生在差异预览被关闭、或记录被新轮次覆盖/清理时，见 revisionRunStoreSave/Clear）。
  */
 async function reviewWorkspaceRestoreRun() {
   const S = revisionRunStoreModule();
@@ -4443,10 +4527,17 @@ async function reviewWorkspaceRestoreRun() {
     diffArgs: {
       oldText: currentText, newText: restored.candidate, checklist: finalized.rows.length,
       chapterId, findings, notice: `已从本地记录恢复（${fmtTraceTime(restored.at)}）：底稿未变，结论已按当前底稿重算`,
+      // NR-22：恢复的设定变更集 id 与作者决策要带回差异预览/合并请求（否则合并丢 canon）。
+      ...(Number(restored.canonChangeSetId) > 0
+        ? { canonChangeSetId: Number(restored.canonChangeSetId), canonDecisions: Array.isArray(restored.canonDecisions) ? restored.canonDecisions : [] }
+        : {}),
     },
     snapshot: revisionSnapshotFor(currentText, chapterId),
     semantic: finalized.semantic, closure: finalized.closure, finalized,
     autoRepair: null, semanticRuns: restored.semanticRuns, reviewId: rec && rec.review_id,
+    // 恢复后再次落本地记录/重算时继续带上 canon 选择。
+    canonDecisions: Array.isArray(restored.canonDecisions) ? restored.canonDecisions : [],
+    canonChangeSet: Number(restored.canonChangeSetId) > 0 ? { id: Number(restored.canonChangeSetId) } : null,
     // 恢复的运行没有"哪些候选已经验过"的记录：按 semanticRuns 补一次身份，避免刷新后凭空多送一次付费复验。
     verifiedHashes: Number(restored.semanticRuns) >= 1 && restored.candidate
       ? [contentHashOf(restored.candidate)]
@@ -10419,15 +10510,22 @@ function buildAIWriteRepairPrompt(article, issues, blueprint, targetWords, opts 
     : '（无）';
   const canonSet = opts.canonChangeSet || (state.activeCanonDraft && state.activeCanonDraft.changeSet) || null;
   const canonChanges = opts.canonChanges || (state.activeCanonDraft && state.activeCanonDraft.changes) || null;
-  const canonBlock = canonChangeBlockText(canonSet, canonChanges);
+  const canonDecisions = Array.isArray(opts.canonDecisions) ? opts.canonDecisions : null;
+  const canonBlock = canonChangeBlockText(canonSet, canonChanges, canonDecisions, { usage: 'revise' });
   const genreBlock = aiContextGenreBlockText();
+  // NR-19：有草稿正典时不能同时要求「不得新增正文与设定里没有的事实或设定」——草稿正典里的新设定
+  // 尚未写进旧上下文/设定库，固定禁令会让修稿把正文里的草稿正典改回旧设定（与 buildAIRevisionPrompt 同口径）。
+  const repairRuleLine = canonBlock
+    ? '修稿只修下面列出的问题：以本次草稿正典为准——不得新增草稿正典没有的设定或事实，也不得因为旧上下文与本块不同就把正文改回旧设定，不得提前写后续章内容。'
+      + '不要把有功能的闲笔、玩梗、搞笑、腹黑、支线触点、未闭合伏笔当成低质量冗余删掉；拿不准就保留。'
+    : '修稿只修下面列出的问题：不得新增正文与设定里没有的事实或设定，不得提前写后续章内容。'
+      + '不要把有功能的闲笔、玩梗、搞笑、腹黑、支线触点、未闭合伏笔当成低质量冗余删掉；拿不准就保留。';
   return [
     '请修复下面这篇章节正文中质检发现的硬伤，输出修复后的完整正文（不要输出【成文】等前缀，不要解释）。',
     `整章正文以纯文本计不少于 ${targetWords} 字；修复时其余内容尽量保持原样，不要推倒重写。`,
     // 2026-12-19（契约 §7）：修稿不得新增事实/设定（新增设定由成文后的"AI 设定提取"另行记录）；
     // 有功能的闲笔/玩梗/腹黑/支线触点/未闭合伏笔不得当低价值冗余删掉。
-    '修稿只修下面列出的问题：不得新增正文与设定里没有的事实或设定，不得提前写后续章内容。'
-      + '不要把有功能的闲笔、玩梗、搞笑、腹黑、支线触点、未闭合伏笔当成低质量冗余删掉；拿不准就保留。',
+    repairRuleLine,
     `题材边界（唯一内容硬门禁）：${GENRE_BOUNDARY_CORE_TEXT}`,
     ...(genreBlock ? [genreBlock] : []),
     '',
@@ -11702,8 +11800,14 @@ function longTextKindMeta(kind, opts) {
     case 'repair_full':
       return {
         label: '修复硬伤', tier: 'quality', job: true,
-        probe: (text) => [{ role: 'user', content: buildAIWriteRepairPrompt(text, o.issues || [], o.blueprint, o.targetWords || 0) }],
-        prompt: (text, seg) => buildAIWriteRepairPrompt(text, o.issues || [], o.blueprint, o.targetWords || 0, seg ? { segment: seg } : {}),
+        // NR-19：与 revision_full 一致——草稿正典 + 作者 decisions 随修复提示词透传（分段与单请求同口径）。
+        probe: (text) => [{ role: 'user', content: buildAIWriteRepairPrompt(text, o.issues || [], o.blueprint, o.targetWords || 0, {
+          canonChangeSet: o.canonChangeSet || null, canonChanges: o.canonChanges || null, canonDecisions: o.canonDecisions || [],
+        }) }],
+        prompt: (text, seg) => buildAIWriteRepairPrompt(text, o.issues || [], o.blueprint, o.targetWords || 0, {
+          ...(seg ? { segment: seg } : {}),
+          canonChangeSet: o.canonChangeSet || null, canonChanges: o.canonChanges || null, canonDecisions: o.canonDecisions || [],
+        }),
         parse: (seg, raw) => {
           const finalText = parseAIWritingOutput(raw).finalText || '';
           if (!finalText.trim()) throw new Error('修复结果为空（该片将标为失败并可续跑）');
@@ -12449,6 +12553,23 @@ function canonReviewSelectionOf(info) {
 }
 
 /**
+ * N-07：审稿链失败/取消/放弃后，随链保留的设定草稿已没有消费入口 → discard 并清掉残留决策。
+ * 只处理确实带着草稿的审稿 info；普通审稿（无草稿）是 no-op。
+ */
+function abandonCanonReviewDraft(info) {
+  const id = Number((info && info.canonChangeSet && info.canonChangeSet.id)
+    || (info && info.canonChangeSetId)) || 0;
+  if (id > 0) discardCanonDraftSet(id);
+  if (id > 0 || state.reviewReportAbandon) {
+    state.pendingCanonSelection = null;
+    state.pendingCanonRevise = null;
+  }
+  if (state.reviewReportAbandon && (id <= 0 || Number(state.reviewReportAbandon.changeSetId) === id)) {
+    state.reviewReportAbandon = null;
+  }
+}
+
+/**
  * 清理不再使用的草稿变更集（fire-and-forget；失败不影响主流程）。
  * 用于：结果弹窗取消/关闭、重新生成、写作管线异常/取消时——旧实现从不调用 discard，
  * draft 变更集在库里无限累积（CR-29）。审稿/采纳失败/修订失败路径不清理（保留草稿与重试入口）。
@@ -12460,6 +12581,80 @@ function discardCanonDraftSet(changeSetId) {
     Promise.resolve(api(`/novel/canon/change-sets/${id}/discard`, { method: 'POST' }))
       .catch(() => { /* 清理失败不阻断主流程：草稿留在库里，可下次清理 */ });
   } catch (_) { /* 同步异常同样不阻断 */ }
+}
+
+/** 当前待合并候选是否仍在使用某个设定草稿 id（判断旧草稿是否已无消费入口）。 */
+function pendingReviewDiffHoldsCanon(canonId) {
+  const id = Number(canonId) || 0;
+  if (!(id > 0)) return false;
+  return Number(state.pendingReviewDiff && state.pendingReviewDiff.canonChangeSetId) === id;
+}
+
+/**
+ * 清掉修稿运行里指向某个"已放弃/已消费"设定草稿的引用（R5-04）。
+ *
+ * 为什么必须清：差异预览放弃时 discardCanonDraftSet 只丢掉了服务端的草稿，但
+ * `pendingRevisionClosure.diffArgs`（以及可刷新恢复的本地运行记录）仍留着同一个
+ * canonChangeSetId：之后 `review-open` 重开又会把它 prime 进 `pendingReviewDiff`，
+ * 合并时 adopt 携带已丢弃的 `canon_change_set_id` → 服务端 409（草稿不存在/已处理）。
+ * 合并成功（草稿随 adopt 消费、不再可复用）同理，所以合并成功路径也调用这里。
+ *
+ * 只清与 changeSetId 对得上的引用：同一时刻别的运行/别的草稿不能被误清。
+ * 这里**不**调用 discard（调用方自己决定是丢弃还是已消费）。
+ */
+function clearRevisionCanonRefs(changeSetId, chapterId = 0) {
+  const id = Number(changeSetId) || 0;
+  if (!(id > 0)) return false;
+  let cleared = false;
+  const ctx = state.pendingRevisionClosure;
+  if (ctx && typeof ctx === 'object') {
+    const d = ctx.diffArgs && typeof ctx.diffArgs === 'object' ? ctx.diffArgs : null;
+    const refIds = [
+      Number(d && d.canonChangeSetId) || 0,
+      Number(ctx.canonChangeSet && ctx.canonChangeSet.id) || 0,
+      Number(ctx.canonChangeSetId) || 0,
+    ];
+    if (refIds.includes(id)) {
+      if (d) { d.canonChangeSetId = null; d.canonDecisions = []; }
+      ctx.canonChangeSet = null;
+      ctx.canonChangeSetId = null;
+      ctx.canonDecisions = [];
+      cleared = true;
+    }
+  }
+  // 刷新恢复副本（本地运行记录）：只改 canon 两个字段，候选、逐条结论与复验额度原样保留。
+  const S = revisionRunStoreModule();
+  const cid = Number(chapterId) || Number(ctx && ctx.chapterId) || 0;
+  if (S && cid) {
+    const rec = revisionRunStoreLoad(cid);
+    if (rec && Number(rec.canon_change_set_id) === id) {
+      const saved = S.save(localStorage, { ...rec, canon_change_set_id: 0, canon_decisions: [] });
+      if (saved && saved.ok) cleared = true;
+    }
+  }
+  return cleared;
+}
+
+/**
+ * 真正放弃待合并候选（R4-08 / R5-04）：只由「差异预览弹窗被关闭且没有 keepReviewCanon」触发。
+ * 清 pendingReviewDiff、discard 随候选保留的设定草稿，并清掉运行上下文与本地恢复记录里的 canon 引用。
+ * 返回被丢弃的设定草稿 id（没有则 0）。
+ */
+function abandonPendingReviewDiff() {
+  const closingDiff = state.pendingReviewDiff;
+  if (!closingDiff) return 0;
+  state.pendingReviewDiff = null;
+  const ctx = state.pendingRevisionClosure;
+  const d = ctx && ctx.diffArgs && typeof ctx.diffArgs === 'object' ? ctx.diffArgs : null;
+  // 候选与 diffArgs 属于同一章时，diffArgs 里的草稿 id 也算本次要放弃的（避免不一致状态留下孤儿引用）。
+  const sameChapter = Boolean(d) && Number(d.chapterId) === Number(closingDiff.chapterId);
+  const canonId = Number(closingDiff.canonChangeSetId) || (sameChapter ? Number(d.canonChangeSetId) || 0 : 0);
+  if (!(canonId > 0)) return 0;
+  discardCanonDraftSet(canonId);
+  state.pendingCanonSelection = null;
+  state.pendingCanonRevise = null;
+  clearRevisionCanonRefs(canonId, closingDiff.chapterId);
+  return canonId;
 }
 
 const CANON_CHANGE_PROTOCOL_TEXT = [
@@ -13498,6 +13693,13 @@ function canonChangeSetPanelHtml(changeSet, meta = {}) {
     ? `<div class="redline-scan warn">${notes.map((t) => `<div>${esc(t)}</div>`).join('')}</div>`
     : '';
   if (!cs || !items.length) return notesHtml;
+  // N-07：adopt 失败后重开结果弹窗时，把上次收集的设定决策（accept/reject/edit + 编辑值 + 备注）回填进面板，
+  // 否则重开后的弹窗只剩 AI 原始值，作者改过的设定决策会在重试入口里悄悄丢失。
+  const decById = new Map();
+  for (const d of (Array.isArray(meta.canonDecisions) ? meta.canonDecisions : [])) {
+    const id = Number(d && d.item_id);
+    if (id > 0 && !decById.has(id)) decById.set(id, d);
+  }
   const rows = items.map((it, idx) => {
     const itemId = Number(it && it.id) || 0;
     const opLabel = CANON_OP_LABELS[String((it && it.op) || '')] || String((it && it.op) || '修改');
@@ -13506,15 +13708,21 @@ function canonChangeSetPanelHtml(changeSet, meta = {}) {
     const before = canonItemBefore(it);
     const after = canonItemAfter(it);
     const afterJson = (() => { try { return JSON.stringify(after); } catch (_) { return '{}'; } })();
-    const rawAction = ['accept', 'reject', 'edit'].includes(String(it && it.author_action || '')) ? String(it.author_action) : 'accept';
+    const dec = decById.get(itemId) || null;
+    const decAction = dec && ['accept', 'reject', 'edit'].includes(String(dec.action)) ? String(dec.action) : '';
+    const rawAction = decAction || (['accept', 'reject', 'edit'].includes(String(it && it.author_action || '')) ? String(it.author_action) : 'accept');
     // CR-10：remove 项在服务端不能通过 edit 变成“保留/改写”（会 400 EDIT_NOT_SUPPORTED）；
     // 界面不提供“编辑后接受”，要保留对象请明确选择“拒绝”。
     const canEditItem = String((it && it.op) || '') !== 'remove';
     const action = canEditItem ? rawAction : (rawAction === 'edit' ? 'accept' : rawAction);
-    const editVal = it && it.author_value_json
-      ? (typeof it.author_value_json === 'string' ? it.author_value_json : JSON.stringify(it.author_value_json))
-      : afterJson;
-    const noteVal = String((it && it.author_note) || '');
+    const editVal = dec && dec.value !== undefined
+      ? (typeof dec.value === 'string' ? dec.value : JSON.stringify(dec.value))
+      : (it && it.author_value_json
+        ? (typeof it.author_value_json === 'string' ? it.author_value_json : JSON.stringify(it.author_value_json))
+        : afterJson);
+    const noteVal = dec && dec.note !== undefined
+      ? String(dec.note || '')
+      : String((it && it.author_note) || '');
     const evidence = String((it && it.evidence) || '').slice(0, 400);
     return `<div class="canon-item" data-canon-item data-item-id="${itemId}" data-seq="${Number.isFinite(Number(it && it.seq)) ? Number(it.seq) : idx}">
       <div class="row" style="gap:6px;align-items:center;flex-wrap:wrap">
@@ -13563,6 +13771,7 @@ function captureCanonSelection() {
     return { ok: true, changeSetId: Number(cs.id) || null, decisions: items.map((it) => ({ item_id: Number(it.id), action: 'accept' })) };
   }
   const decisions = [];
+  const itemsById = new Map(items.map((it) => [Number(it.id), it]));
   for (const row of rows) {
     const itemId = Number(row.dataset && row.dataset.itemId);
     if (!itemId) continue;
@@ -13570,10 +13779,17 @@ function captureCanonSelection() {
     const action = ['accept', 'reject', 'edit'].includes(String(actionEl && actionEl.value)) ? String(actionEl.value) : 'accept';
     const noteEl = row.querySelector ? row.querySelector('[data-canon-note]') : null;
     const note = String((noteEl && noteEl.value) || '').trim();
+    // NR-21：修订后重开弹窗会回填 author_note（author_action='note'）；作者没改备注就再点采纳时，
+    // 同一个备注不得以 action:'note' 重复提交（否则 revise 与 apply 各写一条 setting_feedback）。
+    // 只有备注被改过（或原本不是 note 决策）才重新发 note；未改动按普通 accept 提交。
+    const prev = itemsById.get(itemId) || null;
+    const prevAction = String((prev && prev.author_action) || '');
+    const prevNote = String((prev && prev.author_note) || '').trim();
+    const noteUnchanged = prevAction === 'note' && prevNote === note;
     // 2026-12-19（CR-28）：后端只在 reject/edit/note 时写 setting_feedback（accept 的备注只落 item 不进反馈）。
     // 面板写明"会记入设定反馈"，所以「接受 + 备注」必须改发 action:'note'——
     // 后端对 note 的语义就是照常应用 + 写反馈（revise 也会把它带进新集与 feedback）。
-    const effectiveAction = action === 'accept' && note ? 'note' : action;
+    const effectiveAction = action === 'accept' && note && !noteUnchanged ? 'note' : action;
     const d = { item_id: itemId, action: effectiveAction };
     if (effectiveAction === 'edit') {
       const valEl = row.querySelector ? row.querySelector('[data-canon-value]') : null;
@@ -13583,7 +13799,8 @@ function captureCanonSelection() {
       catch (_) { return { ok: false, changeSetId: Number(cs.id) || null, decisions: [], error: `第 ${itemId} 项的“修改后 JSON”不是合法 JSON，请修正后再提交` }; }
       d.value = parsed;
     }
-    if (note) d.note = note;
+    // NR-21：未改动的备注不再随决策重复提交（保留在 item 上，不重复写反馈）。
+    if (note && !noteUnchanged) d.note = note;
     decisions.push(d);
   }
   return { ok: true, changeSetId: Number(cs.id) || null, decisions };
@@ -13674,6 +13891,14 @@ function showAIWritingResult(article, scan, proposals, targetWords, jobId, meta 
       : null;
     // 新一轮结果 = 新一次勾选/设定决策：清掉上一轮可能的暂存，避免"上一轮的决定"被本轮采纳。
     state.pendingProposalSelection = null;
+    // N-07：adopt 失败后重开同一结果弹窗时，state.pendingCanonSelection 里是上次收集的决策
+    // （applyAIWritingArticle 还原、带章号）。先把它交给面板回填（DOM 接管），再清空全局暂存。
+    const preservedCanonDecisions = (() => {
+      const sel = state.pendingCanonSelection;
+      if (!sel || !canonChangeSet) return null;
+      if (Number(sel.changeSetId) !== Number(canonChangeSet.id)) return null;
+      return Array.isArray(sel.decisions) ? sel.decisions : null;
+    })();
     state.pendingCanonSelection = null;
     state.pendingCanonRevise = null;
     const canonItemsCount = canonChangeSet && Array.isArray(canonChangeSet.items) ? canonChangeSet.items.length : 0;
@@ -13689,7 +13914,7 @@ function showAIWritingResult(article, scan, proposals, targetWords, jobId, meta 
         ${articleLengthHint(article, targetWords, meta.lengthStatus)}
         ${deferredNoteHtml(meta.deferred)}
         ${redlineScanSummaryHtml(scan)}
-        ${canonChangeSetPanelHtml(canonChangeSet, meta)}
+        ${canonChangeSetPanelHtml(canonChangeSet, preservedCanonDecisions ? { ...meta, canonDecisions: preservedCanonDecisions } : meta)}
         <div id="continuity-guard-slot"></div>
         ${proposalsSummaryHtml(proposals)}
         <div class="muted mt-8">请选择如何应用到正文：</div>`,
@@ -13981,6 +14206,7 @@ async function runArticleReview(info) {
   // 而"接回进度"这条路上 info.article 可能因为取不到正文而为空（第四轮改动引入的新可能）。
   if (!String(info && info.article || '').trim()) {
     toast('没有拿到这一章的正文，未发起审稿：请切到该章确认正文已保存后重试', 'error');
+    abandonCanonReviewDraft(info);
     return;
   }
   // R08 草稿链（AI 写作结果 →「先审稿再应用」）：差异里的"原文"是草稿，不是章节正文。
@@ -14113,6 +14339,8 @@ async function runArticleReview(info) {
       toast('审稿报告格式异常，已保存原文供回看（可在章节里点「查看上次审稿」）', 'error');
       // 解析失败也已在 chapter_reviews 存了原文，任务产出已归档 → 标记已应用，恢复条不再重复提示。
       markJobApplied(reviewData && reviewData.job_id);
+      // N-07：审稿链到此结束（无报告可继续），随链保留的设定草稿一并清理。
+      abandonCanonReviewDraft(info);
       return;
     }
     // 抢救出来的报告要主动说明，避免用户以为 AI 真的漏报了几条。
@@ -14123,6 +14351,8 @@ async function runArticleReview(info) {
     showReviewReport(report);
   } catch (e) {
     if (!e.cancelled) toast('审稿失败：' + e.message, 'error');
+    // N-07：审稿失败/取消后没有报告可继续 → 随链保留的设定草稿清理掉（避免 draft 孤儿）。
+    abandonCanonReviewDraft(info);
   }
 }
 
@@ -14238,6 +14468,12 @@ function reviewFindingsAuditHtml(audit) {
 }
 
 function showReviewReport(review) {
+  // N-07：这份审稿报告若来自「AI 写作结果 → 先审稿再应用」，则关联一个设定草稿变更集；
+  // 作者关闭报告（放弃审稿）时由 closeModal 清理该草稿。没有草稿的普通审稿/回看报告不挂标记。
+  const pendingInfo = state.pendingReview && state.pendingReview.info ? state.pendingReview.info : null;
+  const reviewDraftId = Number((pendingInfo && pendingInfo.canonChangeSet && pendingInfo.canonChangeSet.id)
+    || (pendingInfo && pendingInfo.canonChangeSetId)) || 0;
+  state.reviewReportAbandon = reviewDraftId > 0 ? { changeSetId: reviewDraftId } : null;
   const RC = reviewContract();
   // 旧报告（无 schema_version）在展示前做一次**惰性迁移**：生成 LEGACY-<review_id>-<n> 稳定 id，
   // 只允许查看与人工选择 —— 缺证据这件事必须显示出来，不能被"看起来能勾选"掩盖。
@@ -14577,6 +14813,22 @@ async function startRevisionQualityAudit(chapterId) {
 }
 
 async function refineByChecklist() {  const { info, review, confirmedOverride, confirmedIdsOverride } = state.pendingReview || {};
+  // R4-08：审稿报告关闭后，这条链的设定草稿只能靠「差异预览合并」或「明确放弃」收口。
+  // 记下草稿 id：失败/取消/提前中止出口由 abandonRevisionCanonDraft 统一 discard，不留给孤儿 draft。
+  const canonDraftId = Number((info && info.canonChangeSet && info.canonChangeSet.id) || (info && info.canonChangeSetId)) || 0;
+  const abandonRevisionCanonDraft = () => {
+    if (!(canonDraftId > 0)) return;
+    // 若差异预览已经接手这份草稿（pendingReviewDiff 持有同一 id），由预览关闭/合并路径负责收口。
+    if (state.pendingReviewDiff && Number(state.pendingReviewDiff.canonChangeSetId) === canonDraftId) return;
+    discardCanonDraftSet(canonDraftId);
+    state.pendingCanonSelection = null;
+    state.pendingCanonRevise = null;
+  };
+  // 未产出预览、仍有「重试/整章重写」入口的弹窗：草稿暂时还要用，把放弃钩子交回 closeModal——
+  // 作者关掉弹窗就 discard；点重试/整章重写时由后续链路接手（primePendingReviewDiff 会清掉这个标记）。
+  const armCanonDraftAbandon = () => {
+    state.reviewReportAbandon = canonDraftId > 0 ? { changeSetId: canonDraftId } : null;
+  };
   //  稳定的审稿身份必须在**清空 pendingReview 之前**取出来（E02 / K5）：
   //   旧写法先 `state.pendingReview = null`，后来又从 `state.pendingReview.review_id` 读 review_id ——
   //   那个字段永远读到 undefined（而且 review_id 本来就挂在 `review` 上），
@@ -14585,7 +14837,14 @@ async function refineByChecklist() {  const { info, review, confirmedOverride, c
   // 修稿终验（revision audit）需要按稳定 id 取回 findings：pendingReview 马上被清空，先记住 id。
   if (reviewId) state.lastReviewId = reviewId;
   state.pendingReview = null;
-  if (!info || !review) return;
+  if (!info || !review) {
+    // N-07：报告数据缺失，审稿链无法继续——关联的设定草稿一并清理，不留孤儿。
+    const abandon = state.reviewReportAbandon;
+    state.reviewReportAbandon = null;
+    const orphanId = Number(abandon && abandon.changeSetId) || canonDraftId;
+    if (orphanId > 0) discardCanonDraftSet(orphanId);
+    return;
+  }
   const confirmed = [];
   const confirmedIds = [];
   if (Array.isArray(confirmedOverride)) {
@@ -14687,6 +14946,8 @@ async function refineByChecklist() {  const { info, review, confirmedOverride, c
     toast('局部编辑计划模块未加载（public/revision-plan.js）：无法把选中问题编译成授权跨度，未发起修稿。请刷新页面；若仍如此，确认 index.html 里有该脚本且早于 app.js。', 'error');
     return;
   }
+  // N-07：继续修稿——设定草稿随修稿/差异合并保留，不再由「关闭审稿报告」触发 discard。
+  state.reviewReportAbandon = null;
   closeModal();
   // 章号跟着**审稿那一章**走（info.chapterId 由 runArticleReview 写入）：
   // 修稿跑几分钟，期间切章不该改变这次修稿的归属。
@@ -14719,6 +14980,8 @@ async function refineByChecklist() {  const { info, review, confirmedOverride, c
     revisionPlanFindings = revisionFindingsFor(confirmed, selectedIssueIds, review, info.article);
   } catch (err) {
     closeModal();
+    // R4-08：审稿报告已关、这次修稿也没有产出候选——关联的设定草稿已无消费入口 → discard。
+    abandonRevisionCanonDraft();
     toast(`审稿 ID 映射断裂（${err.code || 'REVIEW_ID_MAPPING_BROKEN'}）：${err.message}。没有发起修稿。`, 'error');
     reportClientLog({
       level: 'error', kind: 'review_id_mapping_broken_at_plan',
@@ -14747,6 +15010,7 @@ async function refineByChecklist() {  const { info, review, confirmedOverride, c
       ? '这次没能把勾选的问题编译成局部编辑计划（计划编译器不可用或编译失败）'
       : `勾选的 ${confirmed.length} 条问题里没有一条能在正文里**唯一、逐字**地定位到原句`
         + `（${uncovered.length ? `涉及：${uncovered.join('、')}` : '都没有可定位的原文引用'}）`;
+    armCanonDraftAbandon();
     showRevisionUnresolved(info, review,
       `${why}：按"越权不可通过"的纪律，本次没有把整章正文当成可自由修改的范围，也没有发起付费修稿。`
       + '可以在审稿报告里指出原句（或使用带逐字引用的结构化审稿）后重试；确认要整章重写时用下面的按钮。',
@@ -14786,6 +15050,7 @@ async function refineByChecklist() {  const { info, review, confirmedOverride, c
       if (el) el.hidden = true;
       const retryPatch = () => { state.pendingReview = { info, review, confirmedOverride: confirmed, confirmedIdsOverride: selectedIssueIds }; refineByChecklist(); };
       if (!revisionRun.merged) {
+        armCanonDraftAbandon();
         showLongTextIncomplete('修稿（按段）', revisionRun, retryPatch, {
           label: '改用整片重写（更慢、更贵）',
           //  必须把作者的**勾选**带下去：不传第三个参数时它会回落到 review.issues（全量清单），
@@ -14805,6 +15070,8 @@ async function refineByChecklist() {  const { info, review, confirmedOverride, c
       const blockedCount = segResults.reduce((n, r) => n + ((r && r.extra && r.extra.blocked) || 0), 0);
       const findingsAll = segResults.flatMap((r) => (r && r.extra && Array.isArray(r.extra.findings) ? r.extra.findings : []));
       if (appliedCount === 0 && !unresolvedNotes.length) {
+        // R4-08：没有产出候选、也不会再进入差异预览——关联的设定草稿已无消费入口 → discard。
+        abandonRevisionCanonDraft();
         toast(blockedCount
           ? `本次有 ${blockedCount} 处改动被安全门禁拦下（未自动应用），正文保持原样`
           : '模型判断这份清单没有需要改动的段落（本次未改动正文，也未回退整章重写）', blockedCount ? 'error' : 'success');
@@ -14977,6 +15244,8 @@ async function refineByChecklist() {  const { info, review, confirmedOverride, c
     if (patched && patched.ok) {
       // 空补丁 = 合法的"无修改"：不弹差异预览、**不回退整章重写**（不再多花一次钱）。
       if (patched.noop) {
+        // R4-08：空补丁 = 不会进入差异预览/合并；这份设定草稿已没有消费入口 → discard。
+        abandonRevisionCanonDraft();
         const cov = Array.isArray(patched.coverage) ? patched.coverage : [];
         const unaccounted = cov.filter((c) => c.status === 'unaccounted');
         const notDone = cov.filter((c) => c.status === 'blocked' || c.status === 'deferred');
@@ -15086,8 +15355,12 @@ async function refineByChecklist() {  const { info, review, confirmedOverride, c
     const failReason = patched
       ? `补丁协议没有通过校验（${patched.error_code || 'schema_error'}）：${(patched.errors || []).map((x) => x.message || x.code).join('；') || '见错误明细'}`
       : '模型这次没有输出可用的补丁 JSON（可能被截断或格式损坏）';
+    // R4-08：还有「重试补丁修稿 / 整章重写」入口，草稿暂时保留；作者关窗即由 closeModal 钩子 discard。
+    armCanonDraftAbandon();
     showRevisionUnresolved(info, review, failReason, confirmed, selectedIssueIds);
   } catch (e) {
+    // R4-08：修稿失败/取消出口——审稿报告已关、这次修订没有产出候选，设定草稿已无消费入口 → discard。
+    abandonRevisionCanonDraft();
     if (!e.cancelled) toast('修稿失败：' + e.message, 'error');
   }
 }
@@ -15160,6 +15433,11 @@ async function refineByFullRewrite(payload) {
     });
     markJobApplied(fullData && fullData.job_id);
   } catch (e) {
+    // R4-08：整章重写失败/取消且没有产出差异预览——关联设定草稿无消费入口 → discard。
+    const orphanId = Number((info && info.canonChangeSet && info.canonChangeSet.id) || (info && info.canonChangeSetId)) || 0;
+    if (orphanId > 0 && !(state.pendingReviewDiff && Number(state.pendingReviewDiff.canonChangeSetId) === orphanId)) {
+      discardCanonDraftSet(orphanId);
+    }
     if (!e.cancelled) toast('整章重写失败：' + e.message, 'error');
   } finally {
     if (el) el.hidden = true;
@@ -16841,20 +17119,37 @@ function primePendingReviewDiff(oldText, newText, { chapterId = null, proposalId
         decisions: Array.isArray(canonDecisions) ? canonDecisions : [],
       };
     }
-    if (state.pendingCanonSelection && typeof state.pendingCanonSelection === 'object') {
-      const sel = state.pendingCanonSelection;
-      // 选中记录带了章号时只认同一章：避免作者放弃某次审稿后，残留决策被另一章的差异预览捡走。
-      const selChapter = Number(sel.chapterId) || 0;
-      if (!selChapter || selChapter === Number(targetChapterId)) {
-        const id = Number(sel.changeSetId) > 0 ? Number(sel.changeSetId) : null;
-        return { changeSetId: id, decisions: Array.isArray(sel.decisions) ? sel.decisions : [] };
-      }
-    }
+    // NR-10：不再读取全局残留 state.pendingCanonSelection —— 它不随结果弹窗/审稿生命周期收口，
+    // 作者放弃「先审稿再应用」后会被之后同章的普通审稿差异预览/合并捡走（把已放弃的设定草稿一并应用）。
+    // 设定决策只能由调用方显式透传（审稿/修稿链 canonReviewSelectionOf(info) 或重建预览的上一份 pendingReviewDiff）。
     if (prevDiff && Number(prevDiff.chapterId) === Number(targetChapterId) && Number(prevDiff.canonChangeSetId) > 0) {
       return { changeSetId: Number(prevDiff.canonChangeSetId), decisions: Array.isArray(prevDiff.canonDecisions) ? prevDiff.canonDecisions : [] };
     }
     return { changeSetId: null, decisions: [] };
   })();
+  // R5-04（新一轮覆盖）：旧候选被新候选覆盖 = 旧候选不再可消费。旧候选若持有设定草稿、而新候选
+  // 不使用同一草稿（canon id 不同，含新候选无 canon / 旧候选来自另一章而被覆盖），就 discard 旧草稿
+  // 并清掉运行上下文/本地恢复记录里的旧引用，避免孤儿 draft 与之后 adopt 带旧 id（409）。
+  // 不误伤：同 id 重建（撤销一处/复验重开/重放）与「同章新候选无显式 canon 沿用旧候选草稿」
+  // （上方 prevDiff 同章回退语义使 nextCanonId === prevCanonId）都不触发；旧候选没有草稿也不触发。
+  const prevCanonId = Number(prevDiff && prevDiff.canonChangeSetId) || 0;
+  const nextCanonId = Number(canonInfo.changeSetId) || 0;
+  if (prevDiff && prevCanonId > 0 && nextCanonId !== prevCanonId) {
+    discardCanonDraftSet(prevCanonId);
+    if (state.reviewReportAbandon && Number(state.reviewReportAbandon.changeSetId) === prevCanonId) {
+      state.reviewReportAbandon = null;
+    }
+    if (state.pendingCanonRevise && Number(state.pendingCanonRevise.changeSetId) === prevCanonId) {
+      state.pendingCanonRevise = null;
+    }
+    clearRevisionCanonRefs(prevCanonId, prevDiff.chapterId);
+  }
+  // R4-08：差异预览已经接手这份设定草稿（pendingReviewDiff 持有 canonChangeSetId，非合并关闭时会 discard）；
+  // 审稿报告弹窗的「放弃审稿」钩子不再重复指向它（避免合并成功后 closeModal 又误发 discard）。
+  if (Number(canonInfo.changeSetId) > 0 && state.reviewReportAbandon
+    && (Number(state.reviewReportAbandon.changeSetId) <= 0 || Number(state.reviewReportAbandon.changeSetId) === Number(canonInfo.changeSetId))) {
+    state.reviewReportAbandon = null;
+  }
   state.pendingCanonSelection = null;
   // R02.3（语义已于 2026-10-06 修订）：绑定**生成这份差异时的原文指纹**。
   //  它现在只用于**观测/告知**（"这一章正文在预览之后变过吗"），**不再是合并的拦阻条件** ——
@@ -16955,7 +17250,10 @@ function showReviewDiff(oldText, newText, { checklist = null, applied = null, no
         : ''}
       <button class="btn secondary" data-action="quality-audit-revision" data-chapter="${esc(String(chapterId || state.currentChapterId || ''))}"> 逐项终验（独立审计）</button>
       <button class="btn" data-action="diff-merge">合并到正文</button>`,
-    large: true
+    large: true,
+    // R5-04：差异预览弹窗的明确身份。closeModal 只在这个弹窗被真正关闭（放弃修改/✕/Esc）时
+    // 放弃候选并 discard 设定草稿；关掉任何其他弹窗都不碰候选（默认工作区路径甚至没有这个弹窗）。
+    kind: 'diff-preview'
   });
 }
 
@@ -18062,7 +18360,15 @@ function renderReviewWorkspace(content) {
   </div>`;
 }
 
-/** 返回写作台：恢复列数/章节/滚动位置；**不删候选、不写库、不调用模型**。 */
+/**
+ * 返回写作台：恢复列数/章节/滚动位置；**不删候选、不写库、不调用模型**。
+ *
+ * R5-04：默认工作区路径的"返回"不是"放弃差异预览"——不清 `state.pendingReviewDiff`、
+ * 不 discard 随候选保留的设定草稿，也不清 `pendingRevisionClosure.diffArgs`；
+ * 作者可以随时从写作台的修稿结果入口（`review-open`）带着同一候选/同一草稿回来继续合并。
+ * 真正的放弃只发生在旧弹窗模式里差异预览弹窗（kind='diff-preview'）被关闭时（见 closeModal），
+ * 那一刻由 abandonPendingReviewDiff 收口，并同步清掉 diffArgs 与本地运行记录里的 canon 引用。
+ */
 async function reviewWorkspaceBack() {
   const ws = reviewWorkspaceState();
   const diff = document.querySelector('.rw-diff');
@@ -18236,7 +18542,8 @@ async function revisionMergeGate(targetChapterId, pending) {
  */
 function closeMergeDialog() {
   const keep = state.pendingReviewDiff;
-  closeModal();
+  // R4-08：合并冲突框/只读对比只是「还在决定要不要合并」的叠加出口，候选与它的设定草稿仍在用。
+  closeModal({ keepReviewCanon: true });
   if (keep && !state.pendingReviewDiff) state.pendingReviewDiff = keep;
 }
 
@@ -18533,6 +18840,9 @@ async function mergeReviewDiff(opts = {}) {
     }
     const adoptedCount = ((res && res.adopt && res.adopt.legacy && (res.adopt.legacy.events || 0) + (res.adopt.legacy.memories || 0)) || 0);
     consumePendingDiff();   // 采纳真的落地了，这份修稿稿才算消费掉
+    // R5-04：设定草稿已随这次 adopt 消费（不是丢弃，不调 discard）——清掉运行上下文与本地恢复记录里的
+    // canon 引用，避免合并后 review-open / 刷新恢复 / 补跑复验再打开预览时把旧 canonChangeSetId 带进 adopt（409）。
+    if (Number(canonChangeSetId) > 0) clearRevisionCanonRefs(Number(canonChangeSetId), targetChapterId);
     // 采纳是"外来写入"：本地那一行（正文 + 版本标记）必须在这里拉回服务端真值，
     // 否则紧接着的第一次编辑器保存必然 409，而"冲突的另一方"就是作者刚点的这次合并。
     //  收口失败**不等于写入失败**：正文此刻已经在库里。旧实现把它留在同一个 try 里，
@@ -19221,7 +19531,7 @@ async function applyAIWritingArticle(mode, article, chapterId = null) {
   // 而 800ms 后就是自动保存。这里在动编辑器**之前**就拦下，正文一个字都不动。
   if (mode !== 'insert' && editorSnapIsBlank(article)) {
     toast('AI 这次没有产出任何正文：正文未被改动（结果仍留在弹窗/草稿里，可重试）', 'error');
-    return;
+    return { applied: false, reason: 'blank' };
   }
   const editor = $('#editor-content');
   if (!editor) {
@@ -19238,7 +19548,8 @@ async function applyAIWritingArticle(mode, article, chapterId = null) {
       }
     } catch (_) { /* 落草稿失败也要把话说清楚 */ }
     toast('当前不在正文写作页，未直接写入；结果已存为本章草稿——回到「正文写作」页顶部的取回条即可应用', 'error');
-    return;
+    // NR-10：返回"未真正采纳"——调用方据此清理没人消费的设定草稿/决策（不留下孤儿草稿）。
+    return { applied: false, reason: 'no_editor' };
   }
   // R03：正文与应用到正文的提案是**一次操作**。旧实现是"编辑器改动 → 800ms 自动保存（PUT）"，
   // 提案由弹窗另发一次请求——两处写库没有原子性。现在改成：先把最终 HTML 算出来，
@@ -19287,7 +19598,13 @@ async function applyAIWritingArticle(mode, article, chapterId = null) {
     // 先不写 / 覆盖失败：保留编辑器现状，让作者看得到"还有一份未应用的生成稿"。
     editor.innerHTML = beforeHtml;
     // 采纳失败保留这份设定决策（CR-29：adopt 失败后决策不丢，草稿变更集也保持 draft 可重试）。
-    if (canonSelection && canonChangeSetId) state.pendingCanonSelection = canonSelection;
+    // NR-10：还原时补上章号（原样还原的全局记录没有章号，可能被其它章节的差异预览/重试捡走）。
+    if (canonSelection && canonChangeSetId) {
+      state.pendingCanonSelection = {
+        ...canonSelection,
+        chapterId: Number(canonSelection.chapterId) || Number(targetChapterId) || null,
+      };
+    }
     await refreshChapterRecovery(targetChapterId).catch(() => { /* 辅助提示失败不影响写作 */ });
     return null;
   };
@@ -19298,8 +19615,10 @@ async function applyAIWritingArticle(mode, article, chapterId = null) {
       toast(adopted ? `已插入 AI 写作内容，并采纳 ${adopted} 条提案` : '已插入 AI 写作内容', 'success');
       reportLegacyGuardFailures(guardFailed);
       clearCanonSelection();
+      return { applied: true, adopted, guardFailed };
     } catch (e) {
-      await settleAdoptFailure(e);
+      const settled = await settleAdoptFailure(e);
+      return settled ? { applied: true, adopted: settled.adopted, guardFailed: settled.guardFailed } : { applied: false, reason: 'adopt_failed' };
     }
   } else if (mode === 'replace') {
     const sel = getEditorSelection(editor);
@@ -19309,8 +19628,10 @@ async function applyAIWritingArticle(mode, article, chapterId = null) {
       if (adopted) toast(`已采纳 ${adopted} 条提案`, 'success');
       reportLegacyGuardFailures(guardFailed);
       clearCanonSelection();
+      return { applied: true, adopted, guardFailed };
     } catch (e) {
-      await settleAdoptFailure(e);
+      const settled = await settleAdoptFailure(e);
+      return settled ? { applied: true, adopted: settled.adopted, guardFailed: settled.guardFailed } : { applied: false, reason: 'adopt_failed' };
     }
   } else if (mode === 'append') {
     editor.focus();
@@ -19320,10 +19641,13 @@ async function applyAIWritingArticle(mode, article, chapterId = null) {
       toast(adopted ? `已追加 AI 写作内容，并采纳 ${adopted} 条提案` : '已追加 AI 写作内容', 'success');
       reportLegacyGuardFailures(guardFailed);
       clearCanonSelection();
+      return { applied: true, adopted, guardFailed };
     } catch (e) {
-      await settleAdoptFailure(e);
+      const settled = await settleAdoptFailure(e);
+      return settled ? { applied: true, adopted: settled.adopted, guardFailed: settled.guardFailed } : { applied: false, reason: 'adopt_failed' };
     }
   }
+  return { applied: false, reason: 'unknown_mode' };
 }
 
 // D5：正文「 AI 写作」先弹需求确认框，用户确认后才发起付费调用；
@@ -19571,6 +19895,8 @@ function hideWriteStopBar() {
 async function performToolbarAIWrite(requirement, opts = {}) {
   // 本次是否"蓝图已经定了"：只有从历史条「生成」进来时才为真。
   const preseededBlueprint = (opts && typeof opts.blueprint === 'object' && opts.blueprint) ? opts.blueprint : null;
+  // NR-20：预置蓝图重生成（结果弹窗点「重新生成」）沿用同一份已确认蓝图，不再重复弹蓝图确认。
+  const skipBlueprintConfirm = !!(opts && opts.skipBlueprintConfirm === true) && !!preseededBlueprint;
   const editor = $('#editor-content');
   if (!editor) return;
   // F-43 同款互斥：**入口就置位**。旧实现直到蓝图轮才由 runHarnessJob 置位，而入口的
@@ -19662,6 +19988,9 @@ async function performToolbarAIWrite(requirement, opts = {}) {
   // 慢通道自己的错误 —— 不在管线层接住，那段正文就随着被替换掉的错误一起消失了。
   // 只在整条管线最终失败时才落草稿：慢通道成功就不需要它，免得顶掉「取回生成稿」里的好稿。
   let interruptedPartial = '';
+  // NR-11：本次管线最近一次定稿的完整正文（流式失败回退成功/修复成功/结果弹窗期间）。
+  // 取消或失败落草稿时优先用它，避免陈旧的流式半截稿覆盖已经保存的完整生成稿。
+  let latestArticle = '';
   try {
     const initial = buildAIWritingInitialRequest(requirement || '');
     const history = [];
@@ -19769,7 +20098,10 @@ async function performToolbarAIWrite(requirement, opts = {}) {
         // 目标字数一律用本次的值（不再有"沿用旧蓝图自带字数"这条分支）。
         parsed.blueprint.target_words = targetWords;
         // 每一次都让作者确认：这正是"先出蓝图"的意义 —— 他能改、能重规划、也能跳过。
-        const confirmed = await showBlueprintConfirm(parsed.blueprint);
+        // NR-20：「按已保存蓝图生成正文」后点「重新生成」沿用同一份已确认蓝图（不重新规划、不重复弹确认）。
+        const confirmed = skipBlueprintConfirm
+          ? { ...parsed.blueprint, skip: false }
+          : await showBlueprintConfirm(parsed.blueprint);
         if (confirmed === null) return; // 作者取消
         throwIfWriteCancelled();
         let blueprintSaved = false;
@@ -20038,7 +20370,9 @@ async function performToolbarAIWrite(requirement, opts = {}) {
             } else {
             //  质检不合格 → 精写内核返工：这是「一次成文没写对」的真实代价，必须单独记一笔
             proseData = await runHarnessJob(
-              { ...jobBase, prompt: buildAIWriteRepairPrompt(article, verdict.issues, blueprintForProse, target, { canonChangeSet: draftForPrompt.changeSet, canonChanges: draftForPrompt.changes }) },
+              { ...jobBase, prompt: buildAIWriteRepairPrompt(article, verdict.issues, blueprintForProse, target, {
+                canonChangeSet: draftForPrompt.changeSet, canonChanges: draftForPrompt.changes,
+              }) },
               'AI 写作（2/3 成文）· 精写内核修复硬伤中…'
             );
             }
@@ -20182,6 +20516,10 @@ async function performToolbarAIWrite(requirement, opts = {}) {
         //  收口：把这一轮的真实通道/模型/耗时交给埋点（口径 A 的终点就在这里）。
         // 此前这三项从来没被传进来过，于是 ai_eval_events 里 ms 恒为 0、channel/model 恒为空串 ——
         // 测量口径失效，"提速有没有生效"就永远无法被证明。
+        // NR-11：完整正文已定稿（流式失败回退 harness / 修复成功）：清掉早期断流半截稿；
+        // 此后取消或失败落草稿都用这份完整稿，不再拿陈旧 partial 覆盖刚保存的生成稿。
+        interruptedPartial = '';
+        latestArticle = article;
         const writeTiming = timing.summary();
         state.lastAIWriteContext = {
           article, target, chapterId: writeChapterId, blueprint: blueprintForProse,
@@ -20196,6 +20534,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
         // （CR-29：旧实现修订失败直接 return，弹窗已关、草稿与决策都无入口；P3-13：旧实现达上限前先 revise，
         //   新集从未展示、旧集已 superseded）。
         let advanceCanonRound = false;
+        let adoptRetryFailed = false;
         for (let resultAttempt = 0; resultAttempt < 6; resultAttempt += 1) {
           // 修订失败/达上限后重开前同样检查取消：停止条取消后不得再开结果弹窗（CR-04）。
           throwIfWriteCancelled();
@@ -20224,6 +20563,9 @@ async function performToolbarAIWrite(requirement, opts = {}) {
             // 未采纳就关窗/取消：草稿变更集不再有人用 → 清理（CR-29）。
             discardCanonDraftSet(openCanonDraftId);
             openCanonDraftId = 0;
+            // N-07：重开的结果弹窗关闭同样意味着放弃——设定决策不残留到下一次操作。
+            state.pendingCanonSelection = null;
+            state.pendingCanonRevise = null;
             // 作者自己关掉了结果弹窗：不是失败，但**必须留痕**——否则日志里这次写作就等于
             // "消失了"，事后无法区分"他没看"和"系统没给"（2026-10-04 静默失败排查）。
             reportClientLogSafe({
@@ -20246,6 +20588,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
             return;
           }
           if (mode === 'revise_canon') {
+            adoptRetryFailed = false;
             // 「按我的设定重新成书」：收集的拒绝/编辑/备注交给 revise 生成新 change_set，
             // 再用新 items + 作者反馈重新成文——不重走蓝图确认；旧稿按既有草稿保存机制保留。
             const reviseReq = state.pendingCanonRevise;
@@ -20285,14 +20628,34 @@ async function performToolbarAIWrite(requirement, opts = {}) {
             advanceCanonRound = true;
             break;
           }
-          await applyAIWritingArticle(mode, article, writeChapterId);
+          const applyOutcome = await applyAIWritingArticle(mode, article, writeChapterId);
+          if (applyOutcome && applyOutcome.applied === false && applyOutcome.reason === 'adopt_failed') {
+            // N-07：adopt 失败不是终点——applyAIWritingArticle 已还原编辑器与 pendingCanonSelection（带章号），
+            // 草稿变更集保持 draft；这里直接重开同一结果弹窗作为真实重试入口（面板回填上次设定决策，
+            // 作者可重试写入 / 改走审稿 / 关闭放弃；关闭与重新生成都会清理草稿，不再只把状态写回无消费者的全局）。
+            adoptRetryFailed = true;
+            continue;
+          }
+          adoptRetryFailed = false;
+          if (applyOutcome && applyOutcome.applied === false) {
+            // NR-10：正文没有真正写入（非写作视图早退 / 空产出）——设定草稿与作者决策已无消费入口，
+            // 清理掉而不是留下孤儿草稿与残留决策。
+            state.pendingCanonSelection = null;
+            state.pendingCanonRevise = null;
+            discardCanonDraftSet(openCanonDraftId);
+            openCanonDraftId = 0;
+            return;
+          }
           if (needsLedger) scheduleLedgerProposalJob(article); // 不阻塞交付，后台整理提案
-          // adopt 失败时 applyAIWritingArticle 会把 pendingCanonSelection 还原（保留重试入口，CR-29）：
-          // 此时草稿保留不清理；成功时服务端已随事务应用，也不需要清理。
+          // 成功时服务端已随事务应用设定变更，不需要清理草稿。
           openCanonDraftId = 0;
           return;
         }
         if (advanceCanonRound) continue; // 用新 change_set / 反馈进入下一轮成文
+        if (adoptRetryFailed) {
+          toast('正文写入仍未成功（已多次重开结果弹窗）：当前草稿设定仍保留，可稍后重试', 'error');
+          return;
+        }
         toast('按你的设定重新成书未完成：已多次重开结果弹窗仍未成功，已停止；当前草稿设定仍保留', 'error');
         return;
         } // end for (canonRound)
@@ -20381,7 +20744,8 @@ async function performToolbarAIWrite(requirement, opts = {}) {
       traceWriteCancelled = true;
       // 已生成的正文此前连同进度卡一起丢掉 —— 作者白等几分钟、手里什么都没有。
       // 现在够长就落成草稿（**只保存、不应用**），并如实告诉作者去哪里取。
-      const kept = await saveInterruptedDraft(e.partialText || interruptedPartial, writeChapterId);
+      // NR-11：优先 e.partialText（正在生成的那一轮），其次已定稿的完整正文，最后才是早期断流 partial。
+      const kept = await saveInterruptedDraft(e.partialText || latestArticle || interruptedPartial, writeChapterId);
       toast(kept
         ? `已取消 AI 写作；已生成的 ${kept} 字已存为草稿，可在章节里「取回生成稿」`
         : '已取消 AI 写作', 'success');
@@ -20410,7 +20774,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
       let kept = 0;
       let keptFailed = false;
       try {
-        kept = await saveInterruptedDraft(e.partialText || interruptedPartial, writeChapterId);
+        kept = await saveInterruptedDraft(e.partialText || latestArticle || interruptedPartial, writeChapterId);
       } catch (saveErr) {
         keptFailed = true;
         reportClientLogSafe({
@@ -20453,7 +20817,10 @@ async function performToolbarAIWrite(requirement, opts = {}) {
     // 旧实现直接递归调用本函数，内层入口看到 aiWritePipelineRunning 仍为 true 就拒绝并 toast。
     if (regenerateAfterFinish) {
       regenerateAfterFinish = false;
-      try { await performToolbarAIWrite(requirement); } catch (_) { /* 新一轮自己会报告失败 */ }
+      // NR-20：把本次入口的 opts 一起传回——「按已保存蓝图生成正文」后点重新生成仍沿用该蓝图，
+      // 不会丢失 preseededBlueprint 导致重新规划并再次弹蓝图确认；预置蓝图重生成不重复弹确认。
+      const regenOpts = preseededBlueprint ? { ...opts, skipBlueprintConfirm: true } : opts;
+      try { await performToolbarAIWrite(requirement, regenOpts); } catch (_) { /* 新一轮自己会报告失败 */ }
     }
   }
 }
@@ -20709,6 +21076,10 @@ async function refineLongTextFull(info, review, confirmedIssues) {
       return;
     }
     if (!run.merged) {
+      // R4-08：再次落到「补跑/整片重写」弹窗时把放弃钩子挂回草稿——作者关窗即 discard；
+      // 点重试/整章重写时由 long-text-retry 动作先清标记、后续链路接手。
+      const canonId = Number((info && info.canonChangeSet && info.canonChangeSet.id) || (info && info.canonChangeSetId)) || 0;
+      if (canonId > 0) state.reviewReportAbandon = { changeSetId: canonId };
       showLongTextIncomplete('修稿（整片重写）', run, () => refineLongTextFull(info, review, confirmed));
       return;
     }
@@ -20716,6 +21087,11 @@ async function refineLongTextFull(info, review, confirmedIssues) {
     toast(`整章分 ${run.plan.segments.length} 片重写完成（覆盖清单通过）`, 'success');
     longTextClearRun();
   } catch (e) {
+    // R4-08：整片重写失败/取消且没有产出差异预览——关联设定草稿无消费入口 → discard。
+    const orphanId = Number((info && info.canonChangeSet && info.canonChangeSet.id) || (info && info.canonChangeSetId)) || 0;
+    if (orphanId > 0 && !(state.pendingReviewDiff && Number(state.pendingReviewDiff.canonChangeSetId) === orphanId)) {
+      discardCanonDraftSet(orphanId);
+    }
     toast('修稿失败：' + e.message, 'error');
   }
 }
@@ -22569,6 +22945,8 @@ async function handleAction(action, actionEl, e) {
         const retry = state.pendingLongTextRetry;
         state.pendingLongTextRetry = null;
         state.pendingLongTextAltRetry = null;
+        // R4-08：这个弹窗的「放弃钩子」只用于作者关窗；点重试/整章重写是接手草稿，不得在关窗时 discard。
+        state.reviewReportAbandon = null;
         closeModal();
         if (retry) await retry();
         break;
@@ -22578,6 +22956,7 @@ async function handleAction(action, actionEl, e) {
         const alt = state.pendingLongTextAltRetry;
         state.pendingLongTextRetry = null;
         state.pendingLongTextAltRetry = null;
+        state.reviewReportAbandon = null;
         closeModal();
         if (alt) await alt();
         break;
@@ -22682,8 +23061,10 @@ async function handleAction(action, actionEl, e) {
         state.pendingAIArticle = null;
         // 先审稿再应用：勾选集合要活着穿过 审稿 → 清单 → 修稿 → 差异合并，最后随合并在同一事务里采纳
         state.pendingProposalSelection = captureProposalSelection();
-        // 选中记录带章号：只有同一章的差异预览才允许沿用这份决策（避免放弃审稿后被另一章捡走）。
-        state.pendingCanonSelection = { ...canonSel, chapterId: Number(info && info.chapterId) || null };
+        // NR-10：设定决策随 info（canonChangeSet/canonDecisions）走审稿链显式透传（canonReviewSelectionOf），
+        // 不再放进全局 pendingCanonSelection——作者放弃审稿时它不会残留到之后的普通审稿差异里。
+        state.pendingCanonSelection = null;
+        state.pendingCanonRevise = null;
         closeModal();
         if (resolve) resolve('review');
         if (info) runArticleReview(info);
@@ -22907,7 +23288,7 @@ async function handleAction(action, actionEl, e) {
           : c));
         const patchesLeft = (pending.patches || []).filter((p) => String(p.issue) !== issue);
         const verification = { ...(pending.verification || {}), verified: false, note: '撤销后候选已重建，需重新核验' };
-        closeModal();
+        closeModal({ keepReviewCanon: true });
         showReviewDiff(pending.oldText || '', rebuilt.text, {
           chapterId: pending.chapterId, baseFingerprint: pending.baseFingerprint,
           applied: patchesLeft.length, patches: patchesLeft, coverage, verification,

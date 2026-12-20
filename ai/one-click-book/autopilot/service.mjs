@@ -150,7 +150,8 @@ function workCounts(db, workId) {
     volumes: one('SELECT COUNT(*) AS n FROM volumes WHERE work_id = ?', [wid]),
     chapters: one('SELECT COUNT(*) AS n FROM chapters WHERE work_id = ?', [wid]),
     with_content: one("SELECT COUNT(*) AS n FROM chapters WHERE work_id = ? AND content <> ''", [wid]),
-    characters: one('SELECT COUNT(*) AS n FROM characters WHERE work_id = ?', [wid]),
+    // NR-12：工作台计数只统计活跃角色（归档角色不再是活跃实体）。
+    characters: one('SELECT COUNT(*) AS n FROM characters WHERE work_id = ? AND COALESCE(archived, 0) = 0', [wid]),
     world_entries: one('SELECT COUNT(*) AS n FROM world_entries WHERE work_id = ?', [wid]),
     terms: one('SELECT COUNT(*) AS n FROM terms WHERE work_id = ?', [wid]),
     plotlines: one('SELECT COUNT(*) AS n FROM plotlines WHERE work_id = ?', [wid]),

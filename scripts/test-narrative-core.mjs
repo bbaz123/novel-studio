@@ -29,6 +29,7 @@ import {
   foreshadowKey,
 } from '../ai/narrative/foreshadow.mjs'
 import { buildNarrativeBlocks } from '../ai/narrative/index.mjs'
+import { resolveGenreKey as contractResolveGenreKey, resolveWorkContract } from '../ai/genre/contract.mjs'
 
 let passed = 0
 let failed = 0
@@ -178,7 +179,19 @@ test('NC-07 buildRhythmBlock：题材与世界模式感知（现实禁超自然 
 
   // xuanhuan 未给 worldMode 时推断为高幻想
   assert.equal(inferWorldMode('xuanhuan', ''), 'high_fantasy')
-  assert.equal(inferWorldMode('都市异能', ''), 'high_fantasy')
+  // R4-03：异能按题材契约统一归低幻想（contract.mjs 用同一套 clues.mjs 线索）；都市异能不再被判成高幻想
+  assert.equal(inferWorldMode('都市异能', ''), 'low_fantasy')
+  assert.equal(resolveGenreKey('都市异能'), 'urban')
+  assert.equal(inferWorldMode('古代异能', ''), 'low_fantasy')
+  assert.equal(resolveGenreKey('古代异能'), 'history')
+  // R4-03：裸「未来」不再把「近未来悬疑 / 未来悬疑 / 近未来都市」翻成高幻想/玄幻（与契约块 realistic 一致），
+  // 只有精确题材别名「未来」与科创/星际/末世等复合线索才算高幻想。
+  assert.equal(inferWorldMode('近未来悬疑', ''), 'realistic')
+  assert.equal(resolveGenreKey('近未来悬疑'), 'mystery')
+  assert.equal(inferWorldMode('未来悬疑', ''), 'realistic')
+  assert.equal(resolveGenreKey('未来悬疑'), 'mystery')
+  assert.equal(inferWorldMode('近未来都市', ''), 'realistic')
+  assert.equal(resolveGenreKey('近未来都市'), 'urban')
   assert.equal(inferWorldMode('都市', ''), 'realistic')
   const inferred = buildRhythmBlock({ genre: 'xuanhuan' })
   assert.ok(inferred.includes('高幻想'))
@@ -205,6 +218,14 @@ test('NC-07 buildRhythmBlock：题材与世界模式感知（现实禁超自然 
   }
   // 同时出现「古代」与「异能」时仍按古代处理（避免修 CR-21 时把带古代标记的作品误判成现代）。
   assert.ok(buildRhythmBlock({ genre: '古代异能' }).includes('不得硬塞现代网络梗'))
+
+  // NR-16：科幻/星际/未来/太空/末世/废土/cyberpunk（含英文）→ high_fantasy + xuanhuan，不再“世界模式未指定”
+  // R4-03：精确题材别名「未来」仍归 xuanhuan/high_fantasy（只有自由文本组合里的裸「未来」不再误判）。
+  for (const g of ['科幻', '星际', '未来', '太空', '末世', '废土', 'cyberpunk', 'sci-fi', 'science fiction', 'futuristic']) {
+    assert.equal(inferWorldMode(g, ''), 'high_fantasy', `${g} 应推断为 high_fantasy`)
+    assert.equal(resolveGenreKey(g), 'xuanhuan', `${g} 应归 xuanhuan`)
+    assert.ok(buildRhythmBlock({ genre: g }).includes('高幻想'), `${g} 节奏块应显示高幻想`)
+  }
 
   // 题材手感随题材变化
   assert.ok(buildRhythmBlock({ genre: 'romance' }).includes('情感拉扯'))
@@ -580,6 +601,18 @@ test('NC-18 buildNarrativeBlocks：openForeshadows 章号按章节顺序补全�
   assert.deepEqual(input, snapshot)
 })
 
+test('NC-20 NR-07 契约块不再自动从 genre_contract.block 附进 rhythm（只认显式 contractText）', () => {
+  const contract = { genre: 'urban', world_mode: 'realistic', tone: { humor: 'light' }, block: '【题材契约测试块】禁止：异能、修仙、魔法' }
+  const auto = buildNarrativeBlocks({ work: { id: 1, genre: '都市', world_mode: 'realistic', genre_contract: contract } })
+  assert.ok(!auto.rhythm.includes('【题材契约测试块】'), 'genre_contract.block 不得自动附进 rhythm')
+  const explicit = buildNarrativeBlocks({
+    work: { id: 1, genre: '都市', world_mode: 'realistic', genre_contract: contract },
+    contractText: '【题材契约测试块】禁止：异能、修仙、魔法',
+  })
+  assert.ok(explicit.rhythm.includes('【题材契约测试块】'), '显式 contractText 仍应透传到 rhythm')
+  assert.equal(explicit.rhythm.split('【题材契约测试块】').length - 1, 1)
+})
+
 test('NC-19 三块文本合并后覆盖 G1/G3 prompt 需要的关键约束，且无 undefined/NaN 污染', () => {
   const r = buildNarrativeBlocks({
     work: { id: 1, genre: '都市言情', world_mode: 'realistic', tone_json: '{}' },
@@ -600,6 +633,43 @@ test('NC-19 三块文本合并后覆盖 G1/G3 prompt 需要的关键约束，且
   assert.ok(!combined.includes('undefined'))
   assert.ok(!combined.includes('NaN'))
   assert.ok(!combined.includes('[object Object]'))
+})
+
+// ── 第五轮审查 R5-03：题材分类单一共享实现 ──────────────────────────────────
+
+test('NC-21 R5-03 题材分类/别名表收敛：rhythm 复用 contract.resolveGenreKey，自定义题材 key/worldMode/tone 一致', () => {
+  // 同一函数引用：两模块不再各自维护一份正则别名表（否则「近未来悬疑/魔法」的 key 会再次漂移）
+  assert.equal(resolveGenreKey, contractResolveGenreKey)
+  const LIGHT = { humor: 'light', meme: 'light', teasing: 'light', slack: 'light' }
+  const OFF = { humor: 'light', meme: 'off', teasing: 'light', slack: 'light' }
+  const expected = {
+    近未来悬疑: { key: 'mystery', mode: 'realistic', tone: OFF },
+    古代异能: { key: 'history', mode: 'low_fantasy', tone: OFF },
+    都市异能: { key: 'urban', mode: 'low_fantasy', tone: LIGHT },
+    魔法: { key: 'xuanhuan', mode: 'high_fantasy', tone: LIGHT },
+    都市爱情: { key: 'romance', mode: 'realistic', tone: LIGHT },
+  }
+  for (const [genre, want] of Object.entries(expected)) {
+    const contract = resolveWorkContract({ genre, description: '' })
+    assert.equal(resolveGenreKey(genre), want.key, `${genre} rhythm key`)
+    assert.equal(contract.genre_id, want.key, `${genre} contract genre_id`)
+    assert.equal(inferWorldMode(genre, ''), want.mode, `${genre} rhythm worldMode`)
+    assert.equal(contract.world_mode, want.mode, `${genre} contract world_mode`)
+    assert.deepEqual(defaultToneFor({ genre }), want.tone, `${genre} rhythm tone`)
+    assert.deepEqual(contract.tone, want.tone, `${genre} contract tone`)
+    // 契约块与节奏块文本也反映同一世界模式
+    assert.ok(buildRhythmBlock({ genre }).includes(
+      want.mode === 'realistic' ? '世界模式：现实' : want.mode === 'low_fantasy' ? '世界模式：低幻想' : '世界模式：高幻想',
+    ), `${genre} rhythm 块世界模式`)
+    assert.ok(contract.block.includes(
+      want.mode === 'realistic' ? '世界模式：现实' : want.mode === 'low_fantasy' ? '世界模式：低幻想' : '世界模式：高幻想',
+    ), `${genre} 契约块世界模式`)
+  }
+  // 原型安全：危险键不撞 Object.prototype，也不被英文/正则别名误收
+  for (const dangerous of ['constructor', '__proto__', 'toString', 'hasOwnProperty', 'valueOf']) {
+    assert.equal(resolveGenreKey(dangerous), 'general', `${dangerous} → general`)
+    assert.equal(resolveWorkContract({ genre: dangerous, world_mode: 'realistic' }).genre_id, 'general', `${dangerous} contract → general`)
+  }
 })
 
 // ── 汇总 ────────────────────────────────────────────────────────────────────

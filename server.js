@@ -752,11 +752,20 @@ async function buildNarrativeBlocksFor({ workId, chapterId = null, work = null, 
   try {
     const plotlines = prepare('SELECT * FROM plotlines WHERE work_id = ? ORDER BY position ASC, id ASC').all(Number(workId));
     // 只查「有没有正文」布尔值，不把全书章节正文读进内存（CR-26）；threads.mjs 消费 has_content。
-    const chapters = prepare(`
+    // NR-18：空 HTML 壳（<p></p> / <p><br></p> / &nbsp;）不算正文——旧 SQL 只 TRIM(content)，
+    // 把空壳章判成有正文会改变支线 lastTouched 推断。这里只取前 4000 字符作探针（有界），
+    // 按与 text-utils 同一份 htmlToPlain 剥标签后判空；超过 4000 字符的长章按原口径为有正文。
+    const chapterRows = prepare(`
       SELECT id, work_id, volume_id, plotline_id, title, summary, position,
-        CASE WHEN TRIM(COALESCE(content, '')) <> '' THEN 1 ELSE 0 END AS has_content
+        SUBSTR(COALESCE(content, ''), 1, 4000) AS content_probe,
+        LENGTH(COALESCE(content, '')) AS content_length
       FROM chapters WHERE work_id = ? ORDER BY position ASC, id ASC
     `).all(Number(workId));
+    const chapters = chapterRows.map(({ content_probe: probe, content_length: length, ...rest }) => {
+      const raw = String(probe || '').replace(/<[^>]*$/, '');
+      const plain = plainText(raw);
+      return { ...rest, has_content: plain.length > 0 || Number(length) > 4000 ? 1 : 0 };
+    });
     // 调用方（buildNovelContext）已按当前时态游标过滤过 openForeshadows 时直接复用；
     // 否则自己查，并在有游标时过滤——未来章节的伏笔不得注入上下文（CR-24）。
     let effectiveOpenForeshadows;
@@ -1243,8 +1252,9 @@ function search(q, workId) {
     ['title', 'summary', 'content', 'blueprint_json'], 'title'
   ).map((c) => ({ ...c, snippet: snippetAny(c.content, c.summary) }));
 
+  // NR-12：归档角色不是活跃实体，搜索默认不命中（仍可在设定库按归档筛选查看）。
   const characters = rank(
-    queryRows('characters', ['name', 'identity', 'personality', 'background', 'status']).map((c) => ({ ...c, type: 'character' })),
+    queryRows('characters', ['name', 'identity', 'personality', 'background', 'status'], ' AND COALESCE(archived, 0) = 0').map((c) => ({ ...c, type: 'character' })),
     ['name', 'identity', 'personality', 'background', 'status'], 'name'
   );
 
@@ -2994,7 +3004,29 @@ function insertCatalogRedlineRow(stmt, entry) {
  *   · 作者清空/删除全局默认后不得因重启复活：`redlines_catalog_version` 已等于当前版本时直接返回；
  *     即使版本落后，只要 seeded=1 且全局行为 0（作者清空了全部全局默认）也只记版本、不灌回。
  */
+/**
+ * 目录规则修订同步（NR-15）：同一 catalog_key 的 pattern 在目录里被修正（版本号不变）时，
+ * 把旧库里「仍带该 catalog_key、kind 一致、pattern 仍是旧版本」的全局行同步为新 pattern。
+ * 作者改过 pattern 的行在保存时 catalog_key 会被清空（CR-23），不会被这里覆盖。
+ */
+function syncCatalogRedlinePatterns() {
+  try {
+    const rows = prepare("SELECT id, kind, pattern, catalog_key FROM writing_redlines WHERE work_id IS NULL AND catalog_key IS NOT NULL AND catalog_key <> ''").all();
+    if (!rows.length) return;
+    const byKey = new Map(REDLINE_CATALOG.map((e) => [e.key, e]));
+    const update = prepare('UPDATE writing_redlines SET pattern = ? WHERE id = ?');
+    for (const row of rows) {
+      const entry = byKey.get(String(row.catalog_key || ''));
+      if (!entry || entry.kind !== row.kind || entry.pattern === row.pattern) continue;
+      update.run(entry.pattern, Number(row.id));
+    }
+  } catch (e) {
+    log({ level: 'warn', layer: 'app', kind: 'redline_catalog_sync_failed', message: `红线目录修订同步失败：${e.message}` });
+  }
+}
+
 function seedRedlinesIfEmpty() {
+  syncCatalogRedlinePatterns();
   const seeded = getAppSettingDb('redlines_seeded', '') === '1';
   const seededVersion = getAppSettingDb('redlines_catalog_version', '');
   if (seeded && seededVersion === REDLINE_CATALOG_VERSION) return;
@@ -3111,11 +3143,14 @@ function replaceRedlines(workId, entries) {
   for (const e of entries) {
     const kind = asString(e.kind, 'phrase');
     if (!VALID_REDLINE_KINDS.has(kind)) throw new Error(`未知红线类型：${kind}`);
-    const pattern = asString(e.pattern, '');
-    if (!pattern.trim()) throw new Error('红线模式不能为空');
+    // NR-17：所有 kind 保存前统一 trim——format 校验/扫描器/目录查找都按 trim 后的文本匹配，
+    // 旧实现把首尾空格原样存库，导致 format 校验虽过但目录查找（catalog_key）丢来源、word 规则按字面空格不命中。
+    const pattern = asString(e.pattern, '').trim();
+    if (!pattern) throw new Error('红线模式不能为空');
     if (pattern.length > MAX_PATTERN) throw new Error(`红线模式过长（上限 ${MAX_PATTERN} 字符）`);
     if (kind === 'regex') {
-      // CR-30：用结构检查替换原先只认简单嵌套量词的直线启发式；同时覆盖 (a|a?)+ / (a|aa)+ 等形态。
+      // CR-30：用结构检查替换原先只认简单嵌套量词的直线启发式；同时覆盖 (a|a?)+ / (a|aa)+ 等形态；
+      // NR-09：追加连续重叠量词（a?a?…b / a*a*a*c）与反向引用（\1）拦截。
       const safety = checkRedlineRegexSafety(pattern);
       if (!safety.ok) throw new Error(safety.reason);
     }
@@ -3245,6 +3280,21 @@ function renderStyleContract(rows, stylePositive = '') {
 //   · legacy 命中 sourced:false（保持旧结构字段 kind/pattern/note/count/sample 兼容）；
 //   · 目录 sourced / 作者 format 等命中的 sourced:true（OCB 门禁据此只把它当建议级）。
 // exceptions 对 format 的 sample 同样生效（sample 包含任一豁免词即跳过）。
+// NR-09：旧库已存的作者自定义正则可能未经过新版本结构检查（a?a?…b / a*a*a*c / 反向引用）。
+// 扫描时按 pattern 复验并缓存结果；不安全的正则直接跳过扫描并记录一次日志——绝不让主线程被拖死。
+const redlineRegexSafetyCache = new Map();
+function redlineRegexScanSafe(pattern) {
+  if (redlineRegexSafetyCache.has(pattern)) return redlineRegexSafetyCache.get(pattern);
+  const res = checkRedlineRegexSafety(pattern);
+  redlineRegexSafetyCache.set(pattern, res.ok);
+  if (!res.ok) {
+    try {
+      log({ level: 'warn', layer: 'app', kind: 'redline_regex_skipped', message: `红线正则未通过结构安全检查，已跳过扫描：${res.reason}（pattern=${String(pattern).slice(0, 120)}）` });
+    } catch (_) { /* 日志失败不影响扫描 */ }
+  }
+  return res.ok;
+}
+
 function scanAgainstRedlines(rows, text, opts = {}) {
   const hits = [];
   // 扫描文本长度上限：防病态正则叠加超长输入导致的灾难性回溯阻塞事件循环。
@@ -3275,8 +3325,10 @@ function scanAgainstRedlines(rows, text, opts = {}) {
         count = found.length;
         sample = String(found[0]?.sample || '').slice(0, 240);
       } else if (r.kind === 'regex') {
+        // NR-09：扫描前复验结构安全（缓存）——旧库病态规则跳过并记录，不把主线程卡死。
+        if (!redlineRegexScanSafe(pattern)) continue;
         // CR-30：目录里人工审计过的 sourced 正则可扫到 100 万字符上限；
-        // 作者自定义正则只扫前 20k 字符，配合 replaceRedlines 的结构安全校验降低主线程卡死风险。
+        // 作者自定义正则只扫前 CUSTOM_REGEX_TEXT_MAX_CHARS（4000）字符，配合结构安全校验降低主线程卡死风险。
         const scanText = sourced ? clean : clean.slice(0, CUSTOM_REGEX_TEXT_MAX_CHARS);
         const re = new RegExp(pattern, 'g');
         const found = (scanText.match(re) || []).filter((m) => !exceptions.some((e) => m.includes(e)));
@@ -3649,6 +3701,7 @@ function revalidateRecallForHost(recall, workId, chapter) {
   if (!recall || recall.status !== 'ok' || !Array.isArray(recall.hits) || !recall.hits.length) return recall;
   let chapterOrderById = new Map();
   let currentChapterOrder = null;
+  let archivedCharacterIds = new Set();
   try {
     // 位次口径 = position ASC, id ASC 的排名（position 全为 0 的旧数据也能给出正确先后）。
     chapterOrderById = new Map(
@@ -3659,11 +3712,17 @@ function revalidateRecallForHost(recall, workId, chapter) {
       const v = chapterOrderById.get(String(chapter.id));
       currentChapterOrder = v === undefined ? null : v;
     }
-  } catch { /* 读不到章节表：只影响 chapters/ 命中的放行，按 fail-closed 处理 */ }
+    // N-08：宿主再校验同样排除已归档角色卡（与生产方同一实现，不信任本层过滤结果）。
+    archivedCharacterIds = new Set(
+      prepare('SELECT id FROM characters WHERE work_id = ? AND COALESCE(archived, 0) = 1').all(workId)
+        .map((r) => String(r.id))
+    );
+  } catch { /* 读不到章节/角色表：只影响对应命中的放行，按 fail-closed 处理 */ }
   const rev = revalidateRecallPayload(recall, {
     workUri: workDir(workId),
     currentChapterOrder,
     chapterOrderById,
+    archivedCharacterIds,
   });
   if (rev.dropped.length) {
     log({
@@ -8132,7 +8191,8 @@ async function handleStoryStateRoute({ segments, method, query, req, res }) {
       facts: StoryState.readFacts(workId),
       knowledge: StoryState.readKnowledge(workId),
       chapters,
-      characters: prepare('SELECT id, name FROM characters WHERE work_id = ? ORDER BY id ASC').all(workId),
+      // NR-12：披露视图只按活跃角色派生；归档角色不再出现。
+      characters: prepare('SELECT id, name FROM characters WHERE work_id = ? AND COALESCE(archived, 0) = 0 ORDER BY id ASC').all(workId),
       cursor,
       character_id: query.character_id ? Number(query.character_id) : null,
     });
@@ -9822,7 +9882,8 @@ async function handleStoryStateRoute({ segments, method, query, req, res }) {
         facts: StoryState.readFacts(workId),
         knowledge: StoryState.readKnowledge(workId),
         chapters,
-        characters: prepare('SELECT id, name FROM characters WHERE work_id = ? ORDER BY id ASC').all(workId),
+        // NR-12：分支沙盘的披露视图同样只读活跃角色。
+        characters: prepare('SELECT id, name FROM characters WHERE work_id = ? AND COALESCE(archived, 0) = 0 ORDER BY id ASC').all(workId),
         cursor,
       });
       return { chapter: row, cursor, view };
@@ -13039,52 +13100,59 @@ function ocbAutopilotProposeEvents({ run, chapterId, events, maxEvents }) {
     err.detail = { reason: 'TOO_MANY_EVENTS', count: list.length, max: cap };
     throw err;
   }
-  const refs = [];
-  const allowedKinds = new Set(['event', 'foreshadow', 'relationship', 'state']);
-  for (let index = 0; index < list.length; index += 1) {
-    const e = list[index];
-    if (!e || typeof e !== 'object' || Array.isArray(e)) {
-      const err = new Error(`状态提案第 ${index + 1} 条不是对象`);
-      err.code = 'STATE_PROPOSAL_INVALID';
-      err.detail = { reason: 'EVENT_NOT_OBJECT', index };
-      throw err;
+  // 整批校验与写入同事务：第 N 条格式非法时，前 N-1 条已插入的 pending 提案必须一起回滚，
+  // 否则引擎进入失败重抽后会留下这一批半截提案，与 R5-05 的过期待确认项同源。
+  return withTx(() => {
+    const refs = [];
+    const allowedKinds = new Set(['event', 'foreshadow', 'relationship', 'state']);
+    for (let index = 0; index < list.length; index += 1) {
+      const e = list[index];
+      if (!e || typeof e !== 'object' || Array.isArray(e)) {
+        const err = new Error(`状态提案第 ${index + 1} 条不是对象`);
+        err.code = 'STATE_PROPOSAL_INVALID';
+        err.detail = { reason: 'EVENT_NOT_OBJECT', index };
+        throw err;
+      }
+      const summary = String(e.summary || '').replace(/\s+/g, ' ').trim();
+      if (!summary) {
+        const err = new Error(`状态提案第 ${index + 1} 条缺少非空 summary`);
+        err.code = 'STATE_PROPOSAL_INVALID';
+        err.detail = { reason: 'EMPTY_SUMMARY', index };
+        throw err;
+      }
+      if (summary.length > STATE_PROPOSAL_MAX_SUMMARY_CHARS) {
+        const err = new Error(`状态提案第 ${index + 1} 条 summary ${summary.length} 字，超过上限 ${STATE_PROPOSAL_MAX_SUMMARY_CHARS}：不做静默裁剪`);
+        err.code = 'STATE_PROPOSAL_TOO_LARGE';
+        err.detail = { reason: 'SUMMARY_TOO_LONG', index, chars: summary.length, max: STATE_PROPOSAL_MAX_SUMMARY_CHARS };
+        throw err;
+      }
+      // note 归一化口径与 summary 一致（折叠空白 + trim），长度按归一化后的值判断并抛错。
+      const note = (typeof e.note === 'string' ? e.note : String(e.note ?? '')).replace(/\s+/g, ' ').trim();
+      if (note.length > STATE_PROPOSAL_MAX_NOTE_CHARS) {
+        const err = new Error(`状态提案第 ${index + 1} 条 note ${note.length} 字，超过上限 ${STATE_PROPOSAL_MAX_NOTE_CHARS}：不做静默裁剪`);
+        err.code = 'STATE_PROPOSAL_TOO_LARGE';
+        err.detail = { reason: 'NOTE_TOO_LONG', index, chars: note.length, max: STATE_PROPOSAL_MAX_NOTE_CHARS };
+        throw err;
+      }
+      const kind = allowedKinds.has(e.kind) ? e.kind : 'event';
+      const dedup = `ocb:${run.run_id}:${chapterId}:${OcbCore.sha256(`${kind}:${summary}`).slice(0, 16)}`;
+      // 崩溃恢复/重试可能回到同一阶段：同 dedup_key 的**待确认**提案已存在就不再插一条。
+      // R5-05：必须带 status='pending' —— 上次失败被 reject 的旧行不能被复用来当本轮 refs
+      // （否则重抽同摘要事件会拿到已拒绝行：作者看不到、commit 却会引用它，审计自相矛盾）。
+      const existing = prepare("SELECT id FROM story_event_proposals WHERE work_id = ? AND dedup_key = ? AND status = 'pending' LIMIT 1")
+        .get(Number(run.work_id), dedup);
+      if (existing) { refs.push({ type: 'event', id: Number(existing.id) }); continue; }
+      const created = addEventProposal(Number(run.work_id), {
+        chapterId: Number(chapterId), kind, summary,
+        payload: { source: 'one_click_book', run_id: run.run_id, note },
+        foreshadowStatus: e.foreshadow_status || (kind === 'foreshadow' ? 'open' : ''),
+        dedupKey: dedup,
+        note: `one-click-book run ${run.run_id}`,
+      });
+      if (created && created.proposal_id) refs.push({ type: 'event', id: created.proposal_id });
     }
-    const summary = String(e.summary || '').replace(/\s+/g, ' ').trim();
-    if (!summary) {
-      const err = new Error(`状态提案第 ${index + 1} 条缺少非空 summary`);
-      err.code = 'STATE_PROPOSAL_INVALID';
-      err.detail = { reason: 'EMPTY_SUMMARY', index };
-      throw err;
-    }
-    if (summary.length > STATE_PROPOSAL_MAX_SUMMARY_CHARS) {
-      const err = new Error(`状态提案第 ${index + 1} 条 summary ${summary.length} 字，超过上限 ${STATE_PROPOSAL_MAX_SUMMARY_CHARS}：不做静默裁剪`);
-      err.code = 'STATE_PROPOSAL_TOO_LARGE';
-      err.detail = { reason: 'SUMMARY_TOO_LONG', index, chars: summary.length, max: STATE_PROPOSAL_MAX_SUMMARY_CHARS };
-      throw err;
-    }
-    // note 归一化口径与 summary 一致（折叠空白 + trim），长度按归一化后的值判断并抛错。
-    const note = (typeof e.note === 'string' ? e.note : String(e.note ?? '')).replace(/\s+/g, ' ').trim();
-    if (note.length > STATE_PROPOSAL_MAX_NOTE_CHARS) {
-      const err = new Error(`状态提案第 ${index + 1} 条 note ${note.length} 字，超过上限 ${STATE_PROPOSAL_MAX_NOTE_CHARS}：不做静默裁剪`);
-      err.code = 'STATE_PROPOSAL_TOO_LARGE';
-      err.detail = { reason: 'NOTE_TOO_LONG', index, chars: note.length, max: STATE_PROPOSAL_MAX_NOTE_CHARS };
-      throw err;
-    }
-    const kind = allowedKinds.has(e.kind) ? e.kind : 'event';
-    const dedup = `ocb:${run.run_id}:${chapterId}:${OcbCore.sha256(`${kind}:${summary}`).slice(0, 16)}`;
-    // 崩溃恢复/重试可能回到同一阶段：同 dedup_key 的提案已存在就不再插一条。
-    const existing = prepare('SELECT id FROM story_event_proposals WHERE work_id = ? AND dedup_key = ? LIMIT 1').get(Number(run.work_id), dedup);
-    if (existing) { refs.push({ type: 'event', id: Number(existing.id) }); continue; }
-    const created = addEventProposal(Number(run.work_id), {
-      chapterId: Number(chapterId), kind, summary,
-      payload: { source: 'one_click_book', run_id: run.run_id, note },
-      foreshadowStatus: e.foreshadow_status || (kind === 'foreshadow' ? 'open' : ''),
-      dedupKey: dedup,
-      note: `one-click-book run ${run.run_id}`,
-    });
-    if (created && created.proposal_id) refs.push({ type: 'event', id: created.proposal_id });
-  }
-  return refs;
+    return refs;
+  });
 }
 
 /**
@@ -13116,6 +13184,40 @@ function ocbAutopilotProposeMemory({ run, chapterId, delta, summary }) {
     note,
   });
   return created && created.proposal_id ? { type: 'memory', id: created.proposal_id } : null;
+}
+
+/**
+ * R5-05：拒绝引擎在失败章节里创建、但尚未随正文提交的待确认提案（只动 status='pending' 的行，幂等）。
+ * 与作者手动拒绝保持同一终态（status='reject'），不物理删除，保留审计记录。
+ */
+function ocbAutopilotRejectPendingProposals({ run, chapterId, refs, reason = '' }) {
+  const workId = Number(run && run.work_id) || 0;
+  if (!workId) {
+    const err = new Error('rejectPendingProposals 缺少 run.work_id');
+    err.code = 'WORK_ID_REQUIRED';
+    throw err;
+  }
+  const list = normalizeProposalRefs(refs, null).filter((r) => r.type === 'event' || r.type === 'memory');
+  if (!list.length) return { selected: 0, rejected: 0, events: 0, memories: 0, chapter_id: Number(chapterId) || null, reason: String(reason || '') };
+  return withTx(() => {
+    let events = 0;
+    let memories = 0;
+    for (const ref of list) {
+      if (ref.type === 'event') {
+        const info = prepare("UPDATE story_event_proposals SET status = 'reject' WHERE id = ? AND work_id = ? AND status = 'pending'")
+          .run(ref.id, workId);
+        events += Number(info.changes) || 0;
+      } else {
+        const info = prepare("UPDATE story_memory_proposals SET status = 'reject' WHERE id = ? AND work_id = ? AND status = 'pending'")
+          .run(ref.id, workId);
+        memories += Number(info.changes) || 0;
+      }
+    }
+    return {
+      selected: list.length, rejected: events + memories, events, memories,
+      chapter_id: Number(chapterId) || null, reason: String(reason || ''),
+    };
+  });
 }
 
 function ocbAutopilotSettleProposals({ run, chapterId, refs, allowEvents, allowMemory }) {
@@ -13503,6 +13605,7 @@ const autopilot = createOcbAutopilotService({
     appendCanonChanges: ocbAutopilotAppendCanonChanges,
     proposeEvents: ocbAutopilotProposeEvents,
     proposeMemory: ocbAutopilotProposeMemory,
+    rejectPendingProposals: ocbAutopilotRejectPendingProposals,
     settleProposals: ocbAutopilotSettleProposals,
     looksLikeBlueprint: (text) => looksLikeBlueprintText(text),
     /**

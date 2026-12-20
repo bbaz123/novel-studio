@@ -39,7 +39,8 @@ export function gatherContinuityInput({ all, get }, { workId, chapterId = null, 
   const volumes = all('SELECT id, title, position FROM volumes WHERE work_id = ? ORDER BY position ASC, id ASC', workId);
   const chapters = all('SELECT id, position, plotline_id, volume_id, title, target_words FROM chapters WHERE work_id = ? ORDER BY position ASC, id ASC', workId);
   const writtenRows = all("SELECT position FROM chapters WHERE work_id = ? AND LENGTH(TRIM(COALESCE(content,''))) > 0", workId);
-  const characters = all('SELECT id, name, status, identity FROM characters WHERE work_id = ? ORDER BY id ASC', workId);
+  // NR-12：归档角色（canon remove → archived=1）不是活跃实体，不得进入连续性检查。
+  const characters = all('SELECT id, name, status, identity FROM characters WHERE work_id = ? AND COALESCE(archived, 0) = 0 ORDER BY id ASC', workId);
   const plotlines = all('SELECT id, title, kind FROM plotlines WHERE work_id = ? ORDER BY position ASC, id ASC', workId);
 
   // 本章的卷内位置：用于"卷末状态被用在卷中"这一条。

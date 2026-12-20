@@ -30,7 +30,7 @@ process.env.NOVELSTUDIO_DATA_DIR = TMP;
 delete process.env.NOVELSTUDIO_OV_DISABLED;
 
 const { db } = await import('../db.js');
-const { ovClient } = await import('../openviking.js');
+const { ovClient, pendingQueueLength } = await import('../openviking.js');
 const sync = await import('../openviking-sync.js');
 
 let pass = 0;
@@ -67,6 +67,18 @@ ovClient.remove = async (uri, options = {}) => {
     remote.delete(uri);
   }
   return { ok: true };
+};
+// R4-09：全量同步会 list 本作品目录来清理升级前残留的归档角色卡（旧版只写不删）。
+ovClient.list = async (uri, options = {}) => {
+  calls.push({ op: 'list', uri, at: Date.now() });
+  const base = String(uri || '').replace(/\/+$/, '');
+  const entries = [];
+  for (const key of remote.keys()) {
+    if (key === base || !key.startsWith(`${base}/`)) continue;
+    if (options.recursive !== true && key.slice(base.length + 1).includes('/')) continue;
+    entries.push({ uri: key, isDir: false });
+  }
+  return { ok: true, entries, error: '' };
 };
 
 const writesSince = (mark, uri = '') => calls.slice(mark).filter((c) => c.op === 'write' && c.uri.includes(uri));
@@ -269,6 +281,134 @@ try {
     ok('flush 应用 tombstone 后仍不存在，且最后一次副作用是 remove',
       !remote.has(c4Uri) && !!lastC4 && lastC4.op === 'remove',
       `最后一条：${lastC4 ? lastC4.op : '无'}`);
+  }
+
+  console.log('\n【8b. 归档角色退出活跃链路：全量/增量同步不写归档角色，归档时删远端文件，召回过滤】');
+  {
+    const insChar = db.prepare('INSERT INTO characters (work_id, name, identity, archived) VALUES (?, ?, ?, ?)');
+    insChar.run(workId, '活跃角色甲', '主角', 0);
+    const activeId = Number(db.prepare('SELECT last_insert_rowid() AS id').get().id);
+    insChar.run(workId, '归档角色乙', '旧配角', 1);
+    const archivedId = Number(db.prepare('SELECT last_insert_rowid() AS id').get().id);
+    insChar.run(workId, '活跃角色丙', '配角', 0);
+    const activeId2 = Number(db.prepare('SELECT last_insert_rowid() AS id').get().id);
+    db.prepare('INSERT INTO character_relations (work_id, from_character_id, to_character_id, relation, description) VALUES (?, ?, ?, ?, ?)')
+      .run(workId, activeId2, archivedId, '旧友', '与归档角色的关系');
+    db.prepare('INSERT INTO character_relations (work_id, from_character_id, to_character_id, relation, description) VALUES (?, ?, ?, ?, ?)')
+      .run(workId, activeId2, activeId, '搭档', '活跃角色间的关系');
+
+    const expected = sync.expectedWorkUris(workId);
+    ok('expectedWorkUris 不含归档角色卡、含活跃角色卡',
+      !expected.some((u) => u.endsWith(`/characters/${archivedId}.md`))
+      && expected.some((u) => u.endsWith(`/characters/${activeId}.md`))
+      && expected.some((u) => u.endsWith(`/characters/${activeId2}.md`)));
+
+    const mark = calls.length;
+    // R4-09：模拟升级前就已归档的角色在远端残留的旧角色卡（旧全量同步只写不删）——全量同步必须顺手清掉。
+    remote.set(uriOf(`characters/${archivedId}.md`), '# 角色：归档角色乙\n旧卡残留');
+    const rFull = await sync.syncWorkFull(workId);
+    ok('全量同步成功且不写归档角色卡', rFull && rFull.ok === true
+      && !remote.has(uriOf(`characters/${archivedId}.md`))
+      && writesSince(mark, `characters/${archivedId}.md`).length === 0,
+      JSON.stringify({ ok: rFull && rFull.ok, archivedWritten: writesSince(mark, `characters/${archivedId}.md`).length }));
+    ok('R4-09 全量同步清理远端残留的已归档角色卡（旧卡不再占检索名额），活跃角色卡保留',
+      rFull && rFull.ok === true && Number(rFull.pruned) >= 1
+      && removesSince(mark, `characters/${archivedId}.md`).length >= 1
+      && remote.has(uriOf(`characters/${activeId}.md`)) && remote.has(uriOf(`characters/${activeId2}.md`)),
+      JSON.stringify({ pruned: rFull && rFull.pruned, archivedRemoved: removesSince(mark, `characters/${archivedId}.md`).length }));
+    ok('活跃角色卡写入，且不含指向归档角色的关系行', remote.has(uriOf(`characters/${activeId}.md`))
+      && remote.has(uriOf(`characters/${activeId2}.md`))
+      && String(remote.get(uriOf(`characters/${activeId2}.md`))).includes('活跃角色甲')
+      && !String(remote.get(uriOf(`characters/${activeId2}.md`))).includes('归档角色乙'));
+
+    // 活跃 → 归档：增量同步必须删除远端角色卡（不得继续写入）
+    db.prepare('UPDATE characters SET archived = 1 WHERE id = ?').run(activeId);
+    const mark2 = calls.length;
+    sync.notifyChange('characters', { workId, id: activeId });
+    await sync.flushDebouncedSync();
+    ok('角色归档后增量同步删除远端角色卡（不是继续写）',
+      !remote.has(uriOf(`characters/${activeId}.md`))
+      && removesSince(mark2, `characters/${activeId}.md`).length >= 1
+      && writesSince(mark2, `characters/${activeId}.md`).length === 0);
+    // 关系变更涉及归档端点：只删该归档角色卡、不把它写回；活跃端点卡正常刷新
+    const relToArchivedId = Number(db.prepare('SELECT id FROM character_relations WHERE work_id = ? AND to_character_id = ?').get(workId, archivedId).id);
+    const mark3 = calls.length;
+    sync.notifyChange('relations', { workId, id: relToArchivedId });
+    await sync.flushDebouncedSync();
+    ok('关系同步涉及归档端点：归档角色卡只删不写，活跃端点卡刷新',
+      removesSince(mark3, `characters/${archivedId}.md`).length >= 1
+      && writesSince(mark3, `characters/${archivedId}.md`).length === 0
+      && writesSince(mark3, `characters/${activeId2}.md`).length >= 1);
+    ok('已归档角色不会被后续全量同步写回', (await sync.syncWorkFull(workId))
+      && !remote.has(uriOf(`characters/${activeId}.md`)) && writesSince(mark3, `characters/${activeId}.md`).length === 0);
+    // 删除本就不存在的归档角色卡（服务端 404）按幂等成功处理，不得把 404 当失败塞进离线重试队列
+    {
+      const savedRemove = ovClient.remove;
+      const beforePending = pendingQueueLength();
+      ovClient.remove = async () => ({ ok: false, status: 404, error: { message: 'HTTP 404' } });
+      sync.notifyChange('characters', { workId, id: archivedId });
+      await sync.flushDebouncedSync();
+      ovClient.remove = savedRemove;
+      ok('删除不存在的归档角色卡（404）按幂等成功处理，不入离线重试队列',
+        pendingQueueLength() === beforePending,
+        JSON.stringify({ before: beforePending, after: pendingQueueLength() }));
+    }
+
+    // 召回来源校验：残留的归档角色卡文件也不得进入上下文
+    const { filterRecallItems, validateRecallItem } = await import('../ai/openviking/recall-meta.mjs');
+    const verdictArchived = validateRecallItem({ uri: uriOf(`characters/${activeId}.md`) }, {
+      workUri: dir, archivedCharacterIds: new Set([String(activeId)]),
+    });
+    const verdictActive = validateRecallItem({ uri: uriOf(`characters/${activeId2}.md`) }, {
+      workUri: dir, archivedCharacterIds: new Set([String(activeId)]),
+    });
+    ok('validateRecallItem：已归档角色卡返回 archived_character，活跃角色卡仍放行',
+      verdictArchived.ok === false && verdictArchived.code === 'archived_character'
+      && verdictActive.ok === true,
+      JSON.stringify({ archived: verdictArchived.code, active: verdictActive.ok }));
+    const filtered = filterRecallItems([
+      { uri: uriOf(`characters/${activeId}.md`), score: 90, text: '# 角色：归档' },
+      { uri: uriOf(`characters/${activeId2}.md`), score: 80, text: '# 角色：活跃' },
+    ], { workUri: dir, archivedCharacterIds: new Set([String(activeId)]) });
+    ok('filterRecallItems 过滤掉归档角色卡并留 dropped 记录',
+      filtered.kept.length === 1 && filtered.kept[0].uri === uriOf(`characters/${activeId2}.md`)
+      && filtered.dropped.some((d) => d.code === 'archived_character'));
+
+    // 端到端 getSemanticRecall：即使索引返回残留归档角色卡，也不进入 hit
+    const savedFind = ovClient.find;
+    const savedRead = ovClient.readContent;
+    try {
+      ovClient.find = async () => [
+        { uri: uriOf(`characters/${activeId}.md`), score: 0.95, abstract: '# 角色：归档角色甲\n旧内容' },
+        { uri: uriOf(`characters/${activeId2}.md`), score: 0.9, abstract: '# 角色：活跃角色丙\n活跃内容' },
+      ];
+      ovClient.readContent = async (uri) => ({
+        ok: true,
+        text: String(uri).includes(`characters/${activeId}.md`) ? '# 角色：归档角色甲\n旧内容' : '# 角色：活跃角色丙\n活跃内容',
+      });
+      const recall = await sync.getSemanticRecall(workId, null);
+      ok('getSemanticRecall 不返回已归档角色卡，活跃角色卡正常保留',
+        recall && recall.status === 'ok' && Array.isArray(recall.hits) && recall.hits.length === 1
+        && recall.hits[0].uri === uriOf(`characters/${activeId2}.md`)
+        && recall.omitted.some((d) => d.code === 'archived_character'),
+        JSON.stringify({ status: recall && recall.status, hits: (recall && recall.hits || []).map((h) => h.uri), omitted: recall && recall.omitted }));
+
+      // R4-09：semanticSearchMerge（/api/search 与 novel_lookup 共用）同样不得返回已归档角色卡；
+      // 作品内检索与全局检索（workId=null）两条路径都覆盖。
+      const searchWork = await sync.semanticSearchMerge('旧角色', workId);
+      ok('R4-09 semanticSearchMerge（作品内）过滤已归档角色卡，活跃角色卡保留',
+        searchWork && Array.isArray(searchWork.hits) && searchWork.hits.length === 1
+        && searchWork.hits[0].uri === uriOf(`characters/${activeId2}.md`),
+        JSON.stringify((searchWork && searchWork.hits || []).map((h) => h.uri)));
+      const searchGlobal = await sync.semanticSearchMerge('旧角色', null);
+      ok('R4-09 semanticSearchMerge（全局）按 URI 归属作品过滤已归档角色卡，活跃角色卡保留',
+        searchGlobal && Array.isArray(searchGlobal.hits) && searchGlobal.hits.length === 1
+        && searchGlobal.hits[0].uri === uriOf(`characters/${activeId2}.md`),
+        JSON.stringify((searchGlobal && searchGlobal.hits || []).map((h) => h.uri)));
+    } finally {
+      ovClient.find = savedFind;
+      ovClient.readContent = savedRead;
+    }
   }
 
   console.log('\n【9. flush 必须等待"已启动、尚未结束"的合并同步（R2-03）】');

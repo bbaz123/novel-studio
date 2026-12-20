@@ -142,6 +142,31 @@ CONTEXT（复用装配器）
   `canon_changes` → `appendCanonChanges` 追加 → `COMMIT` 携带 `canon_change_set_id`，服务端在同一事务内
   应用设定变更（`commit.mjs` 仅在字段非空时纳入校验/digest/回执，旧命令摘要逐字节不变；带字段但未接
   适配器 fail-closed）；断点恢复从 BLUEPRINT/STATE_PROPOSALS 明细取回 `change_set_id`，不重复 stage/append。
+  成文后 append 失败时区分两类：校验/题材边界/集合归属不符以及 canon store 事务内的 `CanonError`
+  （如 `ENTITY_NOT_FOUND` / `MISSING_FIELDS` / `INVALID_STATE` 等，事务已回滚、未写入任何变更）等
+  **确定性业务拒绝**把 `canon_append` 标记置为 `failed` 并清空重放载荷，重试会**重新抽取**；超时/崩溃等
+  副作用可能已发生的失败仍保留 `pending` 标记与 `changes`，重试按同一幂等键重放（同一批变更不重复追加）。
+- 题材线索与分类口径（R5-02 / R5-03）：`ai/genre/clues.mjs` 以共享语境框架排除现实普通义（故事/传说/表演/
+  装扮/图案/食品商品名/景区照片，如「妖怪的故事」「戏里扮魔王」「恶魔图案的T恤」「这个牌子的恶魔铁板烧很辣」），
+  英文 `System` 只认人物主语的 LitRPG/系统文句式并排除 `System administrator/update/user account/clock/service/operator/tray`
+  等复合词；普通句零命中且不把 `world_mode` 翻成 `low_fantasy`，高置信正例（妖魔横行/恶魔在午夜现身/他是个妖怪/
+  一只妖怪出现了/降妖除魔/主角自带金手指/绑定系统/系统面板/`He was bound to the System`）仍命中。题材 key 与默认手感
+  只在 `contract.mjs` 的 `resolveGenreKey` / `inferToneForGenre` 一处定义，`rhythm.mjs` 复用并保持导出兼容：
+  `近未来悬疑`、`古代异能`、`都市异能`、`魔法` 等自定义题材在契约块与节奏块得到相同的 `genre_id`、`world_mode`
+  与四键 `tone`（mystery/history 默认 `meme=off`，其余四项 light）。
+  R6-02 / R5-02 残留：现实昵称/成语（混世魔王、小魔王）、水果品种（金手指葡萄）、英文被动 `selected/chosen by the System`
+  与 `System selected/chose` 不再单独命中或翻转推断；`金手指` 只在系统文共现（自带/绑定/拥有/获得…+金手指、金手指是系统/面板等）时命中。
+  `genre` 字段与「这是一部系统文 / 类型：系统文」等自述题材不被作品指称掩码抹掉：`系统文/重生文/穿越文/转生文/御兽文/武侠小说/灵异小说`
+  判 `low_fantasy`（契约块与节奏块一致）；`她喜欢看系统文`、`她爱看修仙小说` 仍 0 命中不翻转。
+- **R5-05 过期待确认提案清理**：`STATE_PROPOSALS` 已创建事件/记忆 pending 提案却在随后失败（确定性 append 拒绝、
+  `proposeMemory` 失败、refs 数量不符）时，宿主 `rejectPendingProposals` 按 refs 拒绝本次仍为 pending 的提案
+  （只更新 `status='pending'` 的行，终态 `reject`，幂等、保留审计行）；失败明细保留 `proposal_refs` /
+  `orphaned_proposal_refs` 与 `proposal_cleanup` 结果。首次清理失败不掩盖原始错误（记 `PROPOSAL_PENDING_REJECT_FAILED`），
+  作者重试**重新抽取前**会按失败标记里的 refs 再清一次（成功记 `PROPOSAL_PENDING_REJECTED`）；若重试前补清仍失败则抛
+  `PROPOSAL_CLEANUP_FAILED` 阻断重抽，避免同一章新旧两批 pending 并存（记忆提案按 run+chapter 的 note 去重，不先拒绝旧行会拿回旧文本）。
+  宿主 `ocbAutopilotProposeEvents` 的整批校验与写入同事务，任一事件非法时已插入行一起回滚；事件 dedup 只复用
+  `status='pending'` 的行（被 reject 的旧行不能复用，重抽同摘要事件会新建 pending 行，step refs/pending 指向新 id）；
+  未接线 `rejectPendingProposals` 的旧宿主保持旧行为（清理标记为 `unsupported`，不阻断）。
 - 上下文顶层新增 `genre_contract`、`narrative_blocks = {genre, rhythm, threads, foreshadow}`、
   `canon_feedback`；蓝图/正文/修稿/提案提示词在传新参数时使用它们，未传时旧输出逐字节不变。
 - 网文手感/多线织入/自埋伏笔提示词块：允许有功能的闲笔、玩梗、搞笑、腹黑、支线触点与细节拖拉（**不设配额**），
@@ -198,8 +223,10 @@ CONTEXT（复用装配器）
   `slice(0, 500)` / `slice(0, 300)` / `slice(0, 4000)`：超限抛 `STATE_PROPOSAL_TOO_LARGE`
   （`detail.reason` 为 `TOO_MANY_EVENTS` / `MEMORY_TOO_LONG` / `SUMMARY_TOO_LONG` / `NOTE_TOO_LONG`），
   空 summary / 非对象抛 `STATE_PROPOSAL_INVALID`；summary/note 的归一化口径与解析端一致（折叠空白 + trim）。
-  引擎校验宿主返回的 refs 数量必须等于解析出的事件数，否则 `PROPOSAL_REFS_MISMATCH`；
-  `wants.events/memory` 为真但宿主依赖缺失时，在发起付费调用前就抛 `PROPOSAL_DEP_NOT_WIRED`。
+  引擎校验宿主返回的 refs 数量必须等于解析出的事件数，否则 `PROPOSAL_REFS_MISMATCH`（已返回的有效 refs 会被立即拒绝，
+  并在失败明细保留 `orphaned_proposal_refs`）；`wants.events/memory` 为真但宿主依赖缺失时，在发起付费调用前就抛
+  `PROPOSAL_DEP_NOT_WIRED`。宿主同时提供 `rejectPendingProposals`（服务端 `ocbAutopilotRejectPendingProposals`）用于清理
+  失败章节残留的 pending 提案（见「题材内全权设定变更」的 R5-05 说明）。
 - **一轮有界纠正**：首次解析抛 `STATE_PROPOSAL_TOO_LARGE`（事件超限、memory 超限、summary/note 超长）时，
   若 `consent.flags.auto_repair !== false` 且本章还没纠正过，执行**一次**纠正：
   1. 优先 `deps.callDshRepair`（stage `DSH_REPAIR`、`repairKind='proposal_correction'`）；
@@ -230,8 +257,10 @@ CONTEXT（复用装配器）
 - **调用前落步骤、失败留明细**：调用前先 `beginStep`；失败时落 `STATE_PROPOSALS` FAILED 步骤，记录
   `error_code`、`error`、`reason`、`events_count`、`memory_chars`、`max_events`、`before_events` /
   `after_events`、`before_memory_chars` / `after_memory_chars`、`corrections`、`proposal_correction_used`、
-  `proposal_correction_calls`、`dsh_repair_attempts`、`calls`；成功 detail 记录 `corrections`、
-  `proposal_correction_used`、`proposal_correction_calls`、`dsh_repair_attempts`、`calls` 与合并前后条数。
+  `proposal_correction_calls`、`dsh_repair_attempts`、`calls`；失败在提案创建之后发生时另记
+  `orphaned_proposal_refs`（或 `canon_append.proposal_refs`）与 `proposal_cleanup`（`ok` / `rejected` / 可选 `error`、`unsupported`）；
+  成功 detail 记录 `corrections`、`proposal_correction_used`、`proposal_correction_calls`、`dsh_repair_attempts`、`calls`
+  与合并前后条数。
 - **已知限制**：memory 超限的纠正只验收「≤4000 字 + 提示词约束」，**无法机械证明合并后事实一条不丢**
   （事件有 `covers` 覆盖证明，memory 没有等价的可机械核对结构）；summary/note 同样只按长度校验。
   真实模型对合并规则的服从率需真实联调确认。
@@ -284,13 +313,19 @@ CONTEXT（复用装配器）
   - `dshRepairFingerprint`：`sha256(JSON.stringify([runId, chapterId, failureCode, inputHash,
     proposalHash]))`，字段顺序固定，同输入同指纹。
 - **宿主执行** `ocbAutopilotCallDshRepair`（`server.js`，经 `deps.callDshRepair` 注入引擎）：
-  - 开关与降级：`NOVELSTUDIO_OCB_DSH_REPAIR=0` → 抛 `DSH_REPAIR_DISABLED`，不 spawn（离线 HTTP 测试固定设
-    此 env）；本地 dsh 不可用 → `HARNESS_UNAVAILABLE`；`harnessLoad() >= HARNESS_CONCURRENCY` →
-    **不等待、不排队**，抛 `HARNESS_BUSY`，引擎同一轮回退模型修复。
+  - 开关与降级：`NOVELSTUDIO_OCB_DSH_REPAIR=0` 时 `server.js` **根本不注入** `callDshRepair` 依赖，
+    引擎因依赖不存在而直接跳过 DSH 尝试（不 spawn、不抛 `DSH_REPAIR_DISABLED`，也不记尝试次数 / usage；
+    离线 HTTP 测试固定设此 env）；本地 dsh 不可用 → `HARNESS_UNAVAILABLE`；`harnessLoad() >= HARNESS_CONCURRENCY` →
+    **不等待、不排队**，抛 `HARNESS_BUSY`。这两种「根本没发起调用」的前置不可用错误（NR-08）与关闭开关同口径：
+    不会写失败 usage、不预占预算、不占 `api_call_limit` 次数、不计 `dsh_repair_attempts`、不记 `DSH_REPAIR_FAILED`，
+    引擎同一轮直接回退模型修复（与「关闭开关时不白耗额度」同口径）。
   - 隔离：每次调用占一个 `withHarnessSlot` 槽位；`fs.mkdtemp` 建临时空目录当 cwd（用后 `rmSync` 清理，
-    清理失败只记日志）；复用 `novel` profile，经 `options.taskPatch` 叠加 `buildIsolatedRepairPatch()`：
-    禁用 `tool-fs`、`tool-fs-search`、`tool-bash`、`openviking-memory-runtime`、`novel-quality-auditor`，
-    并把 `system-prompt` 覆盖为只读修复角色（不调用工具、不访问/修改仓库与文件、不写回）。
+    清理失败只记日志）；复用 `DSH_PROFILE`（环境变量 `NOVELSTUDIO_DSH_PROFILE`，默认 `novel`；隔离/测试环境
+    可覆盖为其它 profile），经 `options.taskPatch` 叠加 `buildIsolatedRepairPatch()`：
+    禁用 `tool-fs`、`tool-fs-search`、`tool-bash`、`openviking-memory-runtime`、`novel-quality-auditor`、
+    `novel-tools`（novel-writing 插件的全部 `novel_*` 工具），并把 `system-prompt` 覆盖为只读修复角色
+    （不提供任何工具、不访问/修改仓库与文件、不写回）。禁用 `novel-tools` 后修复子进程即使拿到作者通道
+    令牌也无工具可调用，正文提示注入无法触发提案/候选写入或消费审批。
     `taskPatch` 与模型覆盖补丁合并成**单个** `--patch` 文件（`taskPatch` 在前；模型为空也物化；
     物化失败 fail-closed，不静默丢掉隔离补丁）。
   - env 与信号：注入 `NOVELSTUDIO_BASE_URL`、`NOVELSTUDIO_WORK_ID`、`NOVELSTUDIO_CHAPTER_ID`、
@@ -304,12 +339,13 @@ CONTEXT（复用装配器）
     `billingModel = run.model || 'deepseek-flash'` 保守预占/估算，记账 `channel='dsh'`、`model=billingModel`、
     `usage_available=0`、`usage_unknown_reason='PROVIDER_NO_USAGE'`、`estimated_cost_micros=reserve`、
     `actual_cost_micros=null`、`error_code='USAGE_UNAVAILABLE'`——**实际费用未知，绝不当 0**。
-  - 失败/拒绝：调用抛非门禁错误（`HARNESS_UNAVAILABLE` / `HARNESS_BUSY` / 超时 / 退出等）→ 决策
-    `DSH_REPAIR_FAILED`，同轮回退模型；输出未通过校验 → `DSH_REPAIR_REJECTED`，同轮回退模型；
-    **门禁类错误**（`API_CALL_LIMIT_REACHED` / `BUDGET_REACHED` / `BUDGET_EXCEEDED` /
-    `COST_UNVERIFIABLE` / `RUN_NOT_FOUND` 等）与 `AbortError` / 运行停止**不回落**，原样上抛。
-    DSH 调用本身抛错时同样记一行失败 usage（`success=0`、`channel='dsh'`、`provider='dsh'`、估算记账）；
-    输出被拒说明调用已发生，仍按未知 usage 估算记账。
+  - 失败/拒绝：**前置不可用**（`HARNESS_UNAVAILABLE` / `HARNESS_BUSY` / `DSH_REPAIR_DISABLED`）不记
+    `DSH_REPAIR_FAILED`、不写 usage、不计尝试次数，同轮直接回退模型（NR-08）；**调用已发生**的失败
+    （超时 / 进程退出等 `HARNESS_TIMEOUT` 等）→ 决策 `DSH_REPAIR_FAILED`，同轮回退模型；输出未通过校验 →
+    `DSH_REPAIR_REJECTED`，同轮回退模型；**门禁类错误**（`API_CALL_LIMIT_REACHED` / `BUDGET_REACHED` /
+    `BUDGET_EXCEEDED` / `COST_UNVERIFIABLE` / `RUN_NOT_FOUND` 等）与 `AbortError` / 运行停止**不回落**，
+    原样上抛。DSH 调用本身抛错（且已实际发起调用）时同样记一行失败 usage（`success=0`、`channel='dsh'`、
+    `provider='dsh'`、估算记账）；输出被拒说明调用已发生，仍按未知 usage 估算记账。
 - **幂等与断点恢复**：每章同一指纹最多尝试一次 DSH（`dsh_attempted_fingerprints` 持久化到
   `PROSE_GENERATION` detail）；只有成功且真正被应用为候选正文的结果才写入 `dsh_applied_fingerprints`
   （失败尝试不缓存、不写入）；`repairs_used`、`dsh_repair_attempts`、`advisory_repair_used` 与两个指纹
@@ -425,7 +461,9 @@ CONTEXT（复用装配器）
 - **DSH 运行时修复与提案纠正也走同一个 `#callPaid`**：占调用次数、计入 `ocb_usage`（`stage='DSH_REPAIR'`、
   `channel='dsh'`、`provider='dsh (readonly repair)'`、`usage_available=0`）；dsh 不回传 usage，按基准模型
   `run.model || 'deepseek-flash'` 保守预占并估算（`estimated_cost_micros`），**实际费用保持未知**
-  （`actual_cost_micros=null`）；失败调用同样记一行 `success=0`。
+  （`actual_cost_micros=null`）；**实际发起过**的失败调用同样记一行 `success=0`；而前置不可用
+  （`HARNESS_UNAVAILABLE` / `HARNESS_BUSY` / `DSH_REPAIR_DISABLED`）根本没发起调用，不记账、不占次数/预算（NR-08）。
+  账本 `reasoning_effort` 记录本次调用的实际参数（显式 `reasoningEffort` 优先，其次 run 级默认，NR-24）。
 - **费用估算（`estimateRun`）**：`propose` 开启时每章 max 调用数 +1（提案纠正），max 费用同样加一次
   `CALL_SHAPES.proposals` 形态；P50/P90 仍是正常路径口径（不把纠正算进概率期望）；`uncertainty` 追加
   「自动修复/提案纠正可能调用本地 DSH 子进程，usage 不可得、实际费用未知」。
@@ -614,10 +652,18 @@ NOVELSTUDIO_DISABLE_PDF=1 node scripts/test-one-click-book.mjs                  
 - 旧离线模式与 AI 模式**不共享** job 状态；同一时间它们各自维护自己的账本。
 - Harness 通道在受限会话里需要可写的 `NOVELSTUDIO_DSH_HOME`（见 §十一）；这是 dsh 的运行前提，
   不是本插件能绕过的。
-- **DSH 运行时修复的实际行为未做真实联调**：隔离只读补丁在真实 dsh 组合树上是否生效（`tool-fs` /
-  `tool-fs-search` / `tool-bash` / `openviking-memory-runtime` / `novel-quality-auditor` 禁用与只读
-  persona 覆盖）、真实子进程是否遵守「只输出 JSON」，以及模型对 `covers` 合并 / 定向修复提示的服从率，
-  均需真实 dsh 联调验证；离线 CI 不 spawn 真实 dsh（HTTP 测试固定 `NOVELSTUDIO_OCB_DSH_REPAIR=0`）。
+- **DSH 运行时修复的隔离已做组合树/出站请求验证，但真实模型服从率仍未验证**：
+  2026-12-20 第五轮在临时 DSH_HOME（克隆 `dual` profile 包，避免写真实 `~/.dsh-novel`）验证：
+  `--dump-config` 对比确认 `tool-fs` / `tool-fs-search` / `tool-bash` / `openviking-memory-runtime` /
+  `novel-quality-auditor` / `novel-tools` 全部 `disabled: true`，`system-prompt` 被只读修复角色覆盖且创作
+  人设不再出现；用黑洞 LLM 端点真实 spawn 一次后捕获的 `POST /v1/messages` 请求体无 `"tools"` 键、
+  无工具 JSON Schema、无任何 `novel_*` 工具名，只读修复人设存在且创作人设不在（使用哨兵 API Key +
+  黑洞端点，未产生计费）。仍未验证：真实模型是否遵守「只输出 JSON」以及 `covers` 合并 / 定向修复提示的
+  服从率（需在显式付费授权下单次联调）；离线 CI 不 spawn 真实 dsh（HTTP 测试固定
+  `NOVELSTUDIO_OCB_DSH_REPAIR=0`）。
+- **maxTokens 不转发给 DSH**：dsh headless CLI 没有 maxTokens 参数，`runHarnessTaskWithProgress` 不接受该
+  选项；`reasoningEffort` 已透传（提案纠正的 `off` 优先于 run 级默认值），预算预占仍按引擎传入值估算。
+  这是 CR-17 自第二轮起的已知部分修复项，不影响正确性但 DSH 输出长度不由引擎控制。
 - **memory 超限纠正无法机械证明事实不丢**：事件合并有 `covers` 覆盖证明，memory 只有「≤4000 字 + 提示词
   约束 + 合并前后字数记录」；summary/note 同样只按长度校验。合并后事实是否完整保留需要人工/模型复核。
 - **DSH 费用未知但按基准模型保守估算**：`usage_available=0`、`actual_cost_micros=null`，预算占用按

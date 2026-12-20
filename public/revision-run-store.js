@@ -41,7 +41,8 @@
   /**
    * 归一化一条运行记录（只保留可恢复所需的最小事实）。
    * @param {object} input {runId, workId, chapterId, reviewId, baseHash, baseText?, candidateText,
-   *                        patches, semanticByIssue, semanticRuns, status, rows, at}
+   *                        patches, semanticByIssue, semanticRuns, status, rows, at,
+   *                        canonChangeSetId?, canonDecisions?}
    */
   function serialize(input = {}) {
     const patches = Array.isArray(input.patches) ? input.patches : [];
@@ -54,6 +55,10 @@
       review_id: input.reviewId == null ? null : Number(input.reviewId),
       base_hash: textOf(input.baseHash),
       candidate_text: textOf(input.candidateText),
+      // NR-22：草稿设定变更集 id 与作者设定决策随运行记录持久化（刷新恢复后合并仍带 canon；
+      // 旧记录没有这两个字段 → 恢复时按 0/[] 处理，向后兼容）。
+      canon_change_set_id: Number(input.canonChangeSetId) || 0,
+      canon_decisions: Array.isArray(input.canonDecisions) ? input.canonDecisions : [],
       patches: patches.map((p) => ({
         issue_ids: Array.isArray(p && p.issue_ids) ? p.issue_ids.map(String) : [],
         span_id: textOf(p && p.span_id),
@@ -156,6 +161,9 @@
       candidate,
       patches: Array.isArray(record.patches) ? record.patches : [],
       semanticByIssue: record.semantic_by_issue && typeof record.semantic_by_issue === 'object' ? record.semantic_by_issue : {},
+      // NR-22：旧记录缺字段时回落 0/[]（版本兼容：v=1 记录形状向后兼容）。
+      canonChangeSetId: Number(record.canon_change_set_id) || 0,
+      canonDecisions: Array.isArray(record.canon_decisions) ? record.canon_decisions : [],
       // 已用掉的付费复验额度跟着回来：刷新不该等于"再送一次免费复验"。
       semanticRuns: Number(record.semantic_runs) || 0,
       status: textOf(record.status),

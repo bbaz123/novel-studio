@@ -32,8 +32,10 @@ const REPO = path.resolve(HERE, '..');
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'ns-redline-scan-'));
 const MAIN_DIR = path.join(ROOT, 'main');
 const UPGRADE_DIR = path.join(ROOT, 'upgrade');
+const GATE_DIR = path.join(ROOT, 'gate');
+const GATE_OLD_DIR = path.join(ROOT, 'gate-old');
 const TMPDIR = path.join(ROOT, 'tmp');
-for (const d of [MAIN_DIR, UPGRADE_DIR, TMPDIR]) fs.mkdirSync(d, { recursive: true });
+for (const d of [MAIN_DIR, UPGRADE_DIR, GATE_DIR, GATE_OLD_DIR, TMPDIR]) fs.mkdirSync(d, { recursive: true });
 
 let pass = 0;
 const fails = [];
@@ -125,17 +127,132 @@ try {
     staleKeyEntry === null && staleProv.sourced === false && staleProv.catalog_key === '' && staleProv.sources.length === 0
     && fallbackEntry && fallbackEntry.key === 'zh_word_qingqing' && fallbackEntry.sourced === true
     && catalogEntryFor('word', '轻轻', 'zh_word_qingqing')?.key === 'zh_word_qingqing');
-  // CR-30：灾难性回溯结构检查——拦截绕过直线启发式的形态，但不误伤目录里已审计的 regex。
-  const unsafePatterns = ['(a|a?)+$', '(a|aa)+$', '(a+)+$', '(\\w+)*', '(?:x+x+)+y'];
+  // CR-30 / NR-09：灾难性回溯结构检查——拦截绕过直线启发式的形态，但不误伤目录里已审计的 regex。
+  const unsafePatterns = [
+    '(a|a?)+$', '(a|aa)+$', '(a+)+$', '(\\w+)*', '(?:x+x+)+y',
+    // NR-09：连续可选 / 连续无界量词 / 反向引用 / 可选组被重复
+    'a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?b', 'a*a*a*a*a*c', '(a+)\\1+b', '(a?){25}a{25}',
+    // N-05：无外层量词但组内含变量结构的分组连续量化
+    '(a+)(a+)(a+)(a+)(a+)(a+)(a+)(a+)(a+)(a+)b', `${'(a?)'.repeat(25)}b`,
+    // R4-04：长度不等/共享前缀的选择分支连续拼接（每组长 1 或 2 个 a，组合数指数增长）
+    `${'(a|aa)'.repeat(24)}b`, `${'(?:a|ab)'.repeat(12)}b`, `${'(?:ab|a)'.repeat(12)}b`,
+  ];
   const safeRegexes = REDLINE_CATALOG.filter((e) => e.kind === 'regex');
-  ok('A14 CR-30：静态检查拦截嵌套量词/重复选择分支，且全部目录 regex 仍通过',
+  ok('A14 CR-30/N-05/NR-09：静态检查拦截嵌套量词/重复选择分支/连续重叠量词/反向引用/组内量词连续分组，且全部目录 regex 仍通过',
     unsafePatterns.every((p) => regexSafety.checkRedlineRegexSafety(p).ok === false)
     && safeRegexes.every((e) => regexSafety.checkRedlineRegexSafety(e.pattern).ok === true)
     && regexSafety.checkRedlineRegexSafety('(?:眼中|眼底|眸中).{0,8}(?:闪过|掠过|闪过一丝)').ok === true
-    && regexSafety.checkRedlineRegexSafety('(?:a|b)?').ok === true,
+    && regexSafety.checkRedlineRegexSafety('(?:a|b)?').ok === true
+    // 不重叠的相邻量词 / 有界小量词不误伤
+    && regexSafety.checkRedlineRegexSafety('\\d+\\s+\\d+').ok === true
+    && regexSafety.checkRedlineRegexSafety('着?[^。！？\\n]{0,12}').ok === true
+    // N-06：合法可选组/分组量词正则不再被误拒
+    && regexSafety.checkRedlineRegexSafety('(?:foo)?\\s*bar').ok === true
+    && regexSafety.checkRedlineRegexSafety('(?:第[一二三四五六七八九十]+章)?\\s*').ok === true
+    && regexSafety.checkRedlineRegexSafety('(ab)+c+').ok === true
+    && regexSafety.checkRedlineRegexSafety('(ab)+(cd)+').ok === true
+    // R4-05：常见安全正则不被误拒（锚点/固定前缀选择 + 空白量词，带内部量词的分组 + 有界通配）
+    && regexSafety.checkRedlineRegexSafety('(?:^|\\n)\\s*事实上').ok === true
+    && regexSafety.checkRedlineRegexSafety('^\\s*(?:#+\\s*)?(?:第[一二三四五六七八九十]+章)').ok === true
+    && regexSafety.checkRedlineRegexSafety('(?:第[一二三四五六七八九十]+章)[\\s\\S]{0,30}').ok === true
+    && regexSafety.checkRedlineRegexSafety('(?:^|\\n)\\s*').ok === true
+    // 稳定枚举（等长固定词）不被当可变分支因子：与目录规则同口径，不误拒
+    && regexSafety.checkRedlineRegexSafety('(?:而且|并且)').ok === true
+    && regexSafety.checkRedlineRegexSafety('不仅[^。！？\\n]{1,20}(?:而且|并且)[^。！？\\n]{1,20}更').ok === true
+    // R5-02：稳定互斥枚举被重复量词包裹是确定性消费，不误拒（(a|aa)+ 仍在上方 unsafePatterns 被拒）
+    && regexSafety.checkRedlineRegexSafety('(?:……|——)+').ok === true
+    && regexSafety.checkRedlineRegexSafety('(a|b)+').ok === true
+    && regexSafety.checkRedlineRegexSafety('(?:ab|cd)+').ok === true
+    && regexSafety.checkRedlineRegexSafety('(a|b?)+').ok === false
+    && regexSafety.checkRedlineRegexSafety('(a|aa)+').ok === false,
     unsafePatterns.filter((p) => regexSafety.checkRedlineRegexSafety(p).ok).join(',') || 'catalog 误伤');
-  ok('A15 CR-30 自定义正则短文本上限为 20000 字符，且合法普通正则仍可编译',
-    regexSafety.CUSTOM_REGEX_TEXT_MAX_CHARS === 20000
+  // R5-01：稳定枚举判定必须真的证明分支互斥——同长但首字符重叠/重复/包含、以及字符类实际相交
+  // （哪怕采样端点不相交，如 [a-z] 与 [m]）都是歧义分支；被重复量词包裹时按灾难性回溯拒绝
+  // （实测 (a|a)+$ 在 22 个 a 上已回溯数百毫秒，长度每加一翻倍）。
+  const r501AmbiguousRepeats = [
+    '(a|a)+b',
+    '(?:[ab]|a)+b',
+    '(?:[a-z]|[a-m])+b',
+    '(?:[a-z]|[m])+b',
+    '(?:[a-c]|[b])+b',
+    '(?:[^a]|b)+b',
+    '(?:\\w|[a-c])+b',
+    '(?:\\d|[0-9])+b',
+    '(?:ab|a.)+b',
+    '(?:ab|ab)+b',
+    '(?:aa|aa)+b',
+    '(?:a|a){2,}b',
+    '(?:a|a)*b',
+    '(?:a|a){2}b',
+    '(?:a|b|a)+b',
+    '((?:a|a))+b',
+    '(?:(?:a|a){1}b)+b',
+    '(?:(?:a|a){1,1}b)+b',
+  ];
+  ok('A14a R5-01：同长/重叠/重复/包含/字符类实际相交的歧义选择分支被重复量词包裹一律拒绝',
+    r501AmbiguousRepeats.every((p) => regexSafety.checkRedlineRegexSafety(p).ok === false),
+    r501AmbiguousRepeats.filter((p) => regexSafety.checkRedlineRegexSafety(p).ok).join(', ') || '全部误放行');
+  const r501DisjointRepeats = [
+    '(?:……|——)+', '(a|b)+', '(?:ab|cd)+', '(?:a|b){2,}',
+    '(?:[a-z]|[0-9])+', '(?:[ab]|[cd])+', '(?:\\d|\\s)+', '(?:且|并且)+',
+  ];
+  ok('A14b R5-01：首字符集合确实不相交的稳定枚举被重复量词包裹仍放行（不误伤合法正例）',
+    r501DisjointRepeats.every((p) => regexSafety.checkRedlineRegexSafety(p).ok === true),
+    r501DisjointRepeats.filter((p) => !regexSafety.checkRedlineRegexSafety(p).ok).join(', '));
+  ok('A14c R5-01：未被重复量词包裹的重叠枚举仍放行（不扩大拒绝面）',
+    regexSafety.checkRedlineRegexSafety('(?:[a-z]|[m])').ok === true
+    && regexSafety.checkRedlineRegexSafety('(?:\\d|\\w)').ok === true
+    && regexSafety.checkRedlineRegexSafety('(?:而且|并且)').ok === true
+    && regexSafety.checkRedlineRegexSafety('(?:眼中|眼底|眸中)').ok === true);
+  // R5-01（续）：ES2025 内联修饰组 `(?ims-ims:...)` 不能把 `?i:` 当字面量跳过；ignoreCase 作用域内
+  // 字符匹配不再大小写敏感，首字符互斥/边界重叠一律保守按可能重叠处理，被重复量词包裹的歧义组必须拒绝。
+  const r501ModifierUnsafe = [
+    '(?i:a|a)+b', '(?i:ab|ab)+b', '(?i:[a-z]|[m])+b', '(?i:a|A)+b', '(?i:a|b)+b',
+    '(?im-s:a|a)+b', '(?i:(?-i:a|a))+b', '(?i:ab|a.)+b', '(?i:a|a){2,}b',
+    '(?i:[a-z]|[A-M])+b', '(?i:(?:a|A))+b', '(?i:(?:a|b)+)', '(?i:a+A+)',
+    // 分支级 ignoreCase 作用域：`(?i:A)` 与分支外 `a` 实际同字，不能因写法不同判为互斥
+    '(?:a|(?i:A))+b', '(?i:(?-i:a)|A)+b', '(?i:A|(?-i:a))+b',
+  ];
+  ok('A14d R5-01：内联修饰组内 ignoreCase 枚举被重复量词包裹（含 (a|A) 看似互斥）一律拒绝',
+    r501ModifierUnsafe.every((p) => regexSafety.checkRedlineRegexSafety(p).ok === false)
+    // `(?i)` 无冒号不是合法修饰组（JS 语法错误），未知 `(?x:` 同样保守拒绝，不当作字面量跳过
+    && regexSafety.checkRedlineRegexSafety('(?i)').ok === false
+    && regexSafety.checkRedlineRegexSafety('(?i)a').ok === false
+    && regexSafety.checkRedlineRegexSafety('(?x:a)').ok === false,
+    r501ModifierUnsafe.filter((p) => regexSafety.checkRedlineRegexSafety(p).ok).join(', ') || '全部误放行');
+  const r501ModifierSafe = [
+    '(?i:deepseek)', '(?i:foo)', '(?i:foo|bar)', '(?im-s:deepseek)', '(?m:foo)',
+    '(?i:(?-i:a|A)+)', '(?-i:a|A)+b', '(a|A)+b', '(a+A+)', '(?i:(?-i:a)+(?-i:A+))',
+    '(?:……|——)+', '(a|b)+',
+  ];
+  ok('A14e R5-01：无歧义修饰组写法与作用域外大小写敏感枚举仍放行（不误伤）',
+    r501ModifierSafe.every((p) => regexSafety.checkRedlineRegexSafety(p).ok === true)
+    && regexSafety.checkRedlineRegexSafety('(?i:a|A)+b').ok === false,
+    r501ModifierSafe.filter((p) => !regexSafety.checkRedlineRegexSafety(p).ok).join(', '));
+  // R6-01：组边界描述不能退化成样本字符——两个首字符互斥的稳定枚举组各自带无界量词时，
+  // 组末 [a-z] 与后续 m+ 实际重叠（m ∈ [a-z]），样本 a/z/0 看不出来；必须按精确码元区间判交并拒绝。
+  const r601Unsafe = [
+    '(?:[a-z]|0)+m+(?:[a-z]|0)+Z',
+    '(?:[a-z]|0)+m+(?:[a-z]|0)+m+Z',
+    '(?:[a-z]|0)+[m]+(?:[a-z]|0)+[m]+Z',
+    '(?:[a-z]|0)+(?:m+)(?:[a-z]|0)+Z',
+    '(?:[a-z]|0)+(?:m+Z)',
+    '(?:[a-z]|0)+[0-9]+Z',
+  ];
+  ok('A14f R6-01：组边界含字符类且后接无界量词（组间边界重叠）的 ReDoS 形态被拒绝',
+    r601Unsafe.every((p) => regexSafety.checkRedlineRegexSafety(p).ok === false),
+    r601Unsafe.filter((p) => regexSafety.checkRedlineRegexSafety(p).ok).join(', ') || '全部误放行');
+  const r601Safe = [
+    '(?:[a-z]|0)+Z',              // 组末字符类与后缀 Z 不重叠（只有单个无界量词）
+    '(?:[a-z]|0)+[!?]+Z',         // 组末 [a-z]/0 与后接无界量词 [!?] 不相交
+    '(?:[a-z]|0)+(?:!+)?Z',       // 可空组与组末不相交
+    '(?:[!?]|0)+m+Z',             // 互斥枚举组末 [!?]/0 与 m 不相交
+  ];
+  ok('A14g R6-01：组边界精确判交的阴性对照（真正不重叠仍放行，不扩大拒绝面）',
+    r601Safe.every((p) => regexSafety.checkRedlineRegexSafety(p).ok === true),
+    r601Safe.filter((p) => !regexSafety.checkRedlineRegexSafety(p).ok).join(', '));
+  ok('A15 CR-30/NR-09 自定义正则短文本上限降到 4000 字符，且合法普通正则仍可编译',
+    regexSafety.CUSTOM_REGEX_TEXT_MAX_CHARS === 4000
     && regexSafety.checkRedlineRegexSafety('^第[一二三四五六七八九十]+[章回节]').ok === true);
 } catch (e) {
   ok('A 红线目录', false, e.stack || e.message);
@@ -391,11 +508,91 @@ try {
     putUnsafeRe.status === 400 && /灾难性回溯|量词/.test(putUnsafeRe.json?.error || '')
     && (afterUnsafe.json?.redlines || []).some((r) => r.pattern === '作者自定义新词'),
     `${putUnsafeRe.status} ${putUnsafeRe.text.slice(0, 160)}`);
+  // NR-09：连续可选 / 连续无界量词 / 反向引用同样在保存期被 400 拒绝
+  const bypassPatterns = [
+    'a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?b',
+    'a*a*a*a*a*c',
+    '(a+)\\1+b',
+    // N-05：分组量化绕过形态
+    '(a+)(a+)(a+)(a+)(a+)(a+)(a+)(a+)(a+)(a+)b',
+    `${'(a?)'.repeat(25)}b`,
+    // R4-04：长度可变选择分支连续分组绕过形态
+    `${'(a|aa)'.repeat(24)}b`,
+    // R5-01：同长/重叠/重复选择分支与字符类实际相交的重复组
+    '(a|a)+b', '(?:[a-z]|[m])+b', '(?:ab|a.)+b', '(?:a|a){2,}b',
+    // R5-01 续：ES2025 内联修饰组 ignoreCase 不能绕过重复歧义组检查
+    '(?i:a|a)+b', '(?i:a|A)+b', '(?i:[a-z]|[m])+b',
+    // R6-01：稳定枚举组的边界字符类与后续无界量词重叠（保存入口必须 400 拒绝）
+    '(?:[a-z]|0)+m+(?:[a-z]|0)+Z', '(?:[a-z]|0)+m+(?:[a-z]|0)+m+Z',
+  ];
+  const bypassResults = [];
+  for (const p of bypassPatterns) {
+    const r = await api(base, 'PUT', '/api/novel/redlines', { work_id: w1Id, entries: [{ kind: 'regex', pattern: p, enabled: true }] });
+    bypassResults.push({ p: p.slice(0, 18), status: r.status, err: String(r.json?.error || '').slice(0, 40) });
+  }
+  ok('B22b2 N-05/NR-09：连续可选 / 连续无界量词 / 反向引用 / 分组量化绕过保存均被 400 拒绝',
+    bypassResults.every((r) => r.status === 400), JSON.stringify(bypassResults));
   const putSafeRe = await api(base, 'PUT', '/api/novel/redlines', {
     work_id: w1Id,
     entries: [{ kind: 'regex', pattern: '^第[一二三四五六七八九十]+[章回节]', note: '作者自定义章标题正则', enabled: true }],
   });
   ok('B22c CR-30：合法作者正则仍可保存', putSafeRe.status === 200 && (putSafeRe.json?.redlines || []).some((r) => r.pattern === '^第[一二三四五六七八九十]+[章回节]'));
+  // N-06 / R4-05：合法可选组 / 分组量词 / 常见锚点选择正则保存不被 400 误拒，且扫描时确实生效
+  const legalRegexPatterns = ['(?:foo)?\\s*bar', '(?:第[一二三四五六七八九十]+章)?\\s*', '(ab)+c+', '(ab)+(cd)+', '(?:^|\\n)\\s*事实上', '^\\s*(?:#+\\s*)?(?:第[一二三四五六七八九十]+章)', '(?:……|——)+'];
+  const putLegalRe = await api(base, 'PUT', '/api/novel/redlines', {
+    work_id: w1Id,
+    entries: legalRegexPatterns.map((p) => ({ kind: 'regex', pattern: p, note: 'N-06 合法正则', enabled: true })),
+  });
+  const savedLegalPatterns = (putLegalRe.json?.redlines || []).map((r) => r.pattern);
+  const scanLegalRe = await api(base, 'POST', '/api/novel/scan', { work_id: w1Id, text: '第1章 foo bar ababc 和 abcd……——……' });
+  const legalHits = (scanLegalRe.json?.hits || []).filter((h) => legalRegexPatterns.includes(h.pattern));
+  ok('B22c2 N-06：合法可选组/分组量词正则可保存且扫描命中（不再被保存期误拒或扫描期静默跳过）',
+    putLegalRe.status === 200 && legalRegexPatterns.every((p) => savedLegalPatterns.includes(p))
+    && legalHits.some((h) => h.pattern === '(?:foo)?\\s*bar' && h.count >= 1)
+    && legalHits.some((h) => h.pattern === '(ab)+c+' && h.count >= 1)
+    && legalHits.some((h) => h.pattern === '(ab)+(cd)+' && h.count >= 1)
+    && legalHits.some((h) => h.pattern === '(?:……|——)+' && h.count >= 1),
+    JSON.stringify({ status: putLegalRe.status, saved: savedLegalPatterns, hits: legalHits.map((h) => [h.pattern, h.count]) }));
+  // NR-17：所有 kind 保存前统一 trim；format 首尾空格也能 canonical 命中目录（sourced=true / catalog_key 不丢）
+  const putTrimRe = await api(base, 'PUT', '/api/novel/redlines', {
+    work_id: w1Id,
+    entries: [
+      { kind: 'word', pattern: '  作者带空格词  ', enabled: true },
+      { kind: 'format', pattern: '  format:title-case-heading  ', enabled: true },
+    ],
+  });
+  const trimRows = putTrimRe.json?.redlines || [];
+  const trimWord = trimRows.find((r) => r.pattern === '作者带空格词');
+  const trimFmt = trimRows.find((r) => r.pattern === 'format:title-case-heading');
+  ok('B22d NR-17：word/format pattern 首尾空格保存前 trim；format 命中目录 sourced=true 且不丢 catalog_key',
+    putTrimRe.status === 200 && trimWord && trimFmt
+    && trimFmt.sourced === true && String(trimFmt.catalog_key || '') !== ''
+    && !trimRows.some((r) => /^\s|\s$/.test(String(r.pattern || ''))),
+    `${putTrimRe.status} ${JSON.stringify({ w: trimWord && trimWord.pattern, f: trimFmt && [trimFmt.pattern, trimFmt.sourced, trimFmt.catalog_key] })}`);
+  // NR-09：旧库已存的病态作者正则（绕过新版保存校验）在扫描时复验并跳过，不卡死主线程
+  {
+    const rawDb = new DatabaseSync(path.join(MAIN_DIR, 'novel.db'));
+    rawDb.exec('PRAGMA busy_timeout = 5000');
+    let legacyRowId = 0;
+    try {
+      const info = rawDb.prepare("INSERT INTO writing_redlines (work_id, kind, pattern, note, exceptions, enabled) VALUES (?, 'regex', ?, '旧库病态正则', '[]', 1)")
+        .run(w1Id, 'a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?b');
+      legacyRowId = Number(info.lastInsertRowid) || 0;
+    } finally { rawDb.close(); }
+    const t0 = Date.now();
+    const scanBad = await api(base, 'POST', '/api/novel/scan', { work_id: w1Id, text: 'a'.repeat(400) + '!' });
+    const elapsed = Date.now() - t0;
+    ok('B22e NR-09：旧库病态正则扫描时被跳过（不触发灾难性回溯卡死，正常返回）',
+      scanBad.status === 200 && elapsed < 5000
+      && !(scanBad.json?.hits || []).some((h) => String(h.pattern || '').includes('a?a?')),
+      JSON.stringify({ status: scanBad.status, elapsed }));
+    // 清理旧库探针行，避免影响后续 DB 计数断言
+    if (legacyRowId) {
+      const cleanDb = new DatabaseSync(path.join(MAIN_DIR, 'novel.db'));
+      cleanDb.exec('PRAGMA busy_timeout = 5000');
+      try { cleanDb.prepare('DELETE FROM writing_redlines WHERE id = ?').run(legacyRowId); } finally { cleanDb.close(); }
+    }
+  }
 
   // B23 /api/novel/ai_flavor 仍兼容（hits 带 sourced）
   const w2 = await api(base, 'POST', '/api/works', { title: 'AI 味兼容测试', description: '测试作品' });
@@ -573,6 +770,69 @@ try {
 } finally {
   if (upSrv) { try { await stopServer(upSrv.proc); } catch { /* 忽略 */ } upSrv = null; }
   try { fs.rmSync(ROOT, { recursive: true, force: true }); } catch { /* 清理尽力而为 */ }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// D. P3-05 版本门控夹具 + NR-15 目录规则修订同步（同一 key、pattern 更新）
+// ════════════════════════════════════════════════════════════════════════════
+console.log('【D. P3-05 版本门控（seededVersion 不落后 → 不补回已删 sourced；落后 → 只追加新条目）+ NR-15 规则 pattern 同步】');
+let gateSrv = null;
+let gateOldSrv = null;
+try {
+  const prepScript = (dirEnv) => [
+    "import { db } from './db.js';",
+    "const { LEGACY_DEFAULT_REDLINES } = await import('./ai/editing/redline-catalog.mjs');",
+    "const { REDLINE_CATALOG } = await import('./ai/editing/redline-catalog.mjs');",
+    "const ins = db.prepare(\"INSERT INTO writing_redlines (work_id, kind, pattern, note, exceptions, enabled) VALUES (NULL, ?, ?, ?, '[]', 1)\");",
+    "for (const e of LEGACY_DEFAULT_REDLINES) ins.run(e.kind, e.pattern, e.note);",
+    `const ver = ${JSON.stringify(dirEnv)};`,
+    "if (ver === 'gate') {",
+    "  // 版本已等于当前目录版本：作者删掉的 sourced 条目不得被补回；另放一条旧 pattern 的同 key 目录行（NR-15 同步用）。",
+    "  const old = REDLINE_CATALOG.find((e) => e.key === 'zh_regex_shishishang');",
+    "  db.prepare(\"INSERT INTO writing_redlines (work_id, kind, pattern, note, exceptions, enabled, catalog_key, catalog_version) VALUES (NULL, 'regex', ?, ?, '[]', 1, 'zh_regex_shishishang', ?)\").run('OLD-PATTERN-SENTINEL', old.note, ver === 'gate' ? (await import('./ai/editing/redline-catalog.mjs')).REDLINE_CATALOG_VERSION : '');",
+    "}",
+    "db.prepare(\"INSERT INTO app_settings (key, value) VALUES ('redlines_seeded', '1') ON CONFLICT(key) DO UPDATE SET value = excluded.value\").run();",
+    `db.prepare("INSERT INTO app_settings (key, value) VALUES ('redlines_catalog_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(${JSON.stringify(dirEnv === 'gate' ? V_VERSION : '2026-12-18.1')});`,
+    'db.close(); process.exit(0);',
+  ].join('\n');
+  const V_VERSION = REDLINE_CATALOG_VERSION;
+  for (const [dir, tag] of [[GATE_DIR, 'gate'], [GATE_OLD_DIR, 'gate-old']]) {
+    const out = spawnSync(process.execPath, ['--input-type=module', '-e', prepScript(tag)], {
+      cwd: REPO,
+      env: { ...process.env, NOVELSTUDIO_DATA_DIR: dir, NOVELSTUDIO_OV_DISABLED: '1' },
+      encoding: 'utf8',
+    });
+    if (out.status !== 0) throw new Error(`版本门控夹具制备失败（${tag}）：${out.stderr || out.stdout}`);
+  }
+  // 1) 版本已是当前目录版本：不补回作者删掉的 sourced（全局仍只有 27 legacy + 1 旧 key 行）
+  gateSrv = await startServer(GATE_DIR);
+  await stopServer(gateSrv.proc);
+  gateSrv = null;
+  const gateDb = readDbRows(GATE_DIR);
+  const sentinelRow = gateDb.globals.find((r) => String(r.catalog_key || '') === 'zh_regex_shishishang');
+  const expectedPattern = REDLINE_CATALOG.find((e) => e.key === 'zh_regex_shishishang').pattern;
+  ok('D1 P3-05 版本门控：seededVersion=当前版本时只做规则同步、不补回已删 sourced 条目（全局 28 legacy + 1 旧 key 行，无其它 sourced 回灌）',
+    gateDb.globals.length === 29
+    && !gateDb.globals.some((r) => String(r.catalog_key || '').startsWith('zh_word_') || String(r.catalog_key || '').startsWith('fmt_'))
+    && gateDb.globals.filter((r) => !String(r.catalog_key || '')).length === 28,
+    `globals=${gateDb.globals.length}`);
+  ok('D2 NR-15 规则同步：旧 catalog_key 行（旧 pattern）被更新为目录当前 pattern；作者自定义行不被动',
+    sentinelRow && sentinelRow.pattern === expectedPattern
+      && gateDb.globals.filter((r) => !String(r.catalog_key || '')).length === 28,
+    JSON.stringify({ sentinel: sentinelRow && sentinelRow.pattern.slice(0, 30), want: expectedPattern.slice(0, 30) }));
+  // 2) 版本落后（2026-12-18.1 < 2026-12-19.1）：只追加比 seededVersion 新的 sourced 条目（123 条非 legacy 重叠）
+  gateOldSrv = await startServer(GATE_OLD_DIR);
+  await stopServer(gateOldSrv.proc);
+  gateOldSrv = null;
+  const gateOldDb = readDbRows(GATE_OLD_DIR);
+  ok('D3 P3-05 版本门控：seededVersion 落后时只追加更新版本的 sourced 条目（globals 28+123=151）且写入当前版本',
+    gateOldDb.globals.length === 151 && gateOldDb.catalogVersion === V_VERSION,
+    `globals=${gateOldDb.globals.length}/${gateOldDb.catalogVersion}`);
+} catch (e) {
+  ok('D 版本门控夹具', false, e.stack || e.message);
+} finally {
+  if (gateSrv) { try { await stopServer(gateSrv.proc); } catch { /* 忽略 */ } }
+  if (gateOldSrv) { try { await stopServer(gateOldSrv.proc); } catch { /* 忽略 */ } }
 }
 
 console.log('');

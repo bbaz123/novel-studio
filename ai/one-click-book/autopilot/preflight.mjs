@@ -258,7 +258,8 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
       needs_confirm: true,
       jump: 'terms',
     }))
-    const characters = safeCount(db, 'SELECT COUNT(*) AS n FROM characters WHERE work_id = ?', [wid])
+    // NR-12：归档角色不计入预检的活跃角色数。
+    const characters = safeCount(db, 'SELECT COUNT(*) AS n FROM characters WHERE work_id = ? AND COALESCE(archived, 0) = 0', [wid])
     items.push(item({
       id: 'settings.characters', group: 'settings', label: '角色',
       status: (characters || 0) > 0 ? 'PASS' : 'WARNING',

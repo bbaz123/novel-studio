@@ -90,6 +90,7 @@ let planCallCount = 0
 //   summary_long 首次 summary 501 字 → 纠正为短摘要
 //   note_long    首次 note 301 字 → 纠正为短备注
 let proposalMode = 'default'
+let canonRetryExtraction = 0
 function fakeProposalEvents(count, prefix) {
   return Array.from({ length: count }, (_, i) => ({
     kind: 'event',
@@ -124,6 +125,24 @@ function fakeMergedEvents(originalCount, resultCount) {
 function fakeProposalOutput(user, mode) {
   const isCorrection = user.includes('covers')
   const json = (events, memory = '') => JSON.stringify({ events, memory })
+  if (mode === 'canon_retry' || mode === 'canon_retry_same') {
+    // R5-05：首次抽取必撞 canon store 确定性拒绝（ENTITY_NOT_FOUND），重试重新抽取时给出合法设定。
+    // canon_retry_same 覆盖“重抽摘要与首次完全相同”的真实模型常见情形（服务端 dedup 不得复用已 reject 行）。
+    canonRetryExtraction += 1
+    const same = mode === 'canon_retry_same'
+    if (canonRetryExtraction === 1) {
+      return JSON.stringify({
+        events: [{ kind: 'event', summary: same ? '同一事件：重抽仍相同' : '旧事件：错误设定批次', note: '正文第三段' }],
+        memory: same ? '同一记忆：重抽仍相同' : '旧记忆：错误设定批次',
+        canon_changes: [{ op: 'update', target: 'character', name: '不存在的角色', data: { status: '受伤' }, reason: '错误引用', evidence: '正文第三段' }],
+      })
+    }
+    return JSON.stringify({
+      events: [{ kind: 'event', summary: same ? '同一事件：重抽仍相同' : '新事件：重抽后的状态', note: '正文第三段' }],
+      memory: same ? '同一记忆：重抽仍相同' : '新记忆：重抽后的状态',
+      canon_changes: [{ op: 'add', target: 'foreshadow', data: { summary: '重抽后的伏笔' }, reason: '正文', evidence: '正文第三段' }],
+    })
+  }
   if (mode === 'ten') return json(fakeProposalEvents(10, '十条提案'))
   if (mode === 'eleven_ok') {
     if (!isCorrection) return json(fakeProposalEvents(11, '十一条提案'))
@@ -1335,6 +1354,7 @@ try {
   }
   async function makeProposalRun({ title, mode, automation = {} }) {
     proposalMode = mode
+    if (mode === 'canon_retry' || mode === 'canon_retry_same') canonRetryExtraction = 0
     const work = await api('POST', '/api/works', { title, description: `提案纠正测试 ${mode}`, default_chapter_words: 600 })
     assertEqual(work.status, 201, `建作品 HTTP ${work.status} ${work.text.slice(0, 200)}`)
     const workId = work.json.id
@@ -1591,6 +1611,87 @@ try {
     assert(corrDecisions >= 2, `STATE_PROPOSAL_CORRECTION_RETRY 决策应至少出现 2 次（实际 ${corrDecisions}）`)
     assertEqual(countEventProposals(workId), 0, '重试仍超限：仍不得落库任何提案')
     return 'retry 文案已更新；PROSE 计数清零；STATE_PROPOSALS 再纠正 1 次（corrections=1 / dsh_repair_attempts=0，DSH 开关关闭）；落库 0 条'
+  })
+
+  await step('T5-P8 R5-05 确定性 append 拒绝（ENTITY_NOT_FOUND）：pending 提案被拒绝；重试重抽后不残留旧批/旧记忆', async () => {
+    const run = await makeProposalRun({
+      title: '提案失败重抽之书', mode: 'canon_retry',
+      automation: { auto_propose_events: true, auto_propose_memory: true, auto_commit_events: false, auto_commit_memory: false },
+    })
+    assertEqual(run.detail.run.status, 'BLOCKED', `首次确定性拒绝应 BLOCKED（实际 ${run.detail.run.status}）`)
+    assertEqual(run.detail.run.failure_code, 'ENTITY_NOT_FOUND', `失败码应保留 ENTITY_NOT_FOUND（实际 ${run.detail.run.failure_code}）`)
+    const stateStep = run.detail.steps.find((s) => s.chapter_id === run.chapterId && s.step === 'STATE_PROPOSALS')
+    assertEqual(stateStep?.detail?.canon_append?.status, 'failed', '确定性拒绝标记 status=failed')
+    assertEqual(stateStep?.detail?.canon_append?.proposal_cleanup?.ok, true, '失败明细记录清理成功')
+    assertEqual(stateStep?.detail?.canon_append?.proposal_cleanup?.rejected, 2, '清理拒绝旧事件+旧记忆共 2 条')
+    const rowsAfterFail = withDb((testDb) => ({
+      events: testDb.prepare('SELECT id, summary, status FROM story_event_proposals WHERE work_id = ? ORDER BY id').all(run.workId),
+      memories: testDb.prepare('SELECT id, delta, status FROM story_memory_proposals WHERE work_id = ? ORDER BY id').all(run.workId),
+    }))
+    assertEqual(rowsAfterFail.events.filter((r) => r.status === 'pending').length, 0, '失败后 old 事件提案不得停留 pending')
+    assertEqual(rowsAfterFail.memories.filter((r) => r.status === 'pending').length, 0, '失败后 old 记忆提案不得停留 pending')
+    assert(rowsAfterFail.events.some((r) => String(r.summary).includes('旧事件') && r.status === 'reject'), '旧事件行保留 status=reject 审计')
+    assert(rowsAfterFail.memories.some((r) => String(r.delta).includes('旧记忆') && r.status === 'reject'), '旧记忆行保留 status=reject 审计')
+    const retry = await api('POST', `/api/one-click-book/runs/${run.runId}/retry`)
+    assertEqual(retry.status, 200, `重试 HTTP ${retry.status} ${retry.text.slice(0, 300)}`)
+    const after = await waitRun(run.runId)
+    assertEqual(after.run.status, 'EXPORT_READY', `重试重抽后应完成（实际 ${after.run.status}:${after.run.failure_code || ''}:${after.run.failure_message || ''}）`)
+    const rowsAfterRetry = withDb((testDb) => ({
+      events: testDb.prepare('SELECT id, summary, status FROM story_event_proposals WHERE work_id = ? ORDER BY id').all(run.workId),
+      memories: testDb.prepare('SELECT id, delta, status FROM story_memory_proposals WHERE work_id = ? ORDER BY id').all(run.workId),
+    }))
+    const pendingEvents = rowsAfterRetry.events.filter((r) => r.status === 'pending')
+    const pendingMemories = rowsAfterRetry.memories.filter((r) => r.status === 'pending')
+    assertEqual(pendingEvents.length, 1, '重抽后只留 1 条新事件 pending')
+    assert(String(pendingEvents[0].summary).includes('新事件'), 'pending 事件是重抽后的新事件')
+    assertEqual(pendingMemories.length, 1, '重抽后只留 1 条新记忆 pending')
+    assert(String(pendingMemories[0].delta).includes('新记忆'), 'pending 记忆是重抽后的新记忆（不是旧 pending 的 ref）')
+    assertEqual(rowsAfterRetry.events.filter((r) => r.status === 'reject').length, 1, '旧事件只保留 reject 一档')
+    assertEqual(rowsAfterRetry.memories.filter((r) => r.status === 'reject').length, 1, '旧记忆只保留 reject 一档')
+    const decisions = after.decisions.map((d) => d.decision)
+    assert(decisions.includes('PROPOSAL_PENDING_REJECTED'), '清理成功必须留 PROPOSAL_PENDING_REJECTED 决策')
+    return '服务端 rejectPendingProposals 接线生效：失败即拒绝 2 条；重试只留新事件/新记忆'
+  })
+
+  await step('T5-P9 R5-05 同摘要重抽：被 reject 的旧事件不得被 dedup 复用；新 pending 行与步骤明细/refs 一致', async () => {
+    const run = await makeProposalRun({
+      title: '提案同摘要重抽之书', mode: 'canon_retry_same',
+      automation: { auto_propose_events: true, auto_propose_memory: true, auto_commit_events: false, auto_commit_memory: false },
+    })
+    assertEqual(run.detail.run.status, 'BLOCKED', `首次确定性拒绝应 BLOCKED（实际 ${run.detail.run.status}）`)
+    assertEqual(run.detail.run.failure_code, 'ENTITY_NOT_FOUND', '失败码 ENTITY_NOT_FOUND')
+    const firstRows = withDb((testDb) => ({
+      events: testDb.prepare('SELECT id, summary, status FROM story_event_proposals WHERE work_id = ? ORDER BY id').all(run.workId),
+      memories: testDb.prepare('SELECT id, delta, status FROM story_memory_proposals WHERE work_id = ? ORDER BY id').all(run.workId),
+    }))
+    assertEqual(firstRows.events.length, 1, '首次只落 1 条事件（已 reject）')
+    assertEqual(firstRows.events[0].status, 'reject', '首轮失败后旧事件应 reject')
+    const oldEventId = Number(firstRows.events[0].id)
+    const oldMemoryId = Number(firstRows.memories[0].id)
+    const retry = await api('POST', `/api/one-click-book/runs/${run.runId}/retry`)
+    assertEqual(retry.status, 200, `重试 HTTP ${retry.status} ${retry.text.slice(0, 300)}`)
+    const after = await waitRun(run.runId)
+    assertEqual(after.run.status, 'EXPORT_READY', `重试同摘要后应完成（实际 ${after.run.status}:${after.run.failure_code || ''}:${after.run.failure_message || ''}）`)
+    const rows = withDb((testDb) => ({
+      events: testDb.prepare('SELECT id, summary, status FROM story_event_proposals WHERE work_id = ? ORDER BY id').all(run.workId),
+      memories: testDb.prepare('SELECT id, delta, status FROM story_memory_proposals WHERE work_id = ? ORDER BY id').all(run.workId),
+    }))
+    const newEvent = rows.events.find((r) => r.status === 'pending')
+    const newMemory = rows.memories.find((r) => r.status === 'pending')
+    assert(newEvent, `重抽同摘要事件必须新建 pending 行（当前事件行 ${JSON.stringify(rows.events)}）`)
+    assert(newMemory, `重抽同摘要记忆必须新建 pending 行（当前记忆行 ${JSON.stringify(rows.memories)}）`)
+    assert(Number(newEvent.id) !== oldEventId, '新事件 id 不得复用已被 reject 的旧行 id')
+    assert(Number(newMemory.id) !== oldMemoryId, '新记忆 id 不得复用已被 reject 的旧行 id')
+    assertEqual(rows.events.filter((r) => r.status === 'pending').length, 1, '只留 1 条新事件 pending')
+    assertEqual(rows.memories.filter((r) => r.status === 'pending').length, 1, '只留 1 条新记忆 pending')
+    const stateStep = after.steps.find((s) => s.chapter_id === run.chapterId && s.step === 'STATE_PROPOSALS')
+    const refs = Array.isArray(stateStep?.detail?.refs) ? stateStep.detail.refs : []
+    const pendingRefs = Array.isArray(stateStep?.detail?.pending) ? stateStep.detail.pending : []
+    assert(refs.includes(`event:${newEvent.id}`) && refs.includes(`memory:${newMemory.id}`), `step refs 必须指向新 pending 行（实际 ${JSON.stringify(refs)}）`)
+    assert(pendingRefs.includes(`event:${newEvent.id}`) && pendingRefs.includes(`memory:${newMemory.id}`), `step pending 必须指向新 pending 行（实际 ${JSON.stringify(pendingRefs)}）`)
+    assert(!refs.includes(`event:${oldEventId}`) && !refs.includes(`memory:${oldMemoryId}`), 'step refs 不得指向被 reject 的旧行')
+    assert(rows.events.filter((r) => r.status === 'reject').length === 1 && rows.memories.filter((r) => r.status === 'reject').length === 1, '旧行保留 reject 审计且仅 1 条')
+    return '同摘要重抽不复用 reject 行：新 pending 行被创建，step refs/pending 指向新 id'
   })
 
   await step('T5-P7 顶层多余元数据字段（note）不再反复阻塞：剥离入账并留痕（step detail/决策/auto_fix_log），events/memory 原样落库', async () => {

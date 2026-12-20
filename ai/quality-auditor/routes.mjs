@@ -72,19 +72,32 @@ function latestBlueprintText(chapter) {
 function buildContextText(workId) {
   const parts = [];
   try {
-    const chars = db.prepare('SELECT name, role, description FROM characters WHERE work_id = ? ORDER BY id ASC LIMIT 40').all(Number(workId));
+    // NR-30：characters 表没有 role / description 列（真实列是 identity / personality / background / status…）。
+    // 旧查询必然抛错并被 catch 吞掉，质量审计上下文永远缺【角色】段（静默降级）。改用真实列，并过滤归档角色。
+    const chars = db.prepare('SELECT name, identity, personality, background, status FROM characters WHERE work_id = ? AND COALESCE(archived, 0) = 0 ORDER BY id ASC LIMIT 40').all(Number(workId));
     if (chars.length) {
       parts.push('【角色】');
-      for (const c of chars) parts.push(`- ${c.name}${c.role ? `（${c.role}）` : ''}：${String(c.description || '').slice(0, 200)}`);
+      for (const c of chars) {
+        const brief = [c.identity, c.status].map((x) => String(x || '').trim()).filter(Boolean).join(' · ');
+        const diff = String(c.personality || '').trim();
+        const bg = String(c.background || '').trim();
+        const desc = [diff, bg].filter(Boolean).join('；').replace(/\s+/g, ' ').slice(0, 200);
+        parts.push(`- ${c.name}${brief ? `（${brief}）` : ''}${desc ? `：${desc}` : ''}`);
+      }
     }
-  } catch (_) { /* 忽略 */ }
+  } catch (e) {
+    // 不再静默：角色上下文读不到时至少留下可见日志（模型不会拿到误导性的空上下文）。
+    console.warn(`[quality-auditor] 角色上下文读取失败（work ${Number(workId) || 0}）：${e && e.message ? e.message : e}`);
+  }
   try {
-    const worlds = db.prepare('SELECT title, content FROM world_entries WHERE work_id = ? ORDER BY position ASC LIMIT 40').all(Number(workId));
+    const worlds = db.prepare('SELECT title, content FROM world_entries WHERE work_id = ? ORDER BY position ASC, id ASC LIMIT 40').all(Number(workId));
     if (worlds.length) {
       parts.push('【世界观】');
       for (const w of worlds) parts.push(`- ${w.title}：${String(htmlToPlain(w.content || '')).slice(0, 200)}`);
     }
-  } catch (_) { /* 忽略 */ }
+  } catch (e) {
+    console.warn(`[quality-auditor] 世界观上下文读取失败（work ${Number(workId) || 0}）：${e && e.message ? e.message : e}`);
+  }
   const text = parts.join('\n');
   return text.length > 20000 ? text.slice(0, 20000) + '\n……（已按预算截断）' : text;
 }

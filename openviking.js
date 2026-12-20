@@ -510,7 +510,11 @@ export function clearQueuedOpsForWork(workUri) {
 }
 
 async function applyOp(op) {
-  if (op.kind === 'remove') return ovClient.remove(op.uri, { recursive: true });
+  if (op.kind === 'remove') {
+    const r = await ovClient.remove(op.uri, { recursive: true });
+    // N-08：404 = 目标已不存在：删除是幂等的，按成功处理，避免反复重试到死信。
+    return r && !r.ok && Number(r.status) === 404 ? { ...r, ok: true } : r;
+  }
   if (op.kind === 'write') return ovClient.write(op.uri, op.content || '', { wait: false, mode: op.mode || 'replace' });
   // 未知 kind（例如旧版本遗留的 'batch'）：**显式判失败**而不是往下走。
   // 往下走会拿 undefined uri 去发请求，报错信息与真实原因无关；显式失败会走满重试次数后落死信文件，

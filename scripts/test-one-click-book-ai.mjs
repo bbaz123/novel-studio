@@ -2070,7 +2070,37 @@ check('E2 PDF 打印失败时快速返回（不再卡满 120 秒），且不留�
     `失败后不得残留整书 HTML（实际残留：${fs.readdirSync(dir).filter((f) => f.endsWith('.html')).join('、')}）`)
   const leakedProfiles = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('ocb-edge-profile-') && !profileBefore.has(f))
   assertEqual(leakedProfiles.length, 0, `失败后不得残留 Edge profile 目录（泄漏：${leakedProfiles.join('、')}）`)
-  return `假 Edge 提前退出：${error.code}，${elapsed}ms，无空文件/HTML/profile 残留`
+  // NR-32：假 Edge 真正创建 --user-data-dir 目录后再失败，验证 finally 清理（旧测试的假 Edge 从不建目录，断言偏弱）
+  {
+    const dir2 = path.join(TMP_ROOT, 'pdf-profile-cleanup')
+    fs.mkdirSync(dir2, { recursive: true })
+    const created = []
+    const before2 = new Set(fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('ocb-edge-profile-')))
+    // 用本地假 Edge 路径（真实存在的文件）通过 findEdge 校验；spawn 注入的假进程只负责建 profile 目录。
+    const fakeEdgeFile = path.join(TMP_ROOT, 'fake-edge-exists.txt')
+    fs.writeFileSync(fakeEdgeFile, 'fake edge')
+    const prevEdge2 = process.env.NOVELSTUDIO_EDGE_PATH
+    process.env.NOVELSTUDIO_EDGE_PATH = fakeEdgeFile
+    let error2 = null
+    try {
+      renderPdf({
+        html: buildPrintHtml({ title: 't2', chapters: [{ title: '一章', text: '正文' }] }), workDir: dir2, title: 't2',
+        spawn: (edge, args) => {
+          const arg = (args || []).find((a) => String(a).startsWith('--user-data-dir='))
+          if (arg) { const p = String(arg).slice('--user-data-dir='.length); fs.mkdirSync(p, { recursive: true }); created.push(p) }
+          return { status: 3, sig: null, error: null }
+        },
+      })
+    } catch (e) { error2 = e }
+    if (prevEdge2 === undefined) delete process.env.NOVELSTUDIO_EDGE_PATH
+    else process.env.NOVELSTUDIO_EDGE_PATH = prevEdge2
+    assert(error2 && error2.code === 'PDF_RENDER_FAILED', `假 Edge 建 profile 后失败也必须抛 PDF_RENDER_FAILED（实际 ${error2 && error2.code}）`)
+    assertEqual(created.length, 1, '假 Edge 实际创建了 --user-data-dir 目录（否则断言偏弱）')
+    assert(created[0] && !fs.existsSync(created[0]), '失败后必须删除 Edge profile 目录')
+    const leaked2 = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('ocb-edge-profile-') && !before2.has(f))
+    assertEqual(leaked2.length, 0, `不得残留任何 ocb-edge-profile-* 目录（泄漏：${leaked2.join('、')}）`)
+  }
+  return `假 Edge 提前退出：${error.code}，${elapsed}ms，无空文件/HTML/profile 残留；假 Edge 建 profile 后失败也被清理`
 })
 
 // ── C. 预检 ─────────────────────────────────────────────────────────────
@@ -2100,6 +2130,21 @@ check('C1b 预检每项都带跳转目标，且目标是主界面设置位置（
   const bad = pre.items.filter((i) => !valid.has(i.jump)).map((i) => `${i.id}:${i.jump}`)
   assertEqual(bad.length, 0, `jump 必须是主界面设置位置（不认识：${bad.join('、')}）`)
   return `${pre.items.length} 项都有主界面跳转目标`
+})
+
+// ── C1c（NR-12）：归档角色不计入预检与工作台的角色数 ─────────────────────
+check('C1c NR-12 预检/工作台计数只统计活跃角色（归档角色不进入活跃实体系数）', () => {
+  const db = freshDb()
+  db.exec(`CREATE TABLE works (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, description TEXT DEFAULT '', default_chapter_words INTEGER DEFAULT 2000, total_chapters INTEGER DEFAULT 0, story_structure TEXT DEFAULT '', narrative_pov TEXT DEFAULT '', style_positive TEXT DEFAULT '', created_at TEXT, updated_at TEXT)`)
+  db.exec(`CREATE TABLE volumes (id INTEGER PRIMARY KEY, work_id INTEGER, title TEXT, summary TEXT DEFAULT '', position INTEGER DEFAULT 0)`)
+  db.exec(`CREATE TABLE chapters (id INTEGER PRIMARY KEY, work_id INTEGER, volume_id INTEGER, plotline_id INTEGER, parent_id INTEGER, title TEXT, summary TEXT DEFAULT '', content TEXT DEFAULT '', author_note TEXT DEFAULT '', blueprint_json TEXT DEFAULT '', target_words INTEGER DEFAULT 0, context_character_ids TEXT DEFAULT '', position INTEGER DEFAULT 0)`)
+  db.exec(`CREATE TABLE characters (id INTEGER PRIMARY KEY AUTOINCREMENT, work_id INTEGER, name TEXT, archived INTEGER DEFAULT 0)`)
+  db.prepare("INSERT INTO works (title, total_chapters) VALUES ('计数测试', 5)").run()
+  db.prepare("INSERT INTO characters (work_id, name, archived) VALUES (1, '活跃甲', 0), (1, '归档乙', 1), (1, '归档丙', 1)").run()
+  const pre = runPreflight({ db, workId: 1, resolveRoute: () => ({ ok: false, reason: 'NO_ROUTE' }), channel: 'direct' })
+  const item = pre.items.find((i) => i.id === 'settings.characters')
+  assert(item && item.evidence && item.evidence.characters === 1, `预检角色数应为 1（实际 ${item && item.evidence && item.evidence.characters}）`)
+  return `预检角色数=${item.evidence.characters}（忽略 2 个归档角色）`
 })
 
 // ── F. 章节计划 / 本章边界 / 越界拦截 / 大纲收窄（T5a + T5b）──────────────
@@ -2812,6 +2857,7 @@ await checkAsync('G10 DSH 运行时修复成功：提案合并 0 次模型回退
   assertEqual(dsh.channel, 'dsh', 'channel=dsh')
   assertEqual(dsh.provider, 'dsh (readonly repair)', 'provider 来自返回值')
   assertEqual(dsh.model, 'deepseek-flash', 'model=deepseek-flash')
+  assertEqual(dsh.reasoning_effort, 'off', 'NR-24：usage 账本记录本次实际调用参数 reasoning_effort=off（覆盖 run 级默认）')
   assertEqual(r.store.countCalls(r.run.run_id), 4, '总调用数 = 3 + DSH 1')
   return 'DSH 一次合并成功，0 次模型回退，usage 估算记账'
 })
@@ -2855,8 +2901,16 @@ await checkAsync('G11 DSH 输出非法（坏 JSON / 错误 covers / 错信封）
       expectDecision: 'DSH_REPAIR_REJECTED',
     },
     {
-      name: 'DSH 调用失败（HARNESS_BUSY）',
+      // NR-08：HARNESS_BUSY 属于「根本没发起调用」→ 不写 usage、不占调用次数、不计 dsh_repair_attempts、
+      // 不记 DSH_REPAIR_FAILED，直接回退模型（旧期望把它当成已发生调用记账，已修正）。
+      name: 'DSH 并发槽满（HARNESS_BUSY，未发起调用）',
       dsh: () => { const e = new Error('harness 并发槽已满'); e.code = 'HARNESS_BUSY'; throw e },
+      expectDecision: null,
+      unavailable: true,
+    },
+    {
+      name: 'DSH 超时（HARNESS_TIMEOUT，调用已发生）',
+      dsh: () => { const e = new Error('harness 修复超时'); e.code = 'HARNESS_TIMEOUT'; throw e },
       expectDecision: 'DSH_REPAIR_FAILED',
     },
   ]
@@ -2865,27 +2919,36 @@ await checkAsync('G11 DSH 输出非法（坏 JSON / 错误 covers / 错信封）
     assertEqual(r.final.status, 'EXPORT_READY', `${c.name}：回退模型成功后应完成（实际 ${r.final.status}:${r.final.failure_code || ''}）`)
     const decisions = r.store.listDecisions(r.run.run_id).map((d) => d.decision)
     assert(decisions.includes('DSH_REPAIR_REQUESTED'), `${c.name}：必须记 DSH_REPAIR_REQUESTED`)
-    assert(decisions.includes(c.expectDecision), `${c.name}：必须记 ${c.expectDecision}（实际 ${JSON.stringify(decisions)}）`)
+    if (c.expectDecision) assert(decisions.includes(c.expectDecision), `${c.name}：必须记 ${c.expectDecision}（实际 ${JSON.stringify(decisions)}）`)
     assert(!decisions.includes('DSH_REPAIR_APPLIED'), `${c.name}：不得记 APPLIED`)
-    assertEqual(r.seen.dshCalls.length, 1, `${c.name}：DSH 只调 1 次`)
+    assertEqual(r.seen.dshCalls.length, 1, `${c.name}：DSH 调用尝试 1 次`)
     assertEqual(r.seen.correctionPrompts, 1, `${c.name}：模型回退恰好 1 次`)
     const step = r.store.getStep(r.run.run_id, 1, 'STATE_PROPOSALS')
     assertEqual(step.status, 'DONE', `${c.name}：最终步骤 DONE`)
-    assertEqual(step.detail.dsh_repair_attempts, 1, `${c.name}：dsh_repair_attempts=1`)
-    assertEqual(step.detail.proposal_correction_calls, 2, `${c.name}：纠正调用 2 次（DSH+模型）`)
-    assertEqual(step.detail.calls, 3, `${c.name}：本步 calls=3`)
     assertEqual(step.detail.corrections, 1, `${c.name}：corrections=1（一轮纠正）`)
     assertEqual(r.seen.proposeEventsArgs[0].events.length, 2, `${c.name}：回退结果落库`)
-    assertEqual(r.store.countCalls(r.run.run_id), 5, `${c.name}：总调用数 = 3 + DSH + 模型`)
+    if (c.unavailable) {
+      assert(!decisions.includes('DSH_REPAIR_FAILED') && !decisions.includes('DSH_REPAIR_REJECTED'), `${c.name}：未发起调用不得记 FAILED/REJECTED（实际 ${JSON.stringify(decisions)}）`)
+      assertEqual(step.detail.dsh_repair_attempts, 0, `${c.name}：dsh_repair_attempts=0（没发起调用）`)
+      assertEqual(step.detail.proposal_correction_calls, 1, `${c.name}：纠正调用只算模型 1 次`)
+      assertEqual(step.detail.calls, 2, `${c.name}：本步 calls=2（抽取 + 模型纠正）`)
+      assertEqual(r.store.listUsage(r.run.run_id).filter((u) => u.stage === 'DSH_REPAIR').length, 0, `${c.name}：不写 DSH usage 行（不白耗额度/次数）`)
+      assertEqual(r.store.countCalls(r.run.run_id), 4, `${c.name}：总调用数 = 3 + 模型 1（无 DSH 调用）`)
+    } else {
+      assertEqual(step.detail.dsh_repair_attempts, 1, `${c.name}：dsh_repair_attempts=1`)
+      assertEqual(step.detail.proposal_correction_calls, 2, `${c.name}：纠正调用 2 次（DSH+模型）`)
+      assertEqual(step.detail.calls, 3, `${c.name}：本步 calls=3`)
+      assertEqual(r.store.countCalls(r.run.run_id), 5, `${c.name}：总调用数 = 3 + DSH + 模型`)
+    }
     if (c.expectDecision === 'DSH_REPAIR_FAILED') {
       const dshUsage = r.store.listUsage(r.run.run_id).find((u) => u.stage === 'DSH_REPAIR')
       assert(dshUsage && dshUsage.success === false, `${c.name}：DSH 失败调用也记 usage（success=0）`)
-      assertEqual(dshUsage.error_code, 'HARNESS_BUSY', `${c.name}：失败 usage 记录底层错误码`)
+      assertEqual(dshUsage.error_code, 'HARNESS_TIMEOUT', `${c.name}：失败 usage 记录底层错误码`)
       assertEqual(dshUsage.channel, 'dsh', `${c.name}：失败 usage channel=dsh`)
       assertEqual(dshUsage.model, 'deepseek-flash', `${c.name}：失败 usage 按基准模型记账`)
     }
   }
-  return '4 种 DSH 失败形态均回退模型一次并完成'
+  return '5 种 DSH 失败形态均回退模型一次并完成；通道不可用（BUSY）不记账不占次数'
 })
 
 await checkAsync('G12 DSH 调用被取消（AbortError）→ 不回落模型、原样透传为 CANCELLED', async () => {
@@ -3324,7 +3387,9 @@ await checkAsync('H4 DSH 非法 JSON / 跨作品信封错 / 调用失败（HARNE
     { name: 'DSH 非法 JSON', dsh: () => ({ text: '不是 JSON', usage: null, finish_reason: null, model: 'deepseek-flash', channel: 'dsh', provider: 'dsh' }), expect: 'DSH_REPAIR_REJECTED' },
     { name: 'DSH 信封 chapter_id 错（跨作品）', dsh: (args) => ({ text: JSON.stringify({ kind: 'prose_repair', run_id: args.run.run_id, chapter_id: 999, text: SAFE_PROSE }), usage: null, finish_reason: null, model: 'deepseek-flash', channel: 'dsh', provider: 'dsh' }), expect: 'DSH_REPAIR_REJECTED' },
     { name: 'DSH 信封 run_id 错（跨作品）', dsh: () => ({ text: JSON.stringify({ kind: 'prose_repair', run_id: 'run-other', chapter_id: 1, text: SAFE_PROSE }), usage: null, finish_reason: null, model: 'deepseek-flash', channel: 'dsh', provider: 'dsh' }), expect: 'DSH_REPAIR_REJECTED' },
-    { name: 'DSH 并发槽满 HARNESS_BUSY', dsh: () => { const e = new Error('harness 并发槽已满'); e.code = 'HARNESS_BUSY'; throw e }, expect: 'DSH_REPAIR_FAILED' },
+    // NR-08：DSH 通道不可用/槽满/开关关闭 = 根本没发起调用 → 不写 usage、不占次数/预算、不计尝试次数、不记 FAILED
+    { name: 'DSH 并发槽满 HARNESS_BUSY', dsh: () => { const e = new Error('harness 并发槽已满'); e.code = 'HARNESS_BUSY'; throw e }, expect: null, unavailable: true },
+    { name: 'DSH 未安装 HARNESS_UNAVAILABLE', dsh: () => { const e = new Error('not found dsh'); e.code = 'HARNESS_UNAVAILABLE'; throw e }, expect: null, unavailable: true },
     { name: 'DSH 超时 HARNESS_TIMEOUT', dsh: () => { const e = new Error('harness 修复超时'); e.code = 'HARNESS_TIMEOUT'; throw e }, expect: 'DSH_REPAIR_FAILED' },
   ]
   for (const c of cases) {
@@ -3338,26 +3403,35 @@ await checkAsync('H4 DSH 非法 JSON / 跨作品信封错 / 调用失败（HARNE
     assertEqual(r.final.status, 'EXPORT_READY', `${c.name}：回退模型修复后应完成（实际 ${r.final.status}:${r.final.failure_code || ''}）`)
     const decisions = r.store.listDecisions(r.run.run_id).map((d) => d.decision)
     assert(decisions.includes('DSH_REPAIR_REQUESTED'), `${c.name}：必须记 DSH_REPAIR_REQUESTED`)
-    assert(decisions.includes(c.expect), `${c.name}：必须记 ${c.expect}（实际 ${JSON.stringify(decisions)}）`)
+    if (c.expect) assert(decisions.includes(c.expect), `${c.name}：必须记 ${c.expect}（实际 ${JSON.stringify(decisions)}）`)
     assert(!decisions.includes('DSH_REPAIR_APPLIED'), `${c.name}：不得记 DSH_REPAIR_APPLIED`)
-    assertEqual(r.seen.dshCalls.length, 1, `${c.name}：DSH 只调用 1 次`)
+    assertEqual(r.seen.dshCalls.length, 1, `${c.name}：DSH 调用尝试 1 次`)
     assertEqual(r.seen.modelCalls.filter((x) => x.stage === 'REPAIRING').length, 1, `${c.name}：模型回退恰好 1 次`)
     assertEqual(proseCall, 2, `${c.name}：模型修复返回 SAFE_PROSE`)
     const step = r.store.getStep(r.run.run_id, 1, 'PROSE_GENERATION')
     assertEqual(step.detail.repairs_used, 1, `${c.name}：repairs_used=1（共享一轮）`)
-    assertEqual(step.detail.dsh_repair_attempts, 1, `${c.name}：dsh_repair_attempts=1`)
-    assertEqual(step.detail.dsh_attempted_fingerprints.length, 1, `${c.name}：attempted 指纹 1 条`)
-    assertEqual(step.detail.dsh_applied_fingerprints.length, 0, `${c.name}：applied 指纹 0 条`)
-    assertEqual(r.store.countCalls(r.run.run_id), 5, `${c.name}：调用 = 蓝图+正文+DSH+模型修复+提案`)
-    assertEqual(r.store.getStep(r.run.run_id, 1, 'COMMIT').detail.auto_fix.resolved_codes.join(','), 'REDLINE_HITS', `${c.name}：最终自动修复生效`)
-    if (c.expect === 'DSH_REPAIR_FAILED') {
-      const u = r.store.listUsage(r.run.run_id).find((x) => x.stage === 'DSH_REPAIR')
-      assert(u && u.success === false, `${c.name}：DSH 失败也记 usage 行`)
-      assertEqual(u.channel, 'dsh', `${c.name}：失败 usage channel=dsh`)
-      assertEqual(u.model, 'deepseek-flash', `${c.name}：失败 usage 按基准模型`)
+    const commit = r.store.getStep(r.run.run_id, 1, 'COMMIT')
+    assertEqual(commit.detail.auto_fix.resolved_codes.join(','), 'REDLINE_HITS', `${c.name}：最终自动修复生效`)
+    if (c.unavailable) {
+      assert(!decisions.includes('DSH_REPAIR_FAILED') && !decisions.includes('DSH_REPAIR_REJECTED'), `${c.name}：DSH 未发起调用不得记 FAILED/REJECTED（实际 ${JSON.stringify(decisions)}）`)
+      assertEqual(step.detail.dsh_repair_attempts, 0, `${c.name}：dsh_repair_attempts=0（没发起调用）`)
+      assertEqual(step.detail.dsh_attempted_fingerprints.length, 0, `${c.name}：attempted 指纹 0 条（不消耗同指纹机会）`)
+      assertEqual(r.store.listUsage(r.run.run_id).filter((x) => x.stage === 'DSH_REPAIR').length, 0, `${c.name}：不写 DSH usage 行（不白耗额度/次数）`)
+      assertEqual(r.store.countCalls(r.run.run_id), 4, `${c.name}：调用 = 蓝图+正文+模型修复+提案（无 DSH 调用）`)
+    } else {
+      assertEqual(step.detail.dsh_repair_attempts, 1, `${c.name}：dsh_repair_attempts=1`)
+      assertEqual(step.detail.dsh_attempted_fingerprints.length, 1, `${c.name}：attempted 指纹 1 条`)
+      assertEqual(r.store.countCalls(r.run.run_id), 5, `${c.name}：调用 = 蓝图+正文+DSH+模型修复+提案`)
+      if (c.expect === 'DSH_REPAIR_FAILED') {
+        const u = r.store.listUsage(r.run.run_id).find((x) => x.stage === 'DSH_REPAIR')
+        assert(u && u.success === false, `${c.name}：DSH 失败也记 usage 行`)
+        assertEqual(u.channel, 'dsh', `${c.name}：失败 usage channel=dsh`)
+        assertEqual(u.model, 'deepseek-flash', `${c.name}：失败 usage 按基准模型`)
+      }
     }
+    assertEqual(step.detail.dsh_applied_fingerprints.length, 0, `${c.name}：applied 指纹 0 条`)
   }
-  return '5 种 DSH 失败形态均同轮回退模型 1 次并完成'
+  return '6 种 DSH 失败形态均同轮回退模型 1 次并完成；其中 2 种通道不可用不记账不占次数'
 })
 
 await checkAsync('H5 DSH 门禁类错误/取消不回落模型：API_CALL_LIMIT_REACHED / BUDGET_REACHED / AbortError', async () => {
@@ -4477,11 +4551,14 @@ await checkAsync('CR-16 stage 成功但 finishStep 前崩溃：恢复直接复�
   return 'finishStep 前崩溃：detail 保留 change_set_id=61；恢复不重复 stage；提交带 61'
 })
 
-await checkAsync('CR-16 append 副作用后未 finish 即崩溃：重试携带同一幂等键，宿主去重不重复追加', async () => {
+await checkAsync('CR-16/NR-06 append 副作用后未 finish 即崩溃：重试不重新抽取，复用持久化 changes 与同一幂等键重放（重抽结果不同也不会追加第二批）', async () => {
   const hostAppends = new Map()
   let appendAttempts = 0
   let crashOnce = true
+  let extractionCalls = 0
   const extractionCanon = [{ op: 'add', target: 'foreshadow', data: { summary: '登记簿的新名字' }, reason: '正文埋下', evidence: '第五段' }]
+  // 模拟「重试时重抽结果与首次不同」：如果引擎重新抽取，会得到另一批 changes → 新幂等键 → 宿主追加第二批。
+  const reExtractedCanon = [{ op: 'add', target: 'foreshadow', data: { summary: '重抽的不一样伏笔' }, reason: '重抽', evidence: '第五段' }]
   const { db, store, deps, seen } = makeCanonDepsSetup({
     blueprintCanon: null,
     extractionCanon,
@@ -4504,6 +4581,17 @@ await checkAsync('CR-16 append 副作用后未 finish 即崩溃：重试携带�
       return hostAppends.get(args.idempotencyKey)
     },
   })
+  const baseCallModel = deps.callModel
+  deps.callModel = async (args) => {
+    if (String(args.prompt || '').includes('状态记录员')) {
+      extractionCalls += 1
+      const body = extractionCalls === 1
+        ? { events: [], memory: '', canon_changes: extractionCanon }
+        : { events: [], memory: '', canon_changes: reExtractedCanon }
+      return { text: JSON.stringify(body), usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 }, finish_reason: 'stop', model: 'deepseek-flash', channel: 'direct', provider: 'fake' }
+    }
+    return baseCallModel(args)
+  }
   const engine = new AutopilotEngine({ store, deps })
   const run = await makeRun({ db, store, chapters: 1 })
   engine.start(run.run_id)
@@ -4514,24 +4602,421 @@ await checkAsync('CR-16 append 副作用后未 finish 即崩溃：重试携带�
   assertEqual(step1.detail.reason, 'APPEND_CANON_CHANGES_FAILED', '失败原因')
   assertEqual(step1.detail.canon_append?.status, 'pending', '失败明细保留 pending 幂等标记')
   assert(step1.detail.canon_append?.changes_hash, '标记含 changes_hash')
+  assert(Array.isArray(step1.detail.canon_append?.changes) && step1.detail.canon_append.changes.length === 1, '标记持久化本次抽取的 changes（NR-06）')
   assertEqual(hostAppends.size, 1, '宿主已记录 1 批变更（副作用已发生）')
   store.transition(run.run_id, 'RUNNING', { failure_code: null, failure_message: null })
   engine.start(run.run_id)
   await engine.wait(run.run_id)
   const final = store.getRun(run.run_id)
   assertEqual(final.status, 'EXPORT_READY', `重试后应完成（实际 ${final.status}:${final.failure_code || ''}:${final.failure_message || ''}）`)
+  assertEqual(extractionCalls, 1, 'NR-06：重试不得重新抽取（不付费重抽、不产生第二批）')
   assertEqual(appendAttempts, 2, 'append 重试 1 次（共 2 次）')
   assertEqual(hostAppends.size, 1, '同一幂等键被宿主去重：不重复追加')
   assertEqual(seen.appended.length, 2, '引擎发起 2 次 append（首次崩溃后重试）')
   assertEqual(seen.appended[0].idempotencyKey, seen.appended[1].idempotencyKey, '两次幂等键一致')
   assertEqual(seen.appended[0].changesHash, seen.appended[1].changesHash, '两次 changesHash 一致')
+  assertEqual(seen.appended[1].changes[0].data.summary, '登记簿的新名字', '重放送的是首次那批 changes（不是重抽结果）')
   const step2 = store.getStep(run.run_id, 1, 'STATE_PROPOSALS')
   assertEqual(step2.status, 'DONE', '重试后 DONE')
   assertEqual(step2.detail.canon_append?.status, 'appended', '最终标记 status=appended')
   assertEqual(step2.detail.canon_append?.change_set_id, 51, '最终标记记录 change_set_id=51')
+  assertEqual(step2.detail.replayed_canon_append, true, '明细标明是重放 append')
   assertEqual(seen.commits.length, 1, '提交 1 次')
   assertEqual(seen.commits[0].canon_change_set_id, 51, '提交带 append 创建的 change_set_id=51')
-  return 'append 副作用后崩溃：pending 标记落库；重试同幂等键；宿主去重后仅 1 批；提交带 51'
+  return 'append 副作用后崩溃：pending 标记含 changes；重试不重抽、同幂等键重放；宿主去重后仅 1 批；提交带 51'
+})
+
+await checkAsync('N-04 append 副作用后崩溃重放：events/memory 提案引用与 step detail pending/authorized 不丢失，不重复调用 propose', async () => {
+  const hostAppends = new Map()
+  let appendAttempts = 0
+  let crashOnce = true
+  let proposeEventCalls = 0
+  let proposeMemoryCalls = 0
+  const { db, store, deps, seen } = makeCanonDepsSetup({
+    blueprintCanon: null,
+    extractionCanon: [{ op: 'add', target: 'foreshadow', data: { summary: '登记簿的新名字' }, reason: '正文埋下', evidence: '第五段' }],
+    extractionEvents: [{ kind: 'event', summary: '林川进入旧站台', note: '正文' }],
+    extractionMemory: '林川发现登记簿新名字',
+    appendImpl: (args) => {
+      appendAttempts += 1
+      if (!hostAppends.has(args.idempotencyKey)) {
+        hostAppends.set(args.idempotencyKey, {
+          change_set_id: 51, changes: args.changes,
+          items: args.changes.map((_, i) => ({ item_id: 300 + i })),
+        })
+      }
+      if (crashOnce) { crashOnce = false; const err = new Error('模拟 append 副作用后崩溃'); err.code = 'SIMULATED_APPEND_CRASH'; throw err }
+      return hostAppends.get(args.idempotencyKey)
+    },
+  })
+  const origProposeEvents = deps.proposeEvents
+  const origProposeMemory = deps.proposeMemory
+  deps.proposeEvents = (args) => { proposeEventCalls += 1; return origProposeEvents(args) }
+  deps.proposeMemory = (args) => { proposeMemoryCalls += 1; return origProposeMemory(args) }
+  const engine = new AutopilotEngine({ store, deps })
+  const run = await makeRun({
+    db, store, chapters: 1,
+    flags: { auto_commit_events: true, auto_commit_memory: true },
+  })
+  engine.start(run.run_id)
+  await engine.wait(run.run_id)
+  assertEqual(store.getRun(run.run_id).status, 'BLOCKED', '首次 append 崩溃应 BLOCKED')
+  const step1 = store.getStep(run.run_id, 1, 'STATE_PROPOSALS')
+  assertEqual(step1.detail.canon_append?.status, 'pending', '失败明细保留 pending 幂等标记')
+  assertEqual(Array.isArray(step1.detail.canon_append?.proposal_refs) && step1.detail.canon_append.proposal_refs.length, 2, 'pending 标记持久化首轮已创建的 proposal_refs')
+  assert(Array.isArray(step1.detail.canon_append?.events) && step1.detail.canon_append.events.length === 1, 'pending 标记持久化 events 原始输出')
+  assert(String(step1.detail.canon_append?.memory || '').includes('登记簿新名字'), 'pending 标记持久化 memory 原始输出')
+  assertEqual(proposeEventCalls, 1, '首轮 proposeEvents 调用 1 次')
+  assertEqual(proposeMemoryCalls, 1, '首轮 proposeMemory 调用 1 次')
+  store.transition(run.run_id, 'RUNNING', { failure_code: null, failure_message: null })
+  engine.start(run.run_id)
+  await engine.wait(run.run_id)
+  const final = store.getRun(run.run_id)
+  assertEqual(final.status, 'EXPORT_READY', `重试后应完成（实际 ${final.status}:${final.failure_code || ''}:${final.failure_message || ''}）`)
+  assertEqual(seen.prompts.filter((p) => p.stage === 'STATE_PROPOSALS').length, 1, '重放不重新抽取（STATE_PROPOSALS 模型调用 1 次）')
+  assertEqual(proposeEventCalls, 1, '重放不重复调用 proposeEvents')
+  assertEqual(proposeMemoryCalls, 1, '重放不重复调用 proposeMemory')
+  assertEqual(appendAttempts, 2, 'append 重试 1 次（共 2 次）')
+  assertEqual(seen.commits.length, 1, '提交 1 次')
+  const commitRefs = (seen.commits[0].proposals || []).map((r) => `${r.type}:${r.id}`)
+  assert(commitRefs.includes('event:100') && commitRefs.includes('memory:200'), `COMMIT 仍带 event/memory 提案引用（实际 ${JSON.stringify(commitRefs)}）`)
+  const step2 = store.getStep(run.run_id, 1, 'STATE_PROPOSALS')
+  assertEqual(step2.status, 'DONE', '重试后 DONE')
+  assertEqual(step2.detail.replayed_canon_append, true, '明细标明是重放 append')
+  const authorized = Array.isArray(step2.detail.authorized) ? step2.detail.authorized : []
+  const pending = Array.isArray(step2.detail.pending) ? step2.detail.pending : []
+  assert(authorized.includes('event:100') && authorized.includes('memory:200'), `step detail 保留 authorized（实际 ${JSON.stringify(authorized)}）`)
+  assertEqual(pending.length, 0, '授权全开时无 pending 残留')
+  assertEqual(step2.detail.events_count, 1, 'step detail events_count 还原首轮值')
+  assert(Number(step2.detail.memory_chars) > 0, 'step detail memory_chars 还原首轮值')
+  assertEqual(step2.detail.proposals, 2, 'step detail proposals 计数还原')
+  return '重放保留 events/memory 提案引用：commit 带 event+memory、detail 保留 authorized、不重抽/不重复 propose'
+})
+
+await checkAsync('R4-07 append 确定性业务拒绝（GENRE_BOUNDARY_VIOLATION）→ 标记 failed 不重放，retry 重新抽取后可恢复', async () => {
+  const badCanon = [{ op: 'add', target: 'world_entry', data: { title: '禁术', content: '他修炼魔法并觉醒了异能' }, reason: '越界', evidence: '正文' }]
+  const goodCanon = [{ op: 'add', target: 'foreshadow', data: { summary: '修正后的伏笔' }, reason: '改写', evidence: '正文' }]
+  let extractionCalls = 0
+  let appendAttempts = 0
+  const { db, store, deps, seen } = makeCanonDepsSetup({
+    blueprintCanon: null,
+    extractionCanon: badCanon,
+    extractionEvents: [],
+    extractionMemory: '',
+    appendImpl: (args) => {
+      appendAttempts += 1
+      if (args.changes && args.changes.some((c) => c.data && c.data.content && String(c.data.content).includes('魔法'))) {
+        const err = new Error('设定变更项越过题材边界：出现不允许的元素「魔法」')
+        err.code = 'GENRE_BOUNDARY_VIOLATION'
+        throw err
+      }
+      return { change_set_id: 51, items: (args.changes || []).map((_, i) => ({ item_id: 400 + i })) }
+    },
+  })
+  const baseCallModel = deps.callModel
+  deps.callModel = async (args) => {
+    if (String(args.prompt || '').includes('状态记录员')) {
+      extractionCalls += 1
+      const body = extractionCalls === 1
+        ? { events: [], memory: '', canon_changes: badCanon }
+        : { events: [], memory: '', canon_changes: goodCanon }
+      return { text: JSON.stringify(body), usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 }, finish_reason: 'stop', model: 'deepseek-flash', channel: 'direct', provider: 'fake' }
+    }
+    return baseCallModel(args)
+  }
+  const engine = new AutopilotEngine({ store, deps })
+  const run = await makeRun({ db, store, chapters: 1 })
+  engine.start(run.run_id)
+  await engine.wait(run.run_id)
+  const blocked = store.getRun(run.run_id)
+  assertEqual(blocked.status, 'BLOCKED', '首次确定性拒绝应 BLOCKED')
+  assertEqual(blocked.failure_code, 'GENRE_BOUNDARY_VIOLATION', 'failure_code 保留原错误码')
+  const step1 = store.getStep(run.run_id, 1, 'STATE_PROPOSALS')
+  assertEqual(step1.detail.canon_append?.status, 'failed', '确定性拒绝标记 status=failed（不是可重放的 pending）')
+  assertEqual(step1.detail.canon_append?.changes?.length || 0, 0, 'failed 标记清空重放载荷 changes')
+  assertEqual(step1.detail.canon_append?.failed_code, 'GENRE_BOUNDARY_VIOLATION', 'failed 标记记录失败码')
+  assertEqual(seen.appended.length, 1, '首次 append 1 次')
+  store.transition(run.run_id, 'RUNNING', { failure_code: null, failure_message: null })
+  engine.start(run.run_id)
+  await engine.wait(run.run_id)
+  const final = store.getRun(run.run_id)
+  assertEqual(final.status, 'EXPORT_READY', `重试后应完成（实际 ${final.status}:${final.failure_code || ''}:${final.failure_message || ''}）`)
+  assertEqual(extractionCalls, 2, 'R4-07：重试重新抽取（不再永久重放同一批无效 changes）')
+  assertEqual(appendAttempts, 2, 'append 共 2 次：首次拒绝 + 重抽后的新批次成功')
+  assertEqual(seen.commits.length, 1, '提交 1 次')
+  assertEqual(seen.commits[0].canon_change_set_id, 51, '提交带新批次创建的 change_set_id=51')
+  const step2 = store.getStep(run.run_id, 1, 'STATE_PROPOSALS')
+  assertEqual(step2.status, 'DONE', '重试后 DONE')
+  assertEqual(step2.detail.canon_append?.status, 'appended', '最终标记 status=appended')
+  assertEqual(seen.appended[1].changes[0].data.summary, '修正后的伏笔', '第二次 append 送的是重抽后的新批次')
+  return '确定性拒绝标记 failed（清空重放载荷）→ retry 重新抽取成功；瞬态失败仍按 NR-06 重放'
+})
+
+await checkAsync('R5-01 append 的 canon store 确定性校验错误（CanonError，如 ENTITY_NOT_FOUND）同样标记 failed，retry 重新抽取', async () => {
+  const badCanon = [{ op: 'update', target: 'character', name: '不存在的角色', data: { status: '受伤' }, reason: '引用错误', evidence: '正文' }]
+  const goodCanon = [{ op: 'add', target: 'foreshadow', data: { summary: '重新抽取后的伏笔' }, reason: '改写', evidence: '正文' }]
+  let extractionCalls = 0
+  let appendAttempts = 0
+  const { db, store, deps, seen } = makeCanonDepsSetup({
+    blueprintCanon: null,
+    extractionCanon: badCanon,
+    extractionEvents: [],
+    extractionMemory: '',
+    appendImpl: (args) => {
+      appendAttempts += 1
+      if (args.changes && args.changes.some((c) => c.target === 'character' && c.op === 'update' && c.data && c.data.status === '受伤')) {
+        const err = new Error('要修改的角色「不存在的角色」不存在')
+        err.name = 'CanonError'
+        err.code = 'ENTITY_NOT_FOUND'
+        err.status = 404
+        throw err
+      }
+      return { change_set_id: 52, items: (args.changes || []).map((_, i) => ({ item_id: 500 + i })) }
+    },
+  })
+  const baseCallModel = deps.callModel
+  deps.callModel = async (args) => {
+    if (String(args.prompt || '').includes('状态记录员')) {
+      extractionCalls += 1
+      const body = extractionCalls === 1
+        ? { events: [], memory: '', canon_changes: badCanon }
+        : { events: [], memory: '', canon_changes: goodCanon }
+      return { text: JSON.stringify(body), usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 }, finish_reason: 'stop', model: 'deepseek-flash', channel: 'direct', provider: 'fake' }
+    }
+    return baseCallModel(args)
+  }
+  const engine = new AutopilotEngine({ store, deps })
+  const run = await makeRun({ db, store, chapters: 1 })
+  engine.start(run.run_id)
+  await engine.wait(run.run_id)
+  const blocked = store.getRun(run.run_id)
+  assertEqual(blocked.status, 'BLOCKED', '首次 CanonError 校验拒绝应 BLOCKED')
+  assertEqual(blocked.failure_code, 'ENTITY_NOT_FOUND', 'failure_code 保留 CanonError 错误码')
+  const step1 = store.getStep(run.run_id, 1, 'STATE_PROPOSALS')
+  assertEqual(step1.detail.canon_append?.status, 'failed', 'CanonError 也标记 status=failed（不是可重放的 pending）')
+  assertEqual(step1.detail.canon_append?.changes?.length || 0, 0, 'failed 标记清空重放载荷 changes')
+  store.transition(run.run_id, 'RUNNING', { failure_code: null, failure_message: null })
+  engine.start(run.run_id)
+  await engine.wait(run.run_id)
+  const final = store.getRun(run.run_id)
+  assertEqual(final.status, 'EXPORT_READY', `重试后应完成（实际 ${final.status}:${final.failure_code || ''}:${final.failure_message || ''}）`)
+  assertEqual(extractionCalls, 2, 'R5-01：CanonError 重试重新抽取（不再永久重放）')
+  assertEqual(appendAttempts, 2, 'append 共 2 次：首次 CanonError + 重抽后的新批次成功')
+  assertEqual(seen.commits.length, 1, '提交 1 次')
+  assertEqual(seen.commits[0].canon_change_set_id, 52, '提交带新批次创建的 change_set_id=52')
+  return 'CanonError 确定性拒绝同样 failed → retry 重新抽取成功（覆盖 R4-07 错误码列表遗漏）'
+})
+
+// ── R5-05：失败章节留下的 pending 提案在重抽前清理（确定性 append 拒绝 + 宿主清理失败兜底）──
+function makeProposalStaleSetup({ rejectFailOnce = false } = {}) {
+  const badCanon = [{ op: 'add', target: 'world_entry', data: { title: '禁术', content: '他修炼魔法并觉醒了异能' }, reason: '越界', evidence: '正文' }]
+  const goodCanon = [{ op: 'add', target: 'foreshadow', data: { summary: '修正后的伏笔' }, reason: '改写', evidence: '正文' }]
+  const pending = { event: new Map(), memory: new Map() }
+  let nextId = 1
+  let extractionCalls = 0
+  let rejectCalls = 0
+  let rejectShouldFail = rejectFailOnce
+  const { db, store, deps, seen } = makeCanonDepsSetup({
+    blueprintCanon: null,
+    extractionCanon: badCanon,
+    extractionEvents: [],
+    extractionMemory: '',
+    appendImpl: (args) => {
+      if (args.changes && args.changes.some((c) => c.data && String(c.data.content || '').includes('魔法'))) {
+        const err = new Error('设定变更项越过题材边界：出现不允许的元素「魔法」')
+        err.code = 'GENRE_BOUNDARY_VIOLATION'
+        throw err
+      }
+      return { change_set_id: 61, items: (args.changes || []).map((_, i) => ({ item_id: 600 + i })) }
+    },
+  })
+  const baseCallModel = deps.callModel
+  deps.callModel = async (args) => {
+    if (String(args.prompt || '').includes('状态记录员')) {
+      extractionCalls += 1
+      const body = extractionCalls === 1
+        ? { events: [{ kind: 'event', summary: '旧事实A', note: '正文' }], memory: '旧记忆A', canon_changes: badCanon }
+        : { events: [{ kind: 'event', summary: '新事实B', note: '正文' }], memory: '新记忆B', canon_changes: goodCanon }
+      return { text: JSON.stringify(body), usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 }, finish_reason: 'stop', model: 'deepseek-flash', channel: 'direct', provider: 'fake' }
+    }
+    return baseCallModel(args)
+  }
+  deps.proposeEvents = async ({ run, chapterId, events }) => events.map((e) => {
+    const key = `${run.run_id}:${chapterId}:event:${e.summary}`
+    for (const [id, row] of pending.event) {
+      if (row.status === 'pending' && row.key === key) return { type: 'event', id }
+    }
+    const id = nextId += 1
+    pending.event.set(id, { key, summary: e.summary, status: 'pending' })
+    return { type: 'event', id }
+  })
+  deps.proposeMemory = async ({ run, chapterId, delta }) => {
+    const key = `${run.run_id}:${chapterId}:memory`
+    for (const [id, row] of pending.memory) {
+      if (row.status === 'pending' && row.key === key) return { type: 'memory', id }
+    }
+    const id = nextId += 1
+    pending.memory.set(id, { key, delta, status: 'pending' })
+    return { type: 'memory', id }
+  }
+  deps.rejectPendingProposals = async ({ refs }) => {
+    rejectCalls += 1
+    if (rejectShouldFail) {
+      rejectShouldFail = false
+      throw new Error('模拟清理暂时失败')
+    }
+    let rejected = 0
+    for (const ref of refs) {
+      const table = ref.type === 'event' ? pending.event : pending.memory
+      const row = table.get(ref.id)
+      if (row && row.status === 'pending') { row.status = 'reject'; rejected += 1 }
+    }
+    return { selected: refs.length, rejected }
+  }
+  const rowsOf = (type, status = '') => [...pending[type].entries()]
+    .map(([id, row]) => ({ id, ...row }))
+    .filter((row) => !status || row.status === status)
+  return { db, store, deps, seen, rowsOf, stats: () => ({ extractionCalls, rejectCalls }) }
+}
+
+await checkAsync('R5-05 确定性 append 失败：立即拒绝本次 pending 事件/记忆提案；重抽不同结果不残留两批', async () => {
+  const { db, store, deps, rowsOf, stats } = makeProposalStaleSetup()
+  const engine = new AutopilotEngine({ store, deps })
+  const run = await makeRun({ db, store, chapters: 1, flags: { auto_propose_events: true, auto_propose_memory: true } })
+  engine.start(run.run_id)
+  await engine.wait(run.run_id)
+  assertEqual(store.getRun(run.run_id).status, 'BLOCKED', '首次确定性拒绝应 BLOCKED')
+  assertEqual(rowsOf('event', 'pending').length, 0, '失败后事件 pending 提案应已拒绝')
+  assertEqual(rowsOf('memory', 'pending').length, 0, '失败后记忆 pending 提案应已拒绝')
+  assertEqual(rowsOf('event', 'reject').length, 1, '旧事件提案保留为非 pending（status=reject）')
+  assertEqual(rowsOf('memory', 'reject').length, 1, '旧记忆提案保留为非 pending（status=reject）')
+  const step1 = store.getStep(run.run_id, 1, 'STATE_PROPOSALS')
+  assertEqual(step1.detail.canon_append?.proposal_cleanup?.ok, true, 'failed 标记记录清理成功')
+  assertEqual(step1.detail.canon_append?.proposal_cleanup?.rejected, 2, 'failed 标记记录拒绝 2 条（事件+记忆）')
+  const firstIds = [...rowsOf('event').map((r) => r.id), ...rowsOf('memory').map((r) => r.id)]
+  store.transition(run.run_id, 'RUNNING', { failure_code: null, failure_message: null })
+  engine.start(run.run_id)
+  await engine.wait(run.run_id)
+  const final = store.getRun(run.run_id)
+  assertEqual(final.status, 'EXPORT_READY', `重试后应完成（实际 ${final.status}:${final.failure_code || ''}:${final.failure_message || ''}）`)
+  assertEqual(stats().extractionCalls, 2, 'R5-05：重试重新抽取 1 次')
+  const pendingEvents = rowsOf('event', 'pending')
+  const pendingMemories = rowsOf('memory', 'pending')
+  assertEqual(pendingEvents.length, 1, '重抽后仅 1 条新事件 pending')
+  assertEqual(pendingEvents[0].summary, '新事实B', '旧事件 A 不再 pending，只留新事件 B')
+  assertEqual(pendingMemories.length, 1, '重抽后仅 1 条新记忆 pending')
+  assertEqual(pendingMemories[0].delta, '新记忆B', '旧记忆 A 不再 pending，只留新记忆 B')
+  const newIds = [pendingEvents[0].id, pendingMemories[0].id]
+  assert(newIds.every((id) => !firstIds.includes(id)), '新提案使用新 id，不是复用的旧 pending')
+  const step2 = store.getStep(run.run_id, 1, 'STATE_PROPOSALS')
+  const refs2 = Array.isArray(step2.detail?.refs) ? step2.detail.refs : []
+  assert(refs2.includes(`event:${pendingEvents[0].id}`) && refs2.includes(`memory:${pendingMemories[0].id}`), `步骤明细应引用新提案（实际 ${JSON.stringify(refs2)}）`)
+  return '失败即拒绝旧 pending；重抽后只剩新事件/新记忆，步骤明细引用新 id'
+})
+
+await checkAsync('R5-05b 宿主清理暂时失败：failed 标记保留 refs；重试前补清后重抽，旧提案不残留、记忆不拿回旧文本', async () => {
+  const { db, store, deps, rowsOf, stats } = makeProposalStaleSetup({ rejectFailOnce: true })
+  const engine = new AutopilotEngine({ store, deps })
+  const run = await makeRun({ db, store, chapters: 1, flags: { auto_propose_events: true, auto_propose_memory: true } })
+  engine.start(run.run_id)
+  await engine.wait(run.run_id)
+  assertEqual(store.getRun(run.run_id).status, 'BLOCKED', '首次确定性拒绝应 BLOCKED')
+  assertEqual(rowsOf('event', 'pending').length, 1, '清理暂时失败：旧事件仍 pending（等待重试前补清）')
+  assertEqual(rowsOf('memory', 'pending').length, 1, '清理暂时失败：旧记忆仍 pending（等待重试前补清）')
+  const step1 = store.getStep(run.run_id, 1, 'STATE_PROPOSALS')
+  assertEqual(step1.detail.canon_append?.proposal_cleanup?.ok, false, 'failed 标记如实记录首次清理失败')
+  assertEqual(step1.detail.canon_append?.proposal_refs?.length, 2, 'failed 标记保留 proposal_refs 供重试前补清')
+  const decisions1 = store.listDecisions(run.run_id).map((d) => d.decision)
+  assert(decisions1.includes('PROPOSAL_PENDING_REJECT_FAILED'), '首次清理失败必须留痕（PROPOSAL_PENDING_REJECT_FAILED）')
+  store.transition(run.run_id, 'RUNNING', { failure_code: null, failure_message: null })
+  engine.start(run.run_id)
+  await engine.wait(run.run_id)
+  const final = store.getRun(run.run_id)
+  assertEqual(final.status, 'EXPORT_READY', `重试后应完成（实际 ${final.status}:${final.failure_code || ''}:${final.failure_message || ''}）`)
+  assertEqual(stats().extractionCalls, 2, '重试重新抽取')
+  assert(stats().rejectCalls >= 2, `首次清理失败 + 重试前补清，共调用至少 2 次（实际 ${stats().rejectCalls}）`)
+  const oldEvents = rowsOf('event', 'pending')
+  const oldMemories = rowsOf('memory', 'pending')
+  assertEqual(oldEvents.length, 1, '补清后只留 1 条新事件 pending')
+  assertEqual(oldEvents[0].summary, '新事实B', '旧事件 A 已拒绝，不在 pending')
+  assertEqual(oldMemories.length, 1, '补清后只留 1 条新记忆 pending')
+  assertEqual(oldMemories[0].delta, '新记忆B', '旧记忆 A 已拒绝；重抽拿到的是新记忆 B 而不是旧 pending 的 ref')
+  assertEqual(rowsOf('event', 'reject').length, 1, '旧事件行保留 status=reject')
+  assertEqual(rowsOf('memory', 'reject').length, 1, '旧记忆行保留 status=reject')
+  const decisions2 = store.listDecisions(run.run_id).map((d) => d.decision)
+  assert(decisions2.includes('PROPOSAL_PENDING_REJECTED'), '补清成功必须留痕（PROPOSAL_PENDING_REJECTED）')
+  const step2 = store.getStep(run.run_id, 1, 'STATE_PROPOSALS')
+  const refs2 = Array.isArray(step2.detail?.refs) ? step2.detail.refs : []
+  assert(refs2.includes(`event:${oldEvents[0].id}`) && refs2.includes(`memory:${oldMemories[0].id}`), `步骤明细应引用新提案（实际 ${JSON.stringify(refs2)}）`)
+  return '首次清理失败不掩原错；重试前按 failed 标记 refs 补清，新抽取不拿回旧记忆'
+})
+
+await checkAsync('R5-05c proposeMemory 失败：同轮已创建的 pending 事件提案立即拒绝，失败明细留 refs，重抽不残留', async () => {
+  const pendingEvents = new Map()
+  let nextEventId = 1
+  let extractionCalls = 0
+  let memoryShouldFail = true
+  let rejectCalls = 0
+  const { db, store, deps } = makeCanonDepsSetup({
+    blueprintCanon: null,
+    extractionCanon: [],
+    extractionEvents: [],
+    extractionMemory: '',
+  })
+  const baseCallModel = deps.callModel
+  deps.callModel = async (args) => {
+    if (String(args.prompt || '').includes('状态记录员')) {
+      extractionCalls += 1
+      const body = extractionCalls === 1
+        ? { events: [{ kind: 'event', summary: '记忆失败前的旧事件A', note: '正文' }], memory: '旧记忆A', canon_changes: [] }
+        : { events: [{ kind: 'event', summary: '重抽后的新事件B', note: '正文' }], memory: '新记忆B', canon_changes: [] }
+      return { text: JSON.stringify(body), usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 }, finish_reason: 'stop', model: 'deepseek-flash', channel: 'direct', provider: 'fake' }
+    }
+    return baseCallModel(args)
+  }
+  deps.proposeEvents = async ({ events }) => events.map((e) => {
+    for (const [id, row] of pendingEvents) {
+      if (row.status === 'pending' && row.summary === e.summary) return { type: 'event', id }
+    }
+    const id = nextEventId += 1
+    pendingEvents.set(id, { summary: e.summary, status: 'pending' })
+    return { type: 'event', id }
+  })
+  deps.proposeMemory = async () => {
+    if (memoryShouldFail) { memoryShouldFail = false; throw new Error('模拟记忆提案写入失败') }
+    return { type: 'memory', id: 900 }
+  }
+  deps.rejectPendingProposals = async ({ refs }) => {
+    rejectCalls += 1
+    let rejected = 0
+    for (const ref of refs) {
+      if (ref.type !== 'event') continue
+      const row = pendingEvents.get(ref.id)
+      if (row && row.status === 'pending') { row.status = 'reject'; rejected += 1 }
+    }
+    return { selected: refs.length, rejected }
+  }
+  const engine = new AutopilotEngine({ store, deps })
+  const run = await makeRun({ db, store, chapters: 1, flags: { auto_propose_events: true, auto_propose_memory: true } })
+  engine.start(run.run_id)
+  await engine.wait(run.run_id)
+  assertEqual(store.getRun(run.run_id).status, 'BLOCKED', 'proposeMemory 失败应 BLOCKED')
+  assertEqual([...pendingEvents.values()].filter((r) => r.status === 'pending').length, 0, '已创建的旧事件提案应立即拒绝')
+  assertEqual(rejectCalls, 1, 'proposeMemory 失败出口调用清理 1 次')
+  const step1 = store.getStep(run.run_id, 1, 'STATE_PROPOSALS')
+  assertEqual(step1.detail.orphaned_proposal_refs?.length, 1, '失败明细保存 orphaned_proposal_refs 供重试前补清')
+  assertEqual(step1.detail.proposal_cleanup?.ok, true, '失败明细记录清理成功')
+  store.transition(run.run_id, 'RUNNING', { failure_code: null, failure_message: null })
+  engine.start(run.run_id)
+  await engine.wait(run.run_id)
+  const final = store.getRun(run.run_id)
+  assertEqual(final.status, 'EXPORT_READY', `重试后应完成（实际 ${final.status}:${final.failure_code || ''}:${final.failure_message || ''}）`)
+  assertEqual(extractionCalls, 2, '重试重新抽取')
+  const pendingList = [...pendingEvents.entries()].filter(([, r]) => r.status === 'pending')
+  assertEqual(pendingList.length, 1, '重抽后只留 1 条新事件 pending')
+  assertEqual(pendingList[0][1].summary, '重抽后的新事件B', '旧事件 A 已拒绝，不残留在 pending')
+  assertEqual([...pendingEvents.values()].filter((r) => r.status === 'reject').length, 1, '旧事件行保留 reject 审计')
+  return 'proposeMemory 失败出口拒绝已建事件提案，重抽后只留新事件'
 })
 
 await checkAsync('CR-19 建议修复 30k 上限：超限跳过保留原稿并留痕；恰好 30000 字仍允许 DSH 建议修复', async () => {

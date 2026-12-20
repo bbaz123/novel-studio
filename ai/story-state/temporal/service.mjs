@@ -551,7 +551,8 @@ export function analysisContext({ workId, chapterId } = {}) {
     trusted: !!before.trusted,
     state_json: Object.fromEntries(before.state.entries()),
     known: {
-      characters: names('SELECT name FROM characters WHERE work_id = ? ORDER BY id ASC'),
+      // NR-12：分析上下文的已知实体名只列活跃角色，归档角色不得被当成可再出场的实体。
+      characters: names('SELECT name FROM characters WHERE work_id = ? AND COALESCE(archived, 0) = 0 ORDER BY id ASC'),
       plotlines: names('SELECT title FROM plotlines WHERE work_id = ? ORDER BY id ASC'),
       terms: names('SELECT title FROM terms WHERE work_id = ? ORDER BY id ASC'),
     },

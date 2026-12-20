@@ -250,6 +250,15 @@ try {
   const otherChapter = (await jfetch('/api/chapters', { method: 'POST', body: { work_id: other, title: '乙书第一章' } })).data.id;
   const crossBook = await jfetch(`/api/novel/state/disclosure?work_id=${workId}&chapter_id=${otherChapter}`);
   ok('B15 跨作品的章节 → 404（不借别人的正文推断披露）', crossBook.status === 404, `实际 ${crossBook.status}`);
+  // NR-12：归档角色不进入披露视图（端点只按活跃角色派生）
+  const archChar = await jfetch('/api/characters', { method: 'POST', body: { work_id: workId, name: '已归档的旧角色', status: '离职' } });
+  const archId = archChar.data && archChar.data.id;
+  await jfetch(`/api/characters/${archId}`, { method: 'PUT', body: { archived: 1 } });
+  const dArch = await jfetch(`/api/novel/state/disclosure?work_id=${workId}&chapter_id=${c2}`);
+  ok('NR-12 归档角色不出现在披露视图（只按活跃角色派生）',
+    dArch.status === 200 && archId
+      && (dArch.data.characters || []).every((c) => String(c.character_id) !== String(archId) && String(c.name || '') !== '已归档的旧角色'),
+    JSON.stringify({ archId, chars: (dArch.data.characters || []).map((c) => c.character_id) }));
 } catch (e) {
   fails.push('测试执行异常');
   console.error('✗ 测试执行异常：', e && e.stack ? e.stack : e);

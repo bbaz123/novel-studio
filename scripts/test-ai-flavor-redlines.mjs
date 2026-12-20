@@ -366,12 +366,20 @@ console.log('【D. 正常句负例：每条规则都不误伤正常句】');
     if (hits.length > 0) falsePositives.push(`${r.key}:${JSON.stringify(hits[0])}`);
   }
   ok('D1 所有规则在各自正常句负例上均 0 命中', falsePositives.length === 0, falsePositives.slice(0, 8).join(' | '));
-  // CR-22：事实上按段首判据——段首命中、句中/对白中不命中。
-  ok('D2 “事实上”段首命中；句中与对白中的“事实上，”不误伤',
+  // CR-22 / NR-15：事实上按段首判据——段首（含行首列表/引号标记）命中；句中与对白中的引号词不误伤。
+  const rShi = REDLINES.find((x) => x.key === 'zh_regex_shishishang');
+  ok('D2 “事实上”段首命中（含来源摘录的引号词条写法）；句中与对白中的“事实上”不误伤',
     matchAiFlavorRuleREDLINE('zh_regex_shishishang', '事实上他并不清楚。').length === 1
       && matchAiFlavorRuleREDLINE('zh_regex_shishishang', '第一段。\n事实上，他错了。').length === 1
       && matchAiFlavorRuleREDLINE('zh_regex_shishishang', '他说：“事实上，我早就知道。”').length === 0
-      && matchAiFlavorRuleREDLINE('zh_regex_shishishang', '这件事事实上并不复杂。').length === 0);
+      && matchAiFlavorRuleREDLINE('zh_regex_shishishang', '这件事事实上并不复杂。').length === 0
+      // NR-15：句中 / 对白里被引号括起的「事实上」不再命中（旧分支 事实上(?=["“]) 会误报）
+      && matchAiFlavorRuleREDLINE('zh_regex_shishishang', '他说"事实上"这句话很常见。').length === 0
+      // 与来源 S22 摘录一致：行首的 ❌ / 引号标记 + “事实上” 仍命中；行首的「事实上」也命中
+      && matchAiFlavorRuleREDLINE('zh_regex_shishishang', '❌ "事实上"作为段落开头').length === 1
+      && matchAiFlavorRuleREDLINE('zh_regex_shishishang', '“事实上”作为段落开头是 AI 腔。').length === 1
+      && matchAiFlavorRuleREDLINE('zh_regex_shishishang', '事实上“他早就知道了”，只是没说。').length === 1
+      && rShi && !/事实上\(\?=/.test(rShi.pattern));
 }
 
 console.log('【E. exceptions 豁免生效】');
@@ -432,11 +440,21 @@ console.log('【F. format 函数单测（runAiFlavorFormat）】');
       && runAiFlavorFormat('format:inline-header-list', '他把钥匙忘在桌上了。').length === 0);
 
   const titleSrc = sourceQuote('S06', 6); // ## Strategic Negotiations And Global Partnerships
-  ok('F6 title-case-heading：来源 Title Case 标题（含无 # 冒号标题）命中；正常句式/中文标题不误伤',
+  ok('F6 title-case-heading：来源 Title Case 标题（含无 # 冒号标题）命中；正常句式/中文标题/对白冒号句不误伤',
     runAiFlavorFormat('format:title-case-heading', titleSrc).length === 1
       && runAiFlavorFormat('format:title-case-heading', 'Global Context: Critical Mineral Demand').length === 1
       && runAiFlavorFormat('format:title-case-heading', 'High-Stakes Deals: Glencore, China, and Russia').length === 1
+      && runAiFlavorFormat('format:title-case-heading', 'Chapter One: The Beginning Of It All').length === 1
+      && runAiFlavorFormat('format:title-case-heading', 'Note: This Is Important').length === 1
       && runAiFlavorFormat('format:title-case-heading', 'He said: The meeting Starts At Noon').length === 0
+      // NR-13：普通英文对白 / 冒号句不再误报
+      && runAiFlavorFormat('format:title-case-heading', 'He said: "Yes, I Am."').length === 0
+      && runAiFlavorFormat('format:title-case-heading', 'She whispered: "The Door Is Open."').length === 0
+      && runAiFlavorFormat('format:title-case-heading', 'He replied: "Of Course I Will."').length === 0
+      && runAiFlavorFormat('format:title-case-heading', 'One rule: Never Look Back.').length === 0
+      && runAiFlavorFormat('format:title-case-heading', 'Then he wrote: "All Is Lost"').length === 0
+      && runAiFlavorFormat('format:title-case-heading', '她轻声说：Good Night My Love').length === 0
+      && runAiFlavorFormat('format:title-case-heading', 'The sign read: No Entry Without Permission').length === 0
       && runAiFlavorFormat('format:title-case-heading', '## Strategic negotiations and global partnerships').length === 0
       && runAiFlavorFormat('format:title-case-heading', '## 第一章 归来').length === 0
       && runAiFlavorFormat('format:title-case-heading', '## The old house on the hill').length === 0);
@@ -468,11 +486,16 @@ console.log('【F. format 函数单测（runAiFlavorFormat）】');
 
   const triadSrc = sourceQuote('S27', 2); // - "I honed my skills in coding, collaboration, and problem-solving."
   const triadHits = runAiFlavorFormat('format:list-of-three-en', triadSrc);
-  ok('F10 list-of-three-en：来源三项并列命中；两项/四项并列与冠词半截不误伤',
+  ok('F10 list-of-three-en：来源三项并列命中；两项/四项并列不误伤；第三项带冠词的合法三项并列命中（NR-14）',
     triadHits.length === 1 && triadHits[0].sample === 'coding, collaboration, and problem-solving'
       && runAiFlavorFormat('format:list-of-three-en', 'She bought apples and oranges.').length === 0
       && runAiFlavorFormat('format:list-of-three-en', 'She bought apples, bananas, oranges, and pears.').length === 0
-      && runAiFlavorFormat('format:list-of-three-en', 'I need pens, paper and a notebook.').length === 0);
+      && runAiFlavorFormat('format:list-of-three-en', 'She bought apples, bananas, oranges and pears.').length === 0
+      && runAiFlavorFormat('format:list-of-three-en', 'She bought apples, bananas, and oranges, and pears.').length === 0
+      && runAiFlavorFormat('format:list-of-three-en', 'I need pens, paper and a notebook.').length === 1
+      && runAiFlavorFormat('format:list-of-three-en', 'She packed a map, a compass, and a flashlight.').length === 1
+      && runAiFlavorFormat('format:list-of-three-en', 'the sun, the moon, and the stars rose overhead.').length === 1
+      && runAiFlavorFormat('format:list-of-three-en', 'She bought apples, bananas and oranges and pears.').length === 0);
 
   // 所有 format 规则都有来源命中（C1 已覆盖，这里额外显式验证每个 format 至少命中一个来源。
   const fmtRules = REDLINES.filter((r) => r.kind === 'format');

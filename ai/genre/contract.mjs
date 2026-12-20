@@ -11,11 +11,21 @@
  * 导出（契约 §4 约定名字）：
  *   normalizeGenreInput(input)        规范化作者/向导输入 {genre?, world_mode?, tone?}
  *   normalizeTone(raw)                始终返回四键对象（非法值回 light；空对象回默认）
+ *   resolveGenreKey(genre)            题材文本 → canonical genre key（唯一共享实现，R5-03；rhythm.mjs 复用）
+ *   presetOfGenre(genre)              题材文本 → 题材预设（先精确别名，再 resolveGenreKey，最后 general）
  *   inferWorkContract(work)           仅按作品文本推断（忽略库里已有值）
  *   resolveWorkContract(work)         库里已有值优先、缺字段才推断；产出完整 contract（含 allowed/forbidden/block）
  *   buildGenreBlock(contractOrWork)   contract（或 works 行）→ 中文提示词块
  *   genreViolationOf(contract, text)  确定性越界检测：null 或 {ok:false, code, word, terms, message}
  */
+
+import {
+  SUPERNATURAL_TERMS, CYBER_TERMS, toSimplifiedText, findViolationTerms, worldModeFromClues,
+} from './clues.mjs';
+
+// 词表/归一/越界判定住在 clues.mjs（与 G4 rhythm.mjs 的世界模式线索共用唯一事实源，R4-01/R4-02/R4-03）。
+// 这里保持原有导出名不变（向后兼容）。
+export { SUPERNATURAL_TERMS, CYBER_TERMS, toSimplifiedText, findViolationTerms };
 
 /** 叙事手感四键（与 G4 ai/narrative/rhythm.mjs 的 TONE_KEYS 同一口径）。 */
 export const TONE_KEYS = ['humor', 'meme', 'teasing', 'slack'];
@@ -37,8 +47,12 @@ export const GENRE_IDS = ['romance', 'urban', 'xuanhuan', 'mystery', 'history', 
 
 /**
  * 题材预设。aliases 只做**精确匹配**（去空白、小写后）：
- * 自定义题材文本（如「末世异能」）必须原样保留——它本身携带世界模式线索（异能→低幻想），
- * 用 includes 映射成 urban 会把这条线索丢掉，再按 urban 默认现实模式去判就越界了。
+ * 自定义题材文本（如「都市异能」「末世异能」）在 normalizeGenreToken 里必须原样保留——它本身携带
+ * 世界模式线索（异能→低幻想），不能把「都市异能」改写成 urban 而丢掉「异能」这条线索；
+ * 但**分类 key**统一由 resolveGenreKey 从原文解析（「都市异能」→ urban、「古代异能」→ history、
+ * 「近未来悬疑」→ mystery、自定义「魔法」→ xuanhuan），契约块与节奏块共用这一份，不再各维护一张表（R5-03）。
+ * 科幻/星际/未来/太空/末世/废土/赛博朋克等与 rhythm.mjs（NR-16）同口径归入 xuanhuan/high_fantasy：
+ * 否则同一提示词里题材契约块说"现实、禁止机甲/赛博/魔法"，叙事节奏块说"高幻想"，合法科幻内容会被硬门禁阻断（N-02）。
  */
 export const GENRE_PRESETS = Object.freeze({
   romance: {
@@ -55,7 +69,7 @@ export const GENRE_PRESETS = Object.freeze({
   },
   xuanhuan: {
     id: 'xuanhuan', label: '玄幻', defaultWorldMode: 'high_fantasy',
-    aliases: ['玄幻', '修仙', '仙侠', '奇幻', '高武', '玄幻奇幻', 'xuanhuan', 'fantasy'],
+    aliases: ['玄幻', '修仙', '仙侠', '奇幻', '高武', '玄幻奇幻', '科幻', '星际', '未来', '太空', '末世', '废土', '赛博朋克', 'xuanhuan', 'fantasy', 'sci-fi', 'science fiction', 'cyberpunk', 'futuristic'],
     allowed: ['修炼体系、宗门势力、妖兽秘境、法宝丹药等玄幻常见元素', '高幻想设定（法术、灵气、神兽、赛博/机甲等）'],
     forbidden: [],
   },
@@ -98,124 +112,53 @@ const GENRE_ALIAS_INDEX = (() => {
 })();
 
 /**
- * 现实模式禁止的超自然/系统/修仙等常见词（契约 §4 指定至少覆盖这些）。
- * 词表口径（CR-01，契约 §4 原则的落地）：
- *   · 保留契约点名的全部词（含单字 妖/仙/魔 与 系统），用于提示词与契约 forbidden_terms；
- *   · 另补常见网文同义词（超能力/金手指/灵根/元婴/妖术/仙术/灵兽/觉醒者）；
- *   · 匹配时做繁简归一 + 语境排除（见 SAFE_TERM_CONTEXTS），现实普通词（系统管理员/地铁系统/
- *     魔术师/魔都/妖娆…）不误杀；不是简单删词削弱门禁。
+ * 题材组合文本的分类正则（R5-03：从 ai/narrative/rhythm.mjs 收敛到这里的唯一共享实现）。
+ * 为什么是这个顺序：越「具体/强设定」的越靠前；「古代言情」先命中 romance（言情手感），
+ * 时代由 rhythm.detectEra 单独判断（古代）。裸「未来」「异能」不进正则——「近未来悬疑 / 未来悬疑 /
+ * 近未来都市」不得被翻成 xuanhuan/high_fantasy，「都市异能 / 古代异能」按 urban / history 归类、
+ * 世界模式由 clues.mjs 的 worldModeFromClues 统一推断为 low_fantasy。
+ * 「未来」作为精确题材别名仍归 xuanhuan（GENRE_PRESETS.xuanhuan.aliases，经 GENRE_ALIAS_INDEX 精确命中）。
  */
-export const SUPERNATURAL_TERMS = Object.freeze([
-  '魔法', '法术', '灵力', '修真', '修仙', '系统', '异能', '技能面板',
-  '妖', '仙', '魔', '神兽', '灵气', '丹药', '法力', '元力', '斗气',
-  '超能力', '金手指', '灵根', '元婴', '妖术', '仙术', '灵兽', '觉醒者',
-]);
-/** 赛博/机甲只在高幻想允许（现实、低幻想都禁用）。 */
-export const CYBER_TERMS = Object.freeze(['赛博', '机甲']);
-
-// ── 繁简归一（只覆盖检测词与常见题材线索会用到的字；零依赖手写映射）──────────
-const TRAD_TO_SIMP = Object.freeze({
-  靈: '灵', 氣: '气', 術: '术', 統: '统', 異: '异', 藥: '药', 獸: '兽', 鬥: '斗',
-  機: '机', 賽: '赛', 綁: '绑', 覺: '觉', 嬰: '婴', 體: '体', 劍: '剑', 為: '为',
-  懸: '悬', 偵: '侦', 戀: '恋', 愛: '爱', 宮: '宫', 劇: '剧', 娛: '娱', 樂: '乐',
-  現: '现', 實: '实', 學: '学', 園: '园', 職: '职', 場: '场', 總: '总', 寵: '宠',
-  險: '险', 驚: '惊', 俠: '侠', 門: '门', 飛: '飞', 殺: '杀',
-});
-const TRAD_CHARS_RE = new RegExp(`[${Object.keys(TRAD_TO_SIMP).join('')}]`, 'g');
-/** 把文本里的繁体字归一到简体（只换映射表里的字，其余原样保留）。 */
-export function toSimplifiedText(text) {
-  return String(text === undefined || text === null ? '' : text).replace(TRAD_CHARS_RE, (ch) => TRAD_TO_SIMP[ch] || ch);
-}
+const GENRE_KEY_PATTERNS = [
+  ['xuanhuan', /玄幻|仙侠|修仙|修真|奇幻|高武|魔法|异世界|宗门|科幻|星际|太空|末世|废土|赛博朋克|xuanhuan|high[_ -]?fantasy|fantasy|sci[_-]?fi|science[ -]?fiction|cyberpunk|futuristic/i],
+  ['mystery', /悬疑|推理|侦探|惊悚|刑侦|罪案|探案|犯罪|mystery|thriller/i],
+  ['comedy', /喜剧|搞笑|沙雕|爆笑|comedy|comedic/i],
+  ['romance', /言情|爱情|恋爱|甜宠|婚恋|现言|古言|romance|romantic/i],
+  ['history', /历史|古代|古装|宫廷|朝堂|权谋|武侠|江湖|宫斗|history|historical/i],
+  ['urban', /都市|现实|现代|校园|职场|商战|娱乐圈|生活|日常|urban/i],
+];
 
 /**
- * 单字/高频词的"现实普通义"语境排除（匹配命中后落进这些语境不算越界）。
- * 为什么不是把 妖/仙/魔/系统 从词表删掉：契约 §4 要求这些词在列，且真实越界正例
- * （妖怪/修仙/仙界/魔法/绑定系统/系统提示音）必须仍被拦；这里是"匹配阶段排除普通词"，
- * 词表本身（forbidden_terms / 提示词）保持完整、不被削弱。
+ * 题材文本 → canonical genre key（romance / urban / xuanhuan / mystery / history / comedy / general）。
+ * 契约块（presetOfGenre → genre_id / tone / world_mode）与节奏块（rhythm.resolveGenreKey）
+ * 共用这一个函数，避免两处各维护一份别名表而再次出现 key/默认 tone 矛盾（R5-03）。
+ * 原型安全：先查 Map 索引（不查原型链），未命中走正则；constructor / __proto__ / toString 等
+ * 危险键不会被误收，统一落 general。非字符串/空值也落 general，不抛错。
  */
-const SYSTEM_SAFE_PREFIX = '地铁|公交|轨道交通|轻轨|铁路|高铁|列车|航班|航空|交通|警务|公安|户籍|政务|税务|社保|医保|医疗|医院|卫生|教育|教务|学籍|校园|财务|金融|银行|支付|结算|清算|风控|征信|订单|库存|仓储|物流|快递|供应链|生产|制造|质检|安防|安保|监控|报警|消防|通风|供暖|供电|供水|排水|空调|电梯|暖通|广播|通信|通讯|电信|电力|电网|能源|水利|气象|地震|导航|定位|卫星|雷达|遥感|天文|操作|管理|信息|数据|数据库|软件|硬件|业务|后台|中台|平台|会员|积分|考勤|审批|办公|自动化|控制|驱动|内核|文件|存储|备份|杀毒|防火墙|权限|认证|授权|计费|评分|推荐|搜索|索引|缓存|消息|通知|日志|审计|报表|统计|分析|预测|决策|指挥|调度|分配|注册|登录|账号|账户|用户|客服|工单|流程|工作流|规则|策略|引擎|模块|组件|接口|协议|标准|规范|体系|机制|制度|框架|方案|项目|工程|神经|免疫|消化|呼吸|循环|内分泌|骨骼|生殖|泌尿|感觉|运动|心血管|血液|淋巴|生态|环境|气候|水文|预警|监测|测绘|计算机|电脑|服务器|客户端|手机';
-const SYSTEM_SAFE_SUFFIX = '管理员|管理|软件|硬件|集成|架构|工程师|工程|分析|分析师|设计|设计师|开发|开发者|维护|运维|升级|更新|安装|重装|恢复|备份|崩溃|故障|漏洞|安全|盘|文件|文件夹|目录|设置|配置|资源|内存|进程|服务|组件|模块|接口|版本|兼容|权限|日志|错误|提示[:：]|消息|通知|托盘|菜单|窗口|界面|语言|环境|变量|路径|时间|时钟|日期|音量|字体|主题|壁纸|锁屏|休眠|启动|重启|关机|登录|账号|账户|用户|密码|补丁|驱动|调用|函数|工具|库|命令|控制台|端口|注册表|引导|镜像|分区|地|化|性';
-const SAFE_TERM_CONTEXTS = Object.freeze({
-  妖: '妖娆|妖艳|妖媚|妖冶|作妖|人妖|妖股|妖风|妖蛾子|妖言惑众|妖魔鬼怪|妖里妖气',
-  仙: '仙女|仙人掌|仙人球|仙人跳|仙贝|仙桃|仙居|仙逝|仙气|仙风道骨|仙鹤|仙草',
-  魔: '魔术|魔都|魔方|魔芋|魔力|魔性|魔幻|魔怔|心魔|入魔|魔爪|魔掌|妖魔鬼怪|魔高一尺|道高一尺魔高一丈',
-  系统: `(?:${SYSTEM_SAFE_PREFIX})系统|系统(?:${SYSTEM_SAFE_SUFFIX})`,
-});
-
-// 语境排除正则在模块加载时预编译一次（每次检测不重新拼几百条分支的正则）。
-const SAFE_TERM_REGEXES = Object.freeze(Object.fromEntries(
-  Object.entries(SAFE_TERM_CONTEXTS).map(([term, source]) => [term, new RegExp(source, 'g')]),
-));
-
-function safeSpansOf(term, normalized) {
-  const re = SAFE_TERM_REGEXES[term];
-  if (!re) return null;
-  re.lastIndex = 0;
-  const spans = [];
-  let m;
-  while ((m = re.exec(normalized)) !== null) {
-    if (m[0].length === 0) { re.lastIndex += 1; continue; }
-    spans.push([m.index, m.index + m[0].length]);
+export function resolveGenreKey(genre) {
+  const text = String(genre === undefined || genre === null ? '' : genre).trim();
+  if (!text) return 'general';
+  const lower = text.toLowerCase();
+  // 1) 精确 canonical id / 预设别名（去空白、大小写；与 normalizeGenreToken 同一张 Map 索引）
+  const exact = GENRE_ALIAS_INDEX.get(lower.replace(/\s+/g, ''));
+  if (exact) return exact;
+  // 2) 组合题材文本按 GENRE_KEY_PATTERNS 顺序归类
+  for (const [key, re] of GENRE_KEY_PATTERNS) {
+    if (re.test(text)) return key;
   }
-  return spans;
-}
-
-/** 归一后文本里是否出现"未被正常语境排除"的某个词。 */
-function hasUnmaskedTerm(normalized, term) {
-  if (!term || !normalized.includes(term)) return false;
-  const spans = safeSpansOf(term, normalized);
-  if (!spans || !spans.length) return true;
-  let from = 0;
-  for (;;) {
-    const at = normalized.indexOf(term, from);
-    if (at < 0) return false;
-    const end = at + term.length;
-    if (!spans.some(([s, e]) => at >= s && end <= e)) return true;
-    from = at + term.length;
-  }
-}
-
-/**
- * 英文「System」的高信号语境（CR-01 的英文绕过）：只匹配 LitRPG/系统文里典型的
- * “绑定/激活 + System”或 “the System said/told/notified…” 句式；不匹配裸 system，
- * 避免误杀技术/现实文本里的 operating system / system administrator / system prompt。
- */
-const ENGLISH_SYSTEM_PATTERNS = Object.freeze([
-  /\b(?:bound|bind(?:ing)?|activated?|awaken(?:ed)?|host(?:ed)?|chosen|selected)\b[^.!?\n]{0,24}\b(?:the\s+)?System\b/i,
-  /\bthe\s+System\s+(?:said|told|announced|notified|warned|prompted|assigned|rewarded|selected|summoned|spoke)\b/i,
-]);
-
-function findViolationTerms(terms, text) {
-  const raw = text === undefined || text === null ? '' : String(text);
-  const normalized = toSimplifiedText(raw);
-  const hits = [];
-  for (const term of terms) {
-    const normTerm = toSimplifiedText(term);
-    if (!normTerm) continue;
-    if (hasUnmaskedTerm(normalized, normTerm) && !hits.includes(term)) hits.push(term);
-  }
-  if (terms.includes('系统') && ENGLISH_SYSTEM_PATTERNS.some((re) => re.test(raw)) && !hits.includes('System')) {
-    hits.push('System');
-  }
-  return hits;
+  return 'general';
 }
 
 // ── 推断词表 ────────────────────────────────────────────────────────────────
 const GENRE_HINTS = [
-  ['xuanhuan', /修仙|修真|玄幻|仙侠|灵气|丹药|宗门|秘境|飞升|灵根|妖兽|法术|魔法|斗气|武魂|元婴|神兽|高武|法宝/],
+  // N-02：科幻/星际/未来/太空/末世/废土/赛博朋克等按 rhythm.mjs（NR-16）同口径归 xuanhuan/high_fantasy。
+  ['xuanhuan', /修仙|修真|玄幻|仙侠|灵气|丹药|宗门|秘境|飞升|灵根|妖兽|法术|魔法|斗气|武魂|元婴|神兽|高武|法宝|科幻|星际|太空|末世|废土|赛博朋克|cyberpunk|sci[-\s]?fi|science\s*fiction|futuristic/i],
   ['mystery', /悬疑|推理|侦探|凶案|案件|凶手|密室|谋杀|失踪|线索|罪案/],
   ['history', /历史|古代|王朝|皇帝|宫廷|朝堂|将军|后宫|江湖|架空历史/],
   ['romance', /言情|恋爱|暗恋|甜宠|婚约|总裁|前任|心动|契约婚|先婚后爱|青梅竹马/],
   ['comedy', /喜剧|搞笑|沙雕|爆笑|乌龙|吐槽|轻喜剧/],
   ['urban', /都市|职场|校园|高中|大学|公司|城市|打工|创业|娱乐圈|现实/],
 ];
-
-const HIGH_FANTASY_HINTS = /修仙|修真|玄幻|仙侠|元婴|飞升|宗门|灵根|神兽|妖兽|魔法|法术|法力|灵力|斗气|武魂|灵气|丹药|法宝|秘境|异世界|魔法世界/;
-// 低幻想线索：与越界检测共用词表 + 语境排除（避免"魔都/妖娆/系统管理员"把现实作品误推断成低幻想，
-// 那等于悄悄关掉现实题材的超自然门禁）；另补明确的穿越/重生网文套路词。
-// 注意：不把裸「觉醒」当硬线索（"思想觉醒/女性觉醒"是现实题材常用表达）。
-const EXTRA_SUPERNATURAL_HINTS = /附身|重生|魂穿|穿书|快穿/;
-const CYBER_HINTS = /赛博|机甲|义体|仿生人|神经接口/;
 
 // ── 规范化 ──────────────────────────────────────────────────────────────────
 
@@ -238,7 +181,11 @@ export function presetOfGenre(genre) {
   // 必须用 hasOwn：普通对象查键会撞原型（'constructor'/'toString' 会返回 Object 构造器，P3-03）。
   if (Object.prototype.hasOwnProperty.call(GENRE_PRESETS, token)) return GENRE_PRESETS[token];
   const hit = GENRE_ALIAS_INDEX.get(token.toLowerCase().replace(/\s+/g, ''));
-  return hit && Object.prototype.hasOwnProperty.call(GENRE_PRESETS, hit) ? GENRE_PRESETS[hit] : GENRE_PRESETS.general;
+  if (hit && Object.prototype.hasOwnProperty.call(GENRE_PRESETS, hit)) return GENRE_PRESETS[hit];
+  // R5-03：自定义组合题材（「近未来悬疑」「古代异能」「都市异能」「魔法」…）原本落 general，
+  // 与节奏块的 resolveGenreKey 结论打架；这里改走同一共享分类，契约块与节奏块同一 genre_id/tone。
+  const key = resolveGenreKey(token);
+  return key && Object.prototype.hasOwnProperty.call(GENRE_PRESETS, key) ? GENRE_PRESETS[key] : GENRE_PRESETS.general;
 }
 
 export function normalizeWorldMode(raw) {
@@ -267,7 +214,9 @@ export function normalizeTone(raw) {
   if (!isPlainObject(source)) source = {};
   const out = {};
   for (const key of TONE_KEYS) {
-    const value = String(source[key] ?? '').trim().toLowerCase();
+    // NR-29：只读自有属性——Object.create({ humor: 'high' }) 这类继承值不得被采信（与 Object.keys 口径一致）。
+    const own = Object.prototype.hasOwnProperty.call(source, key) ? source[key] : undefined;
+    const value = String(own ?? '').trim().toLowerCase();
     out[key] = TONE_LEVELS.includes(value) ? value : 'light';
   }
   return out;
@@ -366,12 +315,12 @@ function inferGenreFromText(text) {
   return '';
 }
 
-function inferWorldModeFromText(text, genreId) {
-  const s = toSimplifiedText(text || '');
-  if (genreId === 'xuanhuan') return 'high_fantasy';
-  if (HIGH_FANTASY_HINTS.test(s) || CYBER_HINTS.test(s)) return 'high_fantasy';
-  if (findViolationTerms(SUPERNATURAL_TERMS, s).length > 0 || EXTRA_SUPERNATURAL_HINTS.test(s)) return 'low_fantasy';
-  return 'realistic';
+function inferWorldModeFromText(text, genreId, genreField = '') {
+  // R4-01/R4-02/R4-03：推断与越界检测共用 clues.mjs 的同一套线索与语境排除；
+  // 高置信幻想词（妖怪/妖魔/魔王/恶魔…）进低幻想线索，普通现实词（妖魔化/系统管理员/恶魔蛋糕…）不翻转推断。
+  // R6-02：genre 字段（genreField）是作品自述题材，单独传入世界模式推断，不做作品指称掩码。
+  // 都没命中按现实处理（契约的保守默认，保持现实题材硬门禁开启）。
+  return worldModeFromClues(text, { genreId, genreField }) || 'realistic';
 }
 
 export function inferToneForGenre(genreId) {
@@ -398,9 +347,10 @@ export function inferWorkContract(work = {}) {
   }
   const preset = presetOfGenre(genre);
   const genreId = preset.id;
+  const genreField = typeof w.genre === 'string' ? w.genre.trim() : '';
   let worldMode = normalizeWorldMode(w.world_mode);
   if (!worldMode) {
-    worldMode = inferWorldModeFromText(text, genreId);
+    worldMode = inferWorldModeFromText(text, genreId, genreField);
     inferredFields.world_mode = true;
   }
   let tone;
@@ -520,13 +470,14 @@ export function resolveWorkContract(work = {}) {
 
   let worldMode = savedWorld;
   if (!worldMode) {
-    worldMode = inferWorldModeFromText(text, genreId);
+    worldMode = inferWorldModeFromText(text, genreId, savedGenreRaw);
     inferredFields.world_mode = true;
   }
 
   let tone;
+  // NR-29：tone 是否有效只看自有键（继承属性不计入，与 normalizeTone 口径一致）。
   const toneValid = isPlainObject(savedToneRaw) && Object.keys(savedToneRaw).length > 0
-    && TONE_KEYS.some((k) => savedToneRaw[k] !== undefined);
+    && TONE_KEYS.some((k) => Object.prototype.hasOwnProperty.call(savedToneRaw, k) && savedToneRaw[k] !== undefined);
   if (toneValid) {
     tone = normalizeTone(savedToneRaw);
   } else {

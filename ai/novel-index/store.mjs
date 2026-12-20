@@ -137,7 +137,8 @@ export function rebuildWorkIndex(workId) {
   const ts = nowIso();
   const chapters = prepare('SELECT id, position FROM chapters WHERE work_id = ? ORDER BY position ASC, id ASC').all(wid);
   const posOf = new Map(chapters.map((c) => [Number(c.id), Number(c.position) || 0]));
-  const charRows = prepare('SELECT * FROM characters WHERE work_id = ? ORDER BY id ASC').all(wid);
+  // NR-12：索引/参与度只统计活跃角色；归档角色不进入 story_entities 与事件参与者推断。
+  const charRows = prepare('SELECT * FROM characters WHERE work_id = ? AND COALESCE(archived, 0) = 0 ORDER BY id ASC').all(wid);
   const relRows = prepare('SELECT * FROM character_relations WHERE work_id = ? ORDER BY id ASC').all(wid);
   const eventRows = prepare('SELECT * FROM story_events WHERE work_id = ? ORDER BY id ASC').all(wid);
   const timelineRows = prepare('SELECT * FROM story_timeline_entries WHERE work_id = ? ORDER BY id ASC').all(wid);

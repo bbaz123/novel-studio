@@ -17,6 +17,7 @@
 import {
   normalizeChanges, normalizeDecisions, effectiveAfter, applyDecisionEdit, changeTextForBoundary,
   describeChange, buildChangesBlock, WRITABLE_FIELDS, TARGET_LABELS, OP_LABELS, KNOWLEDGE_STATES,
+  strictPositiveIntOrNull,
 } from './changes.mjs';
 import { resolveWorkContract, genreViolationOf } from '../genre/contract.mjs';
 
@@ -37,11 +38,8 @@ const own = (obj, key) => !!obj && typeof obj === 'object' && Object.prototype.h
 /** 读取自有属性（P3-01：不读继承属性，避免原型链上的字段绕过校验或混进写入）。 */
 const hasField = (obj, key) => own(obj, key) && obj[key] !== undefined;
 const textOf = (v) => (v === undefined || v === null ? '' : String(v).trim());
-const intOrNull = (v) => {
-  if (v === undefined || v === null || v === '') return null;
-  const n = Number(v);
-  return Number.isSafeInteger(n) && n > 0 ? n : null;
-};
+// NR-27：正整数 id 只认 number 安全整数或纯数字字符串（拒绝 true / [1] / '1e2' 被 Number 强转）。
+const intOrNull = (v) => strictPositiveIntOrNull(v);
 const parseJson = (raw, fallback) => {
   if (raw === undefined || raw === null || raw === '') return fallback;
   if (typeof raw === 'object') return raw;
@@ -221,8 +219,8 @@ function requireChapterOfWork(ctx, chapterId, workId) {
 
 function validateChapterIdRef(ctx, workId, raw, currentChapterId, label = 'data.chapter_id') {
   if (raw === undefined || raw === null || raw === '') return null;
-  const n = Number(raw);
-  if (!Number.isSafeInteger(n) || n <= 0) {
+  const n = intOrNull(raw);
+  if (n === null) {
     fail('INVALID_CHAPTER_ID', `${label} 必须是正整数（收到 ${JSON.stringify(raw)}）`, { status: 400 });
   }
   let ch;
@@ -249,8 +247,8 @@ function validateChapterIdRef(ctx, workId, raw, currentChapterId, label = 'data.
 
 function validateCategoryIdRef(ctx, workId, raw, label = 'data.category_id') {
   if (raw === undefined || raw === null || raw === '') return null;
-  const n = Number(raw);
-  if (!Number.isSafeInteger(n) || n <= 0) {
+  const n = intOrNull(raw);
+  if (n === null) {
     fail('INVALID_CATEGORY_ID', `${label} 必须是正整数（收到 ${JSON.stringify(raw)}）`, { status: 400 });
   }
   const cat = ctx.prepare('SELECT id, work_id FROM categories WHERE id = ?').get(n);
@@ -259,12 +257,43 @@ function validateCategoryIdRef(ctx, workId, raw, label = 'data.category_id') {
   return n;
 }
 
+/**
+ * 校验 resolves_event_id 引用（NR-02）：必须同作品存在、不得自引用、类型匹配——
+ *   · foreshadow 的 resolves_event_id 指向回收它的事件（kind≠foreshadow）；
+ *   · story_event 的 resolves_event_id 指向被它回收的伏笔（kind=foreshadow）。
+ * add / update / 作者 edit / resolve 全部走这一处（旧实现只有 resolve 的 apply 做了部分校验）。
+ */
+function validateResolvesEventRef(ctx, workId, target, raw, { selfId = null } = {}) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  const n = intOrNull(raw);
+  if (n === null) {
+    fail('INVALID_ID', `resolves_event_id 必须是正整数（收到 ${JSON.stringify(raw)}）`, { status: 400 });
+  }
+  if (selfId !== null && selfId !== undefined && Number(selfId) === n) {
+    fail('INVALID_RESOLVES_REF', `resolves_event_id=${n} 不能指向自身`, { status: 400 });
+  }
+  const ev = ctx.prepare('SELECT id, work_id, kind FROM story_events WHERE id = ?').get(n);
+  if (!ev || Number(ev.work_id) !== Number(workId)) {
+    fail('ENTITY_NOT_FOUND', `resolves_event_id=${n} 指向的事件不存在或不属于该作品`, { status: 404 });
+  }
+  if (target === 'foreshadow' && String(ev.kind) === 'foreshadow') {
+    fail('INVALID_RESOLVES_REF', `resolves_event_id=${n} 是伏笔事件：伏笔的 resolves_event_id 必须指向回收它的事件（kind≠foreshadow）`, { status: 400 });
+  }
+  if (target === 'story_event' && String(ev.kind) !== 'foreshadow') {
+    fail('INVALID_RESOLVES_REF', `resolves_event_id=${n} 不是伏笔事件（kind=${ev.kind}）：故事事件的 resolves_event_id 必须指向伏笔`, { status: 400 });
+  }
+  return n;
+}
+
 /** 在写入/预览前校验数据里的引用字段（存在性 + 同作品 + 不得越过当前章），非法值抛 CanonError 400/404。 */
-function validateWriteRefs(ctx, workId, target, data, currentChapterId) {
+function validateWriteRefs(ctx, workId, target, data, currentChapterId, { selfId = null } = {}) {
   if (!isPlainObject(data)) return;
   if (target === 'term' && hasField(data, 'category_id')) validateCategoryIdRef(ctx, workId, data.category_id);
   if ((target === 'foreshadow' || target === 'story_event') && hasField(data, 'chapter_id')) {
     validateChapterIdRef(ctx, workId, data.chapter_id, currentChapterId);
+  }
+  if ((target === 'foreshadow' || target === 'story_event') && hasField(data, 'resolves_event_id')) {
+    validateResolvesEventRef(ctx, workId, target, data.resolves_event_id, { selfId });
   }
 }
 
@@ -284,9 +313,10 @@ function boundaryCheckText(ctx, workId, text, { label = '变更', index = -1 } =
 }
 
 /**
- * 创建/追加期题材边界扫描文本：只扫"本次真正会写入的内容"（与 apply 期口径统一，CR-02）。
- *   · add：写到实体上的新内容（data + 由 data/name/lookup 派生出的名称/关系端点/事实键）；
- *   · update：只扫 data（name/lookup 是定位信息，不落库；改名写在 data.name）；
+ * 创建/追加期题材边界扫描文本：只扫"本次真正会写入的内容"（与 apply 期口径统一，CR-02 / NR-05）。
+ *   · 新建 add（before 无既有行）：写到实体上的新内容（data + 由 data/name/lookup 派生出的名称/关系端点/事实键）；
+ *   · update / 命中既有行的 add（upsert）：只扫 after 相对 before 真正变化的字段——
+ *     同名 add / update 原样回显既有含禁词字段（值未变化、apply 不会写）不再阻断建集；
  *   · remove / resolve：不写入新文本，只扫显式 data（通常为空或仅 id 类字段）。
  */
 function boundaryTextForChange(ch) {
@@ -310,10 +340,25 @@ function boundaryTextForChange(ch) {
   return changeTextForBoundary({ data });
 }
 
-function assertGenreBoundary(ctx, workId, changes, { label = '变更' } = {}) {
+/** 创建期题材复验文本（NR-05）：用 preview 的 before/after 做差异收缩，口径与 apply 期一致。 */
+function boundaryTextForPreview(ch, preview) {
+  if (!ch || typeof ch !== 'object') return '';
+  if (ch.op === 'remove' || ch.op === 'resolve') {
+    return changeTextForBoundary({ data: isPlainObject(ch.data) ? ch.data : {} });
+  }
+  const before = preview && isPlainObject(preview.before) ? preview.before : {};
+  const after = preview && isPlainObject(preview.after) ? preview.after : {};
+  if (ch.op === 'add' && !(Number(before.id) > 0)) {
+    // 新建 add：没有既有行可比，按原口径扫全量（data + 派生名称/关系端点/事实键）。
+    return boundaryTextForChange(ch);
+  }
+  return effectiveBoundaryText(ch.target, ch.op, after, before);
+}
+
+function assertGenreBoundary(ctx, workId, changes, { label = '变更', previews = null } = {}) {
   for (let i = 0; i < changes.length; i += 1) {
     const ch = changes[i];
-    const text = boundaryTextForChange(ch);
+    const text = previews ? boundaryTextForPreview(ch, previews[i]) : boundaryTextForChange(ch);
     boundaryCheckText(ctx, workId, text, { label: `${label}第 ${i + 1} 条（${describeChange(ch)}）`, index: i });
   }
 }
@@ -568,8 +613,8 @@ const asInt = (v, fallback = 0) => {
 };
 const asIntOrNull = (v) => {
   if (v === undefined || v === null || v === '') return null;
-  const n = Number(v);
-  return Number.isSafeInteger(n) ? n : null;
+  // NR-27：严格正整数（拒绝 boolean / 数组 / 科学计数法被 Number 强转）。
+  return strictPositiveIntOrNull(v);
 };
 const joinTagList = (v) => (Array.isArray(v) ? v.map((x) => textOf(x)).filter(Boolean).join(',') : (v === null || v === undefined ? '' : String(v)));
 
@@ -899,6 +944,10 @@ function previewItemFor(ctx, workId, chapterId, change, pending = null) {
       const fields = pickEventFields({ ...data, summary: data.summary || summary }, { isForeshadow: true });
       const existing = ctx.prepare("SELECT * FROM story_events WHERE work_id = ? AND kind = 'foreshadow' AND summary = ? ORDER BY id ASC LIMIT 1")
         .get(Number(workId), textOf(fields.summary)) || null;
+      // NR-02：add 路径同样校验 resolves_event_id（同作品存在、非自身、指向事件）；命中既有伏笔时 selfId=既有行 id。
+      if (hasField(fields, 'resolves_event_id')) {
+        validateResolvesEventRef(ctx, workId, 'foreshadow', fields.resolves_event_id, { selfId: existing ? Number(existing.id) : null });
+      }
       if (existing) {
         // CR-12：同名 add 命中既有伏笔时保留原 foreshadow_status（已 resolved 的不会被静默改回 open），
         // 只有 data 显式给了 foreshadow_status 才按显式值写。
@@ -930,6 +979,10 @@ function previewItemFor(ctx, workId, chapterId, change, pending = null) {
     } else {
       row = locateForeshadow(ctx, workId, { id: change.id || null, name: change.name, lookup, data });
     }
+    // NR-02：update / resolve 的 resolves_event_id 预校验（含自引用校验：selfId=当前伏笔 id）。
+    if (hasField(data, 'resolves_event_id')) {
+      validateResolvesEventRef(ctx, workId, 'foreshadow', data.resolves_event_id, { selfId: row.id ? Number(row.id) : null });
+    }
     if (op === 'resolve') {
       const resolves = data.resolves_event_id !== undefined && data.resolves_event_id !== null && data.resolves_event_id !== ''
         ? asIntOrNull(data.resolves_event_id)
@@ -955,6 +1008,10 @@ function previewItemFor(ctx, workId, chapterId, change, pending = null) {
       };
     }
     const row = locateStoryEvent(ctx, workId, { id: change.id || null, name: change.name, lookup, data });
+    // NR-02：update 的 resolves_event_id 预校验（含自引用校验：selfId=当前事件 id）。
+    if (hasField(data, 'resolves_event_id')) {
+      validateResolvesEventRef(ctx, workId, 'story_event', data.resolves_event_id, { selfId: Number(row.id) });
+    }
     if (op === 'remove') return { target_id: Number(row.id), before: row, after: { removed: true } };
     const fields = pickEventFields(data, { isForeshadow: false });
     delete fields.dedup_key;
@@ -1107,12 +1164,41 @@ function effectiveBoundaryText(target, op, eff, before) {
  *   · data.summary 明确给了新基底 → 按新基底写（delta + 新基底）；
  *   · 只改了摘要（无 delta）→ 写新摘要；若与快照相同则视为 no-op，保留当前并发修改。
  */
-function nextMemorySummaryForExisting(existingSummary, eff, snapshotSummary) {
+function nextMemorySummaryForExisting(existingSummary, eff, snapshotSummary, previewSummary = '') {
   const current = textOf(existingSummary);
   const afterSummary = textOf(hasField(eff, 'summary') ? eff.summary : '');
-  const delta = textOf(hasField(eff, 'delta') ? eff.delta : '');
+  const hasDeltaField = hasField(eff, 'delta');
+  const delta = hasDeltaField ? textOf(eff.delta) : '';
+  // N-09：作者把 delta 显式编辑为空串（清空 AI 增量）时，不能再落入下面的「非 delta 分支」
+  // 从预览 after.summary 里把 AI delta 回放出来（作者表达的“不要这段增量”被忽略）。
+  // 摘要没在本次编辑里改动（eff.summary 仍等于预览 after.summary）→ 保留当前记忆；
+  // 同时明确给了新的 summary 基底（eff.summary ≠ 预览值）才写新基底。
+  if (hasDeltaField && !delta) {
+    if (!afterSummary || afterSummary === previewSummary) return current;
+    const marker = '\n\n【此前进度】';
+    const idx = afterSummary.indexOf(marker);
+    if (idx >= 0) {
+      const basePart = afterSummary.slice(idx + marker.length);
+      if (basePart && basePart !== snapshotSummary) return basePart;
+      return current;
+    }
+    return afterSummary;
+  }
   if (delta) {
-    const base = afterSummary && afterSummary !== snapshotSummary ? afterSummary : '';
+    // NR-25：afterSummary 常是 `AI delta\n\n【此前进度】snapshot`（草稿创建时的快照基底）。
+    // 基底就是 before 快照时它只是预览快照，不是作者的新基底——不能整段当 base 再拼进记忆，
+    // 否则作者 edit delta 会把未应用预览基底一起混入并重复嵌套。只有真正的新基底才作为 base。
+    let base = '';
+    if (afterSummary && afterSummary !== snapshotSummary) {
+      const marker = '\n\n【此前进度】';
+      const idx = afterSummary.indexOf(marker);
+      if (idx >= 0) {
+        const basePart = afterSummary.slice(idx + marker.length);
+        base = basePart && basePart !== snapshotSummary ? basePart : '';
+      } else {
+        base = afterSummary;
+      }
+    }
     return mergeMemoryText(current, { summary: base, delta });
   }
   if (!afterSummary) return current;
@@ -1129,15 +1215,56 @@ function nextMemorySummaryForExisting(existingSummary, eff, snapshotSummary) {
 }
 
 /**
+ * N-03：同批新增角色被作者改名后，后续关系 / 知识项仍按旧定位名引用。
+ * 只在 apply 期对引用字段做「旧定位名 → 已应用新名」重写（不改写持久化的原始变更项）；
+ * 关系端点 / 知识角色 / 角色定位名都要经过这个映射，找不到对应项时原样返回。
+ */
+function aliasCharacterRefs(target, obj, resolveAlias) {
+  if (!obj || typeof obj !== 'object' || typeof resolveAlias !== 'function') return obj;
+  if (target === 'character_relation') {
+    let out = null;
+    for (const key of ['from', 'to']) {
+      if (typeof obj[key] === 'string') {
+        const next = resolveAlias(obj[key]);
+        if (next !== obj[key]) { if (!out) out = { ...obj }; out[key] = next; }
+      }
+    }
+    return out || obj;
+  }
+  if (target === 'character_knowledge') {
+    if (typeof obj.character === 'string') {
+      const next = resolveAlias(obj.character);
+      if (next !== obj.character) return { ...obj, character: next };
+    }
+  }
+  if (target === 'character') {
+    // 同批前置项已改名后，后续 update/remove 的预览快照里仍可能带着旧 name（pending 预览的 pend.name）：
+    // 不把旧名写回，否则按新名找到行之后又把角色改回旧名。
+    if (typeof obj.name === 'string') {
+      const next = resolveAlias(obj.name);
+      if (next !== obj.name) return { ...obj, name: next };
+    }
+  }
+  return obj;
+}
+
+/**
  * 应用单个变更项。返回 `{ entity_id, before, after }`；调用方负责把 before/after 写回 item 行。
  */
-function applyOneItem(ctx, setRow, itemRow, eff, workId, chapterId) {
+function applyOneItem(ctx, setRow, itemRow, eff, workId, chapterId, resolveCharacterAlias = null) {
   const target = itemRow.target;
   const op = itemRow.op;
-  const lookup = parseJson(itemRow.lookup_json, {});
+  // R4-06：同批改名别名只作用于「引用既有实体」的项（关系端点 / 知识角色 / update·remove 定位名）。
+  // `add character` 即使带了刚被改名释放的旧名，也应新建角色而不是覆写已改名实体
+  //（预览阶段本来就命中同一 target_id 的 upsert 仍走 itemId 定位，不受影响）。
+  const aliasResolver = (target === 'character' && op === 'add') ? null : resolveCharacterAlias;
+  const rawLookup = parseJson(itemRow.lookup_json, {});
+  // N-03：关系端点的 lookup 与知识角色同样按同批改名映射解析。
+  const lookup = aliasCharacterRefs(target, rawLookup, aliasResolver);
   const itemName = itemLocatorName(itemRow);
   const itemId = Number(itemRow.target_id) || null;
-  if (op === 'add' || op === 'update') validateWriteRefs(ctx, workId, target, eff, chapterId);
+  // NR-02：add/update 的引用校验带上 selfId（命中既有行的 add / update 不得把 resolves_event_id 指向自身）。
+  if (op === 'add' || op === 'update') validateWriteRefs(ctx, workId, target, eff, chapterId, { selfId: itemId });
 
   const finish = (table, entityId, before, extraAfter = null) => {
     const row = readRowById(ctx, table, entityId);
@@ -1150,11 +1277,24 @@ function applyOneItem(ctx, setRow, itemRow, eff, workId, chapterId) {
     const removeOp = op === 'remove';
     // 定位名优先用 item.name（创建期保存的"改名前定位名"）：同名 add 后再 update 改名时
     // eff.name 是"新名字"，按它找只会 ENTITY_NOT_FOUND（CR-08）。找不到再退回新名字。
-    const locatorName = itemName || textOf(lookup.name);
+    // N-03：同批前置项已把该角色改名时，旧定位名经别名映射解析到新名。
+    const rawLocatorName = itemName || textOf(lookup.name);
+    const locatorName = typeof aliasResolver === 'function'
+      ? aliasResolver(rawLocatorName)
+      : rawLocatorName;
     const targetName = textOf(fields.name);
     const name = locatorName || targetName;
     let row = itemId ? readRowById(ctx, 'characters', itemId) : null;
     if (row && Number(row.work_id) !== Number(workId)) row = null;
+    if (row && op === 'add') {
+      const addName = targetName || locatorName;
+      // R4-06：预览阶段命中的既有行（target_id）若在本批前置项里刚刚被改名，这条 add 是
+      // 「复用被释放旧名」的新角色——不能按 target_id 合并进已改名实体（否则静默覆盖其字段）。
+      if (addName && textOf(row.name) !== addName && typeof resolveCharacterAlias === 'function'
+        && resolveCharacterAlias(addName) === textOf(row.name)) {
+        row = null;
+      }
+    }
     if (!row && locatorName) row = findCharacterByAny(ctx, workId, { id: null, name: locatorName });
     if (!row && targetName && targetName !== locatorName) row = findCharacterByAny(ctx, workId, { id: null, name: targetName });
     if (removeOp) {
@@ -1177,7 +1317,11 @@ function applyOneItem(ctx, setRow, itemRow, eff, workId, chapterId) {
     }
     if (op !== 'add') fail('ENTITY_NOT_FOUND', `要修改的角色#${itemId || '?'}${name ? `「${name}」` : ''} 不存在`, { status: 404 });
     if (!name) fail('MISSING_NAME', '角色 add 缺少角色名');
-    const insertFields = { work_id: Number(workId), ...fields, name, archived: 0 };
+    // NR-04：新建分支的名字优先用 after/作者编辑后的新名（fields.name → targetName）；
+    // 旧实现用定位名 locatorName（创建期旧名）覆盖它，导致作者在结果面板把新增角色改名为「新乙」后，
+    // 正文按新名写、设定库却仍插入旧名「原甲」。定位既有行时仍优先用 locatorName（见上方 find）。
+    const insertName = targetName || locatorName || name;
+    const insertFields = { work_id: Number(workId), ...fields, name: insertName, archived: 0 };
     const id = insertReturningId(ctx, 'characters', insertFields);
     return finish('characters', id, {});
   }
@@ -1312,11 +1456,11 @@ function applyOneItem(ctx, setRow, itemRow, eff, workId, chapterId) {
     if (op === 'resolve') {
       if (!row) fail('ENTITY_NOT_FOUND', `要回收的伏笔#${itemId || '?'} 不存在`, { status: 404 });
       const before = { ...row };
-      const resolves = eff.resolves_event_id === undefined || eff.resolves_event_id === null ? null : asIntOrNull(eff.resolves_event_id);
-      if (resolves !== null) {
-        const ev = ctx.prepare('SELECT id, work_id FROM story_events WHERE id = ?').get(Number(resolves));
-        if (!ev || Number(ev.work_id) !== Number(workId)) fail('ENTITY_NOT_FOUND', `数据.resolves_event_id=${resolves} 指向的事件不存在或不属于该作品`, { status: 404 });
-      }
+      const rawResolves = eff.resolves_event_id;
+      const hasResolves = rawResolves !== undefined && rawResolves !== null && rawResolves !== '';
+      // NR-02：统一校验（存在 / 同作品 / 非自身 / 指向事件而非伏笔）；旧实现只查存在与同作品。
+      if (hasResolves) validateResolvesEventRef(ctx, workId, 'foreshadow', rawResolves, { selfId: Number(row.id) });
+      const resolves = hasResolves ? asIntOrNull(rawResolves) : null;
       ctx.prepare("UPDATE story_events SET foreshadow_status = 'resolved', resolves_event_id = ? WHERE id = ?")
         .run(resolves !== null ? resolves : (row.resolves_event_id ?? null), Number(row.id));
       return finish('story_events', row.id, before);
@@ -1419,10 +1563,12 @@ function applyOneItem(ctx, setRow, itemRow, eff, workId, chapterId) {
     const existing = storyMemoryRow(ctx, workId);
     const snapshotBefore = parseJson(itemRow.before_json, {});
     const snapshotSummary = textOf(snapshotBefore && snapshotBefore.summary);
+    // N-09：预览 after_json.summary（AI delta + 快照基底）——用来区分作者是否真的改了 summary。
+    const previewSummary = textOf((parseJson(itemRow.after_json, {}) || {}).summary);
     if (op === 'add') {
       if (existing) {
         const before = { ...existing };
-        const summary = nextMemorySummaryForExisting(existing.summary, eff, snapshotSummary);
+        const summary = nextMemorySummaryForExisting(existing.summary, eff, snapshotSummary, previewSummary);
         updateFields(ctx, 'story_memories', existing.id, { summary });
         return finish('story_memories', existing.id, before);
       }
@@ -1436,7 +1582,7 @@ function applyOneItem(ctx, setRow, itemRow, eff, workId, chapterId) {
     if (op !== 'update') fail('UNSUPPORTED_OP', `story_memory 不支持 op=${op}`);
     if (!existing) fail('ENTITY_NOT_FOUND', '长期记忆尚不存在，无法 update（请用 add）', { status: 404 });
     const before = { ...existing };
-    const summary = nextMemorySummaryForExisting(existing.summary, eff, snapshotSummary);
+    const summary = nextMemorySummaryForExisting(existing.summary, eff, snapshotSummary, previewSummary);
     updateFields(ctx, 'story_memories', existing.id, { summary });
     return finish('story_memories', existing.id, before);
   }
@@ -1529,7 +1675,16 @@ function createChangeSetCore(ctx, input = {}) {
   if (typeof sourceText === 'string' && sourceText.trim()) {
     boundaryCheckText(ctx, workId, sourceText, { label: '来源文本', index: -1 });
   }
-  assertGenreBoundary(ctx, workId, norm.changes);
+  // 同批前置依赖：AI 常在同一个 set 里先 add 角色、再 add 关系/知识/伏笔回收；预览时前面 add 的
+  // 实体尚未落库，pending 让它们按"批次内已出现的 add"解析（apply 按 seq 顺序执行时已落库）。
+  // NR-05：先做全部预览（得到 before/after），题材复验只扫本次真正写入的差异（与 apply 期同口径）。
+  const previews = [];
+  const pending = [];
+  for (const change of norm.changes) {
+    previews.push(previewItemFor(ctx, workId, chapterId, change, pending));
+    pending.push({ target: change.target, op: change.op, name: change.name, lookup: change.lookup, data: change.data });
+  }
+  assertGenreBoundary(ctx, workId, norm.changes, { previews });
   const summary = textOf(input.summary) || norm.summary || '';
   const sourceTextSha = textOf(input.sourceTextSha ?? input.source_text_sha);
   const now = ctx.now();
@@ -1540,12 +1695,10 @@ function createChangeSetCore(ctx, input = {}) {
   `).run(Number(workId), chapterId ?? null, runId, mode, summary.slice(0, 2000), sourceTextSha.slice(0, 200), now, now);
   const setId = Number(info.lastInsertRowid) || 0;
   let seq = 0;
-  // 同批前置依赖：AI 常在同一个 set 里先 add 角色、再 add 关系/知识/伏笔回收；预览时前面 add 的
-  // 实体尚未落库，pending 让它们按"批次内已出现的 add"解析（apply 按 seq 顺序执行时已落库）。
-  const pending = [];
-  for (const change of norm.changes) {
+  for (let i = 0; i < norm.changes.length; i += 1) {
+    const change = norm.changes[i];
+    const preview = previews[i];
     seq += 1;
-    const preview = previewItemFor(ctx, workId, chapterId, change, pending);
     ctx.prepare(`
       INSERT INTO setting_change_items
         (change_set_id, work_id, seq, op, target, name, target_id, lookup_json, before_json, after_json, reason, evidence, created_at)
@@ -1558,7 +1711,6 @@ function createChangeSetCore(ctx, input = {}) {
       JSON.stringify(preview.after || {}),
       change.reason || '', change.evidence || '', now,
     );
-    pending.push({ target: change.target, op: change.op, name: change.name, lookup: change.lookup, data: change.data });
   }
   return { ok: true, change_set: readSetPublic(ctx, setId) };
 }
@@ -1575,7 +1727,6 @@ function appendChangesCore(ctx, id, input = {}) {
   if (!norm.ok) fail('CHANGES_INVALID', `变更校验失败：${norm.errors.map((e) => e.message).join('；')}`, { status: 400, errors: norm.errors });
   const sourceText = input.sourceText ?? input.source_text ?? '';
   if (typeof sourceText === 'string' && sourceText.trim()) boundaryCheckText(ctx, workId, sourceText, { label: '来源文本', index: -1 });
-  assertGenreBoundary(ctx, workId, norm.changes);
   const now = ctx.now();
   const existing = listItemRows(ctx, id);
   let seq = existing.reduce((m, r) => Math.max(m, Number(r.seq) || 0), 0);
@@ -1583,9 +1734,17 @@ function appendChangesCore(ctx, id, input = {}) {
   const pending = existing.map((r) => ({
     target: r.target, op: r.op, name: '', lookup: parseJson(r.lookup_json, {}), data: parseJson(r.after_json, {}),
   }));
+  // NR-05：与创建期一致——先预览全部追加项，再按 before/after 差异做题材复验（口径与 apply 期统一）。
+  const previews = [];
   for (const change of norm.changes) {
+    previews.push(previewItemFor(ctx, workId, set.chapter_id, change, pending));
+    pending.push({ target: change.target, op: change.op, name: change.name, lookup: change.lookup, data: change.data });
+  }
+  assertGenreBoundary(ctx, workId, norm.changes, { previews });
+  for (let i = 0; i < norm.changes.length; i += 1) {
+    const change = norm.changes[i];
+    const preview = previews[i];
     seq += 1;
-    const preview = previewItemFor(ctx, workId, set.chapter_id, change, pending);
     ctx.prepare(`
       INSERT INTO setting_change_items
         (change_set_id, work_id, seq, op, target, name, target_id, lookup_json, before_json, after_json, reason, evidence, created_at)
@@ -1597,7 +1756,6 @@ function appendChangesCore(ctx, id, input = {}) {
       JSON.stringify(preview.after || {}),
       change.reason || '', change.evidence || '', now,
     );
-    pending.push({ target: change.target, op: change.op, name: change.name, lookup: change.lookup, data: change.data });
   }
   const nextSummary = input.summary !== undefined ? textOf(input.summary).slice(0, 2000) : String(set.summary || '');
   const nextSha = input.source_text_sha !== undefined ? textOf(input.source_text_sha).slice(0, 200) : String(set.source_text_sha || '');
@@ -1609,7 +1767,12 @@ function appendChangesCore(ctx, id, input = {}) {
 function reviseCore(ctx, id, input = {}) {
   const set = getSetRow(ctx, id);
   if (!set) fail('CHANGE_SET_NOT_FOUND', `设定变更集 #${id} 不存在`, { status: 404 });
-  if (!['draft', 'superseded'].includes(String(set.status))) {
+  // NR-23：superseded 已被新 revision 取代，不能再修订——旧实现对 superseded 也放行，
+  // 响应丢失后重试会对旧集再次 revise，产生同 revision 的多个 draft 新集与重复 feedback。
+  if (String(set.status) === 'superseded') {
+    fail('CHANGE_SET_NOT_EDITABLE', `设定变更集 #${id} 已被新 revision 取代（superseded），不能再次修订；请先获取最新 revision 再操作`, { status: 409 });
+  }
+  if (String(set.status) !== 'draft') {
     fail('CHANGE_SET_NOT_EDITABLE', `设定变更集 #${id} 状态为 ${set.status}，不能修订`, { status: 409 });
   }
   const workId = Number(set.work_id);
@@ -1635,8 +1798,9 @@ function reviseCore(ctx, id, input = {}) {
         errors: res.errors.map((e) => ({ ...e, item_id: Number(item.id) })),
       });
     }
-    // 引用型字段（chapter_id/category_id）做同作品存在与"不得越过当前章"校验（CR-11）。
-    validateWriteRefs(ctx, workId, item.target, res.changed, set.chapter_id);
+    // 引用型字段（chapter_id/category_id/resolves_event_id）做同作品存在与"不得越过当前章"校验（CR-11/NR-02）；
+    // selfId 用 item.target_id（update/resolve 指向的行 id），防止作者编辑把引用改成自身。
+    validateWriteRefs(ctx, workId, item.target, res.changed, set.chapter_id, { selfId: Number(item.target_id) || null });
     assertChangedValueBoundary(ctx, workId, res.changed, { label: `变更项 #${item.id} 的作者编辑值` });
     editResults.set(Number(item.id), res);
   }
@@ -1763,8 +1927,8 @@ function applyChangeSetCore(ctx, changeSetId, options = {}) {
   const requestedChapterRaw = options.chapterId !== undefined ? options.chapterId : options.chapter_id;
   let chapterId = set.chapter_id === null || set.chapter_id === undefined ? null : Number(set.chapter_id);
   if (requestedChapterRaw !== undefined && requestedChapterRaw !== null && requestedChapterRaw !== '') {
-    const n = Number(requestedChapterRaw);
-    if (!Number.isSafeInteger(n) || n <= 0) fail('INVALID_CHAPTER_ID', `options.chapterId 必须是正整数（收到 ${JSON.stringify(requestedChapterRaw)}）`, { status: 400 });
+    const n = intOrNull(requestedChapterRaw);
+    if (n === null) fail('INVALID_CHAPTER_ID', `options.chapterId 必须是正整数（收到 ${JSON.stringify(requestedChapterRaw)}）`, { status: 400 });
     chapterId = n;
   }
   if (chapterId !== null) requireChapterOfWork(ctx, chapterId, workId);
@@ -1790,6 +1954,26 @@ function applyChangeSetCore(ctx, changeSetId, options = {}) {
   const applied = [];
   const skipped = [];
   const feedback = [];
+  // NR-03：同集内先 remove 再 add 同名的实体（角色归档 / 伏笔 dropped）→ 后一条 add 是"复活/重开"，
+  // 强制写回 archived=0 / foreshadow_status='open'（旧实现按 after vs before 差异收缩，把 archived/status
+  // 视为未变化而丢掉，结果预览显示复活、实际落库仍归档/丢弃）。
+  // 只认「本集前面真的 remove 过的同一实体」，不会解除草稿后作者手动归档的保护（R14/CR-03）。
+  const removedEntityKeys = new Set();
+  // N-03：本批前置角色 add / 改名产生的「旧定位名 → 已应用新名」映射（支持链式改名）。
+  // 同批后续关系 / 知识项仍按旧名引用时，靠它在 apply 期解析到实际落库的新名。
+  const characterNameAliases = new Map();
+  const resolveCharacterAlias = (name) => {
+    let cur = textOf(name);
+    if (!cur) return cur;
+    const seen = new Set();
+    while (characterNameAliases.has(cur) && !seen.has(cur)) {
+      seen.add(cur);
+      const next = characterNameAliases.get(cur);
+      if (!next || next === cur) break;
+      cur = next;
+    }
+    return cur;
+  };
   for (const item of items) {
     const itemId = Number(item.id);
     const d = decMap.get(itemId) || null;
@@ -1819,7 +2003,13 @@ function applyChangeSetCore(ctx, changeSetId, options = {}) {
       continue;
     }
     // 3) 有效 after（edit 覆盖；edit 已在上方预校验）
-    const eff = d && d.action === 'edit' ? editResults.get(itemId).effective : afterOriginal;
+    // N-03：同批前置项把角色改名为「新名」后，后续引用项（关系端点 / 知识角色）仍可能写旧定位名——
+    // 先把引用字段按本批映射解析到新名，再参与差异收缩 / 边界复验 / 落库。
+    // R4-06：`add character` 是**新建项**（或按预览 target_id 的 upsert），不得因旧名别名被解析到
+    // 已改名实体上——同批改名后旧名被新角色复用时，静默覆盖既有角色字段属于数据损坏。
+    const rawEff = d && d.action === 'edit' ? editResults.get(itemId).effective : afterOriginal;
+    const aliasResolverForItem = (item.target === 'character' && item.op === 'add') ? null : resolveCharacterAlias;
+    const eff = aliasCharacterRefs(item.target, rawEff, aliasResolverForItem);
     // 只写"本次变更真正涉及的字段"（CR-03）：after_json 在 draft 阶段是对目标整行的预览，整行写回会把
     // 草稿创建之后作者/别处对其它字段的修改静默覆盖。范围：update 项 + 同名命中既有行的 add（upsert）。
     // 按 (after_json vs before_json 的差异) ∪ (作者 edit 相对 after_json 的差异) 收缩。
@@ -1836,8 +2026,16 @@ function applyChangeSetCore(ctx, changeSetId, options = {}) {
       }
       writeEff = changed;
     }
+    // NR-03：同集 remove → add 同名 = 复活/重开，强制写回活跃状态（预览与落库一致）。
+    if (item.op === 'add' && item.target_id) {
+      const entityKey = `${TARGET_TABLE[item.target]}:${Number(item.target_id)}`;
+      if (removedEntityKeys.has(entityKey)) {
+        if (item.target === 'character') writeEff = { ...writeEff, archived: 0 };
+        else if (item.target === 'foreshadow') writeEff = { ...writeEff, foreshadow_status: 'open' };
+      }
+    }
     // 4) 题材边界复验（用当前作品契约 + 实际写字段/编辑差异）
-    if (item.op === 'add' || item.op === 'update') validateWriteRefs(ctx, workId, item.target, writeEff, chapterId);
+    if (item.op === 'add' || item.op === 'update') validateWriteRefs(ctx, workId, item.target, writeEff, chapterId, { selfId: Number(item.target_id) || null });
     const boundaryText = effectiveBoundaryText(item.target, item.op, writeEff, beforeOriginal);
     if (boundaryText) {
       const v = genreViolationOf(contract, boundaryText);
@@ -1850,7 +2048,25 @@ function applyChangeSetCore(ctx, changeSetId, options = {}) {
       }
     }
     // 5) 应用（内部会重读目标当前行 → before 为"变更前完整行"）
-    const result = applyOneItem(ctx, set, item, writeEff, workId, chapterId);
+    const result = applyOneItem(ctx, set, item, writeEff, workId, chapterId, resolveCharacterAlias);
+    // N-03：记录本批角色改名映射（旧定位名 → 实际落库的新名），供同批后续引用项解析。
+    if (item.target === 'character' && item.op !== 'remove' && result && result.entity_id) {
+      const appliedName = textOf(result.after && result.after.name);
+      if (appliedName) {
+        // R4-06：同批 add 复用「刚被改名释放的旧名」时，它是一个新实体——不能再让旧名别名把它
+        // 指回被改名的旧实体；后续按该名字的引用应落到这个新角色上。
+        if (item.op === 'add') characterNameAliases.delete(appliedName);
+        const oldNames = [
+          itemLocatorName(item),
+          textOf(parseJson(item.lookup_json, {}).name),
+          textOf(beforeOriginal.name),
+          textOf(afterOriginal.name),
+        ];
+        for (const oldName of oldNames) {
+          if (oldName && oldName !== appliedName) characterNameAliases.set(oldName, appliedName);
+        }
+      }
+    }
     // 6) 写回 item：before_json（变更前完整行）、after_json（应用后完整行 / 效果）、target_id、applied_entity_id
     const beforeJson = JSON.stringify(result.before && Object.keys(result.before).length ? result.before : {});
     const afterJson = JSON.stringify(result.after || {});
@@ -1871,6 +2087,7 @@ function applyChangeSetCore(ctx, changeSetId, options = {}) {
       itemId,
     );
     applied.push({ item_id: itemId, target: item.target, entity_id: Number(result.entity_id) });
+    if (item.op === 'remove') removedEntityKeys.add(`${TARGET_TABLE[item.target]}:${Number(result.entity_id)}`);
     // 7) edit / note 写反馈（reject 已在上方写）
     if (d && ['edit', 'note'].includes(d.action)) {
       const fb = insertFeedbackRow(ctx, {

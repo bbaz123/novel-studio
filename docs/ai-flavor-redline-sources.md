@@ -196,7 +196,7 @@
 | zh_phrase_yizhongshuobuqing | phrase | `一种说不清道不明的感觉` | S22 | 1 |
 | zh_phrase_fangfo_wusheng | phrase | `仿佛在无声地诉说着什么` | S22 | 1 |
 | zh_phrase_xiangshi_shuogei | phrase | `像是在说给自己听` | S22 | 1 |
-| zh_regex_shishishang | regex | `(?:^\|[\r\n])[ \t\u3000]*事实上\|事实上(?=["“])` | S22 | 1 |
+| zh_regex_shishishang | regex | `(?:^\|[\r\n])[ \t\u3000❌*•#>-]*(?:事实上\|["“]事实上["”])` | S22 | 1 |
 | en_regex_delve | regex | `\b[Dd]elve(?:s\|d\|ing)?\b` | S01, S05, S06, S31, S33, S34 | 6 |
 | en_regex_tapestry | regex | `\b[Tt]apestry\b` | S05, S06, S34 | 3 |
 | en_regex_underscore | regex | `\b[Uu]nderscore(?:s\|d\|ing)?\b` | S01, S06, S34 | 3 |
@@ -251,14 +251,14 @@
 说明：
 
 - 所有规则都有来源正例（测试 C1–C3 会逐条验证：`word/phrase` 的字面确实出现在被引用来源摘录中；`regex` 能在至少一条被引用来源摘录中匹配；`format` 能在至少一条来源摘录上命中）。
-- 所有规则都有正常句负例（测试 D1），并且 `regex` 均通过 `ai/editing/regex-safety.mjs` 的结构安全静态检查（嵌套量词/重复选择分支；测试 B10/A14）。`format` 的规则阈值与边界单测见测试 F 节。
+- 所有规则都有正常句负例（测试 D1），并且 `regex` 均通过 `ai/editing/regex-safety.mjs` 的结构安全静态检查（嵌套量词 / 重复选择分支 / 可选组被重复 / 重叠的连续可变原子 / 无外层量词的分组连续量化 / 反向引用；第四轮 R4-04/R4-05：选择分支按「长度不等 / 可空 / 首字符相交」计入分支因子，`(a|aa)` 多次拼接被拒而 `(?:而且|并且)` 这类固定等长枚举仍稳定；边界重叠只看前一原子的末字符与后一原子的首字符，有界原子乘有限因子，`(?:^|\n)\s*`、`^\s*(?:#+\s*)?(?:第…章)`、`(?:第…章)[\s\S]{0,30}` 这类合法正则不被误拒；合法可选组与分组量词如 `(?:foo)?\s*bar`、`(ab)+c+` 同样不被误拒；第五轮 R5-01 修正“稳定枚举”判据：固定同长不再是因子 1 的依据，字符类按 UTF-16 码元区间精确判交（`[a-z]` 与 `[m]` 相交），只有分支首字符两两可证明不相交时才按稳定枚举放行——`(a|a)+`、`(?:ab|ab)+`、`(?:ab|a.)+`、`(?:[ab]|a)+`、`(?:[a-z]|[m])+`、`(?:a|a){2,}b` 等歧义分支被重复量词包裹一律拒绝，嵌套组歧义不受 `{1}` 包裹影响向上传播；ES2025 内联修饰组 `(?ims-ims:...)` 被正确解析并携带 `ignoreCase` 作用域（`(?i:a|a)+`、`(?i:a|A)+`、`(?i:[a-z]|[m])+` 等歧义重复组一律拒绝；`(?i:deepseek)` 等无歧义写法仍放行；未知 `(?...` 语法保守拒绝）；`(?:……|——)+`、`(a|b)+`、`(?:ab|cd)+` 等首字符确实互斥的枚举仍放行；`(a|aa)+`、`(a|b?)+` 仍被拒；测试 B10/A14a–e/B22b2/B22c2）。作者自定义正则另在扫描时复验（旧库病态规则跳过并记录），扫描文本上限为 `CUSTOM_REGEX_TEXT_MAX_CHARS = 4000`（第二轮 NR-09）。`format` 的规则阈值与边界单测见测试 F 节。
 - 宽泛模式的收窄处理：
-  - `事实上` 按来源 S22 的“作为段落开头”判据实现：`(?:^|[\r\n])[ \t\u3000]*事实上` 命中段首/行首；另保留 `事实上(?=["“])` 以匹配来源摘录里被引号括起的词条写法；句中 `事实上，` 不误伤。`然而`（来源 S22 说全文最多 2 次，属密度判断）与 `此外/另外/毫无疑问` 等高频连接词未做单次命中规则，见 §5.3；
+  - `事实上` 按来源 S22 的“作为段落开头”判据实现：行首可带列表符号/❌ 标记，`事实上` 本身可被成对引号括起（来源摘录 `❌ "事实上"作为段落开头` 的写法）；句中 `事实上，`、对白中只带单侧引号的 `“事实上，我早就知道。”` 不误伤（第二轮 NR-15 收窄：旧分支 `事实上(?=["“])` 会在句中对白里误报）。`然而`（来源 S22 说全文最多 2 次，属密度判断）与 `此外/另外` 等高频连接词未做单次命中规则，见 §5.3；`毫无疑问` 已在 §4 作为短语规则收录（`zh_phrase_haowuyiwen`），不在"刻意未收录"之列；
   - `en_regex_crucial_to_note_that`、`en_regex_in_todays_fast_paced_world`、`en_regex_navigate_landscape` 去掉了边界断言，以适配来源表格中连写的摘录（`Certainly! Here'sTells...` 等），并在 `note` 中写明；
   - `format:em-dash-overuse` 只在全文 ≥3 次长破折号时返回位置，避免把中文对话里正常的单次 `——` 当成线索；
-  - `format:list-of-three-en` 只匹配恰好三项的 `A, B, and C` / `A, B and C`，两项/四项并列、以及把 `a/an/the + 名词` 截成第三项的形态不命中；
+  - `format:list-of-three-en` 只匹配恰好三项的 `A, B, and C` / `A, B and C`：第二/第三项允许可选冠词（`a map, a compass, and a flashlight` / `pens, paper and a notebook` 命中，NR-14 修正旧实现把冠词当半截第三项而漏报）；第三项后紧跟 `,` 或 ` and ` 不命中（`A, B and C and D`、四项并列 `A, B, C, and D` 均不误报）；两项并列不命中；
   - `format:ordinal-sequence-cn` 要求“首先→其次→最后”按顺序且在相邻两步 200 字窗口内同现，缺项、逆序或超窗口不命中；
-  - `format:markdown-bullet-list` 将连续列表行合并为一块；`format:title-case-heading` 对 Markdown 标题与无 `#` 的冒号标题（来源 S26 的 `Global Context: Critical Mineral Demand` 形态）生效，且实词首字母大写比例需 ≥75%；`format:emoji-decorated-line` 覆盖行首、标题与列表项（含 `- **标题：** 🚀`）的装饰性 emoji，普通句中的 emoji 不误伤。
+  - `format:markdown-bullet-list` 将连续列表行合并为一块；`format:title-case-heading` 对 Markdown 标题与无 `#` 的冒号标题（来源 S26 的 `Global Context: Critical Mineral Demand` 形态）生效，且实词首字母大写比例需 ≥75%；冒号分支还要求冒号左侧本身是 Title Case 短语、不含引号、句末无标点（`He said: "Yes, I Am."` / `One rule: Never Look Back.` / `她轻声说：Good Night My Love` 等对白与普通句不误伤，NR-13）；`format:emoji-decorated-line` 覆盖行首、标题与列表项（含 `- **标题：** 🚀`）的装饰性 emoji，普通句中的 emoji 不误伤。
 
 ## 5. 未验证、未收录与语义线索说明
 
@@ -289,7 +289,7 @@
 
 ### 5.3 刻意未收录的高误伤词（来源里有，但需密度或上下文）
 
-- 中文：`此外`、`另外`、`然而`、`因此`、`似乎`、`显然`、`或许`、`可见`、`同时`、`进一步`、`持续`、`不断`、`日益`、`显著`、`深入`、`全面`、`系统`、`核心`、`关键`、`进行`、`作为` 等。它们在 S13/S19/S20/S23/S32 等来源中被列为“高频/连接词/空泛词”，但来源本身也写着“单个出现正常，一段话里出现 3 个以上就很 AI”（S23）或“不是要逐词消灭，是要建立敏感度”（S20）；做成单次命中会大面积误伤正常小说叙述与人物口语，故只在台账记录，不进入本轮红线。`事实上` 仅收录了来源 S22 明确限定的“段落开头”规则（见 §4 说明），未收录单字词命中。`此外` 等如需检测，应作为“连接词密度”格式由后续评估。
+- 中文：`此外`、`另外`、`然而`、`因此`、`似乎`、`显然`、`或许`、`可见`、`同时`、`进一步`、`持续`、`不断`、`日益`、`显著`、`深入`、`全面`、`系统`、`核心`、`关键`、`进行`、`作为` 等。它们在 S13/S19/S20/S23/S32 等来源中被列为“高频/连接词/空泛词”，但来源本身也写着“单个出现正常，一段话里出现 3 个以上就很 AI”（S23）或“不是要逐词消灭，是要建立敏感度”（S20）；做成单次命中会大面积误伤正常小说叙述与人物口语，故只在台账记录，不进入本轮红线。`事实上` 仅收录了来源 S22 明确限定的“段落开头”规则（见 §4 说明），未收录句中单字词命中；`毫无疑问` 已作为固定短语规则收录（`zh_phrase_haowuyiwen`），不在本清单内。`此外` 等如需检测，应作为“连接词密度”格式由后续评估。
 - 英文：`crucial`、`robust`、`valuable`、`key`、`interplay`、`garner`、`fostering`、`enhance`、`enduring`、`emphasizing`、`boasts`、`realm`、`landscape`（academic abstract noun）、`highlight` 等（S06/S34）。这些词在普通英语中很常见，做成词级单次命中误伤大；本轮保留了风险更低的 `delve`、`tapestry`、`underscore`、`pivotal`、`intricate`、`meticulous`、`showcase`、`vibrant`、`testament` 以及 `underscore the importance of`、`plays a pivotal role`、`in the realm of`、`navigate the landscape` 等固定搭配。
 
 ### 5.4 时效性与可靠性提醒（来源自身的反证）
@@ -316,7 +316,7 @@
    - `matchAiFlavorRule(rule, text)`：参考实现，返回 `[{ index, sample, length }]`；`exceptions` 语义与 `server.js` 的 `scanAgainstRedlines` 对齐（word/phrase 命中位置附近与豁免词重叠即跳过；regex 命中串包含豁免词即跳过）。
 2. **pattern 形式**：
    - `word` / `phrase`：字面字符串（`indexOf` 匹配；大小写敏感，中文无需 flags）；
-   - `regex`：JavaScript 正则源串，按 `new RegExp(pattern, 'g')` 编译（无 flags 参数，英文大小写已在模式里用 `[Dd]` 等方式覆盖）；长度均 ≤500，且不含嵌套量词；
+   - `regex`：JavaScript 正则源串，按 `new RegExp(pattern, 'g')` 编译（无 flags 参数，英文大小写已在模式里用 `[Dd]` 等方式覆盖；**不要使用 `\p{…}` 等需要 `u` flag 的语法**）；长度均 ≤500，并通过 `checkRedlineRegexSafety` 结构安全静态检查（嵌套量词 / 重复选择分支 / 连续重叠量词 / 反向引用）；作者自定义正则扫描文本上限 4000 字符；
    - `format`：`format:<id>`，`id` 取自 `AI_FLAVOR_FORMATS` 的 8 个键：`markdown-bold`、`markdown-bullet-list`、`inline-header-list`、`title-case-heading`、`emoji-decorated-line`、`em-dash-overuse`、`ordinal-sequence-cn`、`list-of-three-en`。
 3. **format 返回结构**：`runAiFlavorFormat(pattern, text)` → `[{ index, sample, length }]`：
    - `index` 为命中在**原文**中的起始位置（0 基，JS 字符串下标）；
@@ -330,14 +330,14 @@
    - 种子/迁移：可由 `ai/editing/redline-catalog.mjs` 读取 `SOURCED_AI_FLAVOR_REDLINES`，在既有 `seedRedlinesIfEmpty` 之外用 `app_settings` 版本键（如 `redlines_sourced_version = '2026-12-19.1'`）做一次性追加，**不要覆盖作者已有红线**；`introduced_in` 用于把新增条目合并进旧库；
    - `renderStyleContract` 可把 `kind === 'format'` 渲染为 `[AI 味格式] <pattern>（<note>）`，或按 `id` 映射成中文名（如“长破折号 ≥3 次”“首先-其次-最后结构”“英文三项并列”）；UI 命中列表按契约 §7.8 支持显示来源信息（可用 `source_refs` 关联 `AI_FLAVOR_CORPUS.sources` 的 URL/标题，接口返回处由 G1 决定字段）；
    - 扫描顺序、计数去重、每篇 100 万字符上限沿用 `scanAgainstRedlines` 既有逻辑；如需同时显示位置，format 分支天然带 `index/length`，其他 kind 目前只返回 `count/sample`，是否扩展由 G1 决定。
-5. **测试**：G5 可在 `scripts/test-canon-boundary.mjs` 中直接 import `SOURCED_AI_FLAVOR_REDLINES` / `runAiFlavorFormat` 验证新类型、误伤与迁移；本组离线测试独立运行：`node scripts/test-ai-flavor-redlines.mjs`（当前 38 项断言全过）。G6 未改服务端，因此未对 HTTP 扫描做集成验证。
+5. **测试**：G5 可在 `scripts/test-canon-boundary.mjs` 中直接 import `SOURCED_AI_FLAVOR_REDLINES` / `runAiFlavorFormat` 验证新类型、误伤与迁移；本组离线测试独立运行：`node scripts/test-ai-flavor-redlines.mjs`（当前 40 项断言全过）。G6 未改服务端，因此未对 HTTP 扫描做集成验证。
 
 ## 7. 测试与维护
 
-- 运行：`node scripts/test-ai-flavor-redlines.mjs`（零模型、零网络、离线；失败退出码非 0）。当前输出：`通过 38 / 失败 0`。
+- 运行：`node scripts/test-ai-flavor-redlines.mjs`（零模型、零网络、离线；失败退出码非 0）。当前输出：`通过 40 / 失败 0`。
 - 测试覆盖：
   - A：版本/导出一致性、来源字段完整性、来源数 ≥10、`page_fetched` 数量、关键词中英文、检索日期；
-  - B：key 唯一、kind 合法、pattern/note、exceptions、`source_refs` 存在且 quote 非空、`introduced_in`、format pattern、regex 可编译与无嵌套量词、负例映射覆盖全部 key；
+  - B：key 唯一、kind 合法、pattern/note、exceptions、`source_refs` 存在且 quote 非空、`introduced_in`、format pattern、regex 可编译且通过结构安全检查（嵌套量词 / 重复选择分支 / 连续重叠量词 / 反向引用）、负例映射覆盖全部 key；
   - C：**来源正例**——每条规则至少在一条被引用来源的 `quote` 或 `extra_quotes` 中命中；字面规则额外验证 pattern 字面出现在来源摘录；命中结构 `index/length/sample` 与原文切片一致；
   - D：**正常句负例**——全部 130 条规则各有 1 条正常句且 0 命中；
   - E：`exceptions` 豁免（“一丝不苟”不触发“一丝”）；

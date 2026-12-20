@@ -82,6 +82,11 @@
   `STATE_PROPOSAL_INVALID`；引擎校验宿主返回的 refs 数量必须等于解析出的事件数，否则 `PROPOSAL_REFS_MISMATCH`；
   `wants.events/memory` 为真但宿主依赖缺失时在调用前抛 `PROPOSAL_DEP_NOT_WIRED`。
   不静默裁剪，因为少掉的那几条状态会无声消失，正是入账不完整的漂移入口。
+  **失败章节不留下过期待确认提案（R5-05）**：已创建事件/记忆 pending 提案后若随后确定性 append 拒绝、`proposeMemory`
+  失败或 refs 不一致，引擎调用宿主 `rejectPendingProposals` 拒绝本轮仍 pending 的 refs（只改 pending 行、终态 `reject`、
+  保留审计行），宿主 `ocbAutopilotProposeEvents` 整批校验与插入同事务避免半批落库；失败明细保留 refs 与清理结果，
+  重试重新抽取前会再补清一次（补清仍失败则 `PROPOSAL_CLEANUP_FAILED` 阻断重抽，避免新旧两批 pending 或旧记忆被
+  note 去重后回放）。
   （2026-12-13 真实成书实测：固定 8 条把一章 1000 字里正常抽出的 9 条真实状态判成违约，
   整本书停在 `STATE_PROPOSALS`，只能靠作者点重试赌一次采样。）
 - **超限只纠正一轮，且必须可证明覆盖**：`STATE_PROPOSAL_TOO_LARGE` 在 `auto_repair !== false` 且本章未纠正过时，
@@ -175,7 +180,7 @@
 - **DSH 只读隔离，不写库**：`runtime-fix.mjs` 纯函数负责提示词、严格解析、covers 校验与指纹；宿主
   `ocbAutopilotCallDshRepair` 复用 `runHarnessTaskWithProgress`，但每次调用隔离：临时空 cwd（用后清理）、
   `novel` profile + `buildIsolatedRepairPatch()`（禁用 `tool-fs`、`tool-fs-search`、`tool-bash`、
-  `openviking-memory-runtime`、`novel-quality-auditor`，`system-prompt` 覆盖为只读修复角色）、
+  `openviking-memory-runtime`、`novel-quality-auditor`、`novel-tools`，`system-prompt` 覆盖为只读修复角色）、
   `taskPatch` 与模型覆盖合并成单个 `--patch`（物化失败 fail-closed）、占 `HARNESS_CONCURRENCY` 槽位且槽满
   `HARNESS_BUSY` 不排队（同轮回退模型）。DSH 只返回文本：正文由引擎走 `saveDraft` + 提交事务，提案由宿主
   `proposeEvents` / `proposeMemory` 落 pending，均走既有 CAS、回执、门禁复核与作者授权口径；不写正式正文、

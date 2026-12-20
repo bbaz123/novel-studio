@@ -164,7 +164,7 @@ function renderCharacter(ch, rels) {
         SELECT cr.relation, cr.description, c2.name AS to_name
         FROM character_relations cr
         LEFT JOIN characters c2 ON c2.id = cr.to_character_id
-        WHERE cr.from_character_id = ?
+        WHERE cr.from_character_id = ? AND COALESCE(c2.archived, 0) = 0
       `).all(ch.id);
   const relText = relList.length
     ? relList.map((r) => `- ${r.to_name || '?'}：${r.relation || '关系'}${r.description ? `（${capText(r.description, 160)}）` : ''}`).join('\n')
@@ -406,21 +406,30 @@ async function syncChange(kind, payload) {
       return;
     }
     case 'characters': {
+      // N-08：归档角色退出活跃链路——删除远端角色卡，不得继续写入（否则语义召回会把它当角色卡注入上下文）。
       if (payload.deleted) await safeRemove(fileUri(workId, `characters/${id}.md`));
       else {
         const row = lookupRow('characters', id);
-        if (row) await safeWrite(fileUri(workId, `characters/${id}.md`), renderCharacter(row));
+        if (!row) await safeRemove(fileUri(workId, `characters/${id}.md`));
+        else if (Number(row.archived) === 1) await safeRemove(fileUri(workId, `characters/${id}.md`));
+        else await safeWrite(fileUri(workId, `characters/${id}.md`), renderCharacter(row));
       }
       return;
     }
     case 'relations': {
-      // 关系变化影响两端角色卡文件。
+      // 关系变化影响两端角色卡文件（N-08：归档端点只删不写，避免把归档角色卡重新写回远端）。
+      const writeCardIfActive = async (ch) => {
+        if (!ch) return;
+        const uri = fileUri(workId, `characters/${ch.id}.md`);
+        if (Number(ch.archived) === 1) await safeRemove(uri);
+        else await safeWrite(uri, renderCharacter(ch));
+      };
       const rel = lookupRow('character_relations', id);
       if (rel) {
         const a = lookupRow('characters', rel.from_character_id);
         const b = lookupRow('characters', rel.to_character_id);
-        if (a) await safeWrite(fileUri(workId, `characters/${a.id}.md`), renderCharacter(a));
-        if (b) await safeWrite(fileUri(workId, `characters/${b.id}.md`), renderCharacter(b));
+        await writeCardIfActive(a);
+        await writeCardIfActive(b);
       }
       return;
     }
@@ -503,9 +512,12 @@ async function safeRemove(uri, recursive = false) {
   // 必须真的再写一次，不能因为"哈希还在"被跳过（P3-08）。
   forgetWrittenHashes(uri, recursive);
   const r = await ovClient.remove(uri, { recursive });
-  if (!r.ok) enqueueOpenVikingOp({ kind: 'remove', uri });
+  // N-08：404 = 目标本来就不存在（删除是幂等的）——归档角色卡可能从未写过，
+  // 不能因此当成失败入队、反复重试到死信。
+  const absent = !r.ok && Number(r.status) === 404;
+  if (!r.ok && !absent) enqueueOpenVikingOp({ kind: 'remove', uri });
   else clearQueuedOpForUri(uri);
-  return r.ok;
+  return r.ok || absent;
 }
 
 // ---------- 全量同步（初始导入 / 重建索引） ----------
@@ -524,11 +536,12 @@ function collectWorkOperations(workId) {
     ops.push({ uri: fileUri(workId, `settings/${t.id}.md`), content: renderTerm(t, t.category_id ? catNameById.get(t.category_id) : null) });
   }
   const relsByChar = new Map();
-  for (const r of prepare(`SELECT cr.from_character_id, cr.relation, cr.description, c2.name AS to_name FROM character_relations cr LEFT JOIN characters c2 ON c2.id = cr.to_character_id WHERE cr.work_id = ?`).all(workId)) {
+  for (const r of prepare(`SELECT cr.from_character_id, cr.relation, cr.description, c2.name AS to_name FROM character_relations cr LEFT JOIN characters c2 ON c2.id = cr.to_character_id WHERE cr.work_id = ? AND COALESCE(c2.archived, 0) = 0`).all(workId)) {
     if (!relsByChar.has(r.from_character_id)) relsByChar.set(r.from_character_id, []);
     relsByChar.get(r.from_character_id).push(r);
   }
-  for (const c of prepare('SELECT * FROM characters WHERE work_id = ? ORDER BY id ASC').all(workId)) {
+  // N-08：全量同步跳过归档角色（角色卡不再写入记忆库，也不进入语义召回）。
+  for (const c of prepare('SELECT * FROM characters WHERE work_id = ? AND COALESCE(archived, 0) = 0 ORDER BY id ASC').all(workId)) {
     ops.push({ uri: fileUri(workId, `characters/${c.id}.md`), content: renderCharacter(c, relsByChar.get(c.id) || []) });
   }
   for (const w of prepare('SELECT * FROM world_entries WHERE work_id = ? ORDER BY id ASC').all(workId)) {
@@ -538,6 +551,37 @@ function collectWorkOperations(workId) {
     ops.push({ uri: fileUri(workId, `chapters/${c.id}.md`), content: renderChapter(c) });
   }
   return { workId, work, ops };
+}
+
+/**
+ * R4-09：清理远端残留的已归档角色卡（升级前归档的角色在记忆库留下的 characters/<id>.md）。
+ * 旧版本全量同步只写不删：归档角色从 collectWorkOperations 移除后，旧文件仍占检索名额。
+ * 只删「本作品目录下 characters/<id>.md 且 id 属于当前已归档角色」的文件；list 不可用/失败不阻断同步。
+ */
+async function pruneArchivedCharacterCards(workId, shouldStop = () => false) {
+  const archived = archivedCharacterIdsOf(workId);
+  if (!archived.size) return 0;
+  if (typeof ovClient.list !== 'function') return 0;
+  let listed = null;
+  try {
+    listed = await ovClient.list(workDir(workId), { recursive: true, timeoutMs: 8000 });
+  } catch (_) {
+    listed = null;
+  }
+  if (!listed || !listed.ok) return 0;
+  const prefix = `${workDir(workId)}/characters/`;
+  let pruned = 0;
+  for (const entry of Array.isArray(listed.entries) ? listed.entries : []) {
+    if (!entry || entry.isDir) continue;
+    const uri = String(entry.uri || '');
+    if (!uri.startsWith(prefix)) continue;
+    const m = /^([^/]+)\.md$/.exec(uri.slice(prefix.length));
+    if (!m || !archived.has(m[1])) continue;
+    if (shouldStop()) break;
+    if (pendingRemovals.get(String(Number(workId)))?.has(uri)) continue;
+    if (await safeRemove(uri, false)) pruned += 1;
+  }
+  return pruned;
 }
 
 // D8-#6：同一作品的「在途同步」与「移除」之间的顺序闸（实现见 ai/sync-gate.mjs）。
@@ -555,6 +599,14 @@ export async function syncWorkFull(workId) {
     // 这是「建完立刻删」留下孤儿目录的直接原因：同步要跑几十个串行请求（生产约 30 秒），
     // 删除早就完成了，剩下的文件却还在写。
     if (gate.shouldStop(workId)) return { ok: false, files: ops.length, wrote: 0, skipped: 0, failed: 0, aborted: true };
+    // R4-09：升级前归档的角色卡可能仍在远端（旧全量同步只写不删）——全量同步顺手清掉，
+    // 避免它们继续占用语义检索 top-K / 被搜索返回。清理失败不阻断本轮写入（failed 仍按写入计数）。
+    let pruned = 0;
+    try {
+      pruned = await pruneArchivedCharacterCards(workId, () => gate.shouldStop(workId));
+    } catch (e) {
+      log({ level: 'warn', layer: 'sync', kind: 'sync_prune_failed', message: `清理归档角色卡失败（work ${workId}）：${e.message}` });
+    }
     // 逐条差量写（含 meta）：内容没变就不写，避免每 15 秒把整本书重写一遍并触发语义抽取。
     // 首次写 meta 仍会 create 目录（单文件 write 的 create 分支正常；batch 才 404）。
     // 不再使用 batch-write：当前 OpenViking 服务端的 batch 对「尚不存在的目标文件」返回 404。
@@ -564,7 +616,7 @@ export async function syncWorkFull(workId) {
     let tombstoned = 0;
     for (const op of ops) {
       // 每条写之前都问一次：作品可能就在这几十秒里被删掉了。
-      if (gate.shouldStop(workId)) return { ok: false, files: ops.length, wrote, skipped, failed, tombstoned, aborted: true };
+      if (gate.shouldStop(workId)) return { ok: false, files: ops.length, wrote, skipped, failed, tombstoned, pruned, aborted: true };
       // R2-05：本章已请求删除（tombstone 还没轮到自己应用）时，**旧快照**不得再把它写回。
       // 只靠"同步结束后再删一次"不够：立即删除之后、tombstone 生效之前的窗口里，
       // 在途同步会把文件重新写出来，召回在这段时间仍能读到已删正文。
@@ -582,7 +634,7 @@ export async function syncWorkFull(workId) {
       setAppSetting(`ov_indexed_at:${workId}`, new Date().toISOString());
       clearQueuedOpsForWork(workDir(workId));
     }
-    return { ok: allOk, files: ops.length, wrote, skipped, failed, tombstoned };
+    return { ok: allOk, files: ops.length, wrote, skipped, failed, tombstoned, pruned };
   }, 3000);
   // 登记在途任务：移除流程会先等它收手，再删目录。
   return gate.register(workId, job);
@@ -893,6 +945,31 @@ function isRecallNoise(rel, text) {
   return false;
 }
 
+/** N-08：本作品已归档角色 id 集合（召回来源校验排除用；读不到表时按空集合降级）。 */
+function archivedCharacterIdsOf(workId) {
+  try {
+    return new Set(
+      prepare('SELECT id FROM characters WHERE work_id = ? AND COALESCE(archived, 0) = 1').all(Number(workId))
+        .map((r) => String(r.id))
+    );
+  } catch (_) {
+    return new Set();
+  }
+}
+
+/** 按 works.ov_uri 反查作品 id（R4-09：全局检索时从命中 URI 解析所属作品，判断角色卡是否已归档）。 */
+function workIdByOvUri(ovUri) {
+  const key = String(ovUri || '');
+  if (!key) return 0;
+  try {
+    const row = prepare('SELECT id FROM works WHERE ov_uri = ?').get(key);
+    if (row) return Number(row.id);
+    // 旧布局：ov_uri 尚未回填时目录名就是作品 id（workDir 的回填兼容口径）。
+    if (/^\d+$/.test(key)) return Number(key);
+  } catch (_) { /* 表/列缺失按未命中 */ }
+  return 0;
+}
+
 /**
  * 语义召回：以当前写作场景为查询，从共享记忆库的作品子树检索相关片段。
  * 结果带 30 秒微缓存；OpenViking 不可用时静默降级（status=unavailable），不阻塞写作。
@@ -949,6 +1026,7 @@ export async function getSemanticRecall(workId, chapter) {
     workUri: workDir(workId),
     currentChapterOrder: chapterOrderOf(workId, chapter?.id),
     chapterOrderById: chapterPositionMap(workId),
+    archivedCharacterIds: archivedCharacterIdsOf(workId),
   });
   if (dropped.length) {
     log({
@@ -993,11 +1071,29 @@ export async function semanticSearchMerge(q, workId) {
     });
     const reads = await Promise.all(hits.map((h) => ovClient.readContent(h.uri, { offset: 0, limit: 15, timeoutMs: 5000 }).catch(() => ({ ok: false, text: '' }))));
     const items = [];
+    // R4-09：归档角色卡即使仍在远端/索引里，也不得出现在语义检索结果（全局搜索 / novel_lookup 共用）。
+    // getSemanticRecall 走 filterRecallItems(archivedCharacterIds)，这里同样按 characters/<id>.md 过滤。
+    const archivedByWork = new Map();
+    const archivedOf = (wid) => {
+      if (!archivedByWork.has(wid)) archivedByWork.set(wid, archivedCharacterIdsOf(wid));
+      return archivedByWork.get(wid);
+    };
     hits.forEach((h, i) => {
       const read = reads[i];
       const text = read.ok ? read.text : h.abstract || '';
       const rel = String(h.uri).replace(`${workId ? workDir(workId) : OV_ROOT}/`, '');
       if (isRecallNoise(rel, text)) return;
+      if (workId) {
+        const card = /^characters\/([^/]+)\.md$/.exec(rel);
+        if (card && archivedOf(workId).has(card[1])) return;
+      } else {
+        // 全局检索：URI 形如 <OV_ROOT>/<ov_uri>/characters/<id>.md，按 ov_uri 找到所属作品再判断归档。
+        const m = /^([^/]+)\/characters\/([^/]+)\.md$/.exec(rel);
+        if (m) {
+          const wid = workIdByOvUri(m[1]);
+          if (wid && archivedOf(wid).has(m[2])) return;
+        }
+      }
       const label = (text.split('\n').find((l) => l.startsWith('#')) || '').replace(/^#+\s*/, '');
       items.push({
         uri: h.uri,

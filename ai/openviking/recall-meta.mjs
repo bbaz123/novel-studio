@@ -130,6 +130,16 @@ export function validateRecallItem(item, ctx = {}) {
   if (parsed.canon !== 'canon' || !parsed.kind) {
     return { ok: false, code: 'unknown_source', reason: `来源类别无法证明（${parsed.rel} 不在已知同步布局内）` };
   }
+  // N-08：归档角色退出活跃链路——即使记忆库仍残留旧角色卡文件，召回也必须拒绝（不进入上下文）。
+  const charCard = /^characters\/([^/]+)\.md$/.exec(parsed.rel);
+  if (charCard && ctx.archivedCharacterIds) {
+    const archived = ctx.archivedCharacterIds instanceof Set
+      ? ctx.archivedCharacterIds
+      : new Set((Array.isArray(ctx.archivedCharacterIds) ? ctx.archivedCharacterIds : []).map((x) => String(x)));
+    if (archived.has(String(charCard[1])) || archived.has(charCard[1])) {
+      return { ok: false, code: 'archived_character', reason: `角色卡 ${parsed.rel} 属于已归档角色，不得作为活跃设定召回进上下文` };
+    }
+  }
   let chapterOrder = null;
   if (parsed.chapterId !== null) {
     const table = ctx.chapterOrderById;
