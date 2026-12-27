@@ -14,7 +14,8 @@ import { readBody, sendJSON, sendError } from '../../http/respond.mjs'
 import { AutopilotStore, newId, nowIso, ACTIVE_RUN_STATUSES, TERMINAL_RUN_STATUSES } from './store.mjs'
 import { AutopilotEngine, evaluateChapterQuality, bookAuditCallPreflight } from './engine.mjs'
 import { activeTaskGeneration, isRestoreFencedError, isRestoreGenerationCurrent, runInRestoreGeneration } from '../../story-state/temporal/restore-fence.mjs'
-import { runPreflight, preflightDigest } from './preflight.mjs'
+import { outlineOf, generationBlocks, stageRanges } from './outline.mjs'
+import { runPreflight, preflightDigest, checkOutline } from './preflight.mjs'
 import {
   stepsForMode, STEP_META, normalizeMode, normalizeWizardData, validateStep, buildConsent,
   estimateRun, buildRunPlan, selectExistingChapters, runnableChapters, budgetCapCny,
@@ -390,33 +391,7 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
    */
   function existingDbChapterGoals(session) {
     if (session.mode !== 'existing' || !session.work_id) return new Map()
-    const goals = new Map()
-    let chapters = []
-    try {
-      // 与 workSelectionOf 同一份阅读顺序投影（索引口径 1 基章序与选章一致）。
-      chapters = listWorkChapters(db, session.work_id)
-    } catch { return goals }
-    const contracts = new Map()
-    try {
-      const rows = db.prepare(`
-        SELECT c.chapter_id, c.contract_json FROM chapter_contracts c
-        JOIN chapters ch ON ch.id = c.chapter_id
-        WHERE ch.work_id = ?
-          AND c.version = (SELECT MAX(x.version) FROM chapter_contracts x WHERE x.chapter_id = c.chapter_id)
-      `).all(session.work_id)
-      for (const r of rows) {
-        let goal = ''
-        try { goal = String(JSON.parse(r.contract_json || '{}')?.chapter_goal || '').trim() } catch { goal = '' }
-        if (goal) contracts.set(Number(r.chapter_id), goal)
-      }
-    } catch { /* 旧库没有章节契约表：按无契约处理 */ }
-    chapters.forEach((row, i) => {
-      let goal = ''
-      try { goal = String(JSON.parse(row.detail_json || '{}')?.goal || '').trim() } catch { goal = '' }
-      if (!goal) goal = contracts.get(Number(row.id)) || ''
-      if (goal) goals.set(i + 1, goal)
-    })
-    return goals
+    return new Map(outlineOf(db,session.work_id).rows.filter(c=>c.goal).map(c=>[c.index,c.goal]))
   }
 
   /**
@@ -437,6 +412,7 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
     const numbers = session.mode === 'new'
       ? Array.from({ length: Math.max(0, Number(counts.chapters) || 0) }, (_, i) => i + 1)
       : (counts.selected || []).filter((c) => !c.skip).map((c) => Number(c.index) || 0).filter((n) => n > 0)
+    if (session.preflight?.outline?.mode === 'arc') return {total:numbers.length, missing:[]}
     const missing = numbers.filter((n) => !String(planByIndex.get(n)?.goal || '').trim() && !String(dbGoals.get(n) || '').trim())
     return { total: numbers.length, missing }
   }
@@ -514,8 +490,26 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
   // ── 路由 ────────────────────────────────────────────────────────────────
   async function handle(req, res, segments, query, method) {
     const head = String(segments[0] || '')
-    if (!['work-options', 'wizard', 'runs', 'pricing'].includes(head)) return false
+    if (head === 'works' ? segments[2] !== 'chapter-plan' : !['work-options', 'wizard', 'runs', 'pricing'].includes(head)) return false
     try {
+      if (head === 'works' && segments[2] === 'chapter-plan') {
+        const id = Number(segments[1])
+        if (!Number.isSafeInteger(id) || id<1) return sendError(res,400,'作品编号不正确')
+        const outline = outlineOf(db,id)
+        if (method==='GET' && segments.length===3) return sendJSON(res,200,{
+          work_id:id,lines:outline.lines,ranges:outline.ranges,
+          rows:outline.rows.map(({chapter_id,index,title,plotline_id,goal,must_include,hook,detail_json}) =>
+            ({chapter_id,index,title,plotline_id,goal,must_include,hook,original:detail_json})),
+        })
+        if (method==='POST' && segments[3]==='generate') {
+          const body = await readBody(req)
+          if (body.work_id!=null && body.work_id!==id) return sendError(res,400,'作品编号不一致')
+          const blocks = generationBlocks(outline,body)
+          const session = {wizard_id:newId('outline'),mode:'existing',work_id:id,
+            data:{channel:body.channel || 'auto',config_id:body.config_id,automation:{budget_cny:Math.min(budgetCapCny(),2)}}}
+          return await planWizardChapters(req,res,session,{body,blocks})
+        }
+      }
       if (head === 'work-options' && method === 'GET') return await getWorkOptions(res, query)
       if (head === 'pricing' && method === 'GET') return await getPricing(res)
       if (head === 'pricing' && method === 'POST') return await setPricing(req, res)
@@ -784,8 +778,13 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
       return sendJSON(res, 200, { ok: true, preflight, wizard: wizardView(updated) })
     }
     if (!session.work_id) return sendError(res, 400, '请先选择作品', { code: 'WORK_NOT_SELECTED' })
+    const source = outlineOf(db,session.work_id)
+    const requested = body?.outline_mode || session.preflight?.outline?.mode
+    // 未使用阶段功能且没有任何剧情线的历史 API 客户端保留原占位授权协议。
+    const outline = source.lines.length || requested
+      ? checkOutline(source,workSelectionOf(session).selected,requested==='arc' ? 'arc' : requested==='detail' ? 'detail' : 'milestone') : null
     const preflight = runPreflight({
-      db, workId: session.work_id,
+      db, workId: session.work_id, outline, memory:await deps.memoryStatus?.(session.work_id),
       resolveRoute: deps.resolveRoute ? (args) => deps.resolveRoute(args) : null,
       channel: session.data?.channel || 'auto',
       harnessAvailable: !!(deps.harnessAvailable && deps.harnessAvailable()),
@@ -916,6 +915,7 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
     if (session.mode === 'existing' && !preflight.scanned_at) {
       return sendError(res, 409, '已有作品必须先执行完整性检测（POST /wizard/:id/preflight）', { code: 'PREFLIGHT_REQUIRED' })
     }
+    if (preflight.outline && !preflight.outline.ok) return sendError(res,409,preflight.outline.problems?.join(' ') || '请先补齐阶段挂靠和目标',{code:'NEEDS_OUTLINE_PLAN',detail:preflight.outline})
     if (preflight.scanned_at && preflight.verdict === 'BLOCK') {
       return sendError(res, 409, `存在阻塞项，不能开始：${(preflight.blocking_ids || []).join(', ')}`, { code: 'PREFLIGHT_BLOCKED', detail: preflight })
     }
@@ -1063,7 +1063,7 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
             .map((r) => [String(r.title || '').trim(), Number(r.id)])
         )
         const dbGoals = existingDbChapterGoals(current)
-        const planChapters = (data.plot?.chapters || []).map((c) => {
+        let planChapters = (data.plot?.chapters || []).map((c) => {
           const next = { ...c }
           // 注意不能写 `Number(...) <= 0`：undefined 会变成 NaN，`NaN <= 0` 为 false，
           // 没有 plotline_id 的章条会整段跳过解析（H3/H4 实测）。沿用 `> 0` 的肯定判定。
@@ -1080,11 +1080,15 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
           }
           return next
         })
-        if (current.mode === 'existing' && dbGoals.size) {
-          const seen = new Set(planChapters.map((c) => Number(c.index) || 0))
-          for (const [index, goal] of dbGoals) {
-            if (!seen.has(index)) planChapters.push({ index, goal })
+        let outlineMode = null
+        if (current.mode === 'existing') {
+          const source = outlineOf(db,workId)
+          if (source.lines.length || current.preflight?.outline) {
+            outlineMode = current.preflight?.outline?.mode || 'milestone'
+            const checked = checkOutline(source,chapters,outlineMode)
+            if (!checked.ok) throw idemError('阶段挂靠或目标已变化，请重新预检。'+checked.problems.join(' '),'NEEDS_OUTLINE_PLAN',checked)
           }
+          planChapters = source.rows.map(({index,plotline_id,goal,must_include,hook}) => ({index,plotline_id,goal,must_include,hook}))
         }
         // 只喂给 buildRunPlan 的副本：向导会话数据保持作者看到的原样（解析出来的 id 是运行期事实）。
         const planData = { ...data, plot: { ...(data.plot || {}), chapters: planChapters } }
@@ -1108,6 +1112,7 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
           model: ch.model, reasoningEffort: ch.reasoning_effort, estimate,
           preflightDigest: preflightDigest(current.preflight) || null,
         })
+        if (outlineMode) plan.outline_mode = outlineMode
         // 运行预算取**授权对象里的那一份**，而不是再算一次 data.automation.budget_cny：
         // 两处各算一次就会分叉（buildConsent 会按金额级确认规则兜底），
         // 于是"授权写 2 元、run 却按 50 元花"这种最坏的形态就出现了。
@@ -1320,8 +1325,8 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
    *   ④ 全失败：502，且不写任何数据；
    *   ⑤ **不写正典库**：只更新向导草稿（章节计划属于运行计划，确认时才进 run.plan）。
    */
-  async function planWizardChapters(req, res, session) {
-    const body = await readBody(req)
+  async function planWizardChapters(req, res, session, batch = null) {
+    const body = batch?.body || await readBody(req)
     if (session.status === 'CONSUMED' || session.status === 'PLAN_READY') {
       return sendError(res, 409, '该向导已确认并启动运行：请新建一个向导再生成章节计划', { code: 'WIZARD_ALREADY_CONFIRMED' })
     }
@@ -1329,16 +1334,22 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
     const maxChapters = Number(body?.max_chapters) > 0 ? Math.min(500, Math.floor(Number(body.max_chapters))) : 500
     const data = normalizeWizardData(session.data || {})
     const counts = chaptersForEstimate(session)
-    const numbers = (session.mode === 'new'
+    const numbers = batch ? batch.blocks.flatMap(b=>b.indexes) : (session.mode === 'new'
       ? Array.from({ length: Math.min(maxChapters, Math.max(0, Number(counts.chapters) || 0)) }, (_, i) => i + 1)
       : (counts.selected || []).filter((c) => !c.skip).map((c) => Number(c.index) || 0).filter((n) => n > 0))
       .slice(0, maxChapters)
+    if (batch && !numbers.length) return sendJSON(res,200,{ ok:true,blocks:0,calls:0,estimated_cost:0,candidates:[],missing:[],errors:[] })
     if (!numbers.length) {
       return sendError(res, 400, '没有可生成的章节：请先填总章节数/选作品，或检查"跳过已有正文"授权', { code: 'NO_PLAN_CHAPTERS' })
     }
     const existing = data.plot?.chapters || []
     const byIndex = new Map(existing.map((c) => [Number(c.index) || 0, c]))
-    const rows = numbers.map((n) => ({ ...(byIndex.get(n) || {}), index: n }))
+    // 既有作品的章节目标存于细纲 detail_json。章节计划端点也必须读这份真值，
+    // 否则作者刚应用完 240 章目标，下一次“续跑”仍会误判整本缺目标并再次计费。
+    const dbByIndex = session.mode === 'existing' && session.work_id
+      ? new Map(outlineOf(db, session.work_id).rows.map((c) => [Number(c.index), c]))
+      : new Map()
+    const rows = numbers.map((n) => ({ ...(dbByIndex.get(n) || {}), ...(byIndex.get(n) || {}), index: n }))
     const allocated = allocateChapterPlan({ chapters: rows, lines: data.plot?.lines || [] })
     // 补缺口径统一按**章**（A1/C5）：force=false 只有"还缺字段的章"才算待补，
     // 按块判会让整本 240 章里只缺 1 章的作品也整块重发、把作者手写的目标覆盖掉。
@@ -1353,7 +1364,7 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
         wizard: wizardView(session),
       })
     }
-    const pending = allocated.blocks.filter((b) => b.chapters.some(chapterNeedsWork) || force)
+    const pending = batch?.blocks || allocated.blocks.filter((b) => b.chapters.some(chapterNeedsWork) || force)
     // 上限按**待补章数**换算的块数判：只补 3 章的作品不该被"整本 300 章 = 25 块"拒掉。
     if (pending.length > PLAN_MAX_BLOCKS_PER_REQUEST) {
       return sendError(res, 400,
@@ -1381,6 +1392,19 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
     const table = priceTable()
     const planSystem = '你是长篇小说的大纲编辑，只输出 JSON 数组，不要解释。'
     const planMaxTokens = 3200
+    const promptFor = block => planBlockPrompt({ brief:batch ? block.brief : brief,block,lines:batch ? [] : (data.plot?.lines || []) })
+    let estimated_cost = 0
+    if (batch) {
+      for (const block of attempted) {
+        const reserve = estimateReserve({model:ch.model,priceTable:table,chars:promptFor(block).length+planSystem.length,maxTokens:planMaxTokens,provider:ch.provider})
+        if (!reserve.ok) { estimated_cost=null; break }
+        estimated_cost += Number(reserve.reserve_micros)/1e6
+      }
+      const quote = sha256(stableStringify({work:session.work_id,model:ch.model,config:ch.config_id,estimated_cost,prompts:attempted.map(promptFor)}))
+      if (body.dry_run!==false) return sendJSON(res,200,{ok:true,dry_run:true,quote,blocks:attempted.length,calls:0,estimated_cost,model:ch.model})
+      if (body.confirmed!==true || body.quote!==quote) return sendError(res,409,'请按最新预览确认范围与费用',{code:'CONFIRM_REQUIRED'})
+      if (estimated_cost===null || estimated_cost*1e6>wizardBudgetMicros(session)) return sendError(res,409,'价格未知或超过批次预算，请检查定价或缩小范围',{code:'COST_UNVERIFIABLE'})
+    }
     const errors = []
     let calls = 0
     let costMicros = 0
@@ -1390,7 +1414,7 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
     for (const block of attempted) {
       const callId = newId('call')
       const startedAt = nowIso()
-      const prompt = planBlockPrompt({ brief, block, lines: data.plot?.lines || [] })
+      const prompt = promptFor(block)
       // NS-017：价格不可解析 → 零出站（不再用字符粗略估算放行）。
       const reserve = estimateReserve({ model: ch.model, priceTable: table, chars: String(prompt).length + planSystem.length, maxTokens: planMaxTokens, provider: ch.provider })
       if (!reserve.ok) {
@@ -1473,6 +1497,16 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
       // force=true 是作者明确要求重写，允许覆盖；force=false 只填空字段（A1：不覆盖作者手写内容）。
       const upserted = upsertPlanChapters(merged, parsed, block, { overwrite: force })
       merged = upserted.chapters
+    }
+    if (batch) {
+      const valid = new Map(merged.filter(c=>c.goal?.trim()).map(c=>[c.index,c]))
+      const candidates = attempted.flatMap(b=>b.chapters).filter(c=>valid.has(c.index)).map(c=>{
+        const row = valid.get(c.index)
+        return {chapter_id:c.id,index:c.index,plotline_id:c.plotline_id,original:c.detail_json,goal:row.goal,
+          must_include:(!force && c.must_include) || row.must_include || '',hook:(!force && c.hook) || row.hook || ''}
+      })
+      return sendJSON(res,200,{ok:!!candidates.length,blocks:attempted.length,calls,estimated_cost,candidates,
+        missing:numbers.filter(i=>!valid.has(i)),errors,usage:{actual_cost_cny:unknownCost ? null : costMicros/1e6}})
     }
     const mergedData = normalizeWizardData({ ...(session.data || {}), plot: { ...(data.plot || {}), chapters: merged } })
     // 全失败：**一个字节都不写**（连 estimate 都不作废）——作者看到的应该是"这次什么都没成"，
@@ -2778,6 +2812,17 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
     })
   }
 
+  function stageProgress(run) {
+    const chapters = run.plan?.chapters || []
+    if (!chapters.some(c=>c.plotline_id)) return []
+    const names = new Map(db.prepare('SELECT id,title FROM plotlines WHERE work_id=?').all(run.work_id).map(p=>[p.id,p.title]))
+    const done = new Set(autopilotStore.listCommitReceipts(run.run_id).map(r=>r.chapter_id))
+    return stageRanges(chapters).filter(r=>r.id).map(r=>{
+      const active = chapters.slice(r.from-1,r.to).filter(c=>!c.skip)
+      return {...r,title:names.get(r.id),total:active.length,done:active.filter(c=>done.has(c.chapter_id)).length}
+    }).filter(r=>r.total)
+  }
+
   function runDetail(run, query = {}) {
     const usage = autopilotStore.usageSummary(run.run_id)
     const steps = autopilotStore.listSteps(run.run_id)
@@ -2831,6 +2876,7 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
       auto_fix_log: buildAutoFixLog(decisions),
       exports: autopilotStore.listExports(run.run_id),
       progress: progressOf(run, usage, steps),
+      stages: stageProgress(run),
       channel: {
         requested: run.channel,
         model: run.model,
@@ -2925,6 +2971,26 @@ export function createAutopilotService({ db, withTx, deps, logger = () => {}, st
         code: 'PENDING_ATTEMPTS_RECONCILE_REQUIRED',
         detail: { unresolved: unresolved.map((a) => ({ call_id: a.call_id, stage: a.stage, reserved_cost_micros: a.reserved_cost_micros })) },
       })
+    }
+    // 旧运行不会重新读取修改后的细纲。重试前按 buildRunPlan 的截断口径核对尚未提交的章节，
+    // 避免作者已改目标，点击重试又按旧目标付费。此处不重置预算、不改运行状态。
+    if (run.plan?.outline_mode && run.failure_code==='OUTLINE_STAGE_MISMATCH') {
+      const live = outlineOf(db,run.work_id)
+      const done = new Set(autopilotStore.listCommitReceipts(run.run_id).map(r=>r.chapter_id))
+      const plan = run.plan.chapters
+      const changed = plan.find((c,i)=>{
+        const row = live.rows[i]
+        if (row?.id!==c.chapter_id) return true
+        if (c.skip) return false
+        if (row.plotline_id!==c.plotline_id || !live.lines.some(l=>l.id===row.plotline_id)) return true
+        if (done.has(c.chapter_id)) return false
+        return ['goal','must_include','hook'].some(k=>String(row[k] || '').trim().slice(0,k==='goal'?240:600)!==(c[k] || ''))
+      })
+      if (changed || live.rows.length!==plan.length) {
+        const where = changed ? '第 '+changed.index+' 章的顺序、挂靠或细纲' : '章节数量'
+        return sendError(res,409,where+'与确认计划不一致。此次重试未调用模型。要使用新编排，请取消旧运行，重新打开已有作品向导并检测。',
+          {code:'OUTLINE_PLAN_CHANGED'})
+      }
     }
     // 作者重试必须给当前章一个新的修复/纠正预算：否则质检达上限、状态提案超限、DSH 修复已试过
     // 等情况会立刻撞回同一上限，让"重试"按钮变成摆设。

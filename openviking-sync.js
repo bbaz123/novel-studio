@@ -15,7 +15,9 @@
 // 同步策略：写操作 → 2 秒防抖 → 渲染当前 DB 行 → content/write（replace）异步刷向量；
 // 删除 → 删对应文件；服务器离线 → openviking.js 的 pending 队列自动重放。
 
-import { db } from './db.js';
+import { listWorkChapters } from './ai/one-click-book/autopilot/chapter-order.mjs';
+import { createMemoryStore } from './memory-store.js';
+import { db, withTransaction } from './db.js';
 import { ovClient, enqueueOpenVikingOp, clearQueuedOpForUri, clearQueuedOpsForWork } from './openviking.js';
 import { log, timedAsync } from './logger.js';
 import { traceFn } from './debug-trace.js';
@@ -107,11 +109,12 @@ function renderWorkMeta(work) {
   return parts.join('\n');
 }
 
-function renderMemory(workId) {
-  const row = prepare('SELECT summary FROM story_memories WHERE work_id = ?').get(workId);
-  const summary = capText(row?.summary || '', 40000);
-  return `# 长期记忆（故事摘要）\n\n${summary || '（暂无）'}`;
-}
+export const memoryStore = createMemoryStore({
+  db, withTransaction, enabled: ovEffectiveEnabled, workDir, log,
+  // 配置热重载会替换 ovClient，不能在模块初始化时固定旧实例。
+  client: { readContent: (...args) => ovClient.readContent(...args), write: (...args) => ovClient.write(...args) },
+});
+setInterval(() => memoryStore.replayPendingMemories().catch(() => {}), 45000).unref();
 
 function renderEvents(workId) {
   const rows = prepare(`
@@ -447,7 +450,7 @@ async function syncChange(kind, payload) {
       return;
     }
     case 'story_memory': {
-      await safeWrite(fileUri(workId, 'long-memory.md'), renderMemory(workId));
+      await memoryStore.reconcileMemory(workId);
       return;
     }
     case 'events': {
@@ -527,7 +530,7 @@ function collectWorkOperations(workId) {
   const work = lookupRow('works', workId);
   if (!work) return null;
   ops.push({ uri: fileUri(workId, 'meta.md'), content: renderWorkMeta(work) });
-  ops.push({ uri: fileUri(workId, 'long-memory.md'), content: renderMemory(workId) });
+  ops.push({ uri: fileUri(workId, 'long-memory.md'), memory: true });
   ops.push({ uri: fileUri(workId, 'events.md'), content: renderEvents(workId) });
   ops.push({ uri: fileUri(workId, 'outline.md'), content: renderOutline(workId) });
   // 预载分类名与关系，避免逐条 renderTerm/renderCharacter 的 N+1 查询。
@@ -621,6 +624,16 @@ export async function syncWorkFull(workId) {
       // 只靠"同步结束后再删一次"不够：立即删除之后、tombstone 生效之前的窗口里，
       // 在途同步会把文件重新写出来，召回在这段时间仍能读到已删正文。
       if (pendingRemovals.get(String(Number(workId)))?.has(op.uri)) { tombstoned += 1; continue; }
+      if (op.memory) {
+        // 全量同步没有主本覆盖权。空库没有待推送的内容，首次读取再回填。
+        const memory = memoryStore.local(workId);
+        if (!memory.pending && !memory.summary && !memory.segments.length) { skipped++; continue; }
+        const sync = await memoryStore.reconcileMemory(workId);
+        if (!sync.ok) failed++;
+        else if (sync.action === 'pushed-local') wrote++;
+        else skipped++;
+        continue;
+      }
       const r = await writeIfChanged(op.uri, op.content || '');
       if (!r.ok) { failed += 1; continue; }
       if (r.wrote) wrote += 1;
@@ -684,7 +697,7 @@ export async function removeWorkFromMemory(workId) {
  *  来源校验用：仅凭文件名判断不了"未来章节"。 */
 function chapterPositionMap(workId) {
   try {
-    const rows = prepare('SELECT id FROM chapters WHERE work_id = ? ORDER BY position ASC, id ASC').all(workId);
+    const rows = listWorkChapters(db, workId);
     return new Map(rows.map((r, i) => [String(r.id), i]));
   } catch {
     return new Map();
@@ -974,9 +987,23 @@ function workIdByOvUri(ovUri) {
  * 语义召回：以当前写作场景为查询，从共享记忆库的作品子树检索相关片段。
  * 结果带 30 秒微缓存；OpenViking 不可用时静默降级（status=unavailable），不阻塞写作。
  */
-export async function getSemanticRecall(workId, chapter) {
+export async function compressionRecall(workId, query, boundary) {
+  if (!ovEffectiveEnabled() || !query) return { status: 'disabled', hits: [] };
+  const workUri = workDir(workId);
+  const ctx = { ...boundary, workUri, chapterOrderById: chapterPositionMap(workId), archivedCharacterIds: archivedCharacterIdsOf(workId) };
+  const results = await ovClient.find(query, { targetUri: workUri, limit: 8, scoreThreshold: 0.3, timeoutMs: 6000 });
+  const { kept } = filterRecallItems(results.slice(0,8), ctx);
+  const texts = await Promise.all(kept.map(async h => {
+    const read = await ovClient.readContent(h.uri,{ offset:0, limit:20, timeoutMs:5000 }).catch(() => null);
+    if (!read?.ok || isRecallNoise(h.uri,read.text)) return '';
+    return read.text.trim().slice(0,400);
+  }));
+  return { status: results.length || ovClient.connected ? 'ok' : 'unavailable', hits:[...new Set(texts.filter(Boolean))] };
+}
+
+export async function getSemanticRecall(workId, chapter, boundary = {}) {
   if (OV_DISABLED || !semanticEnabled()) return { enabled: false, status: 'disabled', query: '', hits: [] };
-  const key = `${workId}:${chapter?.id || 0}`;
+  const key = `${workId}:${chapter?.id || 0}:${boundary.maxChapterIndex ?? ''}:${boundary.currentStage || ''}`;
   const hit = recallCache.get(key);
   if (hit && Date.now() - hit.at < RECALL_TTL_MS) return hit.payload;
 
@@ -1016,7 +1043,7 @@ export async function getSemanticRecall(workId, chapter) {
       label: capText(label, 40),
       kind: recallKind(rel),
       score: Math.round(h.score * 100),
-      text: capText(text, 300)
+      plotline_id: h.plotline_id, text: capText(text, 300)
     });
   });
 
@@ -1024,6 +1051,7 @@ export async function getSemanticRecall(workId, chapter) {
   // 宿主装配器还会用同一实现**再校验一次**（不信任本层的过滤结果）。
   const { kept, dropped } = filterRecallItems(items, {
     workUri: workDir(workId),
+    ...boundary,
     currentChapterOrder: chapterOrderOf(workId, chapter?.id),
     chapterOrderById: chapterPositionMap(workId),
     archivedCharacterIds: archivedCharacterIdsOf(workId),

@@ -903,6 +903,12 @@ export function allocateChapterPlan({ chapters = [], lines = [], blockSize = PLA
   const allocated = list.map((c, i) => {
     if (Number(c.plotline_id) > 0) return c
     if (!group.length) return c
+    // 既有作品 side 也可以承担阶段结构，余数优先给靠前的阶段。
+    if (!subs.length && group.some(l => l.kind === 'side')) {
+      const extra = (per+1)*remainder
+      const pos = i < extra ? Math.floor(i/(per+1)) : remainder+Math.floor((i-extra)/per)
+      return {...c,...linePatch(group[pos])}
+    }
     if (per > 0) {
       const line = i < per * group.length ? group[Math.floor(i / per)] : remainderLine
       return { ...c, ...linePatch(line) }

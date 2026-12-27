@@ -162,6 +162,7 @@ import { findingKey, computePlotlineHealth, resolvePlotlineStallThreshold } from
 import { computeContinuityGuard, CONTINUITY_EXEMPTIONS_PREFIX, CONTINUITY_THRESHOLDS_PREFIX } from './ai/continuity-guard-source.mjs';
 // M13 试点：本轮新增的剧情线/人物弧端点抽出的独立路由模块（见 server/routes/plotline-routes.mjs）。
 import { createPlotlineRoutes } from './server/routes/plotline-routes.mjs';
+import { createOutlineBindingRoutes } from './server/routes/outline-binding-routes.mjs';
 import { MODELS, EFFORTS, resolveModel, normalizeModel, normalizeEffort, effortForTier, LONG_AI_TIMEOUT_MS, policySnapshot } from './ai/policy.mjs';
 import { writingPolicyPayload } from './ai/writing/compile.mjs';
 // 审稿契约 v3（review.v3）：issue/finding 的**唯一稳定身份**。服务端与浏览器加载同一份实现
@@ -3030,13 +3031,22 @@ function ensureMemorySegmentsFromSummary(workId, summary) {
   const chapters = prepare('SELECT id, position FROM chapters WHERE work_id = ? ORDER BY position ASC, id ASC').all(Number(workId));
   if (!chapters.length || !String(summary || '').trim()) return [];
   const windows = [];
-  for (let i = 0; i < chapters.length; i += 10) windows.push(chapters.slice(i, i + 10));
+  for (let i = 0; i < chapters.length; i += 20) windows.push(chapters.slice(i, i + 20));
   const text = String(summary);
+  // 没有章节标记的短摘要无法可靠地平均归属到全书。保守地放在开头窗口，
+  // 避免一条五字摘要被复制成多个“看似覆盖全书”的空洞分段。
+  const structured = /(?:EVENT_CHAPTER_|第\s*\d+\s*章)/i.test(text);
+  if (!structured) {
+    const target = text.length > 1200 ? windows[windows.length - 1] : windows[0];
+    const from = Math.max(0, (Number(target[0].position) || 1) - 1);
+    const to = Math.max(from, (Number(target[target.length - 1].position) || target.length) - 1);
+    return [ensureMemorySegment(workId, from, to, text, target.map((c) => c.id))].filter(Boolean);
+  }
   const size = Math.max(1, Math.ceil(text.length / windows.length));
   return windows.map((win, i) => ensureMemorySegment(
     workId,
-    Number(win[0].position) || i * 10,
-    Number(win[win.length - 1].position) || i * 10 + win.length - 1,
+    Math.max(0, (Number(win[0].position) || i * 20) - 1),
+    Math.max(0, (Number(win[win.length - 1].position) || i * 20 + win.length) - 1),
     text.slice(i * size, i === windows.length - 1 ? undefined : (i + 1) * size),
     win.map((c) => c.id),
   )).filter(Boolean);
@@ -3559,6 +3569,8 @@ function buildAIContext(chapterId) {
   const genreContract = resolveWorkContract(work);
   let canonFeedback = [];
   try { canonFeedback = canonStore.recentFeedbackText(work.id, 20); } catch (_) { canonFeedback = []; }
+  const visibleMemorySegments = listStoryMemorySegments(work.id, pos);
+  const visibleStoryMemory = visibleMemorySegments.map((segment) => `【记忆段 ${segment.from_chapter + 1}-${segment.to_chapter + 1}章】${segment.summary}`).join('\n');
 
   return {
     _chapter: chapter, // 内部字段：供 /api/ai_context 复用原始章节行做语义召回，返回前删除
@@ -3575,7 +3587,7 @@ function buildAIContext(chapterId) {
     characters,
     world_entries: worldEntries,
     terms: termEntries,
-    story_memory: getStoryMemory(work.id),
+    story_memory: visibleStoryMemory,
     story_tail: storyTail,
     recent_events: recentEvents.map((e) => ({ kind: e.kind, summary: e.summary, chapter_id: e.chapter_id, created_at: e.created_at })),
     open_foreshadows: openForeshadows.map((e) => ({ id: e.id, summary: e.summary, chapter_id: e.chapter_id, resolves_event_id: e.resolves_event_id })),
@@ -4376,6 +4388,15 @@ function settleProposalsInTx(workId, { ids, refs, all, action, onConsumeApproval
           }
         }
         saveStoryMemory(workId, summary, { source: 'proposal', note: p.note || '作者确认的 AI 提案', tx: true });
+        // 自动采纳的章节增量保留章节边界，避免把刚写到后段的事实回灌到早期章节。
+        const chapterMatch = String(p.note || '').match(/chapter\s+(\d+)/i);
+        if (chapterMatch) {
+          const chapterIndex = Number(chapterMatch[1]);
+          if (Number.isInteger(chapterIndex) && chapterIndex > 0) {
+            const source = prepare('SELECT id FROM chapters WHERE work_id = ? AND position = ? LIMIT 1').get(workId, chapterIndex);
+            ensureMemorySegment(workId, chapterIndex - 1, chapterIndex - 1, p.delta || p.summary, source ? [source.id] : []);
+          }
+        }
         applied.memories += 1;
       } else {
         rejected.memories += 1; // 空提案按拒绝处理，避免把长期记忆覆盖为空串
@@ -4871,7 +4892,9 @@ async function buildNovelContext(workId, chapterId, mode = 'full', contextOpts =
   const memorySegments = chapterIndex >= 0 ? listStoryMemorySegments(workId, chapterIndex) : listStoryMemorySegments(workId);
   const segmentedMemory = memorySegments.map((s) => `【记忆段 ${s.from_chapter + 1}-${s.to_chapter + 1}章】${s.summary}`).join('\n');
   // 分段摘要优先进入上下文，旧 summary 作为兼容兜底；两者都保留可追溯来源。
-  const storyMemory = segmentedMemory || memoryRow?.summary || '';
+  // 有明确章节游标时，不再用整本旧摘要兜底。没有可见分段就表示当前章节没有
+  // 可安全引用的长期记忆，避免后文手工替换的摘要泄露到开头章节。
+  const storyMemory = segmentedMemory || (chapterIndex >= 0 ? '' : (memoryRow?.summary || ''));
   const memoryRowId = memoryRow ? memoryRow.id : null;
   // T5：没有章节归属的全书摘要不进历史事实层（可在界面只读查看，或经存量重建后使用）。
   const memoryPolicy = StoryState.Temporal.memoryLayerPolicyOf(cursor);
@@ -5055,7 +5078,8 @@ async function buildNovelContext(workId, chapterId, mode = 'full', contextOpts =
 
   // 分层预算：渲染 / 每层 cap / 总预算收敛 / 裁剪清单统一由 ai/context/assembler.mjs 负责。
   // 本函数只负责「取数」——把每一层的正文准备好，层的 cap 与 kind 一律从 layers.mjs 读。
-  const needsCompression = storyMemory.length > MEMORY_COMPRESS_HINT;
+  const rawMemoryLength = String(memoryRow?.summary || '').length;
+  const needsCompression = Math.max(storyMemory.length, rawMemoryLength) > MEMORY_COMPRESS_HINT;
 
   const memoryBody = storyMemory
     // ⚠️ 压缩提示必须放在**正文开头**：层是按 cap 从**头部**截断的，而长期记忆会随章节无界增长
@@ -5063,7 +5087,9 @@ async function buildNovelContext(workId, chapterId, mode = 'full', contextOpts =
     // 恰恰在最该提示压缩的时候提示消失。实测：work#16 记忆 9063 字、cap 2200 → 末尾提示被切掉，
     // 层内只剩截断提示（见 docs/p5-memory-eval-verification.md §四·3）。
     ? `${needsCompression ? `（⚠ 记忆已 ${storyMemory.length} 字，超过 ${MEMORY_COMPRESS_HINT} 字压缩提示线，收尾时请优先用 novel_memory_update 压缩合并）\n` : ''}${storyMemory}`
-    : '（无，可建议压缩一次）';
+    : (needsCompression
+      ? `（⚠ 记忆已 ${rawMemoryLength} 字，超过 ${MEMORY_COMPRESS_HINT} 字压缩提示线，收尾时请优先用 novel_memory_update 压缩合并）`
+      : '（无，可建议压缩一次）');
 
   const sceneBody = chapter
     ? `第${chapter.position + 1}节 ${chapter.title}${chapter.summary ? `\n大纲摘要：${chapter.summary}` : ''}${chapter.author_note ? `\n作者注：${chapter.author_note}` : ''}`
@@ -7793,6 +7819,17 @@ const plotlineRoutes = createPlotlineRoutes({
   plotlineStatesOf: StoryState.Temporal.plotlineStatesOf,
 });
 
+const outlineBindingRoutes = createOutlineBindingRoutes({
+  prepare,
+  sendJSON,
+  sendError,
+  readBody,
+  withTransaction,
+  parsePositiveInt,
+  touchWork,
+  isAgentRequest,
+});
+
 // ---------- 路由入口 ----------// 统一处理 /api 下的请求：搜索、统计、AI、历史版本、关闭服务、通用 CRUD。
 /**
  * 本章契约的原始 JSON 是否损坏（`readContract` 的 safeParse 会把坏 JSON 折成 `{}`，
@@ -8369,7 +8406,29 @@ async function handleAPI(req, res, pathname, query) {
     if (segments[2] === 'versions') {
       return sendJSON(res, 200, { work_id: workId, versions: listMemoryVersions(workId) });
     }
-    return sendJSON(res, 200, { work_id: workId, summary: getStoryMemory(workId), segments: listStoryMemorySegments(workId, Number(query.through_chapter_index)) });
+    const through = Number(query.through_chapter_index);
+    const hasThrough = Number.isFinite(through);
+    const pendingRows = prepare("SELECT summary, delta, note FROM story_memory_proposals WHERE work_id = ? AND status = 'pending' ORDER BY id ASC").all(workId);
+    const pendingText = pendingRows
+      .filter((row) => {
+        if (!hasThrough) return true;
+        const match = String(row.note || '').match(/chapter\s+(\d+)/i);
+        return match && Number(match[1]) <= through + 1;
+      })
+      .map((row) => asString(row.delta || row.summary, '').trim())
+      .filter(Boolean);
+    const baseSummary = getStoryMemory(workId);
+    const degraded = process.env.NOVELSTUDIO_OV_DISABLED === '1' || !ovEffectiveEnabled(workId);
+    const visibleSegments = listStoryMemorySegments(workId, through);
+    const scopedBase = hasThrough ? visibleSegments.map((segment) => segment.summary).filter(Boolean).join('\n') : baseSummary;
+    const summary = pendingText.length
+      ? [scopedBase, ...pendingText].filter(Boolean).join('\n')
+      : scopedBase;
+    return sendJSON(res, 200, {
+      work_id: workId, summary, pending: pendingText.length > 0 || degraded,
+      segments: visibleSegments,
+      degraded,
+    });
   }
   if (resource === 'story_memory' && method === 'POST' && segments[2] === 'rollback') {
     // P02：回滚会**直接替换正式记忆**，没有"提案"语义，因此只允许作者通道。
@@ -8456,10 +8515,18 @@ async function handleAPI(req, res, pathname, query) {
     });
     // 记忆段按十章窗口登记，旧 summary 仍是兼容总览；段记录带来源章 id，便于回查。
     try {
+      // 作者直接替换整份摘要时，旧分段不再代表当前文本。清空后按新摘要重新登记，
+      // 防止早期章节继续看到后来才写入的全书摘要。
+      if (body.summary && body.proposed !== true && !agentChannel) {
+        prepare('DELETE FROM story_memory_segments WHERE work_id = ?').run(workId);
+      }
       ensureMemorySegmentsFromSummary(workId, summary);
     } catch (e) { log({ level: 'warn', layer: 'db', kind: 'memory_segment_failed', message: `长期记忆分段登记失败：${e.message}` }); }
     notifyChange('story_memory', { workId, id: workId });
-    return sendJSON(res, 200, { ...result, work_id: workId });
+    return sendJSON(res, 200, {
+      ...result, work_id: workId,
+      memory_status: { pending: true, degraded: process.env.NOVELSTUDIO_OV_DISABLED === '1' || !ovEffectiveEnabled(workId) },
+    });
   }
 
 
@@ -11912,6 +11979,7 @@ if (resource === 'env' && segments[2] === 'dsh_repo' && method === 'PUT') {
   // 原来这些内联分支就排在这里：委派点不动，旧链路的先后顺序因此逐字节不变。
   // 模块按 (method, segments) 精确判定归属；返回 false 表示不归它管，继续走下面的旧分支。
   if (await plotlineRoutes.handle({ req, res, method, segments, query })) return;
+  if (await outlineBindingRoutes.handle({ req, res, method, segments, query })) return;
 
   if (resource === 'novel' && segments[2] === 'foreshadows' && method === 'GET') {
     const workId = Number(query.work_id);
@@ -14077,6 +14145,21 @@ async function ocbAutopilotBuildContext({ run, chapterId }) {
       currentPlotlineId: Number(planEntry?.plotline_id) || null,
     }
     : null;
+  let stageInfo = null;
+  if (chapterPlan && Number(planEntry?.plotline_id) > 0) {
+    const line = prepare('SELECT id, title, summary FROM plotlines WHERE id = ? AND work_id = ?').get(Number(planEntry.plotline_id), workId);
+    const stageChapters = planChapters.filter(c => Number(c?.plotline_id) === Number(planEntry.plotline_id));
+    if (line && stageChapters.length) {
+      stageInfo = {
+        id: Number(line.id), title: String(line.title || ''),
+        from: Math.min(...stageChapters.map(c => Number(c.index) || 0).filter(Boolean)),
+        to: Math.max(...stageChapters.map(c => Number(c.index) || 0).filter(Boolean)),
+        goal: String(line.summary || '').trim(),
+        strict: true,
+        diagnostic: 'ok',
+      };
+    }
+  }
   const built = await buildNovelContext(workId, Number(chapterId), 'full', {
     requestId: `ocb:${run.run_id}:${chapterId}`.slice(0, 120),
     toolsAvailable: run.channel === 'harness',
@@ -14188,8 +14271,54 @@ async function ocbAutopilotBuildContext({ run, chapterId }) {
     mandatoryInfo = { items: [], oversized: [], empty_items: [], overflow: false, error: String(e.message || e), contract_status: 'error' };
   }
   const storyStateDiag = ocbStoryStateDiagnosisOf({ run, workId, chapterId });
+  let assembledText = String(built.assembled || '')
+  // 阶段模式的叙事块也可能列出“可触达支线”。这些内容适合作者的全书视图，
+  // 不能随蓝图一并送入当前章，否则会把后续剧情线的摘要提前泄露给模型。
+  const sanitizeFuturePlotlineText = (value) => {
+    if (typeof value === 'string') {
+      let out = value
+      if (stageInfo?.id) {
+        for (const row of prepare("SELECT summary FROM plotlines WHERE work_id = ? AND id <> ? AND TRIM(summary) <> ''").all(workId, stageInfo.id)) {
+          const summary = String(row.summary || '').trim()
+          if (summary) out = out.split(summary).join('')
+        }
+      }
+      return out
+    }
+    if (Array.isArray(value)) return value.map(sanitizeFuturePlotlineText)
+    if (value && typeof value === 'object') {
+      return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, sanitizeFuturePlotlineText(item)]))
+    }
+    return value
+  }
+  if (stageInfo?.id) {
+    // 阶段模式只把当前剧情线摘要送进蓝图上下文。整本大纲仍可供作者查看，
+    // 但未来阶段摘要不能进入本章模型提示，否则会把后文事实提前泄露。
+    const otherSummaries = prepare("SELECT summary FROM plotlines WHERE work_id = ? AND id <> ? AND TRIM(summary) <> ''").all(workId, stageInfo.id)
+    for (const row of otherSummaries) {
+      const summary = String(row.summary || '').trim()
+      if (summary) {
+        const escaped = summary.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        assembledText = assembledText.replace(new RegExp(escaped + '[^\n]*', 'g'), '')
+      }
+    }
+  }
+  const stageText = stageInfo?.goal
+    ? `\n\n【当前阶段：${stageInfo.title || '剧情线'} · 第 ${stageInfo.from}–${stageInfo.to}章】\n${stageInfo.goal}`
+    : ''
+  const workCore = (() => {
+    try {
+      const raw = JSON.parse(String(prepare('SELECT outline_json FROM works WHERE id = ?').get(workId)?.outline_json || '{}'))
+      const parts = [raw.concept, raw.theme, raw.premise].map(x => String(x || '').trim()).filter(Boolean)
+      return parts.length ? `\n\n【作品核心】\n${parts.join('\n')}` : ''
+    } catch { return '' }
+  })()
+  const memoryText = (() => {
+    const memory = String(getStoryMemory(workId) || '').trim()
+    return memory ? `\n\n【长期记忆】\n${memory}` : ''
+  })()
   return {
-    text: String(built.assembled || ''),
+    text: assembledText + workCore + memoryText + stageText,
     context_id: String(built.context_id || ''),
     manifest: manifest.map((m) => {
       const bodyLength = Number.isFinite(Number(m.bodyLength))
@@ -14227,12 +14356,13 @@ async function ocbAutopilotBuildContext({ run, chapterId }) {
     story_state_status: storyStateDiag.story_state_status,
     mandatory: mandatoryInfo,
     target_words: targetWords,
+    ...(stageInfo ? { stage_info: stageInfo } : {}),
     volume_id: chapter.volume_id === null ? null : Number(chapter.volume_id),
     // 2026-12-19（契约 §3/§8）：题材契约 / 叙事块 / 作者反馈（G3 引擎在提示词里显式使用）。
     // 与 buildNovelContext 同源；叙事模块不可用时 narrative_blocks 仍含 genre 块、其余为空串。
     genre_contract: built.genre_contract || null,
-    narrative_blocks: built.narrative_blocks || emptyNarrativeBlocks(built.genre_contract?.block || ''),
-    canon_feedback: Array.isArray(built.canon_feedback) ? built.canon_feedback : [],
+    narrative_blocks: sanitizeFuturePlotlineText(built.narrative_blocks || emptyNarrativeBlocks(built.genre_contract?.block || '')),
+    canon_feedback: sanitizeFuturePlotlineText(Array.isArray(built.canon_feedback) ? built.canon_feedback : []),
   };
 }
 

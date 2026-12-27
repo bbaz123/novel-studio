@@ -1199,6 +1199,23 @@ function findPrevActionReplays({ prev, currentText }) {
  *   prev = 上一章事实块（`{beats, must_include, ...}`），缺省时跳过回看（旧调用兼容）。
  * @returns {{ok:boolean, skipped:boolean, codes:string[], violations:Array, hits:Array, replays?:Array, contradictions?:Array, reason?:string}}
  */
+export function permittedPlotlineChanges(changes,stage) {
+  return Array.isArray(changes) && changes.every(c=>String(c?.target || '').trim().toLowerCase()!=='plotline' ||
+    (stage>0 && c.op==='update' && plotlineNumber(c.id)===Number(stage) && !c.name && !c.lookup &&
+      typeof c.data?.summary==='string' && c.data.summary.trim() && Object.keys(c.data).length===1))
+}
+
+// 数组、布尔值、空串等不能通过 Number() 强转成剧情线主键，也不能被视为漏填。
+function plotlineNumber(value) {
+  if (typeof value !== 'number' && !(typeof value === 'string' && /^[0-9]+$/.test(value.trim()))) return 0
+  const n = Number(value)
+  return Number.isSafeInteger(n) && n > 0 ? n : 0
+}
+
+function stageFailureText(scope) {
+  return scope.violations.find(v=>v.code==='OUTLINE_STAGE_MISMATCH')?.message || ''
+}
+
 export function validateBlueprintScope({ blueprint = null, plan = null, planned = null, prev = null } = {}) {
   const list = planChaptersOf(plan)
   const goal = scopeGoalOf(list, planned)
@@ -1211,6 +1228,35 @@ export function validateBlueprintScope({ blueprint = null, plan = null, planned 
     : []
   const blueprintText = blueprintScopeText(blueprint)
   const hasBlueprintContent = Boolean(blueprintText.trim())
+  if (plan?.outline_mode) {
+    const expected = list.find(c=>Number(c.chapter_id)===Number(planned?.chapter_id)) || list.find(c=>c.index===planned?.index)
+    const stage = plotlineNumber(expected?.plotline_id)
+    const tokens = scopeTokens([blueprint?.goal,...beats].join(' '))
+    const own = scopeTokens(goal)
+    // 只比较其它阶段独有的目标片段，公共角色名和重用场景不能单独定罪。
+    const foreign = list.find(c=>{
+      if (!c.plotline_id || Number(c.plotline_id)===stage || !c.goal) return false
+      const unique = [...scopeTokens(c.goal)].filter(t=>!own.has(t))
+      return unique.length>=BLUEPRINT_SCOPE_MIN_TOKENS && unique.filter(t=>tokens.has(t)).length/unique.length>=0.8
+    })
+    // 保留统一阻断码，向作者和纠正轮分别说明实际原因。只记编号，不把未来目标原文回灌给模型。
+    const issues = []
+    const actual = plotlineNumber(blueprint?.plotline_id)
+    if (!stage || Number(planned?.plotline_id)!==stage ||
+        (planned?.chapter_id && expected?.chapter_id && Number(planned.chapter_id)!==Number(expected.chapter_id))) {
+      issues.push('章节与确认计划的挂靠不一致，请重新检测章节编排')
+    } else if (actual!==stage) {
+      const received = actual ? '返回了 #'+actual : Object.hasOwn(blueprint || {},'plotline_id') ? '返回了无效编号' : '未返回编号'
+      issues.push(`蓝图应使用剧情线 #${stage}，模型${received}`)
+    }
+    if (!String(blueprint?.goal || '').trim()) issues.push('模型没有返回本章目标（goal）')
+    if (foreign) issues.push(`蓝图与其他阶段第 ${foreign.index} 章的目标高度重合，请核对两章各自要完成的动作`)
+    if (!permittedPlotlineChanges(blueprint?.canon_changes ?? [],stage))
+      issues.push(`模型试图越权修改剧情线，只允许更新 #${stage} 的摘要`)
+    if (issues.length) violations.push({code:'OUTLINE_STAGE_MISMATCH',message:issues.join('。'),
+      expected_plotline_id:stage || null, actual_plotline_id:actual || null,
+      ...(foreign ? {overlap_chapter:foreign.index} : {})})
+  }
 
   // ① 蓝图自身数量/状态措辞矛盾：蓝图写错会被正文原样照抄（第 4 章「只有半枚完整」）。
   const contradictions = findSelfContradiction(blueprintText).map((h) => ({ term: h.term, quote: h.quote }))
@@ -1244,8 +1290,11 @@ export function validateBlueprintScope({ blueprint = null, plan = null, planned 
       })
     }
     const blueprintTokens = scopeTokens(blueprintText)
+    // 阶段内常共用任务和人物。只用后续章新增的细节判定提前实现，避免本章照写自己的目标就越界。
+    const shared = plan?.outline_mode ? scopeTokens(goal) : null
     for (const later of subsequentGoalsOf(list, planned)) {
       const goalTokens = scopeTokens(later.goal)
+      if (shared) for (const token of shared) goalTokens.delete(token)
       // 太短的目标不可度量：两三个字的目标随便一句正文都能"覆盖"，会把正常章节判成越界。
       if (goalTokens.size < BLUEPRINT_SCOPE_MIN_TOKENS) continue
       let matched = 0
@@ -1255,7 +1304,7 @@ export function validateBlueprintScope({ blueprint = null, plan = null, planned 
         hits.push({
           index: later.index,
           coverage: Math.round(coverage * 1000) / 1000,
-          goal: later.goal.slice(0, 60),
+          goal: plan?.outline_mode ? '后续章节（禁止提前实现）' : later.goal.slice(0, 60),
         })
       }
     }
@@ -1293,6 +1342,8 @@ function blueprintScopeCorrectionBlock(scope) {
   return [
     '',
     '【越界纠正（上一版蓝图没有通过越界校验）】',
+    ...scope.violations.filter(v=>v.code==='OUTLINE_STAGE_MISMATCH').map(v=>
+      `${v.message}。请在顶层写 "plotline_id": ${v.expected_plotline_id}，goal 必须明确本章动作。只写当前阶段，移除违规的剧情线变更。`),
     `- beats 最多 ${BLUEPRINT_BEATS_MAX} 条${beats ? `（上一版写了 ${beats.beats} 条）` : ''}：只留本章必须发生的节拍。`,
     ...(hits.length ? [
       '- 下面这些情节属于**后续章节**的目标，本章一个字都不要写：',
@@ -1387,7 +1438,7 @@ function canonContextBlocks({ narrative = null, genreContract = null, canonFeedb
  * state(status) / note(status) 等不存在的字段名、对只认 id 的 story_event update 只写 name，
  * 结果整批被校验拒绝、或字段被 store 的 pick*Fields 静默忽略（新增的词条正文为空）。
  */
-function canonChangesGuide() {
+function canonChangesGuide(stage = 0) {
   return [
     '【canon_changes 字段与定位规则（data 只写下列字段名；未列出的字段会被忽略或导致校验失败）】',
     '- 定位：update/remove/resolve 的顶层 id 只填上下文里明确给出的 #编号（如未闭合伏笔 #2138），不要编造或按位置猜 id；其余用该 target 支持的 name/lookup/data.title 定位。op=add 不要写 id（写了也会被忽略，add 省略 id）。story_event 的 update/remove 只认 id（不能只写 name/lookup）。',
@@ -1397,7 +1448,9 @@ function canonChangesGuide() {
     '- character_knowledge：一律用 op=add，按 lookup.character（角色名）+ data.fact_key 自动匹配已有知识并合并、或新建；可写 fact_key/state（known/unknown/suspected/false_belief）/note/learned_chapter_index。',
     '- world_entry：add 需 data.title（或 name）；正文写 data.content；可写 title/content/keywords/priority/is_pinned/position。',
     '- term：add 需 data.title（或 name）；正文写 data.content；可写 title/content/tags/category_id。',
-    '- plotline：add 需 data.title（或 name）；内容写 data.summary；update/remove 用 name 或 data.title 定位（上下文只给剧情线标题，不写 id）；可写 title/kind（main/side）/summary/position。',
+    stage
+      ? `- plotline 仅允许 op=update，id=${stage}，data 只能含非空 summary。不得传 name 或 lookup，不得增删或重排剧情线。无必要时省略该项。`
+      : '- plotline：add 需 data.title（或 name）；内容写 data.summary；update/remove 用 name 或 data.title 定位（上下文只给剧情线标题，不写 id）；可写 title/kind（main/side）/summary/position。',
     '- foreshadow：add 需 data.summary（或 name）；update/remove/resolve 可用 id 或 name/summary；可写 summary/payload/foreshadow_status（open/resolved/dropped）/resolves_event_id（不要写 chapter_id）。',
     '- story_event：add 需 data.summary（或 name）；update/remove 必须顶层正整数 id；可写 kind/summary/payload/resolves_event_id（不要写 chapter_id）。',
     '- story_memory：只支持 add/update，用 data.summary 或 data.delta。',
@@ -1445,11 +1498,15 @@ export function buildBlueprintPrompt({
   // 没有目标的老计划/非 OCB 调用继续走原来的 3–6 条分支——那条路径的输出必须与收紧前
   // **逐字节相同**（sha256 断言守着），所以这里只做插值，不动任何既有字面量。
   const chapterGoal = String(chapter?.goal || '').trim()
+  const stage = run?.plan?.outline_mode ? plotlineNumber(chapter.plotline_id) : 0
   const beatsHint = chapterGoal ? '3-4' : '3-6'
   const beatsConstraint = chapterGoal ? '3–4' : '3–6'
   return [
     '你是长篇小说的结构编辑。只输出**一个** JSON 对象本身（不要解释、不要 Markdown 代码块、不要在 JSON 前后写任何文字）。',
-    canonActive
+    stage
+      ? 'JSON 结构：'+JSON.stringify({plotline_id:stage,goal:'本章目标（一句话）',beats:['起因','推进','转折'],
+          must_include:[],hook:'章末钩子',target_words:Number(chapter.target_words) || 2000,...(canonActive ? {canon_changes:[]} : {})})
+      : canonActive
       ? `JSON 结构：{"goal": "本章目标（一句话）", "beats": ["${beatsHint} 个必须发生的节拍"], "must_include": ["必须出现的情节点/物件/对话要点"], "hook": "章末钩子", "target_words": 数字, "canon_changes": [{"op": "add|update|remove|resolve", "target": "character|character_relation|character_knowledge|world_entry|term|plotline|foreshadow|story_event|story_memory", "id": 数字（仅 update/remove/resolve 定位已有实体；add 省略 id）, "name": "名称（按名称查找时填）", "lookup": {}, "data": {}, "reason": "为什么改", "evidence": "正文依据"}]}`
       : `JSON 结构：{"goal": "本章目标（一句话）", "beats": ["${beatsHint} 个必须发生的节拍"], "must_include": ["必须出现的情节点/物件/对话要点"], "hook": "章末钩子", "target_words": 数字}`,
     `约束：goal 不超过 80 字；beats ${beatsConstraint} 条、每条不超过 60 字；must_include 最多 5 条、每条不超过 40 字；hook 不超过 60 字。保持简短，这是规划不是正文。`,
@@ -1457,10 +1514,14 @@ export function buildBlueprintPrompt({
     ...(canonActive ? [
       '',
       '【题材内创作权限（自动生效，无需逐项确认）】',
-      '- 题材边界是唯一硬门槛：不得越过题材边界，也不得修改作品的题材边界本身。',
-      '- 题材内 AI 全权：可以新增/修改/删除角色设定与状态、增减角色（删除为归档）、改关系/知识边界/世界规则/词条/剧情线/伏笔（埋下/推进/回收）/事件/长期记忆；需要改设定时写入输出 JSON 的可选 canon_changes 数组（没有就写 []），每项给 reason 与 evidence。',
+      ...(stage ? [
+        '- 遵守题材与当前阶段边界。可选 canon_changes 数组只记录本章必要变更，每项给 op、target、data、reason 和 evidence。没有变更时返回 []。',
+      ] : [
+        '- 题材边界是唯一硬门槛：不得越过题材边界，也不得修改作品的题材边界本身。',
+        '- 题材内 AI 全权：可以新增/修改/删除角色设定与状态、增减角色（删除为归档）、改关系/知识边界/世界规则/词条/剧情线/伏笔（埋下/推进/回收）/事件/长期记忆；需要改设定时写入输出 JSON 的可选 canon_changes 数组（没有就写 []），每项给 reason 与 evidence。',
+      ]),
       '- canon_changes 的 id 只用于定位已有实体（update/remove/resolve，必须正整数）；op=add 不要写 id（写了也会被忽略），用 name/lookup/data 描述新实体。',
-      canonChangesGuide(),
+      canonChangesGuide(stage),
       '- 不得提前写后续章：后续章的转折、揭示、解决都不在本章规划或发生；canon_changes 只记录本章会发生的变更，不得为后续章提前埋设定或改状态。',
       `- 节拍上限不变：beats 控制在 ${BLUEPRINT_BEATS_MAX} 条以内；单章结构为 1 个主线推进 + 可选 0–1 个支线触点或日常闲笔、1 次转折、1 个章末钩子。`,
     ] : []),
@@ -1470,7 +1531,10 @@ export function buildBlueprintPrompt({
       '【本章边界（必须遵守）】',
       `- 本章目标（本章唯一要实现的）：${chapterGoal.slice(0, 600)}`,
       '- 不得提前实现后续章节的目标：后续章的转折、揭示、解决都不在本章发生。',
-      '- 大纲与剧情线摘要只用于避免矛盾（人名、地点、已发生事实），不是本章要写的内容。',
+      '- 当前阶段摘要界定可写范围，必须推进本章目标。上一章钩子与阶段目标冲突时服从当前阶段。未来阶段标题只用于避免矛盾，禁止提前展开。',
+      ...(chapter.must_include ? ['- 必含：'+chapter.must_include] : []),
+      ...(chapter.hook ? ['- 章末钩子：'+chapter.hook] : []),
+      ...(run?.plan?.outline_mode ? [`- 本章剧情线 ID 为 ${chapter.plotline_id}，蓝图顶层必须返回 plotline_id 数字。禁止新增、删除、改名或重排剧情线，只可用当前 ID 更新 summary。`] : []),
       canonActive
         ? `- 单章结构：1 个主线推进 + 可选 0–1 个支线触点或日常闲笔、1 次转折、1 个章末钩子；beats 控制在 ${BLUEPRINT_BEATS_MAX} 条以内。`
         : `- 单章只写 1 个主场景、1 次转折、1 个章末钩子；beats 控制在 ${BLUEPRINT_BEATS_MAX} 条以内。`,
@@ -1564,7 +1628,10 @@ export function buildProsePrompt({
       '【本章边界（必须遵守）】',
       `- 本章目标（本章唯一要写的）：${chapterGoal.slice(0, 600)}`,
       '- 只写本章目标：不得提前实现后续章节的目标，后续章的转折、揭示、解决都不在本章发生。',
-      '- 上下文里的大纲/剧情线摘要只用于避免矛盾（人名、地点、已发生事实），不是本章要写的内容。',
+      '- 当前阶段摘要界定可写范围，必须推进本章目标。上一章钩子与阶段目标冲突时服从当前阶段。未来阶段标题只用于避免矛盾，禁止提前展开。',
+      ...(chapter.must_include ? ['- 必含：'+chapter.must_include] : []),
+      ...(chapter.hook ? ['- 章末钩子：'+chapter.hook] : []),
+      ...(run?.plan?.outline_mode ? [`- 只写当前阶段的正文，不输出剧情线编号或蓝图字段。禁止改动剧情线结构。`] : []),
       canonActive
         ? '- 单章结构：1 个主线推进 + 可选 0–1 个支线触点或日常闲笔；1 次转折、1 个章末钩子。'
         : '- 单章只写 1 个主场景、1 次转折、1 个章末钩子。',
@@ -2046,7 +2113,7 @@ export function buildRepairPrompt({
   ].join('\n')
 }
 
-export function buildProposalPrompt({ text, chapter, wants, maxEvents = null, canonEnabled = false, factBlock = '' }) {
+export function buildProposalPrompt({ text, chapter, stage = 0, wants, maxEvents = null, canonEnabled = false, factBlock = '' }) {
   // 提示词里的数字必须与 parseProposalOutput 收到的 maxEvents 完全一致：
   // 两处各算一次，会把「按上限写满 → 校验却按更小的数拦」变成必然踩的坑。
   const cap = maxEvents === null || maxEvents === undefined
@@ -2072,9 +2139,11 @@ export function buildProposalPrompt({ text, chapter, wants, maxEvents = null, ca
     ...(wants.memory ? [] : ['本次运行未授权记忆提案：memory 返回空字符串。']),
     // 题材内设定变更（一键成书自动入账）：不受 events/memory 授权开关限制，但只记录正文确实发生的。
     ...(canonEnabled ? [
+      stage ? 'canon_changes 只记录正文已发生的变更。每项给 op、target、data、reason 和 evidence，剧情线遵守下面的专用规则。' :
       'canon_changes 是可选字段（可为空数组 []）：记录正文里**确实发生**的设定变更——角色新增/修改/删除归档与状态、角色关系、角色知识边界、世界规则/词条、剧情线、伏笔埋下与回收（op=resolve）、事件、长期记忆；op=add|update|remove|resolve，target=character|character_relation|character_knowledge|world_entry|term|plotline|foreshadow|story_event|story_memory；用 id 或 name/lookup 定位，data 写变更后内容（id 只用于 update/remove/resolve 定位已有实体且必须为正整数；op=add 不要写 id，用 name/lookup/data 描述新实体），每项必须给 reason 与 evidence（正文依据）。',
-      canonChangesGuide(),
+      canonChangesGuide(stage),
       'canon_changes 在题材边界内自动入账，不受 events/memory 授权开关影响；不得越过题材边界，不得提前写后续章；没有变更就返回 []。',
+      stage ? '只引用已知实体，禁止猜测编号。不得新增剧情线。' :
       '重要：update/remove/resolve 只能引用上下文中明确列出的既有实体（使用其完整名称或 id）；没有看到该实体就不要猜、不要写 update/remove/resolve——本章新出现的东西一律用 add（例如新伏笔/事件/词条用 add，不要用 update）。不确定时宁可不写这条 canon_change，不要编造实体名。',
     ] : []),
     // 事实账本（P0-1/Phase 2）：让状态抽取看到既有已入账事实（不是只摘本章）；空串不追加（旧提示词不变）。
@@ -2799,6 +2868,13 @@ export class AutopilotEngine {
         '上下文没有提供必达约束清单：拒绝在不知道硬约束的情况下生成')
     }
     // 宿主按权威状态（章契约 + 置顶世界规则）给出必达条目；引擎只负责"是否整条送达"。
+    if (run.plan?.outline_mode && (!plotlineNumber(chapterCtx.plotline_id) ||
+        (ctx.stage_info && plotlineNumber(ctx.stage_info.id)!==plotlineNumber(chapterCtx.plotline_id)))) {
+      throw new AutopilotBlock('OUTLINE_STAGE_MISMATCH',`第 ${planned.index} 章的当前挂靠与确认计划不一致。请核对剧情线后重新预检，本章尚未调用蓝图模型。`)
+    }
+    if (ctx.stage_info?.goal && !chapterCtx.goal) chapterCtx.goal = ctx.stage_info.goal
+    // 旧提示词构造器保持冻结；实际宿主在收到无目标的历史计划时仍给出章界。
+    if (ctx.stage_info && !chapterCtx.goal) chapterCtx.goal = `围绕《${chapterCtx.title || '本章'}》承接已发生事实，推进一个动作，禁止提前展开后续阶段。`
     const mandatory = ctx.mandatory
     const mandatoryItems = Array.isArray(mandatory.items) ? mandatory.items : []
     const mandatoryBlock = buildMandatoryBlock(mandatoryItems)
@@ -2817,6 +2893,8 @@ export class AutopilotEngine {
         manifest_layers: (ctx.manifest || []).length, sources: (ctx.sources || []).slice(0, 40),
         trimmed_layers: (ctx.manifest || []).filter((m) => Number(m.trimmed_chars) > 0 || Number(m.trimmed) > 0).map((m) => m.id).slice(0, 40),
         // 必达条目必须逐条可数：界面/审计要能回答"这一章硬约束有几条、有没有超长被降级"。
+        ...(ctx.memory_status ? {memory_status:ctx.memory_status} : {}),
+        ...(ctx.stage_info ? {plotline_id:ctx.stage_info.id,stage_diagnostic:ctx.stage_info.diagnostic} : {}),
         mandatory_required: mandatoryItems.length,
         mandatory_oversized: (mandatory.oversized || []).map((o) => ({ id: o.id, chars: o.chars })).slice(0, 20),
         mandatory_ids: mandatoryItems.map((i) => i.id).slice(0, 40),
@@ -2936,6 +3014,13 @@ export class AutopilotEngine {
     const recoveredPendingBp = Boolean(!reusedFromStep && stepBlueprint
       && ['RUNNING', 'INTERRUPTED', 'FAILED'].includes(String(bpStep?.status || '')))
     let blueprint = (reusedFromStep || recoveredPendingBp ? stepBlueprint : null) || this.#readBlueprint(meta)
+    if (blueprint && run.plan?.outline_mode) {
+      const checked = validateBlueprintScope({blueprint,plan:run.plan,planned:chapterCtx,prev:prevBrief})
+      if (!checked.ok) {
+        if (reusedFromStep || recoveredPendingBp) throw new AutopilotBlock('OUTLINE_STAGE_MISMATCH','恢复的蓝图未通过校验：'+(stageFailureText(checked) || checked.codes.join('、')),checked)
+        blueprint = null
+      }
+    }
     let freshBlueprint = false
     let bpCall = null
     // 断点恢复：从 BLUEPRINT step detail 取回 change_set_id 与草稿设定块，不重复建变更组、不重复计费。
@@ -2954,6 +3039,18 @@ export class AutopilotEngine {
       canonEnabled: canonActive,
     })
     const blueprintSystem = '你是长篇小说的结构编辑，只输出 JSON。'
+    // 只对本轮模型的新输出补全。旧蓝图可能来自其他挂靠，恢复时仍逐项验证。
+    const parseFresh = text => {
+      const live = ctx.stage_info
+      const trusted = run.plan?.outline_mode && live?.strict && live.diagnostic==='ok' &&
+        live.id===chapterCtx.plotline_id && run.plan.chapters.some(c=>c.chapter_id===chapterId && !c.skip && c.plotline_id===live.id)
+      const parsed = this.#parseBlueprint(text, trusted ? live.id : 0)
+      if (parsed.plotline_id_source==='verified_plan') {
+        this.#emit(runId,{type:'warning',status:this.store.getRun(runId).status,stage:'BLUEPRINT',chapter_id:chapterId,
+          message:`第 ${planned.index} 章蓝图漏填剧情线编号，已按确认计划与当前挂靠补入 #${live.id}，继续校验目标和设定变更。`})
+      }
+      return parsed
+    }
     if (!blueprint) {
       this.#stage(runId, 'BLUEPRINT', chapterId, `第 ${planned.index} 章：生成蓝图`)
       this.#assertMandatoryDelivery({ runId, chapterId, stage: 'BLUEPRINT', items: mandatoryItems, prompt: blueprintPrompt, system: blueprintSystem })
@@ -2966,12 +3063,12 @@ export class AutopilotEngine {
         maxTokens: 2600,
         reasoningEffort: 'off',
       })
-      blueprint = this.#parseBlueprint(bp.text)
+      blueprint = parseFresh(bp.text)
       // ── P4/P0-2 蓝图校验（纯函数，零调用：越界 + 回看上一章 + 数量/状态矛盾措辞）──
       // 无 goal 时不再整段跳过：仍做蓝图/上章事实校验；只有蓝图与目标都为空才 skipped。
       const scope = validateBlueprintScope({ blueprint, plan: run.plan, planned: chapterCtx, prev: prevBrief })
       if (!scope.ok) {
-        const hitText = scope.hits.length ? `；提前实现了第 ${scope.hits.map((h) => h.index).join('、')} 章的目标` : ''
+        const hitText = stageFailureText(scope) ? '，'+stageFailureText(scope) : scope.hits.length ? `；提前实现了第 ${scope.hits.map((h) => h.index).join('、')} 章的目标` : ''
         this.store.addDecision({
           runId, chapterId, decision: 'BLUEPRINT_SCOPE_RETRY',
           reason: `第 ${planned.index} 章蓝图未通过校验（${scope.codes.join('、')}${hitText}）：带【越界纠正】块重生 1 次`,
@@ -2991,16 +3088,18 @@ export class AutopilotEngine {
           maxTokens: 2600,
           reasoningEffort: 'off',
         })
-        const retriedBlueprint = this.#parseBlueprint(bpRetry.text)
+        const retriedBlueprint = parseFresh(bpRetry.text)
         const retriedScope = validateBlueprintScope({ blueprint: retriedBlueprint, plan: run.plan, planned: chapterCtx, prev: prevBrief })
         if (!retriedScope.ok) {
           // 二次仍越界 → 停下。这是方案里「暂停」的等价表达：沿用既有 BLOCKED + failure_code 机制，
           // **不新增状态机步骤**。
           // 文案必须**可执行**（C1 复核）：`run.plan` 在 createRun 时已冻结进 plan_json，向导在确认后
           // 就是 CONSUMED——"去改章节计划"没有任何端点能改到这次运行用的计划，所以只给两条真能走的路。
-          throw new AutopilotBlock('BLUEPRINT_OUT_OF_SCOPE',
+          throw new AutopilotBlock(retriedScope.codes.includes('OUTLINE_STAGE_MISMATCH') ? 'OUTLINE_STAGE_MISMATCH' : 'BLUEPRINT_OUT_OF_SCOPE',
             `第 ${planned.index} 章蓝图连续两次未通过校验（${retriedScope.codes.join('、')}）：已停止。`
-            + '要么点「重试」按同一份计划再试一次（模型采样可能不同），要么取消本次运行、重开向导把后续章目标写得更具体后重跑。',
+            + (stageFailureText(retriedScope)
+              ? stageFailureText(retriedScope)+'。本章未调用正文模型。重试沿用原计划，可能计费。'
+              : '要么点「重试」按同一份计划再试一次（模型采样可能不同），要么取消本次运行、重开向导把后续章目标写得更具体后重跑。'),
             {
               codes: retriedScope.codes,
               violations: retriedScope.violations,
@@ -3078,11 +3177,11 @@ export class AutopilotEngine {
               runId, chapterId, stage: 'BLUEPRINT', signal, retryIndex: 1,
               prompt: canonRetryPrompt, system: blueprintSystem, maxTokens: 2600, reasoningEffort: 'off',
             })
-            blueprint = this.#parseBlueprint(bpCanonRetry.text)
+            blueprint = parseFresh(bpCanonRetry.text)
             const canonScope = validateBlueprintScope({ blueprint, plan: run.plan, planned: chapterCtx, prev: prevBrief })
             if (!canonScope.ok) {
-              throw new AutopilotBlock('BLUEPRINT_OUT_OF_SCOPE',
-                `第 ${planned.index} 章蓝图的 canon_changes 校验失败后重生越界（${canonScope.codes.join('、')}）：已停止`,
+              throw new AutopilotBlock(canonScope.codes.includes('OUTLINE_STAGE_MISMATCH') ? 'OUTLINE_STAGE_MISMATCH' : 'BLUEPRINT_OUT_OF_SCOPE',
+                `第 ${planned.index} 章蓝图的 canon_changes 校验失败后重生越界（${canonScope.codes.join('、')}）：已停止`+stageFailureText(canonScope),
                 { codes: canonScope.codes, violations: canonScope.violations, hits: canonScope.hits })
             }
             await this.deps.saveBlueprint({ run: this.store.getRun(runId), chapterId, blueprint, targetWords: chapterCtx.target_words })
@@ -4263,7 +4362,7 @@ export class AutopilotEngine {
           extraction = await this.#callPaid({
             runId, chapterId, stage: 'STATE_PROPOSALS', signal,
             prompt: buildProposalPrompt({
-              text: prose, chapter: chapterCtx, wants, maxEvents: proposalCap,
+              text: prose, chapter: chapterCtx, stage:run.plan?.outline_mode ? chapterCtx.plotline_id : 0, wants, maxEvents: proposalCap,
               canonEnabled: canonActive, factBlock: factBlockText,
             }),
             system: '你是小说状态记录员，只输出 JSON。',
@@ -4518,6 +4617,8 @@ export class AutopilotEngine {
         } catch { /* 保留原有错误路径：首次非法 canon 不在纠正分支里掩盖 */ }
       }
       const canonChanges = Array.isArray(parsed.canon_changes) ? parsed.canon_changes : []
+      if (run.plan?.outline_mode && !permittedPlotlineChanges(canonChanges,chapterCtx.plotline_id))
+        throw new AutopilotBlock('OUTLINE_STAGE_MISMATCH','自动设定变更不得改动结构剧情线')
       const refs = []
       // 顶层多余元数据字段（如 note/notes/unused）：解析端已剥离，这里必须留痕（非静默），
       // 否则"模型输出漂移"在账本上会变成从没发生过；events/memory 本身原样按严格规则校验。
@@ -5177,7 +5278,7 @@ export class AutopilotEngine {
     }
   }
 
-  #parseBlueprint(text) {
+  #parseBlueprint(text, verifiedStage = 0) {
     let parsed = extractJson(text)
     // 有的模型会把单个蓝图包成 [{...}]。这不是"非法 JSON"，取第一个对象即可；
     // 但数组里没有对象（或返回纯文本）才算真的失败。
@@ -5207,7 +5308,14 @@ export class AutopilotEngine {
         })
       throw err
     }
+    // 明示的 null、0、非法值或其他阶段字段均不得自动改写为正确 ID。
+    const hasId = Object.hasOwn(parsed,'plotline_id')
+    const canFill = verifiedStage && !hasId && !['stage_id','stageId','plotlineId','plotline','stage'].some(k=>Object.hasOwn(parsed,k))
+      && typeof parsed.goal==='string' && parsed.goal.trim() && Array.isArray(parsed.beats)
+      && parsed.beats.some(b=>typeof b==='string' && b.trim())
     return {
+      ...(hasId ? {plotline_id:plotlineNumber(parsed.plotline_id)}
+        : canFill ? {plotline_id:verifiedStage,plotline_id_source:'verified_plan'} : {}),
       goal: String(parsed.goal || '').slice(0, 600),
       beats,
       must_include: Array.isArray(parsed.must_include) ? parsed.must_include.map((x) => String(x).slice(0, 300)).filter(Boolean).slice(0, 12) : [],

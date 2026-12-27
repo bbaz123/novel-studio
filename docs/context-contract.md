@@ -525,3 +525,44 @@ node scripts/test-one-click-book-ai-http.mjs # E20：手工路径短契约 200�
 - **不在上下文层/预算里**：`ai/context/layers.mjs` 的 `LAYERS`、`TOTAL_BUDGET`、`FLOOR`、`computeFloor` **均未改动**（15 层/26,000 预算/§三 下限数字逐值不变）；事实块是 OCB 引擎在 prompt 顶部额外携带的**固定块**（计入模型调用成本但不占上下文 26,000 字装配预算）。
 - **缺省兼容**：`loadFactLedger` 未接线或账本为空时 `factBlock = ''`，各提示词输出与旧调用**逐字节相同**（旧 sha 冻结断言只在 P0-2 生成端硬约束处有意更新并写明理由）；`trimmed_layers` / `CONTEXT` 审计字段（`sources` 读 `sourceId`、`layer_sources` 逐层 `sourceIds/bodyLength/emitted/dropped/truncated`）由宿主返回，见 `docs/one-click-book/ai-mode.md` §五「上下文 / canon / 状态接线」。
 - **提交前核对**：`checkFactsAgainstLedger` 在门禁阶段对正文做确定性核对（`FACT_LEDGER_CONFLICT`），事实账本本身同事务落 `ocb_fact_ledger`（见 ai-mode.md §五）。
+
+## 十一、已有作品的阶段编排与长期记忆
+
+### 11.1 挂靠和细纲
+
+章节编号从 1 开始，复用一键成书的卷、章、场景阅读顺序。同级按 `position, id` 排序。界面和运行计划使用相同编号。每章挂靠一条剧情线，主线和支线都能作为阶段。操作不重写正文。以下路径均相对于 `/api`。
+
+| 操作 | 接口 | 约束 |
+| --- | --- | --- |
+| 指定区间 | `POST /plotlines/bind-chapters` | 传 `work_id` 与 `items`，每项含 `plotline_id, from_index, to_index`，首尾均包含。拒绝跨书、重叠及越界 |
+| 按顺序分配 | `POST /plotlines/auto-bind-chapters` | 指定 `plotline_ids`，可选 `counts` 和章号范围。默认均分，余数从第一条起分配。`single` 用单个 `plotline_id` |
+| 恢复挂靠 | `POST /plotlines/restore-bindings` | 仅恢复本书最近登记的挂靠备份。核验作品、章节顺序及剧情线，拒绝客户端文件路径 |
+| 读取审核表 | `GET /one-click-book/works/:workId/chapter-plan` | 返回剧情线、实际区间和章节行。优先取细纲目标，缺失时取生效契约的目标 |
+| 估算及生成 | `POST /one-click-book/works/:workId/chapter-plan/generate` | `chapter_indexes` 指定章节，`plotline_ids` 限制阶段。先取报价，再携带 `quote` 确认。价格未知或超预算时阻断 |
+| 应用选中行 | `POST /novel/chapter-plan/apply` | 只改 `goal, must_include, hook`，保留其他字段。`force: true` 允许覆盖，`clear: true` 清除这三项，契约不变 |
+
+默认预览。正式写入传 `dry_run: false`，覆盖挂靠、恢复、应用细纲与调用生成须同时传 `confirmed: true`。挂靠默认 `fill-empty`。界面回传预览指纹，细纲回传原值和绑定以检查并发变化。挂靠及细纲写入前在数据目录的 `backups/` 留存 JSON，数据库更新在同一事务内完成。
+
+阶段＋里程碑模式和逐章细纲模式都可审核候选。每块最多 12 章，分块不跨阶段，每次最多 24 块。12 个连续阶段各 20 章时共 24 块。待审核候选保存在当前页面内，刷新前请先应用。续跑可只提交 `missing`，落库后默认跳过有目标的章节。弧线模式按阶段和位置临时推导目标，不改细纲。
+
+### 11.2 写作边界
+
+已有作品界面显式选择模式，未完成挂靠或缺少必要目标时预检返回 `NEEDS_OUTLINE_PLAN`。旧客户端既未指定模式又无剧情线时保留历史流程。确认时将有效挂靠和非空目标写入计划。运行中以计划与本书绑定校验阶段，阶段进度取自提交记录。蓝图明显偏离时纠正一次，仍不符则以 `OUTLINE_STAGE_MISMATCH` 阻断正文。自动剧情线变更限于当前绑定线的摘要。
+
+预检只针对本次待写章节，按阅读顺序列出挂靠缺口、阶段断点和缺目标的章号。弧线模式允许用非空阶段摘要推导缺失目标。若已有目标但阶段摘要缺失，或多章目标重复，会提示核对，允许接受警告后继续。
+
+阶段模式的蓝图 JSON 示例包含当前剧情线的数字编号。只有新生成的蓝图完全省略编号、目标和节拍有内容，且服务端已核对当前挂靠和确认计划时，才可补入编号并记录事件。显式空值、非法编号、错误编号和旧蓝图均不自动纠正编号。补号后仍检查跨阶段目标、后续章独有情节、上一章动作重演、节拍和设定变更。蓝图和状态提案对剧情线只允许按当前 ID 更新非空摘要。
+
+阻断时显示章序、数据库 ID、计划阶段与目标。阶段错误重试前核对章节顺序、挂靠和尚未提交的细纲。发现变化返回 `OUTLINE_PLAN_CHANGED`，不发起模型调用。若要使用修改后的编排，请取消旧运行，重新打开已有作品向导检测并确认。旧运行的通用错误码无法还原当时的具体模型输出。
+
+大纲层优先显示阶段进度、故事基石和当前阶段摘要（最多 1200 字），总上限 2800 字。其他阶段只展示标题。已有作品的未来章节不展示目标或摘要。旧新书向导保留同阶段相邻目标预览。缺少 `chapterPlan` 的调用保留原装配规则。
+
+### 11.3 记忆、同步与回看
+
+- `GET /novel/story_memory` 返回 `source, degraded, pending, ov_available, last_sync`。`through_chapter_index` 是从 0 开始的含末章索引，`-1` 表示第一章之前。自动写作按章前读取，编辑器可使用当前稿。
+- 手改、压缩、采纳提案、导入和回滚都由 `memory-store.js` 写入本地摘要、分段、最近 200 个版本和待同步令牌。事务提交后异步同步 `long-memory.md`。同一作品合并为一条待同步状态。失败后在下次读取或约 45 秒一次的轮询中重试。禁用 OV 时不发出请求。
+- 有待同步内容时本地优先。无待同步内容时远端有效值回填缓存，不增加版本。远端缺失或占位为空时可从本地补写。读取等待上限 2 秒。序列化结果超过 40000 字符时保留完整本地内容和待同步状态，需缩短摘要后再同步。
+- 连续同线构成一个窗口，未挂靠区间每 10 章一个窗口。逐章增量保留已结束段。回看只使用段尾已写且章节顺序匹配的段。整篇摘要均分时无法确定每条事实的时间，跨窗口批次会记录覆盖终点，在该终点之前隐藏整批。
+- 压缩召回限定本书并过滤超前章节、未来阶段、归档角色、噪声及重复记忆。单条最多 400 字，合计最多 2400 字。无可用召回时复用原压缩提示词。自动压缩仍默认关闭。日志可查 `memory_store_read`、`memory_store_reconcile`、`compress_recall`。
+
+离线回归入口为 `node .p1-baseline/test-memory-store.mjs` 和 `node .p1-baseline/test-outline-integration.mjs`。前者模拟 OV，后者运行临时数据库及本地模拟模型。两者均已加入 `scripts/ci-offline-checks.mjs`。真实索引延迟及真实模型效果需单独验证。

@@ -246,6 +246,8 @@ function runCheck(cmd) {
 export const CHECKS = [
   { name: '装配器单元测试（边界与溢出分支）', cmd: ['.p1-baseline/test-assembler.mjs'], why: '上下文装配的唯一入口' },
   { name: '上下文清单/完整性/溯源（含阴性对照）', cmd: ['.p1-baseline/test-context-manifest.mjs'], why: '清单必须与真实发送的上下文一致' },
+  { name: '长期记忆主本与阶段窗口', cmd: ['.p1-baseline/test-memory-store.mjs'], why: '离线写入和异步恢复不可相互覆盖，未来记忆不得提前进入上下文' },
+  { name: '已有作品阶段编排与离线提交', cmd: ['.p1-baseline/test-outline-integration.mjs'], why: '240 章分配、重试、阶段切换与自动提交需要通过隔离 HTTP 验证' },
   { name: '记忆压缩提示词输入（含阴性对照）', cmd: ['.p1-baseline/test-memory-compress-prompt.mjs'], why: '压缩输入不得只剩标题' },
   { name: '记忆压缩零损失护栏', cmd: ['.p1-baseline/test-memory-compress-guard.mjs'], why: '实体覆盖率下限' },
   { name: '模型自压缩的零损失护栏', cmd: ['.p1-baseline/test-agent-memory-guard.mjs'], why: '人设/工具描述同源' },

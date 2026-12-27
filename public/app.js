@@ -1350,6 +1350,8 @@ async function loadWorkData(force = false) {
   ]);
   // F-02：并行加载期间作品可能已切换，丢弃过期结果，避免旧作品数据覆盖新作品状态。
   if (state.workId !== workId) return;
+  // 并行刷新失败时不能把错误对象装成章节列表，否则仍在编辑的本地快照会失去保存基线。
+  if (!Array.isArray(chapters)) return;
   Object.assign(state, {
     work, volumes, plotlines, chapters, categories, terms,
     characters, relations, plotlineCharacters, worldEntries, apiConfigs,
@@ -3769,6 +3771,163 @@ async function saveBibleSection(section) {
   }
 }
 
+// 大纲、细纲和一键成书预检复用同一个审核窗口。候选按作品隔离，失败重试只补缺。
+const outlineDrafts = new Map();
+async function openOutlineBatch(workId, tab='bind', afterSave=null) {
+  const id = Number(workId);
+  const url = `/one-click-book/works/${id}/chapter-plan`;
+  const {lines,rows,ranges} = await api(url);
+  if (!rows.length) return toast('请先创建章节','error');
+  const draft = outlineDrafts.get(id) || new Map();
+  outlineDrafts.set(id,draft);
+  const names = new Map(lines.map(l=>[l.id,l.title]));
+  const textOf = rs => rs.map(r=>`${names.get(r.id) || '未挂靠'} · ${r.from}–${r.to} 章`).join('　');
+  const details = tab==='detail';
+  for (const c of rows) {
+    const old = draft.get(c.chapter_id);
+    if (old && (old.original!==c.original || old.plotline_id!==c.plotline_id)) draft.delete(c.chapter_id);
+  }
+  const value = c => draft.get(c.chapter_id) || c;
+  const stats = () => `共 ${lines.length} 条剧情线　已挂靠 ${rows.filter(c=>c.plotline_id).length}/${rows.length}　有目标 ${rows.filter(c=>c.goal).length}/${rows.length}`;
+  const controls = details ? `
+    <div class="row" style="flex-wrap:wrap">
+      <select id="ob-mode"><option value="milestone">阶段＋里程碑</option><option value="arc">弧线模式</option><option value="detail">逐章细纲</option></select>
+      <select id="ob-filter"><option value="all">全部</option><option value="unbound">未挂靠</option><option value="empty">无目标</option><option value="draft">待审核</option></select>
+      <label><input type="checkbox" id="ob-force">允许覆盖已有字段</label>
+      <button class="btn secondary" data-ob="bind">批量挂靠</button>
+    </div>
+    <details id="ob-miles"><summary>按阶段填写里程碑（可选，每阶段 2–4 个转折点）</summary>
+      ${lines.map(l=>`<label>${esc(l.title)}<textarea data-line="${l.id}" rows="2" maxlength="600"></textarea></label>`).join('')}</details>
+    <p id="ob-arc" hidden>在一键成书预检选择「弧线模式」，按阶段摘要和章内位置临时推导目标，无需批量生成。</p>
+    <p class="muted">勾选需要生成或应用的章节。编辑行会自动勾选，未应用的候选保留到本页刷新。</p>
+    <div style="max-height:45vh;overflow:auto"><table style="width:100%;min-width:740px"><thead style="position:sticky;top:0;background:var(--panel,#fff);z-index:1">
+    <tr><th><input type="checkbox" id="ob-all" aria-label="选择筛选结果"></th><th>章节</th><th>剧情线</th><th>目标</th><th>必含点</th><th>章末钩子</th><th>状态</th></tr></thead><tbody id="ob-table"></tbody></table></div>` :
+    `<p>${esc(textOf(ranges))}</p>
+    <div class="row" style="flex-wrap:wrap"><select id="ob-method"><option value="avg">按顺序平均分配</option><option value="count">按章节数分配</option><option value="single">单线 / 挂主线</option></select>
+    <select id="ob-single" hidden>${lines.map(l=>`<option value="${l.id}">${l.kind==='main'?'主线':'支线'} · ${esc(l.title)}</option>`).join('')}</select>
+    <label><input type="checkbox" id="ob-over">覆盖原挂靠</label></div>
+    <div id="ob-lines" style="max-height:33vh;overflow:auto">${lines.map((l,i)=>`<div class="row">
+      <label class="grow"><input type="checkbox" data-id="${l.id}" checked> ${esc(l.title)}</label>
+      <input type="number" min="0" data-count="${l.id}" value="${Math.floor(rows.length/lines.length)+Number(i<rows.length%lines.length)}" style="width:88px" aria-label="章节数" disabled> 章</div>`).join('')}</div>
+    <p class="muted">只分配已勾选的剧情线。默认保留已有挂靠，预览后再写入。</p>`;
+  const button = (op,label,type='secondary') => `<button class="btn small ${type}" data-ob="${op}">${label}</button>`;
+  openModal({title:details?'细纲批量审核':'剧情线批量挂靠',large:true,body:`<div id="outline-batch">
+    <p><b>${stats()}</b></p><div class="row">范围 <input type="number" id="ob-from" min="1" value="1" style="width:84px"> 至
+    <input type="number" id="ob-to" min="1" max="${rows.length}" value="${rows.length}" style="width:84px"> 章</div>
+    ${controls}<p id="ob-result" role="status" style="white-space:pre-wrap"></p>
+    <div class="row" style="flex-wrap:wrap">${details ?
+      button('generate','估价并生成 / 续跑')+button('clear','清空选中','danger')+button('apply','应用选中','primary') :
+      button('restore','恢复上次挂靠')+button('preview','预览分配')+button('save','应用挂靠','primary')}</div></div>`});
+  const root = $('#outline-batch');
+  const get = k => root.querySelector('#ob-'+k);
+  const note = message => {get('result').textContent=message;};
+  const selected = new Set(rows.filter(c=>draft.has(c.id || c.chapter_id)).map(c=>c.index));
+  const visible = () => rows.filter(c=>c.index>=Number(get('from').value) && c.index<=Number(get('to').value) &&
+    ({all:true,unbound:!c.plotline_id,empty:!value(c).goal,draft:draft.has(c.chapter_id)})[get('filter').value]);
+  function table() {
+    const list = visible();
+    get('all').checked = !!list.length && list.every(c=>selected.has(c.index));
+    get('table').innerHTML = list.map(c=>`<tr data-index="${c.index}">
+      <td><input type="checkbox" aria-label="选择第${c.index}章" ${selected.has(c.index)?'checked':''}></td>
+      <td>${c.index} · ${esc(c.title)}</td><td>${esc(names.get(c.plotline_id) || '未挂靠')}</td>
+      ${['goal','must_include','hook'].map(k=>`<td><textarea data-key="${k}" rows="2" style="min-width:115px;width:100%">${esc(value(c)[k] || '')}</textarea></td>`).join('')}
+      <td>${draft.has(c.chapter_id)?'待审核':!c.plotline_id?'未挂靠':c.goal?'已有目标':'无目标'}</td></tr>`).join('');
+  }
+  if (details) table();
+  else root.querySelector('[data-ob="save"]').disabled=true;
+  let preview = null;
+  root.oninput = e => {
+    if (!details) { preview=null; root.querySelector('[data-ob="save"]').disabled=true; note(''); return; }
+    const tr = e.target.closest('tr[data-index]');
+    if (!tr) return;
+    const i = Number(tr.dataset.index), c=rows[i-1];
+    if (e.target.dataset.key) {
+      draft.set(c.chapter_id,{...value(c),[e.target.dataset.key]:e.target.value});
+      tr.querySelector('input').checked=true;
+      tr.lastElementChild.textContent='待审核';
+    }
+    if (tr.querySelector('input').checked) selected.add(i); else selected.delete(i);
+  };
+  root.onchange = e => {
+    if (!details) {
+      const method = get('method').value;
+      get('single').hidden = method!=='single';
+      get('lines').hidden = method==='single';
+      root.querySelectorAll('[data-count]').forEach(el=>{el.disabled=method!=='count';});
+    } else if (!e.target.closest('tr[data-index]') && !e.target.dataset.line) {
+      if (e.target===get('all')) for (const c of visible()) get('all').checked ? selected.add(c.index) : selected.delete(c.index);
+      get('miles').hidden=get('mode').value!=='milestone';
+      get('arc').hidden=get('mode').value!=='arc';
+      root.querySelector('[data-ob="generate"]').disabled=!get('arc').hidden;
+      table();
+    }
+  };
+  const post = (path,body) => api(path,{method:'POST',body:{work_id:id,...body},timeout:3600000});
+  let busy=false;
+  root.onclick = async e => {
+    const op = e.target.closest('[data-ob]')?.dataset.ob;
+    if (!op || busy) return;
+    busy=true;
+    try {
+      if (op==='bind') return await openOutlineBatch(id,'bind',afterSave);
+      let result;
+      if (op==='preview') {
+        const method=get('method').value;
+        const chosen=[...root.querySelectorAll('[data-id]:checked')].map(el=>Number(el.dataset.id));
+        const body={from_index:Number(get('from').value),to_index:Number(get('to').value),
+          mode:get('over').checked?'overwrite':'fill-empty',plotline_ids:method==='single'?[Number(get('single').value)]:chosen,
+          ...(method==='count'?{counts:chosen.map(n=>Number(root.querySelector(`[data-count="${n}"]`).value))}:{})};
+        const rev=await post('/plotlines/auto-bind-chapters',{...body,dry_run:true});
+        preview={...body,fingerprint:rev.fingerprint};
+        note(`预计变更 ${rev.updated} 章，冲突 ${rev.conflicts.length} 章，未挂靠 ${rev.unassigned} 章\n${textOf(rev.ranges)}`);
+        root.querySelector('[data-ob="save"]').disabled=!rev.updated;
+        return;
+      }
+      if (op==='save' || op==='restore') {
+        if (op==='save' && !preview) return;
+        if (!confirm(op==='restore'?'确定用上次备份恢复整本书的挂靠？':preview.mode==='overwrite'?'将覆盖选中范围内的原挂靠，确认继续？':'只填补空白挂靠，确认应用？')) return;
+        result=await post('/plotlines/'+(op==='save'?'auto-bind-chapters':'restore-bindings'),{...preview,dry_run:false,confirmed:true});
+      } else {
+        const list=visible().filter(c=>selected.has(c.index));
+        if (!list.length) return note('请先勾选章节，可用表头全选当前筛选范围。');
+        const force=get('force').checked;
+        if (op==='generate') {
+          const todo=list.filter(c=>!draft.has(c.chapter_id) && (force || !c.goal));
+          if (!todo.length) return note('所选章节已补齐或已有待审核内容。');
+          const milestones={};
+          if (get('mode').value==='milestone') root.querySelectorAll('[data-line]').forEach(el=>{milestones[el.dataset.line]=el.value;});
+          const body={chapter_indexes:todo.map(c=>c.index),force,milestones,max_chapters:Math.min(500,todo.length)};
+          const q=await post(url+'/generate',{...body,dry_run:true});
+          const estimate=`${q.model} · ${q.blocks} 次调用，预计费用上限 ${q.estimated_cost==null?'未知':'¥'+q.estimated_cost.toFixed(4)}`;
+          note(estimate);
+          if (q.estimated_cost==null || !q.blocks || !confirm(estimate+'\n确认调用 AI？生成结果仅供预览。')) return;
+          note('正在生成，请勿关闭或刷新…');
+          const out=await post(url+'/generate',{...body,dry_run:false,quote:q.quote,confirmed:true});
+          for (const c of out.candidates) if (!draft.has(c.chapter_id)) draft.set(c.chapter_id,c);
+          get('filter').value='all';
+          table();
+          note(`新增 ${out.candidates.length} 条待审核，仍缺 ${out.missing.length} 条。${out.errors[0]?.error || ''}${out.missing.length?' 可再次点击生成续跑。':''}`);
+          return;
+        }
+        const clear=op==='clear';
+        const changes=clear?list:list.filter(c=>draft.has(c.chapter_id));
+        if (!changes.length) return note('请先生成或编辑待审核的细纲。');
+        if (!clear && !force && changes.some(c=>c.goal)) return note('已选中有目标的行。请取消勾选或明确允许覆盖。');
+        if (!confirm(`确认${clear?'清空':force?'覆盖':'应用'} ${changes.length} 章的目标、必含点和钩子？其他字段保留。`)) return;
+        result=await post('/novel/chapter-plan/apply',{items:changes.map(value),clear,force,confirmed:true,dry_run:false});
+        changes.forEach(c=>draft.delete(c.chapter_id));
+      }
+      toast(`已更新 ${result.updated} 章，备份已保存。`,'success');
+      if (root.isConnected) closeModal();
+      if (Number(state.workId)===id) {state.detailDraft=null; state.detailDraftChapterId=null; await loadWorkData(true);}
+      if (afterSave) await afterSave(); else if (Number(state.workId)===id) await render();
+    } catch (err) {note(err.message);}
+    finally {busy=false;}
+  };
+}
+window.NovelStudioOutlineBatch = openOutlineBatch;
+
+
 async function renderOutline(content) {
   const o = parseOutlineJson(state.work);
   const plotlines = state.plotlines || [];
@@ -3778,6 +3937,16 @@ async function renderOutline(content) {
   const mainLines = plotlines.filter((p) => p.kind === 'main');
   const sideLines = plotlines.filter((p) => p.kind !== 'main');
 
+  const stageRanges = new Map();
+  if (plotlines.length && chapters.length) {
+    const id = state.workId;
+    const projection = await api(`/one-click-book/works/${id}/chapter-plan`).catch(()=>null);
+    if (id!==state.workId) return;
+    for (const range of projection?.ranges || []) {
+      if (!stageRanges.has(range.id)) stageRanges.set(range.id,[]);
+      stageRanges.get(range.id).push(`第${range.from}–${range.to}章`);
+    }
+  }
   const plotCard = (p) => {
     const nodes = chapters
       .filter((c) => c.plotline_id === p.id && !c.parent_id)
@@ -3785,7 +3954,7 @@ async function renderOutline(content) {
     return `<div class="card bible-plot-card">
       <div class="row" style="align-items:center">
         <span class="chip ${p.kind === 'side' ? 'warn' : ''}">${p.kind === 'side' ? '支线' : '主线'}</span>
-        <b class="grow">${esc(plotlineDisplayTitle(p))}</b>
+        <b class="grow">${esc(plotlineDisplayTitle(p))}</b><span class="chip">${esc(stageRanges.get(p.id)?.join("、") || "未挂靠")}</span>
         <button class="btn small secondary" data-action="edit-plotline" data-id="${p.id}">编辑</button>
         <button class="btn small danger" data-action="delete-plotline" data-id="${p.id}">删</button>
       </div>
@@ -3855,6 +4024,7 @@ async function renderOutline(content) {
         <section class="bible-sec" id="bible-plot">
           <div class="bible-sec-head"><span class="k">05</span><h2>剧情线</h2>${helpDot('plotline')}<span class="grow"></span>
             <span class="chip">大纲的一部分</span>
+            <button class="btn small" data-action="outline-batch">批量挂靠</button>
             <button class="btn small secondary" data-action="plotline-health">剧情线体检</button>
             <button class="btn small secondary" data-action="ai-gen-plotlines-new">AI 生成</button>
             <button class="btn small" data-action="new-plotline">＋ 新建</button>
@@ -3887,7 +4057,7 @@ function parseDetailJson(chapter) {
   const str = (v) => String(v ?? '');
   const num = (v) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : 0; };
   return {
-    pov: str(raw.pov), time_place: str(raw.time_place), core_event: str(raw.core_event),
+    must_include:str(raw.must_include), pov: str(raw.pov), time_place: str(raw.time_place), core_event: str(raw.core_event),
     goal: str(raw.goal), conflict: str(raw.conflict), turn: str(raw.turn),
     reveal: str(raw.reveal), foreshadow: str(raw.foreshadow), emotion: str(raw.emotion),
     hook: str(raw.hook), target_words: num(raw.target_words ?? chapter?.target_words),
@@ -3942,7 +4112,8 @@ function readDetailForm() {
 }
 
 async function saveChapterDetail(chapterId) {
-  const d = readDetailForm();
+  const chapter = state.chapters.find(c=>Number(c.id)===Number(chapterId));
+  const d = {...JSON.parse(chapter?.detail_json || '{}'),...readDetailForm()};
   const saved = await api(`/chapters/${chapterId}`, { method: 'PUT', body: { detail_json: JSON.stringify(d), target_words: d.target_words || 0 } });
   upsertState('chapters', saved);
   state.detailDraft = d;
@@ -4083,7 +4254,8 @@ function detailEditorHtml(chapter) {
         <div class="muted" style="font-size:13px">${esc(volume?.title || '未分卷')} · 本章推进</div>
       </div>
       <div class="grow"></div>
-      <button class="btn small secondary" data-action="ai-fill-detail" data-id="${chapter.id}">AI 生成细纲</button>
+      <button class="btn small secondary" data-action="detail-batch">批量细纲</button>
+      <button class="btn small secondary" data-action="ai-fill-detail"  data-id="${chapter.id}">AI 生成细纲</button>
       <button class="btn small" data-action="save-chapter-detail" data-id="${chapter.id}">保存</button>
     </div>
     <div class="detail-meta">
@@ -9291,7 +9463,8 @@ async function renderMemory(content) {
           <button class="btn small" data-action="save-story-memory">保存记忆</button>
         </div>
       </div>
-      <textarea id="story-memory-input" rows="8" placeholder="记录已经发生的重要剧情、伏笔、角色状态变化，AI 写作时会自动带入。"></textarea>
+      <div id="memory-source" class="muted" aria-live="polite"></div>
+      <textarea id="story-memory-input"  rows="8" placeholder="记录已经发生的重要剧情、伏笔、角色状态变化，AI 写作时会自动带入。"></textarea>
       <div class="muted mt-8">这条记忆与正文写作、AI 上下文联动，保存后会在 AI 写作时作为长期记忆传入。</div>
       <div id="memory-auto-compress" class="mt-8"></div>
     </div>
@@ -9314,11 +9487,19 @@ async function renderMemory(content) {
   loadMemoryAutoCompress();
 }
 
+function showMemorySource(data) {
+  const target=$('#memory-source');
+  if (!target || !data) return;
+  const source=data.source==='openviking'?'OpenViking':data.degraded?'本地离线副本':'本地副本';
+  target.innerHTML=`<span class="chip">${source}</span> 待同步 ${Number(!!data.pending)} 条 · 最近同步 ${esc(data.last_sync ? new Date(data.last_sync).toLocaleString() : '暂无')}${data.degraded?' · 可继续写作，连接恢复后自动同步。':''}`;
+}
 async function loadStoryMemory() {
   const el = $('#story-memory-input');
   if (!el) return;
   try {
     const data = await api(`/story_memory?work_id=${state.workId}`);
+    if (el!==$('#story-memory-input')) return;
+    showMemorySource(data);
     el.value = data.summary || '';
   } catch (_) { /* 忽略加载失败 */ }
   refreshProposalBadge();
@@ -9384,7 +9565,8 @@ async function saveStoryMemory() {
   const el = $('#story-memory-input');
   if (!el) return;
   try {
-    await api('/story_memory', { method: 'PUT', body: { work_id: state.workId, summary: el.value } });
+    const saved = await api('/story_memory', { method: 'PUT', body: { work_id: state.workId, summary: el.value } });
+    if (el===$('#story-memory-input')) showMemorySource(saved.memory_status);
     toast('长期记忆已保存', 'success');
   } catch (e) {
     toast('保存失败：' + e.message, 'error');
@@ -23317,6 +23499,11 @@ async function handleAction(action, actionEl, e) {
         await render();
         break;
       }
+
+      case 'outline-batch':
+      case 'detail-batch':
+        await openOutlineBatch(state.workId, action==='outline-batch'?'bind':'detail');
+        break;
 
       case 'new-plotline':
         openPlotlineModal();

@@ -118,6 +118,58 @@
     return data
   }
 
+  // 剧情线批量操作属于主 API 路由，不在 /api/one-click-book 命名空间。
+  // 统一走这一层，服务端缺路由时给作者可理解的提示，而不是抛出 undefined 函数错误。
+  async function coreApi(method, path, body, { timeout = 45000 } = {}) {
+    const res = await fetch('/api' + path, {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(timeout),
+    })
+    const text = await res.text()
+    let data = null
+    try { data = JSON.parse(text) } catch { data = null }
+    if (!res.ok) {
+      const err = new Error((data && (data.error || data.message)) || `请求失败（HTTP ${res.status}）`)
+      err.code = data && data.code
+      err.status = res.status
+      throw err
+    }
+    return data
+  }
+
+  async function outlineBatch(workId, action, after) {
+    const id = Number(workId) || 0
+    if (!id) throw new Error('缺少作品编号，无法处理章节编排')
+    if (action === 'bind') {
+      const preview = await coreApi('POST', '/plotlines/auto-bind-chapters', { work_id: id, dry_run: true })
+      const count = Number(preview?.updated || preview?.chapters || 0)
+      if (!count) {
+        notice('当前没有需要挂靠的章节，已重新检测。', 'info')
+      } else if (window.confirm(`将按现有剧情线顺序挂靠 ${count} 章。已有挂靠不会覆盖，是否应用？`)) {
+        await coreApi('POST', '/plotlines/auto-bind-chapters', { work_id: id, dry_run: false, fingerprint: preview.fingerprint })
+        notice(`已挂靠 ${count} 章，正在重新检测。`, 'success')
+      } else {
+        return
+      }
+    } else {
+      const preview = await api('POST', `/works/${encodeURIComponent(id)}/chapter-plan/generate`, { work_id: id, dry_run: true })
+      const blocks = Number(preview?.blocks) || 0
+      if (!blocks) {
+        notice('本次范围没有缺失目标，不会调用模型。', 'info')
+      } else if (window.confirm(`本次将分 ${blocks} 批生成章节目标，可能产生模型费用。是否继续？`)) {
+        await api('POST', `/works/${encodeURIComponent(id)}/chapter-plan/generate`, {
+          work_id: id, dry_run: false, confirmed: true, quote: preview.quote,
+        })
+        notice('章节目标已生成，正在重新检测。', 'success')
+      } else {
+        return
+      }
+    }
+    if (typeof after === 'function') await after()
+  }
+
   function rememberWizard(id) { try { localStorage.setItem(LS_WIZ, id) } catch (_) {} }
   function rememberRun(id) { try { localStorage.setItem(LS_RUN, id) } catch (_) {} }
   function forgetAll() { try { localStorage.removeItem(LS_WIZ); localStorage.removeItem(LS_RUN) } catch (_) {} }
@@ -804,21 +856,29 @@
     }
     const items = pre.items
     const groups = [['metadata', '基础信息'], ['structure', '结构'], ['settings', '设定'], ['story', '剧情与故事状态'], ['ai', 'AI 与工具'], ['plan', '计划']]
+    const renderCheckItem = (i) => `
+      <div class="ocbv-check-row ${i.status === 'BLOCK' ? 'bad' : i.status === 'WARNING' ? 'warn' : 'ok'}">
+        <div class="ocbv-check-title">${statusChip(i.status)} <strong>${esc(i.label)}</strong><span class="ocbv-muted">${esc(i.severity || '')}${i.est_calls ? ` · 预计 ${i.est_calls} 次调用` : ''}${i.needs_confirm ? ' · 需确认' : ''}</span></div>
+        <div>${esc(i.message || '')}</div>
+        ${i.suggestion ? `<div class="ocbv-muted">建议：${esc(i.suggestion)}</div>` : ''}
+        <div class="ocbv-check-actions">
+          ${i.fill && !String(i.fill.kind).startsWith('suggest_') ? `<button class="btn small secondary" data-ocbv="fill" data-action="${esc(i.fill.kind)}">${esc(i.fill.label)}</button>` : ''}
+          ${i.fill && String(i.fill.kind).startsWith('suggest_') ? `<button class="btn small secondary" data-ocbv="suggest" data-kind="${esc(String(i.fill.kind).replace('suggest_', ''))}">${esc(i.fill.label)}</button>` : ''}
+          ${i.jump ? `<button class="btn small ghost" data-ocbv="goto-step-name" data-step-name="${esc(i.jump)}">去补齐：${esc(jumpTitle(i.jump))}</button>` : ''}
+        </div>
+      </div>`
+    // 预检首先回答“现在能不能开始”和“我该先做什么”。通过项保留在页面中，默认收起，
+    // 避免 30 多条绿色结果把真正的阻塞项推到屏幕下方。
     const groupHtml = groups.map(([key, label]) => {
       const list = items.filter((i) => i.group === key)
       if (!list.length) return ''
-      return `<h3>${esc(label)}</h3>
-        <div class="ocbv-checks">${list.map((i) => `
-          <div class="ocbv-check-row ${i.status === 'BLOCK' ? 'bad' : i.status === 'WARNING' ? 'warn' : 'ok'}">
-            <div class="ocbv-check-title">${statusChip(i.status)} <strong>${esc(i.label)}</strong><span class="ocbv-muted">${esc(i.severity || '')}${i.est_calls ? ` · 预计 ${i.est_calls} 次调用` : ''}${i.needs_confirm ? ' · 需确认' : ''}</span></div>
-            <div>${esc(i.message || '')}</div>
-            ${i.suggestion ? `<div class="ocbv-muted">建议：${esc(i.suggestion)}</div>` : ''}
-            <div class="ocbv-check-actions">
-              ${i.fill && !String(i.fill.kind).startsWith('suggest_') ? `<button class="btn small secondary" data-ocbv="fill" data-action="${esc(i.fill.kind)}">${esc(i.fill.label)}</button>` : ''}
-              ${i.fill && String(i.fill.kind).startsWith('suggest_') ? `<button class="btn small secondary" data-ocbv="suggest" data-kind="${esc(String(i.fill.kind).replace('suggest_', ''))}">${esc(i.fill.label)}</button>` : ''}
-              ${i.jump ? `<button class="btn small ghost" data-ocbv="goto-step-name" data-step-name="${esc(i.jump)}">去补齐：${esc(jumpTitle(i.jump))}</button>` : ''}
-            </div>
-          </div>`).join('')}</div>`
+      const attention = list.filter((i) => i.status !== 'PASS')
+      const passed = list.filter((i) => i.status === 'PASS')
+      return `<section class="ocbv-check-group">
+        <h3>${esc(label)} <span class="ocbv-group-count">${attention.length ? `待处理 ${attention.length}` : `全部通过 ${passed.length}`}</span></h3>
+        ${attention.length ? `<div class="ocbv-checks">${attention.map(renderCheckItem).join('')}</div>` : '<p class="ocbv-muted ocbv-group-clear">这一组没有需要处理的项目。</p>'}
+        ${passed.length ? `<details class="ocbv-pass-details"><summary>查看已通过项目（${passed.length}）</summary><div class="ocbv-checks">${passed.map(renderCheckItem).join('')}</div></details>` : ''}
+      </section>`
     }).join('')
     const verdictText = pre.verdict === 'BLOCK' ? '存在阻塞项：不补齐不能开始' : pre.verdict === 'WARN' ? '存在警告项：可以继续，但需要显式接受风险' : '全部通过'
     return `
@@ -826,6 +886,19 @@
         <strong>${esc(verdictText)}</strong>
         <span class="ocbv-muted">通过 ${pre.summary.passed} · 警告 ${pre.summary.warnings} · 阻塞 ${pre.summary.blocking} · 预计补齐调用 ${pre.estimate_calls_for_fills ?? 0} 次</span>
       </div>
+      ${pre.outline ? `<section class="ocbv-outline-alert ${pre.outline.ok?'ready':'blocked'}">
+        <div class="ocbv-outline-alert-head"><strong>${pre.outline.ok?'章节编排已就绪':'还不能开始写作'}</strong><span class="ocbv-status ${pre.outline.ok?'ok':'bad'}">${pre.outline.ok?'已准备':'需要补齐'}</span></div>
+        <p class="ocbv-outline-lead">${pre.outline.ok ? '本次范围内的章节已经有挂靠和目标，可以进入下一步。' : '先处理下面的编排缺口，处理完再重新检测。不会因为反复打开页面而产生模型调用。'}</p>
+        <p>${pre.outline.lines} 条剧情线 · 已挂靠 ${pre.outline.bound}/${pre.outline.total} · 有目标 ${pre.outline.goals}/${pre.outline.total}</p>
+        ${(pre.outline.problems || []).map(msg=>`<p class="ocbv-outline-problem">${esc(msg)}</p>`).join('')}
+        ${(pre.outline.cautions || []).map(msg=>`<p class="ocbv-outline-caution">建议核对 · ${esc(msg)}</p>`).join('')}
+        <div class="ocbv-outline-actions">
+          <button class="btn primary" data-ocbv="outline-detail">批量生成并审核本章目标</button>
+          <button class="btn secondary" data-ocbv="outline-bind">平均分配剧情线</button>
+          <button class="btn small ghost" data-ocbv="outline-arc">${pre.outline.mode==='arc'?'改为逐章目标':'使用弧线摘要推导目标'}</button>
+        </div>
+        ${pre.outline.mode==='arc'?'<p class="ocbv-muted">当前使用弧线模式：没有逐章目标时，会使用所属剧情线的阶段摘要。</p>':''}
+      </section>` : ''}
       ${pre.verdict === 'WARN' ? (() => {
         const accepted = new Set((((S.wizard && S.wizard.data) || {}).accepted_warning_ids || []).map(String))
         const allAccepted = (pre.warning_ids || []).length > 0 && (pre.warning_ids || []).every((id) => accepted.has(String(id)))
@@ -1186,6 +1259,14 @@
   // 失败提示的可执行下一步：预算/次数类不给"修复后重试"；状态提案失败如实说明重试会重新抽取并计费。
   function failureNextStepOf(run) {
     const code = String((run && run.failure_code) || '')
+    if (code === 'OUTLINE_STAGE_MISMATCH' && run.stage === 'BLUEPRINT') {
+      return '先核对本章剧情线与目标。编排正确可按原计划重试，可能计费。改过目标或挂靠请取消本次运行，在「已有作品」重新检测并确认。'
+    }
+    if (['OUTLINE_STAGE_MISMATCH','NEEDS_OUTLINE_PLAN','OUTLINE_BINDING_MISSING'].includes(code)) {
+      return run.stage === 'STATE_PROPOSALS'
+        ? '状态提案不得增删剧情线。重试会重新抽取，可能计费。'
+        : '核对章节顺序和挂靠。请在「已有作品」向导重新检测并确认修改，重试不会更新已确认的计划。'
+    }
     if (['BUDGET_REACHED', 'BUDGET_EXCEEDED', 'API_CALL_LIMIT_REACHED', 'COST_UNVERIFIABLE'].includes(code)) {
       return '这是预算/调用次数上限导致的阻塞：请到「自动托管策略」调整费用上限或 API 调用次数上限，或取消本次运行（直接重试不会提高上限）。'
     }
@@ -1308,6 +1389,14 @@
     const prog = d0.progress || {}
     const usage = d0.usage || {}
     const cost = prog.cost || {}
+    const chapter = run.plan?.chapters?.find(c=>Number(c.chapter_id)===Number(run.current_chapter_id))
+    const currentLabel = chapter ? `第 ${chapter.index} 章（ID ${chapter.chapter_id}）` : run.current_chapter_id ? 'ID '+run.current_chapter_id : '-'
+    const stageBlocked = run.failure_code==='OUTLINE_STAGE_MISMATCH' && run.stage==='BLUEPRINT'
+    const line = (d0.stages || []).find(s=>s.id===chapter?.plotline_id && chapter.index>=s.from && chapter.index<=s.to)
+    // 旧版只留了总错误码。保留原事件，面板不把历史通用建议当作作者编排错误的证据。
+    const failureText = stageBlocked && /要么点「重试」/.test(run.failure_message || '')
+      ? '旧版记录没有区分模型漏填编号、写错阶段或改动剧情线。请先核对上方编排。'
+      : run.failure_message || ''
     const percent = Math.max(0, Math.min(100, Number(prog.percent) || 0))
     const stage = String(run.stage || prog.stage || '')
     const currentRank = STAGE_RANK[stage] ?? (stage === 'FINAL_REVIEW' ? 9 : stage === 'EXPORT_READY' ? 10 : -1)
@@ -1325,7 +1414,7 @@
     return `
       <div class="ocbv-run-grid">
         <div class="ocbv-run-col">
-          <section class="ocbv-card">
+          <section class="ocbv-card ocbv-run-overview">
             <div class="ocbv-run-head">
               <div>
                 <h2>${esc(d0.work_title || (run.plan && run.plan.title) || '运行 ' + run.run_id)}</h2>
@@ -1335,8 +1424,13 @@
                 <button class="btn small secondary" data-ocbv="pause" ${canPause ? '' : 'disabled title="当前状态不可暂停"'}>暂停</button>
                 <button class="btn small secondary" data-ocbv="resume" ${canResume ? '' : 'disabled'}>恢复</button>
                 <button class="btn small secondary" data-ocbv="cancel" ${canCancel ? '' : 'disabled'}>取消</button>
-                <button class="btn small secondary" data-ocbv="retry" ${canRetry ? '' : 'disabled'}>重试</button>
+                <button class="btn small secondary" data-ocbv="retry" ${canRetry ? '' : 'disabled'}>${stageBlocked?'按原计划重试（可能计费）':'重试'}</button>
               </div>
+            </div>
+            <div class="ocbv-run-summary" aria-label="运行摘要">
+              <div><span>当前进度</span><strong>${esc(currentLabel)}</strong></div>
+              <div><span>正在处理</span><strong>${esc(STAGES.find(([id]) => id === stage)?.[1] || stage || '等待启动')}</strong></div>
+              <div><span>下一步</span><strong>${esc(stageBlocked ? '先核对编排，再重试' : (run.status === 'PAUSED' ? '点击恢复运行' : run.status === 'BLOCKED' ? '查看阻塞原因' : '继续等待当前步骤'))}</strong></div>
             </div>
             ${ended ? `<div class="ocbv-notice ${run.status === 'FAILED' ? 'bad' : 'warn'}">该运行已结束（<code>${esc(run.status)}</code>）：已提交 ${esc(prog.chapters_done ?? 0)} / ${esc(prog.chapters_total ?? 0)} 章，已结束的运行不能再暂停或恢复。<br>要再写一轮请点右上角「返回入口」重新发起；已提交的章节不会丢。</div>` : ''}
   ${renderConsistencyNotices(d0)}
@@ -1350,11 +1444,17 @@
             <div class="ocbv-progress"><div style="width:${percent}%"></div></div>
             <div class="ocbv-progress-line">
               <strong>${percent}%</strong>
-              <span>第 ${esc(prog.chapters_done ?? 0)} / ${esc(prog.chapters_total ?? 0)} 章</span>
-              <span>当前章：${esc(run.current_chapter_id ?? '-')}</span>
-              <span>${esc(prog.current_step || '')}</span>
+              <span>已完成 ${esc(prog.chapters_done ?? 0)} / ${esc(prog.chapters_total ?? 0)} 章</span>
+              <span>当前章：${esc(currentLabel)}</span>
+              <span>${stageBlocked?'蓝图未通过，正文尚未生成':esc(prog.current_step || '')}</span>
             </div>
-            ${run.failure_code ? `<div class="ocbv-notice bad">失败阶段：${esc(run.stage || '')} · 失败章节：${esc(run.current_chapter_id ?? '-')} · 原因 ${esc(run.failure_code)}：${esc(run.failure_message || '')}<br>下一步：${esc(failureNextStepOf(run))}</div>` : ''}
+            ${(d0.stages || []).map(s=>`<label style="display:inline-flex;align-items:center;gap:6px;margin:6px">${esc(s.title)} ${s.done}/${s.total} <progress style="width:84px" value="${s.done}" max="${s.total}"></progress></label>`).join('')}
+            ${stageBlocked && chapter ? `<div class="ocbv-notice info">
+              <strong>本次确认的编排</strong><br>
+              ${esc(line?.title || '剧情线')} #${esc(chapter.plotline_id ?? '未挂靠')}${line?' · 第 '+esc(line.from)+'–'+esc(line.to)+' 章':''}<br>
+              本章目标：${esc(chapter.goal || (run.plan.outline_mode==='arc'?'根据阶段摘要推导':'未填写'))}
+            </div>` : ''}
+            ${run.failure_code ? `<div class="ocbv-notice bad">失败阶段：${esc(run.stage || '')} · 失败章节：${esc(currentLabel)} · 原因 ${esc(run.failure_code)}：${esc(failureText)}<br>下一步：${esc(failureNextStepOf(run))}</div>` : ''}
             ${run.status === 'PAUSED' ? '<div class="ocbv-notice warn">已暂停：在安全断点停止。点「恢复」继续。</div>' : ''}
           </section>
 
@@ -1959,12 +2059,12 @@
     if (ss) {
       const st = String(ss.status || 'unknown')
       const warn = ['empty', 'pending', 'failed'].includes(st)
-      const tone = st === 'failed' ? 'bad' : warn ? 'warn' : 'info'
+      const tone = st === 'failed' ? 'bad' : st==='pending' ? 'warn' : 'info'
       const base = warn
         ? `故事状态（story_state）：${st}——本次没有可用的已确认状态事实；不阻断导出，也不会替作者确认任何时态/状态绑定。`
         : `故事状态（story_state）：${st}。`
       const warnings = Array.isArray(ss.warnings) && ss.warnings.length ? ` ${ss.warnings.slice(0, 3).map((x) => String(x)).join('；')}` : ''
-      rows.push(`<div class="ocbv-notice ${tone}" id="ocbv-story-state-notice">${esc(base + warnings)}</div>`)
+      rows.push(`<div class="ocbv-notice ${tone}" id="ocbv-story-state-notice">${esc(base + warnings + (st==='empty' && d.run?.failure_code==='OUTLINE_STAGE_MISMATCH' ? ' 故事状态为空不会触发阶段校验失败。' : ''))}</div>`)
     }
     if (fl) {
       const live = d.fact_ledger_live && typeof d.fact_ledger_live === 'object' && Number(d.fact_ledger_live.entries) > 0
@@ -2357,6 +2457,16 @@
       if (action === 'apply-candidates') { await applyCandidates(el.dataset.kind); return }
       if (action === 'discard-candidates') { S.candidates = null; renderAll(); return }
       if (action === 'fill') { await fillAction(el.dataset.action); return }
+      if (action==='outline-bind' || action==='outline-detail') {
+        try {
+          await outlineBatch(S.wizard.work_id, action==='outline-bind'?'bind':'detail', () => scanPreflight())
+        } catch (e) {
+          fail(e)
+          renderAll()
+        }
+        return
+      }
+      if (action==='outline-arc') { await scanPreflight(S.preflight?.outline?.mode==='arc'?'detail':'arc'); return }
       if (action === 'scan-preflight') { await scanPreflight(); return }
       if (action === 'back-to-automation') { S.stepIndex = stepsOf().indexOf('automation'); renderAll(); return }
       if (action === 'confirm-run') { await confirmRun(); return }
@@ -2680,13 +2790,13 @@
     renderAll()
   }
 
-  async function scanPreflight() {
+  async function scanPreflight(mode = S.preflight?.outline?.mode || 'milestone') {
     if (!S.wizard) return
     S.busy = true
     notice('正在执行确定性完整性检测…')
     renderAll()
     try {
-      const r = await api('POST', `/wizard/${S.wizard.wizard_id}/preflight`, undefined, { timeout: 120000 })
+      const r = await api('POST', `/wizard/${S.wizard.wizard_id}/preflight`, {outline_mode:mode}, { timeout: 120000 })
       S.preflight = r.preflight
       S.wizard = r.wizard
       notice(r.preflight.verdict === 'BLOCK' ? '检测完成：存在阻塞项' : r.preflight.verdict === 'WARN' ? '检测完成：存在警告项' : '检测完成：全部通过', r.preflight.verdict === 'BLOCK' ? 'error' : r.preflight.verdict === 'WARN' ? 'warn' : 'success')
@@ -2856,6 +2966,8 @@
       renderAll()
       return
     }
+    if (action==='retry' && S.run.failure_code==='OUTLINE_STAGE_MISMATCH' &&
+        !window.confirm('重试将沿用已确认的计划，可能再次调用模型并计费。若要使用编辑后的细纲或挂靠，请先取消旧运行并重新检测。继续按原计划重试吗？')) return
     S.busy = true
     try {
       const r = await api('POST', `/runs/${encodeURIComponent(S.run.run_id)}/${action}`)

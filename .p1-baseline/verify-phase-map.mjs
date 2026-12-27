@@ -36,6 +36,22 @@ export const DOC = path.join(REPO, 'docs', 'phase-map.md');
  */
 export const PHASES = [
   {
+    id: 'OCB-M',
+    title: '已有作品阶段编排与长期记忆',
+    files: [
+      'memory-store.js', 'openviking.js', 'openviking-sync.js', 'server.js',
+      'ai/one-click-book/autopilot/outline.mjs', 'ai/one-click-book/autopilot/wizard.mjs',
+      'ai/one-click-book/autopilot/preflight.mjs', 'ai/one-click-book/autopilot/engine.mjs',
+      'ai/one-click-book/autopilot/service.mjs', 'ai/context/assembler.mjs',
+      'ai/openviking/recall-meta.mjs', 'ai/memory-compress-prompt.mjs',
+      'public/app.js', 'public/one-click-book-view.js', 'docs/context-contract.md',
+      'scripts/ci-offline-checks.mjs', '.p1-baseline/test-memory-store.mjs', '.p1-baseline/test-outline-integration.mjs',
+    ],
+    evidence: ['.p1-baseline/test-memory-store.mjs', '.p1-baseline/test-outline-integration.mjs'],
+    rollback: 'shared',
+    note: '宿主、向导、记忆主本与上下文装配共用时间边界，须一起回滚。撤回挂靠前核对备份中的作品和章节编号。',
+  },
+  {
     id: 'P0',
     title: '专用 dsh profile（novel）与插件 bundle 化',
     files: [

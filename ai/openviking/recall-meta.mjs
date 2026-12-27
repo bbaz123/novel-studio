@@ -140,6 +140,17 @@ export function validateRecallItem(item, ctx = {}) {
       return { ok: false, code: 'archived_character', reason: `角色卡 ${parsed.rel} 属于已归档角色，不得作为活跃设定召回进上下文` };
     }
   }
+  if (Number.isInteger(ctx.maxChapterIndex)) {
+    // 合集没有逐条时间戳，长期记忆另有经过分段筛选的独立层。
+    if (['outline.md','events.md','long-memory.md'].includes(parsed.rel)
+        || (parsed.rel.startsWith('chapters/') && !parsed.chapterId))
+      return { ok:false, code:'unbounded_source', reason:'无法证明章节边界或已由记忆层提供' };
+    if (parsed.chapterId && ctx.committed && !ctx.committed.has(parsed.chapterId))
+      return { ok:false, code:'uncommitted_chapter', reason:'章节未在写入范围内提交' };
+  }
+  const line = Number(item.plotline_id ?? item.meta?.plotline_id);
+  if (line && (ctx.allowedStageIds ? !ctx.allowedStageIds.has(line) : ctx.stageId && line !== Number(ctx.stageId)))
+    return { ok:false, code:'future_stage', reason:'不在允许的阶段内' };
   let chapterOrder = null;
   if (parsed.chapterId !== null) {
     const table = ctx.chapterOrderById;
@@ -149,7 +160,7 @@ export function validateRecallItem(item, ctx = {}) {
     }
     chapterOrder = Number(pos);
     const current = Number(ctx.currentChapterOrder);
-    if (Number.isFinite(current) && chapterOrder > current) {
+    if (chapterOrder > ctx.maxChapterIndex || (Number.isFinite(current) && chapterOrder > current)) {
       return { ok: false, code: 'future_chapter', reason: `召回命中未来章节（第 ${chapterOrder + 1} 节 > 当前第 ${current + 1} 节），不得提前泄密` };
     }
   }

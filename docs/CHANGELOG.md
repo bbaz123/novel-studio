@@ -5,6 +5,16 @@
 
 ---
 
+### 🚀 v1.3.3 更新（2026-12-27）
+
+> 承接 2026-12-20 的 v1.3.3（`cf61bc4`）与其后的审查修复（`5814b87`）；本版把 2026-12-20 → 12-27 工作树的全部改动一次发布（各轮细节见下方同名 Unreleased 记录）：一键成书修复闭环与实测优化（约束前置 / 复审结构化 / 默认 1 轮修复 + 例外修复、事实账本、整书审读与作者决定门禁、导出门禁统一、局部修订闭环）、已有作品阶段编排与长期记忆（记忆主本 `memory-store.js` 分段与离线兜底、剧情线挂靠路由、240 章分配与失败续跑、阶段上下文隔离）、UI 集成 pass（一键成书预检分组、运行页摘要、响应式布局）。
+
+- 新增文件：`memory-store.js`、`ai/one-click-book/autopilot/outline.mjs`（含 `bindPlan / detailChanges / foundation / generationBlocks / outlineOf / parseObject / stageRanges` 兼容导出）、`server/routes/outline-binding-routes.mjs`、`.p1-baseline/test-memory-store.mjs`、`.p1-baseline/test-outline-integration.mjs`。
+- 版本号与双语 README 徽章仍为 v1.3.3；`docs/phase-map.md` 由 `node .p1-baseline/verify-phase-map.mjs --write` 重新生成。
+- 验证（本轮实测，零计费）：5 个文件 `node --check` 通过；`frontend-test.mjs` ALL PASS（938 项，0 失败）；`.p1-baseline/test-outline-integration.mjs` 6 条全 PASS；`check-utf8.mjs` 通过（0 非法）。
+
+---
+
 ### 🔧 一键成书修复闭环改造：约束前置 / 复审结构化 / 默认 1 轮 + 例外修复（未发布 / Unreleased · 2026-12-26）
 
 > 按 `一键成书修复闭环改造方案.md` 落地，只改一键成书 autopilot 整章修复链路（不动交互式审稿修稿与 `revision_closure`）；全部离线零计费验证，不改版本号、不提交/不推送。

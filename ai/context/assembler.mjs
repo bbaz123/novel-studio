@@ -19,6 +19,7 @@ import {
   FLEX_ORDER, FLEX_CAPS, TOTAL_BUDGET, computeFloor, RETRIEVAL,
   provenanceOf, trimPriorityOf, LAYERS,
 } from './layers.mjs';
+import { foundation } from '../one-click-book/autopilot/outline.mjs';
 import { estimateTokens, TOKEN_ESTIMATE_NOTE } from './tokens.mjs';
 import { verifyContextIntegrity, shortHash } from './integrity.mjs';
 
@@ -410,6 +411,7 @@ export function renderPlanScopedOutline({
   plotlines = [],
   chapters = [],
   chapterPlan = null,
+  outline = null,
   currentIndex = null,
   currentPlotlineId = null,
   digestOf = null,
@@ -431,6 +433,10 @@ export function renderPlanScopedOutline({
   // 两种混在同一条时间线上；而计划里的 index（buildRunPlan / selectExistingChapters）一律按
   // "第几条"编号，所以这里必须跟它同口径，否则 240 章作品的 goal 会整体错位一章。
   const planEntryFor = (chapter, pos) => {
+    if (chapterPlan && chapter?.id) {
+      const match = planChapters.find(p=>Number(p.chapter_id)===Number(chapter.id));
+      if (match) return match;
+    }
     const number = pos + 1;
     const byNumber = planChapters.find((p) => Number(p?.index) === number);
     if (byNumber) return byNumber;
@@ -450,6 +456,36 @@ export function renderPlanScopedOutline({
   const planId = planCurrent?.plotline_id ?? null;
   const plotlineList = (Array.isArray(plotlines) ? plotlines : []).filter(Boolean);
   let currentId = explicitId ?? planId;
+  if (chapterPlan && current !== null) {
+    currentId = Number(planId) || Number(explicitId) || Number(chapterRows[current]?.plotline_id) || null;
+    const line = plotlineList.find(p=>Number(p.id)===currentId);
+    const idAt = i => Number(planEntryFor(chapterRows[i],i)?.plotline_id || chapterRows[i]?.plotline_id);
+    let first = current, last = current;
+    while (first>0 && idAt(first-1)===currentId) first--;
+    while (last+1<chapterRows.length && idAt(last+1)===currentId) last++;
+    const next = plotlineList.find(p=>Number(p.id)===idAt(last+1));
+    const progress = line
+      ? `${String(line.title).slice(0,48)}（第${first+1}–${last+1}章），阶段内 ${current-first+1}/${last-first+1}`
+        + (next ? `，下一阶段 ${String(next.title).slice(0,48)}（第${last+2}章起）` : '')
+      : 'OUTLINE_BINDING_MISSING：本章无有效挂靠';
+    const head = [`【结构进度】第${current+1}章 / 共${chapterRows.length}章，${progress}`,
+      '【全书故事基石】'+foundation(outline)];
+    if (line) head.push(`【${line.kind==='side'?'支线':'主线'}】${String(line.title).slice(0,80)}：${String(line.summary || '').slice(0,1200)}`);
+    const from = Math.max(0,current-window), to = Math.min(chapterRows.length-1,current+Number(window));
+    for (let i=from;i<=to;i++) {
+      const c = chapterRows[i], future = i>current;
+      // 旧新书向导的同线相邻计划保留既有提示契约。阶段编排只给未来章标题。
+      const showGoal = !future || (chapterPlan.legacyPreview && idAt(i)===currentId);
+      const goal = showGoal ? String(planEntryFor(c,i)?.goal || '').slice(0,maxGoalChars) : '';
+      const body = goal || (!future && (c.written == null || c.written) ? String(c.summary || '').slice(0,maxChapterSummary) : '');
+      head.push(`${future?'【未来章·禁止写入】':''}第${i+1}节${current===i?'★':''} ${String(c.title || '').slice(0,60)}${body?'：'+body:''}`);
+    }
+    const remaining = chapterRows.length-(to-from+1);
+    if (remaining>0) head.push(`（其余 ${remaining} 章仅用于避免矛盾，不得提前写入正文）`);
+    for (const p of plotlineList) if (p!==line) head.push(`【${p.kind==='side'?'支线':'主线'}】${String(p.title || '').slice(0,60)}`);
+    for (const v of volumes) if (v) head.push('【卷】'+v.title+(!chapterPlan.strict && v.summary ? '：'+String(v.summary).slice(0,200) : ''));
+    return head.join('\n').slice(0,2800);
+  }
   // 归属未知时的兜底：**第一条主线**（没有主线就用第一条）。
   // 为什么不一降到底（全都只给标题）：那一层的摘要就整段消失了——作者会看到"大纲层只剩几个线名"，
   // 连"这本书在讲什么"都没有了。宁可给一条最可能相关的线完整摘要，其余仍然只给标题。

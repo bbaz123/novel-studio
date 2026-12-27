@@ -62,7 +62,47 @@ function item(fields) {
  *  harnessAvailable?: boolean,
  * }} args
  */
-export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto', harnessAvailable = false }) {
+export function checkOutline({rows,lines,ranges,work}, selected, mode = 'milestone') {
+  const ids = new Set(selected.filter(c=>!c.skip).map(c=>Number(c.chapter_id)))
+  const active = rows.filter(c=>ids.has(c.id))
+  const byId = new Map(lines.map(l=>[l.id,l]))
+  const bound = active.filter(c=>byId.has(c.plotline_id)).length
+  const goals = active.filter(c=>c.goal).length
+  const stages = ranges.filter(r=>r.id && active.some(c=>c.index>=r.from && c.index<=r.to))
+  const fragmented = stages.filter((r,i)=>stages.findIndex(x=>x.id===r.id)!==i)
+  const missing = active.filter(c=>!c.goal && !(mode==='arc' && byId.get(c.plotline_id)?.summary?.trim()))
+  const unbound = active.filter(c=>!byId.has(c.plotline_id)).map(c=>c.index)
+  const summaryGaps = [...new Set(stages.filter(r=>byId.has(r.id) && !byId.get(r.id).summary?.trim()).map(r=>r.id))]
+  const label = id => clampText(byId.get(id)?.title || '剧情线',36)+' #'+id
+  const where = nums => '第 '+nums.slice(0,8).join('、')+' 章'+(nums.length>8?'等 '+nums.length+' 章':'')
+  // 只检测本次要写的章节。缺绑定和无可用目标会阻塞，有目标但摘要缺失或目标重复只提醒。
+  const problems = [], cautions = []
+  if (!lines.length) problems.push('请先在「剧情线与大纲」创建剧情线并填写摘要。')
+  if (unbound.length) problems.push(where(unbound)+'没有有效挂靠，请用「平均分配 / 按章数挂靠」检查并应用。')
+  if (fragmented.length) problems.push('剧情线分散在不连续的区间：'+fragmented.slice(0,4).map(r=>label(r.id)+' 从第 '+r.from+' 章再次出现').join('、')+'。请调整挂靠。')
+  const needGoals = missing.filter(c=>byId.has(c.plotline_id))
+  if (needGoals.length) problems.push(where(needGoals.map(c=>c.index))+(mode==='arc'
+    ? '既无目标也无可用阶段摘要，请补写对应剧情线摘要或本章目标。'
+    : '缺少本章目标，请在「细纲」填写或批量生成后应用。已有阶段摘要可改用弧线模式。'))
+  if (summaryGaps.length) cautions.push('缺少阶段摘要：'+summaryGaps.slice(0,5).map(label).join('、')+'。请补写当前阶段要推进的事件和停止位置。')
+  const groups = new Map()
+  for (const c of active) {
+    const goal = String(c.goal || '').replace(/\s+/g,'').slice(0,240)
+    if (!goal) continue
+    if (!groups.has(goal)) groups.set(goal,[])
+    groups.get(goal).push(c.index)
+  }
+  const repeated = [...groups.values()].filter(nums=>nums.length>1)
+  if (repeated.length) cautions.push(repeated.slice(0,3).map(where).join('，')+'存在重复目标。建议逐章写清谁完成什么动作、在哪一步停下。')
+  const ok = problems.length===0
+  let acts = []
+  try { acts = JSON.parse(work.outline_json || '{}').acts } catch {}
+  return { ok, mode, unbound, summaryGaps, repeated, problems, cautions, total:active.length, lines:lines.length, bound, goals,
+    missing:missing.map(c=>c.index), fragmented, foundation: Array.isArray(acts) && acts.length>=3 &&
+      acts.every(a=>Array.isArray(a?.beats) && a.beats.some(b=>b?.text?.trim?.())) }
+}
+
+export function runPreflight({ db, workId, outline = null, memory = null, resolveRoute = null, channel = 'auto', harnessAvailable = false }) {
   const wid = Number(workId) || 0
   const items = []
   const work = wid ? db.prepare('SELECT * FROM works WHERE id = ?').get(wid) : null
@@ -464,10 +504,22 @@ export function runPreflight({ db, workId, resolveRoute = null, channel = 'auto'
     }))
   }
 
+  if (outline) {
+    items.push(item({id:'NEEDS_OUTLINE_PLAN',group:'story',label:'阶段与本章目标',
+      status:outline.ok ? 'PASS' : 'BLOCK', evidence:outline,
+      message:`${outline.lines} 条剧情线，已挂靠 ${outline.bound}/${outline.total}，有目标 ${outline.goals}/${outline.total}${outline.fragmented.length?'，阶段区间不连续':''}`,
+      suggestion:(outline.problems || []).join(' ')}))
+    if (outline.cautions?.length) items.push(item({id:'outline.clarity',group:'story',label:'阶段摘要与目标区分度',
+      status:'WARNING',message:outline.cautions.join(' '),suggestion:'核对后重新检测，确认无误也可接受警告继续。'}))
+    if (!outline.foundation) items.push(item({id:'outline.foundation',group:'story',label:'故事基石',status:'WARNING',message:'三幕节拍尚未补齐，可在故事设计中完善。'}))
+  }
+  if (memory) items.push(item({id:'memory.source',group:'story',label:'记忆来源',status:'PASS',
+    message:`${memory.source==='openviking'?'OpenViking':'本地副本'}，待同步 ${Number(memory.pending)}，不影响写作`}))
   const blocking = items.filter((i) => i.status === 'BLOCK')
   const warnings = items.filter((i) => i.status === 'WARNING')
   const passed = items.filter((i) => i.status === 'PASS')
   return {
+    ...(outline ? {outline, ...(!outline.ok ? {code:'NEEDS_OUTLINE_PLAN'} : {})} : {}),
     work_id: wid,
     scanned_at: new Date().toISOString(),
     verdict: blocking.length > 0 ? 'BLOCK' : warnings.length > 0 ? 'WARN' : 'PASS',

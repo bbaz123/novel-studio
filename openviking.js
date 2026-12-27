@@ -278,6 +278,7 @@ class OpenVikingClient {
   }
 
   async fetchJSON(path, init = {}, options = {}) {
+    if (process.env.NOVELSTUDIO_OV_DISABLED === '1') return {ok:false,status:0,error:{message:'OpenViking 已禁用'}};
     const timeoutMs = options.timeoutMs ?? this.config.requestTimeoutMs;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -364,6 +365,7 @@ class OpenVikingClient {
       for (const entry of entries) {
         results.push({
           uri: entry?.uri || '',
+          ...(entry?.plotline_id || entry?.metadata?.plotline_id ? {plotline_id:entry.plotline_id || entry.metadata.plotline_id} : {}),
           contextType: entry?.context_type || (bucket === 'memories' ? 'memory' : bucket === 'skills' ? 'skill' : 'resource'),
           score: Number(entry?.score || 0),
           abstract: entry?.abstract || '',
@@ -379,7 +381,7 @@ class OpenVikingClient {
     if (options.offset !== undefined) params.push(`offset=${Number(options.offset) || 0}`);
     if (options.limit !== undefined && options.limit > 0) params.push(`limit=${Number(options.limit)}`);
     const response = await this.fetchJSON(`/api/v1/content/read?${params.join('&')}`, {}, { timeoutMs: options.timeoutMs ?? 8000 });
-    if (!response.ok) return { ok: false, text: '' };
+    if (!response.ok) return { ok: false, text: '', status: response.status };
     const text = typeof response.result === 'string'
       ? response.result
       : response.result?.content || response.result?.text || '';
@@ -510,6 +512,8 @@ export function clearQueuedOpsForWork(workUri) {
 }
 
 async function applyOp(op) {
+  // 升级前旧快照不能在主本追平后反向覆盖作者的新版本。
+  if (op.kind === 'write' && /\/novel-studio\/[^/]+\/long-memory\.md$/.test(op.uri)) return { ok: true };
   if (op.kind === 'remove') {
     const r = await ovClient.remove(op.uri, { recursive: true });
     // N-08：404 = 目标已不存在：删除是幂等的，按成功处理，避免反复重试到死信。
@@ -524,6 +528,7 @@ async function applyOp(op) {
 
 // 仅本文件使用（文件末尾的 45 秒定时器调用）；2026-09-18 去掉 export。
 async function drainOpenVikingQueue() {
+  if (process.env.NOVELSTUDIO_OV_DISABLED === '1') return 0;
   if (queueDraining) return 0;
   queueDraining = true;
   try {
