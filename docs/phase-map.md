@@ -1879,7 +1879,7 @@
   - ai/one-click-book/autopilot/book-audit.mjs 被**生产代码** ai/one-click-book/autopilot/engine.mjs（OCB-M/OCB2）import——撤掉会打断线上路径
 - **说明**：**目的**：一次触发、可恢复、带门禁的成书流水线；增强层增加来源回指、章节契约、一致性账本、独立复审与证据链。**生成方式**：抽取式确定性组装（零模型调用、零计费），所以可离线复现；不新增事实。**AI 模式（autopilot）**：新增 `ai/one-click-book/autopilot/`、`public/one-click-book-view.js|css` 与两条离线套件；复用既有 `buildNovelContext` / `callAIStream` / 提案与章节版本原语，正文写入正式 SQLite 作品库；旧离线状态机、端点与审批 hash 不变。**整书审读与章题规则（2026-12-21）**：新增 `export/chapter-headings.mjs`（F016 章题唯一化，MD/TXT/DOCX/EPUB/PDF 共用）与 `autopilot/book-audit.mjs`（可选整书一致性审读纯模块；默认关闭，关闭时 consent 形状/hash/估算不变），配 `scripts/test-one-click-book-export-headings.mjs`、`scripts/test-one-click-book-book-audit.mjs`；由 `engine/service/wizard/server` 接线。**时光秘境一键成书优化（2026-12-22，P0–P2）**：新增 `autopilot/gate-policy.mjs`（导出门禁纯函数：legacy≥3 阻断 + 逐章汇总 + 显式可审计 redline override）、`autopilot/fact-ledger.mjs` + `fact-ledger-store.mjs`（P0-1 结构化事实账本与 `ocb_fact_ledger` 表）、`autopilot/book-audit-repair.mjs`（作者确认后的局部修订闭环）、`ai/editing/ocb-text-lint.mjs`（OCB 共享正文 lint），配 `scripts/test-one-click-book-fact-ledger.mjs`、`scripts/test-one-click-book-book-audit-repair.mjs` 等；由 `engine/service/wizard/server/commit` 接线；host-contract 1.25.0 只增 `ocb_fact_ledger` 表。**回滚**：删 `ai/one-click-book/`、`book-project/`、`fixtures/ocb/`、`docs/one-click-book/` 与本组报告，再撤 `server.js` 的路由块与 `index.html` 的一行 script。**边界**：docx/epub 必出；pdf 视 Edge 能力（缺则 UNSUPPORTED，不伪造成功）；不自动发布。
 - **验收证据**：`docs/one-click-book/task-contract.json`、`docs/one-click-book/book-requirements.json`、`reports/quality-gates.json`、`reports/recovery-test.json`、`book-project/.job/evidence.json`、`book-project/manifest/deliverable-manifest.json`
-- **本阶段认领的文件**（214 个）：
+- **本阶段认领的文件**（213 个）：
   - `.dsh/baseline.json`
   - `.dsh/capability-smoke.json`
   - `.dsh/checkpoints/T-P2/baseline.json`
@@ -2072,7 +2072,6 @@
   - `docs/one-click-book/book-requirements.json`
   - `docs/one-click-book/egress-host-layer.md`
   - `docs/one-click-book/export-publish-multibook.md`
-  - `docs/one-click-book/outline-detail-batch-plan.md`
   - `docs/one-click-book/task-contract.json`
   - `fixtures/ocb/brief.json`
   - `fixtures/ocb/source.md`
@@ -2209,7 +2208,7 @@
   - ai/one-click-book/autopilot/engine.mjs 被**生产代码** scripts/test-canon-boundary.mjs（CANON）import——撤掉会打断线上路径
 - **说明**：**目的**：修掉两处静默/摆烂——状态提案额度按目标字数算导致事故章 15 条被 14 条上限卡死，以及门禁 minor 只展示不修/状态提案超限直接 BLOCKED。**新增模块**：`ai/one-click-book/autopilot/runtime-fix.mjs`（零依赖纯函数：DSH 正文修复/提案纠正提示词、`parseDshRepairResult` 信封与字段白名单严格解析、`parseProposalCorrectionOutput` covers 不重不漏校验、sha256 幂等指纹）。**引擎**：提案额度按 max(目标字数, 实际正文) 计算（10–20 条；memory 4000/summary 500/note 300 同源，宿主体去掉 slice(0,8)/(500)/(300)/(4000) 改抛错）；`STATE_PROPOSAL_TOO_LARGE` 一轮有界纠正（DSH 优先、模型回退、仍超限保持阻塞不裁剪）；门禁问题三分（阻断/建议/不可改写），阻断修复 DSH 优先、模型回退共享一轮 `repairs_used`，建议修复每章一次且变差回滚原稿与旧 `draft_id`，COMMIT detail 落 `auto_fix`/`quality_exception`/`style_exception_codes`。**运行时 DSH 通道**：`server.js` 新增 `ocbAutopilotCallDshRepair`（隔离只读 patch 禁用 tool-fs/tool-fs-search/tool-bash/openviking-memory-runtime/novel-quality-auditor + 只读 persona，临时空 cwd，并发槽满 `HARNESS_BUSY` 同轮回退模型，不设 `PROPOSE_MODE`，不写库，usage 未知按 `run.model||deepseek-flash` 估算记 `usage_available=0`，`NOVELSTUDIO_OCB_DSH_REPAIR=0` 关闭）；`harness.js` 增加 `profile`/`cwd`/`taskPatch` 校验与单一 `--patch` 合并。**服务/预估/前端**：`retryRun` 重置当前章修复与纠正计数；`estimateRun` propose 开启时 max 调用数每章 +1、max 费用加一次提案形态并提示 DSH 费用未知；preview 章节项带 `auto_fix/quality_exception/style_exception_codes`；`runDetail.auto_fix_log` 白名单摘要（不含 prompt/正文/密钥）；界面补质量门禁四态与阻塞、状态提案行、失败提示、自动修复记录、完成页状态与旧运行兼容。**文档/CI**：`docs/one-click-book/ai-mode.md`、`docs/one-click-book/anti-drift.md` 同步行为与已知限制；`scripts/ci-offline-checks.mjs` 登记 `scripts/test-one-click-book-runtime-fix.mjs`。**回滚**：删除 `runtime-fix.mjs` 与 `scripts/test-one-click-book-runtime-fix.mjs`，撤销 engine/harness/server/service/wizard/前端/测试/文档的本轮改动（本轮无 schema 变更；本轮之前已有的未提交改动不要一起清掉，按 `.dsh/evidence/ocb-autofix-20261217-143229/` 的 T1 备份逐文件恢复），再跑 `node .p1-baseline/verify-phase-map.mjs --write` 重生成阶段映射。
 - **验收证据**：`ai/one-click-book/autopilot/runtime-fix.mjs`、`scripts/test-one-click-book-runtime-fix.mjs`、`docs/one-click-book/ai-mode.md`、`docs/one-click-book/anti-drift.md`
-- **本阶段认领的文件**（19 个）：
+- **本阶段认领的文件**（17 个）：
   - `.p1-baseline/verify-phase-map.mjs`
   - `ai/one-click-book/autopilot/engine.mjs`
   - `ai/one-click-book/autopilot/runtime-fix.mjs`
@@ -2227,8 +2226,6 @@
   - `scripts/test-one-click-book-ai.mjs`
   - `scripts/test-one-click-book-runtime-fix.mjs`
   - `server.js`
-  - `一键成书修复闭环改造方案.md`
-  - `优化方案.md`
 
 ### CANON · 2026-12-19 题材内自由发挥 + 设定/伏笔自动入典 + 网文手感 + 来源红线
 
@@ -2272,13 +2269,10 @@
   - ai/http/ai-transport.mjs 被**生产代码** server.js（OCB-M/P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19/AF/OCB2）import——撤掉会打断线上路径
 - **说明**：**目的**：认领 2026-12-25 按《Novel Studio 代码审查与真实测试报告 · 最终版》完成的整改新增文件、此前两份审查报告与全部离线回归脚本。业务代码改动落在各既有阶段共同认领的文件（server.js / db.js / public/app.js / ai/** 等），本阶段只补齐新增文件归属，不改变这些文件的回滚边界。**回滚**：删除本阶段新增的测试脚本/新模块/报告并撤销对应代码改动；因新模块被生产代码 import，按依赖推导不能单独回滚，需与相关共享文件一起整体回滚。
 - **验收证据**：`scripts/test-review-p0-independent.mjs`、`scripts/test-review-api-independent.mjs`、`scripts/test-review-api-hardening.mjs`、`scripts/test-review-api-stream.mjs`、`scripts/test-review-core-data.mjs`、`scripts/test-review-story-quality.mjs`、`scripts/test-review-format-import-export.mjs`、`scripts/test-review-format-pdf.mjs`、`scripts/test-review-format-gates.mjs`、`scripts/test-review-ocb-core.mjs`、`scripts/test-review-ocb-http.mjs`、`scripts/test-review-ocb-harness.mjs`、`scripts/test-review-ocb-review-batch.mjs`、`scripts/test-review-ns007-restore-fence.mjs`、`public/theme-boot.js`
-- **本阶段认领的文件**（20 个）：
+- **本阶段认领的文件**（17 个）：
   - `ai/http/agent-channel.mjs`
   - `ai/http/ai-transport.mjs`
   - `public/theme-boot.js`
-  - `reports/code-review-2026-12-22.md`
-  - `reports/code-review-2026-12-23-round2.md`
-  - `reports/review-remediation-2026-12-25.md`
   - `scripts/test-review-api-hardening.mjs`
   - `scripts/test-review-api-independent.mjs`
   - `scripts/test-review-api-stream.mjs`
@@ -2296,8 +2290,7 @@
 
 ## 三、归属核对
 
-- 真实改动集：**1088** 个文件
-- 未被任何阶段认领：**1** 个
+- 真实改动集：**1081** 个文件
+- 未被任何阶段认领：**0** 个
 
-⚠️ 以下改动没有归属——没人能说清怎么回滚它们：
-  - `OpenViking长期记忆改造方案.md`
+✓ 全部改动都有归属。

@@ -975,7 +975,7 @@ globalThis.__probe = {
   openBatchDeleteChaptersModal, batchDeleteSelectedChapters, batchDeleteCheckedIds, updateBatchDeleteCount,
   loadEditRules, renderEditRulesCard, collectEditSelection, saveEditRules, scanEditRules, renderEditScanHtml,
   loadAuthorStyle, renderAuthorStyleCard, authorIntentRow, openAuthorSampleModal, saveAuthorSample, toggleAuthorSample, deleteAuthorSample, analyzeAuthorProfile, saveAuthorIntents,
-  loadStoryState, renderStoryStateCard, toggleStoryState, refreshDisclosure, disclosureListHtml,
+  configRow, applyStoryStateFilter, loadStoryState, renderStoryStateCard, toggleStoryState, refreshDisclosure, disclosureListHtml,
   loadBranch, renderBranchCard, branchCandidateHtml, branchPromptText, branchTemplate, openBranchSandboxModal, branchCreateSandbox, openBranchSubmitModal, branchSubmitCandidates, branchView, branchCompareAll, branchAdopt, branchDiscard, branchCancel, branchReopen, openBranchConfirm,
   loadRebuild, renderRebuildCard, rebuildBatchById, rebuildPromptForBatch, rebuildPlan, rebuildExtractBatch, rebuildConfirm, rebuildCancel,
   chapterTitleOfId, refreshChapterStatePanel, setChapterPanelView, chapterPanelHtml, chapterStateListHtml, confirmChapterProposals, jumpToEvidence,
@@ -2091,6 +2091,62 @@ check('58b 菜单里不再出现旧名，AI 标签仍是内部键 st', P.AI_TABS
       reqs.some((r) => r.method === 'GET' && r.url.includes('/api/novel/state/disclosure'))
         && !reqs.some((r) => ['PUT', 'POST', 'DELETE'].includes(r.method)),
       JSON.stringify(reqs.map((r) => r.method + ' ' + r.url.slice(0, 44))));
+  }
+  // 走与真实侧栏相同的入口；换章前故意保留上一章缓存。
+  {
+    const before = requests.length;
+    P.state.aiTab = 'ai';
+    P.state.chapters = [...P.state.chapters, { id: 8, title: '另一章' }];
+    P.state.currentChapterId = 8;
+    P.goView('ai-board');
+    await P.render();
+    const board = containers['#content'].innerHTML;
+    const page = containers['#board-content'].innerHTML;
+    check('R10-7 进入工具默认查看当前章，不沿用旧章披露或读取服务诊断',
+      P.state.aiTab === 'story-state' && board.includes('id="tool-chapter"')
+      && board.includes('data-tab="branch"') && board.includes('data-tab="rebuild"')
+      && page.includes('data-action="state-inbox"') && !page.includes('时态引擎已开启')
+      && requests.slice(before).some(r => r.url.includes('disclosure?work_id=1&chapter_id=8'))
+      && !requests.slice(before).some(r => /env\/tools|novel\/openviking/.test(r.url)));
+    const config = { id: 10, name: '<工作室>', api_key: '不要显示-1234', model: 'flash' };
+    const oldId = P.state.activeConfigId;
+    P.state.activeConfigId = config.id;
+    const activeRow = P.configRow(config);
+    P.state.activeConfigId = oldId;
+    check('R10-8 已选模型不显示重复动作，名称转义，密钥只显示尾号',
+      !activeRow.includes('set-active-config') && activeRow.includes('&lt;工作室&gt;')
+      && !activeRow.includes('不要显示') && activeRow.includes('1234')
+      && P.configRow({ ...config, id: -1 }).includes('set-active-config'));
+    const oldQuery = doc.querySelectorAll;
+    const oldUi = P.state.storyStateUi;
+    const rows = Array.from({ length: 85 }, (_, i) => ({
+      dataset: { stIndex: String(i), stSearch: '角色' + i, stFlags: 'clean' }
+    }));
+    try {
+      doc.querySelectorAll = sel => sel === '[data-st-char]' ? rows : oldQuery(sel);
+      P.state.storyStateUi = { q: '角色84', limit: 80, filter: 'all' };
+      P.applyStoryStateFilter();
+      check('R10-9 先匹配后分页，第一页也能找到第 85 个角色', !rows[84].hidden && rows.filter(r => !r.hidden).length === 1);
+    } finally {
+      doc.querySelectorAll = oldQuery;
+      P.state.storyStateUi = oldUi;
+    }
+    const oldRead = sandbox.api;
+    const original = P.state.storyState;
+    try {
+      let release;
+      sandbox.api = async path => path.includes('chapter_id=8')
+        ? new Promise(resolve => { release = resolve; }) : { marker: '新章' };
+      const slow = P.loadStoryState();
+      P.state.currentChapterId = 7;
+      await P.loadStoryState();
+      release({ marker: '旧章' });
+      await slow;
+      check('R10-10 迟到的旧章请求不会覆盖新章', P.state.storyState.disclosure.marker === '新章');
+    } finally {
+      sandbox.api = oldRead;
+      P.state.storyState = original;
+    }
   }
   delete containers['#board-content'];
   Object.assign(P.state, savedR10State);

@@ -94,7 +94,7 @@ const state = {
   detailChapterId: null,
   detailDraft: null,
   detailDraftChapterId: null,
-  aiTab: 'ai',
+  aiTab: 'story-state',
   aiCreateHomeTab: localStorage.getItem('ns_ai_create_tab') || 'auto',
   // T6：章末状态面板（编辑器正文下方；真实后端时态状态，不进入正文与字数统计）
   chapterPanel: null,        // GET /novel/state/panel 的最近一次结果
@@ -252,12 +252,28 @@ const state = {
 // 初始页（未进入作品）另有顶层视图：works（我的作品）、ai-create（ AI 创作）、ai（AI 设置）
 const SETTINGS_VIEWS = ['outline', 'detail', 'terms', 'characters', 'memory'];
 // T6：AI 板块拆分为独立页面后，这些 route key 都能直接定位（st 为创作上下文的兼容别名）。
+// 导航、命令面板、会话恢复和向导跳转共用这张表。最后两项只在需要时展开。
+const AI_TABS = [
+  ['story-state', '故事状态', renderStoryStatePage, '读者披露与角色知识'],
+  ['st', '创作上下文', renderST, '作者注、角色卡与世界观词条'],
+  ['rules', '编辑规则', renderEditRulesPage, '设置检查项与扫描本章'],
+  ['style', '样文与文风', renderAuthorStylePage, '作者样文、文风档案与写作意图'],
+  ['ai', 'AI 设置', renderAI, '模型配置、费用上限与本地服务'],
+  ['branch', '剧情分支沙盘', renderBranchPage, '比较本章的不同走向', true],
+  ['rebuild', '导入后重建', renderRebuildPage, '从已有正文分批恢复故事状态', true]
+];
+const AI_BOARD_TABS = AI_TABS.map(([key]) => key);
+// 离线路由检查会静态读取这个兼容列表。
 const AI_VIEWS = ['ai-create', 'ai', 'st', 'rules', 'style', 'story-state', 'branch', 'rebuild'];
 const HOME_AI_VIEWS = ['ai-create', 'ai'];
 
 // 统一跳转：把旧子页面视图映射到对应的板块；未进入作品时按初始页视图分流。
 function goView(view) {
-  if (SETTINGS_VIEWS.includes(view)) {
+  if (view === 'ai-board' && state.workId) {
+    // 侧栏和时态设置的返回按钮始终指向故事状态，刷新则恢复具体页签。
+    state.aiTab = 'story-state';
+    state.view = 'ai-board';
+  } else if (SETTINGS_VIEWS.includes(view)) {
     state.settingsTab = view;
     state.view = 'settings';
   } else if (AI_VIEWS.includes(view)) {
@@ -291,8 +307,8 @@ function goView(view) {
 window.NovelStudioOpenSetting = async function (workId, target) {
   const key = String(target || '');
   const settingsTabs = { outline: 'outline', detail: 'detail', terms: 'terms', characters: 'characters', memory: 'memory' };
-  const aiTabs = { st: 'st', 'story-state': 'story-state', ai: 'ai', style: 'style', rules: 'rules' };
-  if (!settingsTabs[key] && !aiTabs[key] && !['work-info', 'temporal-settings', 'writing', 'works'].includes(key)) return false;
+  const aiTabs = ['st', 'story-state', 'ai', 'style', 'rules', 'branch', 'rebuild'];
+  if (!settingsTabs[key] && !aiTabs.includes(key) && !['work-info', 'temporal-settings', 'writing', 'works'].includes(key)) return false;
   if (!(await ensureSavedBeforeNavigation())) return false;
   if (key === 'works') {
     state.workId = null; state.loadedWorkId = null; state.work = null;
@@ -313,9 +329,8 @@ window.NovelStudioOpenSetting = async function (workId, target) {
   if (settingsTabs[key]) {
     state.settingsTab = settingsTabs[key];
     state.view = 'settings';
-  } else if (aiTabs[key]) {
-    state.aiTab = aiTabs[key];
-    state.view = 'ai-board';
+  } else if (aiTabs.includes(key)) {
+    goView(key);
   } else if (key === 'temporal-settings') {
     state.view = 'temporal-settings';
   } else if (key === 'writing') {
@@ -770,6 +785,10 @@ const HELP_TEXT = {
   tool_list: {
     title: '这张清单是什么？',
     body: '本工坊的完整能力由几个互相独立的本机工具拼成。这张表逐项告诉你：它是干什么的、你现在装没装（真的去磁盘看了）、不装会少什么功能、去哪儿装。只有 Node.js 是必需的。'
+  },
+  edit_rules: {
+    title: '编辑规则何时生效？',
+    body: '保存并启用后，所选规则随下一次写作请求发送。扫描本章只在本地检查，不调用模型。'
   },
   model_policy: {
     title: '为什么改这里的模型名有时不生效？',
@@ -1333,8 +1352,14 @@ async function loadWorkData(force = false) {
   if (!state.workId) return;
   if (!force && state.loadedWorkId === state.workId) return;
   const workId = state.workId;
-  // 切作品时丢掉上一部作品的角色搜索/筛选状态，避免"搜不到"其实是旧查询在过滤新作品。
-  state.storyStateUi = null;
+  // 角色筛选、披露和时态运行都属于具体作品，不能沿用上一本书的结果。
+  if (state.loadedWorkId !== workId) {
+    Object.assign(state, {
+      storyStateUi: null, storyState: null, branch: null, authorStyle: null, rebuild: null, rebuildLoaded: false,
+      temporalEngine: null, backfill: null, impactRuns: null, impactRun: null, impactRootId: null,
+      repairRuns: null, repairRun: null, repairPreview: null
+    });
+  }
   const [work, volumes, plotlines, chapters, categories, terms, characters, relations, plotlineCharacters, worldEntries, apiConfigs] = await Promise.all([
     api(`/works/${workId}`),
     api(`/volumes?work_id=${workId}`),
@@ -1368,7 +1393,7 @@ async function loadWorkData(force = false) {
   }
   state.terms.forEach((t) => state.termsCache.set(t.id, t));
   state.characters.forEach((c) => state.charsCache.set(c.id, c));
-  if (!state.activeConfigId && apiConfigs.length) state.activeConfigId = apiConfigs[0].id;
+  syncActiveConfig();
 }
 
 // 所有会替换编辑器或作品上下文的入口共用这一闸门。
@@ -1574,7 +1599,7 @@ function restoreSession() {
     // 2026-12-08 故事设计改版：旧的「剧情线」页签已并入大纲，旧会话里的 plot 映射到 outline。
     const savedTab = saved.settingsTab === 'plot' ? 'outline' : saved.settingsTab;
     const tabSettings = SETTINGS_VIEWS.includes(savedTab) ? savedTab : 'outline';
-    const tabAi = AI_BOARD_TABS.includes(saved.aiTab) ? saved.aiTab : 'ai';
+    const tabAi = AI_BOARD_TABS.includes(saved.aiTab) ? saved.aiTab : 'story-state';
     if (HOME_AI_VIEWS.includes(savedView) || savedView === 'works' || savedView === 'thanks') {
       state.view = 'overview';
       state.settingsTab = tabSettings;
@@ -3180,50 +3205,59 @@ async function renderSettingsBoard(content, tab) {
   else await renderMemory(target);
 }
 
-// ---------- 合并板块：AI创造板块（进入作品后） ----------
-// AI 创作已迁移到初始页（见 renderAICreateHome / renderAIHome）。
-// 2026-09-30（T6）：原先「创作上下文」一页里塞着编辑规则 / 作者样文 / 故事状态 / 剧情分支 /
-// 导入重建五块内容，且打开一次要同时加载五份数据。现在拆成**同级独立页面**：
-// 每页有稳定 route key、独立 load / render / 空态 / 错误态，刷新（sessionStorage）后回到原页；
-// 旧路由键 `st` 保留为「创作上下文」的兼容别名（旧会话、旧链接、旧帮助锚点不失效）。
-const AI_TABS = [
-  ['ai', 'AI 设置'],
-  ['st', '创作上下文'],
-  ['rules', '编辑规则'],
-  ['style', '作者样文与文风'],
-  ['story-state', '故事状态与披露'],
-  ['branch', '剧情分支沙盘'],
-  ['rebuild', '导入后重建']
-];
-const AI_BOARD_TABS = AI_TABS.map(([key]) => key);
+// ---------- 故事状态与工具 ----------
+function toolIcon(name) {
+  return `<svg class="tool-icon" aria-hidden="true"><use href="#ic-${name}"></use></svg>`;
+}
 
 async function renderAIBoard(content, tab) {
-  if (!AI_BOARD_TABS.includes(tab)) tab = 'ai';
-  state.aiTab = tab;
+  const selected = AI_TABS.find(([key]) => key === tab) || AI_TABS[0];
+  const [key, title, draw, , extra] = selected;
+  if (key === 'rebuild' && (state.lastRenderedRoute?.view !== 'ai-board' || state.lastRenderedRoute?.aiTab !== key)) {
+    state.rebuildLoaded = false;
+  }
+  state.aiTab = key;
   state.view = 'ai-board';
+  const scoped = ['story-state', 'st', 'branch', 'style', 'rules'].includes(key);
+  if (scoped && !state.chapters.some(c => c.id === state.currentChapterId)) {
+    state.currentChapterId = state.chapters[0]?.id ?? null;
+    setTopbarTitle(state.work?.title || '作品');
+  }
+  const link = ([id, label]) => `<button data-action="board-tab" data-board="ai" data-tab="${id}"${id === key ? ' aria-current="page"' : ''}>${label}</button>`;
   content.innerHTML = `
-    <div class="page-head">
-      <div>
+    <section class="ai-board-wrap">
+      <header class="tool-head">
         <h1 class="page-title">故事状态与工具</h1>
-        <div class="page-sub">不写正文时才需要打开：AI 通道、上下文、编辑规则、文风、状态披露、分支沙盘、导入重建。各页独立加载，打开一页不会连带读取其余页面。</div>
-      </div>
-    </div>
-    <div class="ai-board-wrap">
-      <div class="board-tabs ai-subnav" role="tablist" aria-label="工具分区">
-        ${AI_TABS.map(([key, label]) => `<button class="board-tab ${tab === key ? 'active' : ''}" data-action="board-tab" data-board="ai" data-tab="${key}">${label}</button>`).join('')}
-      </div>
-      <div id="board-content" class="board-content"></div>
-    </div>`;
+        <div class="tool-actions">
+          ${scoped && key !== 'st' && state.chapters.length ? `
+            <select id="tool-chapter" aria-label="当前章节">
+              ${state.chapters.map(c => `<option value="${c.id}" ${c.id === state.currentChapterId ? 'selected' : ''}>${esc(c.title)}</option>`).join('')}
+            </select>` : ''}
+          <button class="btn secondary" data-action="go-view" data-view="writing">${toolIcon('pencil')} 写作台</button>
+        </div>
+      </header>
+      <nav class="tool-nav" aria-label="工具分区">
+        ${AI_TABS.filter(t => !t[4]).map(link).join('')}
+        <details class="tool-more${extra ? ' selected' : ''}">
+          <summary>${extra ? title : '更多工具'}</summary>
+          <div>${AI_TABS.filter(t => t[4]).map(link).join('')}</div>
+        </details>
+      </nav>
+      <div id="board-content" class="board-content" data-tool="${key}"><div class="muted" role="status">正在读取${title}…</div></div>
+    </section>`;
   const target = $('#board-content');
-  switch (tab) {
-    case 'ai': return renderAI(target);
-    case 'st': return renderST(target);
-    case 'rules': return renderEditRulesPage(target);
-    case 'style': return renderAuthorStylePage(target);
-    case 'story-state': return renderStoryStatePage(target);
-    case 'branch': return renderBranchPage(target);
-    case 'rebuild': return renderRebuildPage(target);
-    default: return renderAI(target);
+  const menu = content.querySelector('.tool-more');
+  if (menu) {
+    menu.addEventListener('keydown', e => {
+      if (e.key === 'Escape') { menu.open = false; menu.querySelector('summary').focus(); }
+    });
+    menu.addEventListener('focusout', e => { if (!menu.contains(e.relatedTarget)) menu.open = false; });
+  }
+  try {
+    await draw(target);
+  } catch (e) {
+    target.innerHTML = `<div class="card" role="alert">${esc(title)}加载失败：${esc(e.message)}
+      <button class="btn small secondary" data-action="board-tab" data-board="ai" data-tab="${key}">重试</button></div>`;
   }
 }
 
@@ -3234,7 +3268,16 @@ async function ensureApiConfigs(force = false) {
   if (force || !state.apiConfigs.length) {
     state.apiConfigs = await api('/api_configs');
   }
-  if (!state.activeConfigId && state.apiConfigs.length) state.activeConfigId = state.apiConfigs[0].id;
+  syncActiveConfig();
+}
+
+function syncActiveConfig() {
+  if (state.apiConfigs.some(c => c.id === state.activeConfigId)) return;
+  state.activeConfigId = state.apiConfigs[0]?.id ?? null;
+  try {
+    if (state.activeConfigId) localStorage.setItem('ns_active_config', String(state.activeConfigId));
+    else localStorage.removeItem('ns_active_config');
+  } catch (_) { /* 禁用持久化时仍可使用当次选择 */ }
 }
 
 async function renderAICreateHome(content) {
@@ -3930,125 +3973,108 @@ window.NovelStudioOutlineBatch = openOutlineBatch;
 
 async function renderOutline(content) {
   const o = parseOutlineJson(state.work);
+  const work = state.work || {};
   const plotlines = state.plotlines || [];
   const chapters = state.chapters || [];
   const chars = state.characters || [];
   const terms = state.terms || [];
   const mainLines = plotlines.filter((p) => p.kind === 'main');
   const sideLines = plotlines.filter((p) => p.kind !== 'main');
-
+  const completedBasics = [work.title, work.genre, work.story_structure, work.narrative_pov, o.concept, o.theme].filter((x) => String(x || '').trim()).length;
+  const progress = Math.round((completedBasics / 6) * 100);
   const stageRanges = new Map();
   if (plotlines.length && chapters.length) {
     const id = state.workId;
-    const projection = await api(`/one-click-book/works/${id}/chapter-plan`).catch(()=>null);
-    if (id!==state.workId) return;
+    const projection = await api(`/one-click-book/works/${id}/chapter-plan`).catch(() => null);
+    if (id !== state.workId) return;
     for (const range of projection?.ranges || []) {
-      if (!stageRanges.has(range.id)) stageRanges.set(range.id,[]);
+      if (!stageRanges.has(range.id)) stageRanges.set(range.id, []);
       stageRanges.get(range.id).push(`第${range.from}–${range.to}章`);
     }
   }
-  const plotCard = (p) => {
-    const nodes = chapters
-      .filter((c) => c.plotline_id === p.id && !c.parent_id)
-      .sort((a, b) => (a.position ?? 0) - (b.position ?? 0) || a.id - b.id);
-    return `<div class="card bible-plot-card">
-      <div class="row" style="align-items:center">
-        <span class="chip ${p.kind === 'side' ? 'warn' : ''}">${p.kind === 'side' ? '支线' : '主线'}</span>
-        <b class="grow">${esc(plotlineDisplayTitle(p))}</b><span class="chip">${esc(stageRanges.get(p.id)?.join("、") || "未挂靠")}</span>
-        <button class="btn small secondary" data-action="edit-plotline" data-id="${p.id}">编辑</button>
-        <button class="btn small danger" data-action="delete-plotline" data-id="${p.id}">删</button>
-      </div>
-      <div class="bible-plot-sub">${esc(p.summary || '暂无简介')}</div>
-      ${nodes.length
-        ? `<div class="bible-nodes">${nodes.map((c, i) => `<div class="bible-node" data-action="open-chapter" data-id="${c.id}"><span class="bible-node-idx">${i + 1}</span><span class="grow">${esc(c.title)}</span><span class="muted" style="font-size:12px">${chapterWordCount(c)}字</span></div>`).join('')}</div>`
-        : '<div class="muted" style="font-size:12px;padding:4px 0">这条线还没有章节节点，可在下方「卷章结构」里给章节关联剧情线。</div>'}
-    </div>`;
-  };
 
-  const beatLine = (b) => `<div class="bible-beat"><span class="bd"></span><span>${b.name ? `<b>${esc(b.name)}</b>` : ''}${b.text ? `：${esc(b.text)}` : ''}</span></div>`;
-  const actCard = (a) => `
-    <div class="card bible-act">
-      <div class="bible-act-head"><b>${esc(a.label)}</b><span class="pct">${esc(a.pct)}</span></div>
-      ${a.beats.length
-        ? `<div class="bible-beats">${a.beats.map(beatLine).join('')}</div>`
-        : '<div class="muted" style="font-size:12px">这一幕还没有节拍，点右上角「编辑」补上。</div>'}
-    </div>`;
+  const statusOf = (value) => String(value || '').trim() ? '已确认' : '待补齐';
+  const item = (label, value, opts = {}) => `
+    <article class="sb2-item" data-bible-item data-search="${esc(`${label} ${value || ''} ${opts.search || ''}`)}">
+      <div class="sb2-item-top"><b>${esc(label)}</b><span class="sb2-status ${value ? '' : 'todo'}">${opts.status || statusOf(value)}</span></div>
+      <div class="sb2-item-value">${esc(value || '尚未填写')}</div>
+      ${opts.target ? `<div class="sb2-ref-row"><button class="sb2-ref" data-action="bible-jump" data-target="${opts.target}">引用 · ${esc(opts.refLabel || '查看来源')}</button></div>` : ''}
+    </article>`;
+  const bullet = (text, target = '') => `<li>${esc(text)}${target ? ` <button class="sb2-inline-ref" data-action="bible-jump" data-target="${target}">查看</button>` : ''}</li>`;
+  const termItems = terms.slice(0, 8).map((t) => item(t.title || '未命名词条', String(t.content || '').replace(/\s+/g, ' ').slice(0, 80), { target: 'bible-world', refLabel: '世界观' })).join('');
+  const charItems = chars.slice(0, 6).map((c) => `
+    <article class="sb2-person" data-bible-item data-search="${esc(`${c.name || ''} ${c.identity || ''} ${c.status || ''}`)}">
+      <div class="sb2-avatar">${esc(String(c.name || '?').slice(0, 1))}</div><div class="sb2-person-main"><b>${esc(c.name || '未命名角色')}</b><span>${esc(c.identity || '身份待补齐')}</span><p>${esc(c.status || c.personality || '尚未填写角色状态')}</p></div>
+      <button class="sb2-inline-ref" data-action="board-tab" data-board="settings" data-tab="characters">打开档案</button>
+    </article>`).join('');
+
+  const plotCard = (p) => {
+    const nodes = chapters.filter((c) => c.plotline_id === p.id && !c.parent_id).sort((a, b) => (a.position ?? 0) - (b.position ?? 0) || a.id - b.id);
+    return `<article class="sb2-plot-card" data-bible-item data-search="${esc(`${plotlineDisplayTitle(p)} ${p.summary || ''}`)}">
+      <div class="sb2-plot-head"><span class="sb2-kind ${p.kind === 'side' ? 'side' : ''}">${p.kind === 'side' ? '支线' : '主线'}</span><b>${esc(plotlineDisplayTitle(p))}</b><span class="sb2-plot-range">${esc(stageRanges.get(p.id)?.join('、') || '未挂靠')}</span><button class="btn small secondary" data-action="edit-plotline" data-id="${p.id}">编辑</button><button class="btn small danger" data-action="delete-plotline" data-id="${p.id}">删</button></div>
+      <p>${esc(p.summary || '暂无简介')}</p>
+      ${nodes.length ? `<div class="sb2-node-list">${nodes.slice(0, 5).map((c, i) => `<button class="sb2-node" data-action="open-chapter" data-id="${c.id}"><span>${i + 1}</span>${esc(c.title)}<em>${chapterWordCount(c)}字</em></button>`).join('')}</div>` : '<div class="muted" style="font-size:12px">还没有章节节点，可在卷章结构里关联。</div>'}
+    </article>`;
+  };
+  const actCard = (a) => `<article class="sb2-act"><div class="sb2-act-head"><b>${esc(a.label)}</b><span>${esc(a.pct)}</span></div>${a.beats.length ? `<ul>${a.beats.map((b) => `<li>${b.name ? `<strong>${esc(b.name)}</strong> · ` : ''}${esc(b.text)}</li>`).join('')}</ul>` : '<div class="muted">尚未填写节拍</div>'}</article>`;
 
   content.innerHTML = `
-    <div class="story-bible">
-      <nav class="bible-nav" aria-label="大纲目录">
-        <div class="bible-nav-group">故事基石</div>
-        <button class="bible-nav-link is-active" data-action="bible-jump" data-target="bible-concept"><svg class="nav-ic" aria-hidden="true"><use href="#ic-pencil"></use></svg>核心概念</button>
-        <button class="bible-nav-link" data-action="bible-jump" data-target="bible-theme"><svg class="nav-ic" aria-hidden="true"><use href="#ic-book"></use></svg>主题</button>
-        <button class="bible-nav-link" data-action="bible-jump" data-target="bible-acts"><svg class="nav-ic" aria-hidden="true"><use href="#ic-layers"></use></svg>三幕结构</button>
-        <button class="bible-nav-link" data-action="bible-jump" data-target="bible-conflict"><svg class="nav-ic" aria-hidden="true"><use href="#ic-clip"></use></svg>冲突</button>
-        <div class="bible-nav-group">结构</div>
-        <button class="bible-nav-link" data-action="bible-jump" data-target="bible-plot"><svg class="nav-ic" aria-hidden="true"><use href="#ic-pulse"></use></svg>剧情线 <span class="n">${plotlines.length}</span></button>
-        <button class="bible-nav-link" data-action="bible-jump" data-target="bible-volumes"><svg class="nav-ic" aria-hidden="true"><use href="#ic-lines"></use></svg>卷章结构 <span class="n">${chapters.length}</span></button>
-        <div class="bible-nav-group">引用</div>
-        <button class="bible-nav-link" data-action="go-view" data-view="characters"><svg class="nav-ic" aria-hidden="true"><use href="#ic-home"></use></svg>人物 <span class="n">${chars.length}</span></button>
-        <button class="bible-nav-link" data-action="go-view" data-view="terms"><svg class="nav-ic" aria-hidden="true"><use href="#ic-book"></use></svg>世界观 <span class="n">${terms.length}</span></button>
-        <p class="bible-nav-note">人物与世界观在「角色」「设定库」里维护，大纲只取它们的一句话摘要。</p>
-      </nav>
+    <div class="sb2">
+      <div class="sb2-head">
+        <div><div class="sb2-eyebrow">STORY BIBLE / OUTLINE</div><h2>小说设定</h2><p>把开书清单拆成可执行的栏目。每项设定都能回到人物、世界观、剧情线和章节细纲。</p></div>
+        <div class="sb2-head-actions"><button class="btn secondary" data-action="edit-work" data-id="${work.id || state.workId}">编辑作品</button><button class="btn" data-action="open-command-palette">搜索设定</button></div>
+      </div>
+      <div class="sb2-overview">
+        <div class="sb2-hero"><div class="sb2-kicker">当前项目</div><h3>${esc(work.title || '未命名作品')}</h3><p>${esc(work.description || '还没有作品简介。点击“编辑作品”补充核心卖点。')}</p><div class="sb2-progress"><span style="width:${progress}%"></span></div><div class="sb2-progress-meta"><span>基础设定完成度 ${progress}%</span><span>最近更新 ${esc(formatWorkTime(work.updated_at || ''))}</span></div></div>
+        <div class="sb2-stat"><span>章节 / 场景</span><strong>${chapters.length}</strong><small>${work.total_chapters ? `计划 ${Number(work.total_chapters)} 章` : '尚未规划总章数'}</small></div>
+        <div class="sb2-stat warm"><span>待补齐设定</span><strong>${Math.max(0, 6 - completedBasics)}</strong><small>基础字段需要确认</small></div>
+      </div>
+      <div class="sb2-search"><span>⌕</span><input data-bible-search placeholder="搜索栏目、设定或引用…" aria-label="搜索故事设定"><span class="sb2-search-hint">当前页筛选</span></div>
+      <div class="sb2-layout">
+        <nav class="sb2-nav" aria-label="故事设定目录">
+          <div class="sb2-nav-label">开书基础</div><button class="sb2-nav-link is-active" data-action="bible-jump" data-target="bible-basics">基础设定 <span>${completedBasics}/6</span></button>
+          <div class="sb2-nav-label">故事基石</div><button class="sb2-nav-link" data-action="bible-jump" data-target="bible-concept">核心概念 <span>${o.concept ? '✓' : '—'}</span></button><button class="sb2-nav-link" data-action="bible-jump" data-target="bible-acts">三幕结构 <span>${o.acts.filter((a) => a.beats.length).length}/3</span></button><button class="sb2-nav-link" data-action="bible-jump" data-target="bible-conflict">冲突 <span>${o.conflict.external || o.conflict.internal ? '✓' : '—'}</span></button>
+          <div class="sb2-nav-label">引用关系</div><button class="sb2-nav-link" data-action="bible-jump" data-target="bible-world">世界观 <span>${terms.length}</span></button><button class="sb2-nav-link" data-action="bible-jump" data-target="bible-people">人物 <span>${chars.length}</span></button><button class="sb2-nav-link" data-action="bible-jump" data-target="bible-plot">剧情线 <span>${plotlines.length}</span></button><button class="sb2-nav-link" data-action="bible-jump" data-target="bible-volumes">卷章结构 <span>${chapters.length}</span></button>
+          <div class="sb2-nav-label">写作与运营</div><button class="sb2-nav-link" data-action="bible-jump" data-target="bible-style">文风规范 <span>→</span></button><button class="sb2-nav-link" data-action="bible-jump" data-target="bible-ops">连载运营 <span>→</span></button>
+          <div class="sb2-nav-note">引用标签会跳到当前页面的对应栏目。角色与世界观数据仍由原有档案页维护。</div>
+        </nav>
+        <div class="sb2-main">
+          <section class="sb2-section" id="bible-basics"><div class="sb2-section-head"><div><span>01</span><h3>开书基础设定</h3></div><button class="btn small secondary" data-action="edit-work" data-id="${work.id || state.workId}">编辑</button></div><div class="sb2-list-grid">
+            ${item('书名', work.title, { target: 'bible-concept', refLabel: '核心概念' })}${item('小说类型', work.genre, { target: 'bible-world', refLabel: '世界观' })}${item('故事结构', work.story_structure, { target: 'bible-acts', refLabel: '三幕结构' })}${item('叙事视角', work.narrative_pov, { target: 'bible-style', refLabel: '文风规范' })}${item('预计字数', work.total_chapters ? `${Number(work.total_chapters) * (Number(work.default_chapter_words) || 2000)} 字` : '尚未规划', { target: 'bible-volumes', refLabel: '卷章结构' })}${item('章节目标', work.default_chapter_words ? `${Number(work.default_chapter_words)} 字 / 章` : '未设置')}${item('一句话梗概', o.concept, { target: 'bible-concept', refLabel: '核心概念' })}${item('故事主题', o.theme, { target: 'bible-theme', refLabel: '主题' })}${item('核心矛盾', o.conflict.external || o.conflict.internal, { target: 'bible-conflict', refLabel: '冲突' })}
+          </div></section>
 
-      <div class="bible-body">
-        <section class="bible-sec" id="bible-concept">
-          <div class="bible-sec-head"><span class="k">01</span><h2>核心概念</h2><span class="grow"></span><button class="btn small secondary" data-action="edit-bible" data-section="concept">编辑</button></div>
-          <div class="card" style="padding:18px 20px">
-            ${o.concept ? `<p class="bible-concept">${esc(o.concept)}</p>` : '<p class="muted">还没写一句话故事。点「编辑」，用一行说清主角、目标、障碍。</p>'}
-            <div class="bible-formula">公式：一个〔特点鲜明〕的〔主角〕，为了〔某个目标〕，必须〔克服某种困难〕。</div>
-          </div>
-        </section>
-
-        <section class="bible-sec" id="bible-theme">
-          <div class="bible-sec-head"><span class="k">02</span><h2>主题</h2><span class="grow"></span><button class="btn small secondary" data-action="edit-bible" data-section="theme">编辑</button></div>
-          <div class="card" style="padding:16px 20px">
-            ${o.theme ? `<p class="bible-theme">${esc(o.theme)}</p>` : '<p class="muted">还没写主题。主题不直接写出来，但决定每一次选择往哪边倒。</p>'}
-          </div>
-        </section>
-
-        <section class="bible-sec" id="bible-acts">
-          <div class="bible-sec-head"><span class="k">03</span><h2>三幕结构</h2><span class="grow"></span><span class="muted" style="font-size:12px">按篇幅 25% / 50% / 25%</span><button class="btn small secondary" data-action="edit-bible" data-section="acts">编辑</button></div>
-          <div class="bible-acts">${o.acts.map(actCard).join('')}</div>
-        </section>
-
-        <section class="bible-sec" id="bible-conflict">
-          <div class="bible-sec-head"><span class="k">04</span><h2>冲突</h2><span class="grow"></span><button class="btn small secondary" data-action="edit-bible" data-section="conflict">编辑</button></div>
-          <div class="bible-conflict">
-            <div class="card"><h3>外部冲突</h3><p>${o.conflict.external ? esc(o.conflict.external) : '还没写：人与人 / 人与社会 / 人与自然。'}</p></div>
-            <div class="card"><h3>内部冲突</h3><p>${o.conflict.internal ? esc(o.conflict.internal) : '还没写：主角内心的挣扎。'}</p></div>
-          </div>
-          ${o.conflict.interwoven ? `<div class="bible-interweave"><p><b>交织</b>：${esc(o.conflict.interwoven)}</p></div>` : ''}
-        </section>
-
-        <section class="bible-sec" id="bible-plot">
-          <div class="bible-sec-head"><span class="k">05</span><h2>剧情线</h2>${helpDot('plotline')}<span class="grow"></span>
-            <span class="chip">大纲的一部分</span>
-            <button class="btn small" data-action="outline-batch">批量挂靠</button>
-            <button class="btn small secondary" data-action="plotline-health">剧情线体检</button>
-            <button class="btn small secondary" data-action="ai-gen-plotlines-new">AI 生成</button>
-            <button class="btn small" data-action="new-plotline">＋ 新建</button>
-          </div>
-          <p class="muted" style="font-size:12px;margin:-4px 0 12px">按线索横着看：主线走到哪了、支线在哪儿交汇。卷章结构按卷 / 章竖着看，同一章两处都能出现，改一边不会丢另一边。</p>
-          ${mainLines.length ? `<div class="bible-plot-group">${mainLines.map(plotCard).join('')}</div>` : ''}
-          ${sideLines.length ? `<div class="bible-plot-side-label">支线</div>${sideLines.map(plotCard).join('')}` : ''}
-          ${!mainLines.length && !sideLines.length ? '<div class="empty">还没有剧情线：点上方「＋ 新建」建第一条，或用「AI 生成」一次生成主线 + 支线。</div>' : ''}
-        </section>
-
-        <section class="bible-sec" id="bible-volumes">
-          <div class="bible-sec-head"><span class="k">06</span><h2>卷章结构</h2><span class="grow"></span>
-            <button class="btn small danger" data-action="batch-delete-chapters">批量删除章节</button>
-            <button class="btn small secondary" data-action="new-volume">＋ 新建卷</button>
-            <button class="btn small" data-action="new-chapter">＋ 新建章节/场景</button>
-          </div>
-          <div id="bible-volumes-body"></div>
-        </section>
+          <section class="sb2-section" id="bible-concept"><div class="sb2-section-head"><div><span>02</span><h3>故事基石</h3></div><button class="btn small secondary" data-action="edit-bible" data-section="concept">编辑核心概念</button></div><div class="sb2-foundation-grid"><article class="sb2-feature-card"><small>核心概念</small><p>${esc(o.concept || '还没有一句话故事')}</p><button class="sb2-ref" data-action="edit-bible" data-section="concept">补充概念</button></article><article class="sb2-feature-card"><small>主题</small><p>${esc(o.theme || '还没有主题')}</p><button class="sb2-ref" data-action="edit-bible" data-section="theme">补充主题</button></article><article class="sb2-feature-card"><small>冲突</small><p>${esc(o.conflict.external || o.conflict.internal || '还没有冲突定义')}</p><button class="sb2-ref" data-action="edit-bible" data-section="conflict">编辑冲突</button></article></div></section>
+          <section class="sb2-section" id="bible-theme"><div class="sb2-section-head"><div><span>03</span><h3>主题与表达</h3></div><button class="btn small secondary" data-action="edit-bible" data-section="theme">编辑主题</button></div><div class="sb2-card"><div class="sb2-quote">${esc(o.theme || '主题不直接写出来，但会决定每一次选择往哪边倒。')}</div><div class="sb2-meta-row"><span>关联文风</span><button class="sb2-inline-ref" data-action="bible-jump" data-target="bible-style">查看写作规范</button></div></div></section>
+          <section class="sb2-section" id="bible-acts"><div class="sb2-section-head"><div><span>04</span><h3>三幕结构</h3></div><span class="sb2-muted-note">按篇幅 25% / 50% / 25%</span><button class="btn small secondary" data-action="edit-bible" data-section="acts">编辑节拍</button></div><div class="sb2-act-grid">${o.acts.map(actCard).join('')}</div></section>
+          <section class="sb2-section" id="bible-conflict"><div class="sb2-section-head"><div><span>05</span><h3>冲突设计</h3></div><button class="btn small secondary" data-action="edit-bible" data-section="conflict">编辑冲突</button></div><div class="sb2-conflict-grid"><article class="sb2-feature-card"><small>外部冲突</small><p>${esc(o.conflict.external || '人物与人物、社会或环境之间的压力')}</p></article><article class="sb2-feature-card"><small>内部冲突</small><p>${esc(o.conflict.internal || '主角需要面对的内心挣扎')}</p></article><article class="sb2-feature-card"><small>交织方式</small><p>${esc(o.conflict.interwoven || '外部情节如何逼主角直面内心缺陷')}</p></article></div></section>
+          <section class="sb2-section" id="bible-world"><div class="sb2-section-head"><div><span>06</span><h3>世界观设定</h3></div><button class="btn small" data-action="board-tab" data-board="settings" data-tab="terms">打开设定库</button></div><div class="sb2-split"><div class="sb2-card"><ul class="sb2-bullets"><li>世界起源与历史背景</li><li>地理环境与地图</li><li>国家、宗门与家族势力</li><li>政治制度与社会阶层</li><li>文化、信仰与风俗</li><li>法律与世界规则</li></ul></div><div class="sb2-card"><div class="sb2-card-title">最近引用的世界观词条 <span>${terms.length}</span></div>${termItems || '<div class="muted">设定库还没有词条</div>'}</div></div></section>
+          <section class="sb2-section" id="bible-people"><div class="sb2-section-head"><div><span>07</span><h3>人物与关系</h3></div><button class="btn small" data-action="board-tab" data-board="settings" data-tab="characters">打开角色档案</button></div><div class="sb2-people">${charItems || '<div class="sb2-card muted">还没有角色档案</div>'}</div></section>
+          <section class="sb2-section" id="bible-plot"><div class="sb2-section-head"><div><span>08</span><h3>剧情线路</h3>${helpDot('plotline')}</div><div class="sb2-section-actions"><button class="btn small" data-action="outline-batch">批量挂靠</button><button class="btn small secondary" data-action="plotline-health">体检</button><button class="btn small secondary" data-action="ai-gen-plotlines-new">AI 生成</button><button class="btn small" data-action="new-plotline">＋ 新建</button></div></div><p class="sb2-section-note">主线、支线、成长线和悬疑线共用同一批章节。点击章节节点可以直接回到正文。</p>${mainLines.length ? `<div class="sb2-plot-stack">${mainLines.map(plotCard).join('')}</div>` : ''}${sideLines.length ? `<div class="sb2-side-label">支线</div><div class="sb2-plot-stack">${sideLines.map(plotCard).join('')}</div>` : ''}${!plotlines.length ? '<div class="sb2-card muted">还没有剧情线，先新建一条主线。</div>' : ''}</section>
+          <section class="sb2-section" id="bible-volumes"><div class="sb2-section-head"><div><span>09</span><h3>卷章结构</h3></div><div class="sb2-section-actions"><button class="btn small danger" data-action="batch-delete-chapters">批量删除章节</button><button class="btn small secondary" data-action="new-volume">＋ 新建卷</button><button class="btn small" data-action="new-chapter">＋ 新建章节 / 场景</button></div></div><div id="bible-volumes-body"></div></section>
+          <section class="sb2-section" id="bible-style"><div class="sb2-section-head"><div><span>10</span><h3>网文节奏与文风</h3></div><button class="btn small secondary" data-action="edit-work" data-id="${work.id || state.workId}">编辑作品</button></div><div class="sb2-split"><div class="sb2-card"><ul class="sb2-bullets"><li>黄金三章与开篇钩子</li><li>期待感、悬念与反转</li><li>章节断点与情绪起伏</li><li>视角切换和对话规则</li></ul></div><div class="sb2-feature-card"><small>当前写作约定</small><p>${esc(work.style_positive || '尚未设置正向风格要求。')}</p><div class="sb2-meta-row"><span>叙事视角</span><b>${esc(work.narrative_pov || '未设置')}</b></div></div></div></section>
+          <section class="sb2-section" id="bible-ops"><div class="sb2-section-head"><div><span>11</span><h3>连载运营与辅助管理</h3></div><span class="sb2-muted-note">后台索引</span></div><div class="sb2-list-grid">${item('存稿计划', chapters.length ? `已有 ${chapters.length} 章 / 场景` : '还没有章节', { target: 'bible-volumes', refLabel: '卷章结构' })}${item('故事时间轴', '按章节位置维护', { target: 'bible-volumes', refLabel: '查看章节' })}${item('伏笔回收表', '在故事状态与工具中维护', { target: 'bible-style', refLabel: '查看规范' })}${item('人物状态表', `${chars.length} 位角色档案`, { target: 'bible-people', refLabel: '人物档案' })}${item('设定变更表', '保存前后设定由引用关系追踪', { target: 'bible-world', refLabel: '世界观' })}${item('灵感素材库', '长期记忆与作者样文', { target: 'bible-style', refLabel: '文风规范' })}</div></section>
+          <section class="sb2-section" id="bible-references"><div class="sb2-section-head"><div><span>12</span><h3>引用关系</h3></div><span class="sb2-muted-note">设定改动时，顺着引用回看下游内容</span></div><div class="sb2-card"><div class="sb2-reference-row"><span>核心矛盾</span><b>→ 三幕结构 → 剧情线 → 章节细纲</b><button class="sb2-inline-ref" data-action="bible-jump" data-target="bible-conflict">查看</button></div><div class="sb2-reference-row"><span>角色状态</span><b>→ 人物档案 → 章节节点 → 正文写作</b><button class="sb2-inline-ref" data-action="bible-jump" data-target="bible-people">查看</button></div><div class="sb2-reference-row"><span>世界观词条</span><b>→ 设定库 → AI 上下文 → 章节细纲</b><button class="sb2-inline-ref" data-action="bible-jump" data-target="bible-world">查看</button></div></div></section>
+          <div class="sb2-filter-empty" hidden>没有匹配的设定。试试搜索“时间”“人物”或“引用”。</div>
+        </div>
       </div>
     </div>`;
 
-  // 卷章结构复用既有列表渲染（卷/章 + 编辑/删除/新增），避免两套口径。
   renderOutlineList($('#bible-volumes-body'));
+  const search = content.querySelector('[data-bible-search]');
+  const runSearch = () => {
+    const q = String(search?.value || '').trim().toLowerCase();
+    let visible = 0;
+    content.querySelectorAll('[data-bible-item]').forEach((el) => {
+      const hit = !q || String(el.dataset.search || el.textContent || '').toLowerCase().includes(q);
+      el.hidden = !hit;
+      if (hit) visible += 1;
+    });
+    const empty = content.querySelector('.sb2-filter-empty');
+    if (empty) empty.hidden = !q || visible > 0;
+  };
+  search?.addEventListener('input', runSearch);
 }
+
 
 // ---------- 细纲 ----------
 function parseDetailJson(chapter) {
@@ -7789,13 +7815,13 @@ function renderEditRulesCard() {
   const genres = (er.catalog && er.catalog.genres) || [];
   const picked = new Set(sel.abilities || []);
   return `
-    <div class="card mb-12">
+    <div class="card mb-12 rule-options">
       <div class="card-head">
-        <span class="card-title">编辑规则（三档编辑 / 创作能力 / 题材）</span>
+        <span class="card-title">编辑规则 ${helpDot('edit_rules')}</span>
         <button class="btn small secondary" data-action="scan-edit-rules" title="按已启用能力对当前章节做确定性检查（不调用模型、不花额度）"> 扫描本章</button>
         <button class="btn small" data-action="save-edit-rules">保存编辑规则</button>
       </div>
-      <div class="muted" style="font-size:12px">默认关闭；关闭时这些规则**不进入**发给模型的提示词（旧作品行为不变）。打开后规则块进入上下文，并在「运行追踪 / 上下文贡献记录」里留下版本与内容 hash。保护规则（保真底线）是例外：它**始终**会随润色 / 修稿提示词下发——"改错编号、删掉转场句"不属于创作偏好。</div>
+      <div class="muted" style="font-size:12px">开启后，所选规则会加入写作请求。润色和修稿始终使用保真保护规则。</div>
       <label class="row mt-8"><input type="checkbox" id="edit-rules-enabled" ${sel.enabled ? 'checked' : ''}> 启用编辑规则块（会进入写作请求）</label>
       <div class="row mt-8" style="flex-wrap:wrap;gap:18px;align-items:flex-start">
         <div>
@@ -7808,7 +7834,7 @@ function renderEditRulesCard() {
         </div>
       </div>
       <div class="mt-8">
-        <b style="font-size:13px">创作能力（默认关闭；只加载任务/题材适用的）</b>
+        <b style="font-size:13px">创作能力（只加载适用于当前任务与题材的规则）</b>
         <div class="st-character-list">
           ${abilities.map((a) => `
             <div class="st-character-item">
@@ -7821,7 +7847,7 @@ function renderEditRulesCard() {
         </div>
       </div>
       <div class="muted mt-8" style="font-size:12px">规则版本 v${esc((er.catalog && er.catalog.version) || '')}｜当前档位 ${esc(sel.tier || '')}｜题材 ${esc(sel.genre || '')}｜已启用能力 ${(sel.abilities || []).length} 项</div>
-      <div id="edit-rules-scan" class="mt-8">${renderEditScanHtml(state.editScan)}</div>
+      <div id="edit-rules-scan" class="mt-8"></div>
     </div>`;
 }
 
@@ -7868,7 +7894,6 @@ async function scanEditRules() {
   if (box) box.innerHTML = '<div class="muted">扫描中…（确定性检查，不调用模型）</div>';
   try {
     const data = await api('/novel/editing/scan', { method: 'POST', body: { work_id: state.workId, chapter_id: state.currentChapterId } });
-    state.editScan = data;
     if (box) box.innerHTML = renderEditScanHtml(data);
   } catch (e) {
     if (box) box.innerHTML = `<div class="muted">扫描失败：${esc(e.message)}</div>`;
@@ -7877,17 +7902,36 @@ async function scanEditRules() {
 
 // ---------- R09：作者样文 / 文风档案 / 三级作者意图 ----------
 // 边界：样文与意图是**风格证据与作者偏好**，不是本书事实；本卡只读写作者侧这 3 组端点。
-async function loadAuthorStyle(force = false) {
-  if (state.authorStyle && !force) return state.authorStyle;
+// 章节和作品可在请求途中切换。只接受本页最近一次请求，避免把旧章的意图写到新章。
+const toolReads = new Map();
+async function readChapterTool(field, read) {
+  const workId = state.workId;
+  const chapterId = state.currentChapterId;
+  const token = Symbol(field);
+  toolReads.set(field, token);
+  let value;
   try {
-    const samples = await api(`/novel/style/samples?work_id=${state.workId}`);
-    const profile = await api(`/novel/style/profile?work_id=${state.workId}`);
-    const intents = await api(`/novel/author_intent?work_id=${state.workId}&chapter_id=${state.currentChapterId || 0}`);
-    state.authorStyle = { samples, profile, intents };
-  } catch (_) {
-    state.authorStyle = null; // 旧服务端没有这些接口：如实显示"不可用"，不假装有
+    value = await read(workId, chapterId);
+  } catch (e) {
+    value = null;
+    if (toolReads.get(field) === token && workId === state.workId && chapterId === state.currentChapterId) {
+      toast(`读取失败：${e.message}`, 'error');
+    }
   }
-  return state.authorStyle;
+  if (toolReads.get(field) !== token || workId !== state.workId || chapterId !== state.currentChapterId) return null;
+  state[field] = value;
+  return value;
+}
+
+function loadAuthorStyle() {
+  return readChapterTool('authorStyle', async (workId, chapterId) => {
+    const [samples, profile, intents] = await Promise.all([
+      api(`/novel/style/samples?work_id=${workId}`),
+      api(`/novel/style/profile?work_id=${workId}`),
+      api(`/novel/author_intent?work_id=${workId}&chapter_id=${chapterId || 0}`)
+    ]);
+    return { samples, profile, intents };
+  });
 }
 
 function authorIntentRow(tier) {
@@ -7919,7 +7963,7 @@ function renderAuthorStyleCard() {
         <button class="btn small secondary" data-action="new-author-sample">＋ 添加样文</button>
         <button class="btn small secondary" data-action="analyze-author-profile" title="确定性计数：不调用模型、不花额度"> 分析样文</button>
       </div>
-      <div class="muted" style="font-size:12px">样文是**独立数据来源**：只用于文风分析与风格证据（按预算选择后进入请求），<b>不会</b>变成本书的人物/地点/事件/正典事实，也不会改变工具授权。单篇 ≤ ${esc(String(limits.per_sample_chars || 20000))} 字、整书 ≤ ${esc(String(limits.total_chars || 200000))} 字 / ${esc(String(limits.max_samples || 20))} 篇。</div>
+      <div class="muted" style="font-size:12px">样文是文风分析的独立数据来源，不会写入正典事实。单篇 ≤ ${esc(String(limits.per_sample_chars || 20000))} 字、整书 ≤ ${esc(String(limits.total_chars || 200000))} 字 / ${esc(String(limits.max_samples || 20))} 篇。</div>
       <div class="st-character-list mt-8">
         ${samples.length ? samples.map((s) => `
           <div class="st-character-item">
@@ -7929,7 +7973,7 @@ function renderAuthorStyleCard() {
               <button class="btn small secondary" data-action="edit-author-sample" data-id="${s.id}">编辑</button>
               <button class="btn small secondary" data-action="delete-author-sample" data-id="${s.id}">删除</button>
             </div>
-          </div>`).join('') : '<div class="muted">还没有样文。添加作者自己的、或有权使用的片段（可以是旧作，也可以是别人的——须有权使用）。</div>'}
+          </div>`).join('') : '<div class="muted">还没有样文。请添加自己的作品或已获授权的片段。</div>'}
         <div class="muted" style="font-size:12px">合计 ${esc(String(counts.total || 0))} 篇（启用 ${esc(String(counts.enabled || 0))}）｜${esc(String(counts.chars || 0))} 字</div>
       </div>
       <div class="mt-8">
@@ -7942,9 +7986,10 @@ function renderAuthorStyleCard() {
           <div class="muted" style="font-size:12px">习惯片段：开头 ${esc((prof.habits.openings || []).join(' / ') || '（样本不足）')}｜结尾 ${esc((prof.habits.closings || []).join(' / ') || '（样本不足）')}｜保留 ${esc((prof.habits.keep || []).join('、') || '（未填）')}｜避免 ${esc((prof.habits.avoid || []).join('、') || '（未填）')}</div>
         ` : '<div class="muted" style="font-size:12px">还没有分析过。点「分析样文」做确定性计数（句长/对白/标点/段落/修辞/情绪/章尾习惯 + 计算口径），不调用模型。</div>'}
       </div>
-      <div class="mt-8">
-        <b style="font-size:13px">三级作者意图</b>
-        <div class="muted" style="font-size:12px">优先级：已确认故事约束与编辑保真 &gt; 当前有效章节契约 &gt; 作者具体风格与意图 &gt; 通用编辑规则。本章意图可覆盖较泛偏好，但**不会**静默取消你设为长期硬约束的要求——冲突会在这里请你裁决。</div>
+    </div>
+    <div class="card">
+        <b class="card-title">三级作者意图</b>
+        <div class="muted" style="font-size:12px">优先级：已确认故事约束与编辑保真 &gt; 当前有效章节契约 &gt; 作者具体风格与意图 &gt; 通用编辑规则。本章意图可覆盖较泛偏好，但不会自动取消长期硬约束——冲突会在这里请你裁决。</div>
         ${tierDefs.map(([tier, label]) => {
           const row = authorIntentRow(tier);
           const id = `author-intent-${tier}`;
@@ -7961,7 +8006,6 @@ function renderAuthorStyleCard() {
             : '没有检测到跨档冲突。'}</div>
           <button class="btn small" data-action="save-author-intents">保存三级意图</button>
         </div>
-      </div>
     </div>`;
 }
 
@@ -8041,32 +8085,34 @@ async function saveAuthorIntents() {
 
 // ---------- R10：故事状态与披露视图（作者真相 / 读者已披露 / 各角色掌握） ----------
 // 只读派生：不新增状态体系、不做前端缓存；每次按当前章重算，指纹可直接核对"是否已失效"。
-async function loadStoryState(force = false) {
-  if (state.storyState && !force) return state.storyState;
-  try {
-    const overview = await api(`/novel/story_state?work_id=${state.workId}`);
-    let disclosure = null;
-    if (state.currentChapterId) {
-      disclosure = await api(`/novel/state/disclosure?work_id=${state.workId}&chapter_id=${state.currentChapterId}`);
-    }
-    state.storyState = { overview, disclosure };
-  } catch (_) {
-    state.storyState = null; // 旧服务端没有这些接口：如实显示"不可用"
-  }
-  return state.storyState;
+function loadStoryState() {
+  return readChapterTool('storyState', async (workId, chapterId) => {
+    const [overview, disclosure] = await Promise.all([
+      api(`/novel/story_state?work_id=${workId}`),
+      chapterId ? api(`/novel/state/disclosure?work_id=${workId}&chapter_id=${chapterId}`)
+        .catch(e => ({ error: e.message || '暂时无法获取本章披露' })) : null
+    ]);
+    return { overview, disclosure };
+  });
 }
 
 function disclosureListHtml(title, items, note) {
-  return `<div style="min-width:260px;flex:1">
-    <b style="font-size:13px">${esc(title)}</b><span class="muted" style="font-size:12px">（${items.length}）</span>
-    <div class="muted" style="font-size:12px">${esc(note || '')}</div>
-    <div class="st-character-list">
-      ${items.length ? items.slice(0, 12).map((x) => `<div class="st-character-item">
-        <span class="chip">${esc(x.scope)}</span>${esc(x.label)}
-        <span class="muted" style="font-size:12px">｜${esc(x.tier)}${x.evidence && x.evidence.chapter_index !== null && x.evidence.chapter_index !== undefined ? `｜第 ${x.evidence.chapter_index + 1} 章${x.evidence.written ? '（已写）' : '（未写）'}` : ''}</span>
-      </div>`).join('') : '<div class="muted">（无）</div>'}
-    </div>
-  </div>`;
+  const tiers = { author_truth: '作者私有', reader_disclosed: '已披露', future: '未到时点',
+    character_private: '角色私有', not_yet_disclosed: '尚未披露' };
+  const row = x => {
+    // 服务端在当前章之后一律返回 written=false，不能据此断言作者没写后文。
+    const chapter = x.evidence?.chapter_index;
+    const cursor = state.storyState?.disclosure?.cursor?.chapter_index;
+    const status = chapter > cursor ? '后续章节' : x.evidence?.written ? '已写' : '未写';
+    const evidence = chapter == null ? '' : ` · 第 ${Number(chapter) + 1} 章（${status}）`;
+    return `<li>${esc(x.label)}<small>${esc(tiers[x.tier] || x.tier)}${evidence}</small></li>`;
+  };
+  return `<section>
+    <h3>${esc(title)}<span>${items.length}</span></h3>
+    <div class="muted">${esc(note)}</div>
+    ${items.length ? `<ul>${items.slice(0, 4).map(row).join('')}</ul>` : '<div class="st-blank">暂无记录</div>'}
+    ${items.length > 4 ? `<details><summary>其余 ${items.length - 4} 条</summary><ul>${items.slice(4).map(row).join('')}</ul></details>` : ''}
+  </section>`;
 }
 
 function storyStateCharUi() {
@@ -8086,10 +8132,10 @@ function storyStateCharFlags(c) {
 function storyStateCharControlsHtml(chars) {
   const ui = storyStateCharUi();
   const count = (f) => chars.filter((c) => f === 'all' || storyStateCharFlags(c) === f).length;
-  const btn = (f, label) => `<button class="rw-filter st-char-filter ${ui.filter === f ? 'active' : ''}" data-action="st-char-filter" data-filter="${f}">${label} ${count(f)}</button>`;
+  const btn = (f, label) => `<button class="rw-filter st-char-filter ${ui.filter === f ? 'active' : ''}" aria-pressed="${ui.filter === f}" data-action="st-char-filter" data-filter="${f}">${label} ${count(f)}</button>`;
   return `<div class="row st-char-controls" style="gap:6px;align-items:center;margin:8px 0">
-    <input id="st-char-search" type="search" class="input" style="max-width:280px" placeholder="搜索角色 / 别名 / 已知条目" value="${esc(ui.q)}">
-    ${btn('all', '全部')}${btn('defective', '有缺陷知识')}${btn('pending', '待补事实')}${btn('clean', '无异常')}
+    <input id="st-char-search" type="search" class="input" style="max-width:280px" aria-label="搜索角色或已知条目" placeholder="搜索角色或已知条目" value="${esc(ui.q)}">
+    ${btn('all', '全部')}${btn('defective', '怀疑或误信')}${btn('pending', '待补事实')}${btn('clean', '其余角色')}
     <span id="st-char-count" class="muted" style="font-size:12px">显示 ${Math.min(ui.limit, chars.length)}/${chars.length}</span>
     ${chars.length > ui.limit ? '<button class="btn small secondary" data-action="st-char-more" title="每次多显示 80 个角色（不改变数据）">再显示 80</button>' : ''}
   </div>`;
@@ -8097,13 +8143,21 @@ function storyStateCharControlsHtml(chars) {
 
 function storyStateCharRowsHtml(chars) {
   if (!chars.length) return '<div class="muted">该作品还没有角色。</div>';
+  const facts = new Map((state.storyState?.disclosure?.items || []).map(item => [item.id, item.label]));
+  const label = k => k.label || facts.get(k.fact_id) || k.fact_key || k.note || '未命名事实';
   return chars.map((c, i) => {
     const flags = storyStateCharFlags(c);
-    const hay = [c.name, ...(Array.isArray(c.aliases) ? c.aliases : []), ...(c.known || []).slice(0, 40).map((k) => k && (k.label || k.fact_key))].join(' ').toLowerCase();
-    return `<details class="st-character-item st-character-compact" data-st-char data-st-flags="${flags}" data-st-search="${esc(hay)}" data-st-index="${i}" ${i >= storyStateCharUi().limit ? 'hidden' : ''}>
-      <summary class="row"><b>${esc(c.name)}</b><span class="muted" style="font-size:12px">可行动 ${c.actionable_ids.length} 条｜已知 ${c.known.length}｜显式不知道 ${c.unknown.length}｜怀疑 ${c.suspected.length}｜误信 ${c.false_beliefs.length}｜未定义 ${c.undetermined.count}</span>${flags === 'defective' ? '<span class="chip">有缺陷知识</span>' : ''}</summary>
-      ${c.known.length ? `<div class="muted" style="font-size:12px">已知：${c.known.slice(0, 6).map((k) => esc(k.label || k.fact_key)).join('；')}</div>` : ''}
-      ${c.undetermined.count ? `<div class="muted" style="font-size:12px">未定义（不得当成已知）：${c.undetermined.sample.slice(0, 4).map((x) => esc(x)).join('；')}</div>` : ''}
+    const hay = [c.name, ...(Array.isArray(c.aliases) ? c.aliases : []), ...(c.known || []).map(label)].join(' ').toLowerCase();
+    const noRecord = !c.undetermined.count && !c.known.length && !c.unknown.length && !c.suspected.length && !c.false_beliefs.length;
+    if (noRecord) {
+      return `<div class="st-no-record" data-st-char data-st-flags="${flags}" data-st-search="${esc(hay)}" ${i >= storyStateCharUi().limit ? 'hidden' : ''}>
+        <b>${esc(c.name)}</b><span class="muted">暂无知识记录</span></div>`;
+    }
+    return `<details class="st-character-item st-character-compact" data-st-char data-st-flags="${flags}" data-st-search="${esc(hay)}" ${i >= storyStateCharUi().limit ? 'hidden' : ''}>
+      <summary><b>${esc(c.name)}</b><span>可行动 ${c.actionable_ids.length} 条</span><span>已知 ${c.known.length}</span><span>显式不知道 ${c.unknown.length}</span><span>怀疑 ${c.suspected.length}</span><span>误信 ${c.false_beliefs.length}</span><span>未定义 ${c.undetermined.count}</span></summary>
+      ${[['已知', c.known], ['显式不知道', c.unknown], ['怀疑', c.suspected], ['误信', c.false_beliefs]]
+        .map(([name, rows]) => rows.length ? `<p>${name}：${rows.map(k => esc(label(k))).join('；')}</p>` : '').join('')}
+      ${c.undetermined.count ? `<p>未定义（不得当成已知）：${c.undetermined.sample.map(x => esc(x)).join('；')}</p>` : ''}
     </details>`;
   }).join('');
 }
@@ -8113,19 +8167,20 @@ function applyStoryStateFilter() {
   const ui = storyStateCharUi();
   const q = String(ui.q || '').trim().toLowerCase();
   const all = Array.from(document.querySelectorAll('[data-st-char]'));
-  let shown = 0;
+  let matched = 0;
   all.forEach((el) => {
     const okFilter = ui.filter === 'all' || el.dataset.stFlags === ui.filter;
     const okQuery = !q || String(el.dataset.stSearch || '').includes(q);
-    const within = Number(el.dataset.stIndex) < ui.limit;
-    const visible = okFilter && okQuery && within;
-    el.hidden = !visible;
-    if (visible) shown += 1;
+    if (okFilter && okQuery) matched += 1;
+    el.hidden = !okFilter || !okQuery || matched > ui.limit;
   });
+  const shown = Math.min(matched, ui.limit);
+  const more = document.querySelector('[data-action="st-char-more"]');
+  if (more) more.hidden = shown >= matched;
   const empty = document.getElementById('st-char-empty');
   if (empty) empty.hidden = shown > 0 || !all.length;
   const count = document.getElementById('st-char-count');
-  if (count) count.textContent = `显示 ${shown}/${all.length}${all.length > ui.limit ? '（可用「再显示」扩展）' : ''}`;
+  if (count) count.textContent = `显示 ${shown}/${matched}`;
 }
 
 async function setStoryStateCharFilter(filter) {
@@ -8133,6 +8188,7 @@ async function setStoryStateCharFilter(filter) {
   ui.filter = String(filter || 'all');
   document.querySelectorAll('.st-char-filter').forEach((b) => {
     b.classList.toggle('active', b.dataset.filter === ui.filter);
+    b.setAttribute('aria-pressed', String(b.dataset.filter === ui.filter));
   });
   applyStoryStateFilter();
 }
@@ -8140,38 +8196,118 @@ async function setStoryStateCharFilter(filter) {
 
 function renderStoryStateCard() {
   const s = state.storyState;
-  if (!s) {
-    return `<div class="card mb-12"><div class="card-head"><span class="card-title">故事状态与读者披露</span></div>
-      <div class="muted">当前服务端不提供该接口（可能是重启前的旧进程）：重启 Novel Studio 后可用。</div></div>`;
-  }
-  const o = s.overview || {};
+  if (!s) return `<div class="card">故事状态读取失败。<button class="btn small secondary" data-action="refresh-disclosure">重试</button></div>`;
+  const o = s.overview;
   const d = s.disclosure;
-  const chars = (d && d.characters) || [];
+  const chars = d?.characters || [];
+  const empty = d && !d.error && !d.items?.length && !d.author.truth.length && !d.reader.disclosed.length
+    && !d.reader.not_yet.length && !d.reader.future.length && !d.reader.private_not_disclosed.length;
+  const metric = (name, count, icon) => `<div class="st-metric">${toolIcon(icon)}<span>${name}</span><b>${esc(count ?? '—')}</b></div>`;
   return `
-    <div class="card mb-12">
-      <div class="card-head">
-        <span class="card-title">故事状态与读者披露${helpDot('disclosure')}</span>
-        <button class="btn small secondary" data-action="refresh-disclosure" title="按当前章重算（只读，不改任何状态）"> 按当前章重算</button>
-        <button class="btn small ${o.enabled ? 'secondary' : ''}" data-action="toggle-story-state">${o.enabled ? '关闭故事状态' : '开启故事状态'}</button>
-      </div>
-      <div class="muted" style="font-size:12px">机制${o.enabled ? '已开启' : '未开启'}｜正典事实 ${esc(String(o.facts ?? 0))}｜时间线 ${esc(String(o.timeline ?? 0))}｜角色知识 ${esc(String(o.knowledge ?? 0))}｜待确认提案 ${esc(String(o.proposals_pending ?? 0))}｜状态哈希 ${esc(String(o.state_hash || '').slice(0, 12))}</div>
-      ${d ? `
-        <div class="muted mt-8" style="font-size:12px">时点：第 ${(d.cursor?.chapter_index ?? 0) + 1} 章｜视图指纹 ${esc(String(d.fingerprint || ''))}｜每次请求重算（不缓存，重排/回滚/改写后必然变）</div>
-        <div class="muted" style="font-size:12px">口径：${esc(d.rules.effective_window)}${esc(d.rules.undetermined)}</div>
-        <div class="row mt-8" style="align-items:flex-start;gap:16px;flex-wrap:wrap">
-          ${disclosureListHtml('作者真相（读者未披露）', d.author.truth, '作者知道 ≠ 读者知道：只用于审稿与伏笔一致性。')}
-          ${disclosureListHtml('读者已披露', d.reader.disclosed, '以已写章节 + 生效时点（effective_from/to）为证据。')}
-          ${disclosureListHtml('尚未披露 / 未到时点 / 角色私有', [...d.reader.not_yet, ...d.reader.future, ...d.reader.private_not_disclosed], '这些都不算读者已知。')}
-        </div>
-        <div class="mt-8">
-          <b style="font-size:13px">各角色掌握</b>
-          <div class="muted" style="font-size:12px">写某个角色的行动理由时只能用「已知」里的条目；「未定义」既不算知道也不算不知道。POV 护栏：作者真相与读者披露都不构成角色可行动知识。</div>
-          ${storyStateCharControlsHtml(chars)}
-          <div id="st-char-list">${storyStateCharRowsHtml(chars)}</div>
-          <div id="st-char-empty" class="muted" hidden>没有匹配的角色。清空搜索或切换筛选后可继续查看。</div>
-        </div>
-      ` : '<div class="muted mt-8">先在「正文写作」里选一个章节，才能按"当前章"判断读者已披露与角色掌握。</div>'}
-    </div>`;
+    <div class="tool-line st-overview">
+      <h2>全书概览 ${helpDot('disclosure')}</h2>
+      <span class="status-mark ${o.enabled ? 'on' : ''}">故事状态${o.enabled ? '已开启' : '未开启'}</span>
+      <div class="grow"></div>
+      <button class="btn small ${o.enabled ? 'secondary' : ''}" data-action="toggle-story-state">${o.enabled ? '关闭故事状态' : '开启故事状态'}</button>
+      ${globalThis.NovelTemporalSettings?.entryButtonHtml() || '<button class="btn small secondary" data-action="go-view" data-view="temporal-settings">时态引擎设置</button>'}
+    </div>
+    <div class="st-summary-line tool-metrics">
+      ${metric('正典事实', o.facts, 'book')}
+      ${metric('时间线', o.timeline, 'pulse')}
+      ${metric('角色知识', o.knowledge, 'layers')}
+      <button class="st-review" data-action="state-inbox" title="查看待确认的故事状态提案">${metric('待确认提案', o.proposals_pending, 'clip')}<span>›</span></button>
+    </div>
+    <div class="tool-line">
+      <h2>读者披露</h2>
+      ${d?.cursor ? `<span class="muted">截至第 ${d.cursor.chapter_index + 1} 章</span>` : ''}
+      <div class="grow"></div>
+      <button class="btn small secondary" data-action="refresh-disclosure">重新读取</button>
+    </div>
+    ${d?.error ? `<div class="card" role="alert">${esc(d.error)}</div>` : d ? `
+      ${empty ? `<div class="card st-onboard">
+        <div><b>本章还没有可核对的事实</b>
+          <div class="muted">已有正文可以分批提取设定，核对后再写入故事状态。</div></div>
+        <button class="btn small secondary" data-action="go-view" data-view="rebuild">导入后重建 ›</button>
+      </div>` : `<div class="st-lanes card">
+        ${disclosureListHtml('作者真相（读者未披露）', d.author.truth, '供作者核对设定和伏笔。')}
+        ${disclosureListHtml('读者已披露', d.reader.disclosed, '截至本章，正文已经交代的事实。')}
+        ${disclosureListHtml('尚未披露', [...d.reader.not_yet, ...d.reader.future, ...d.reader.private_not_disclosed], '包括未到时点和角色私有的事实。')}
+      </div>`}
+      <div class="tool-line"><h2>角色掌握</h2><span class="muted">只有已知事实能作为角色的行动依据。</span></div>
+      <div class="card st-people">
+        ${chars.length ? storyStateCharControlsHtml(chars) : ''}
+        <div id="st-char-list">${storyStateCharRowsHtml(chars)}</div>
+        <div id="st-char-empty" class="muted" hidden>没有匹配的角色。请清空搜索或切换筛选。</div>
+      </div>` : `<div class="card tool-line">创建章节后，就可以查看读者和角色分别知道什么。<button class="btn small" data-action="new-chapter">新建章节</button></div>`}
+    <details class="tool-meta"><summary>判定依据与版本信息</summary>
+      ${d?.rules ? `<p>${esc(d.rules.effective_window)} ${esc(d.rules.undetermined)}</p><p>视图指纹 ${esc(d.fingerprint)}</p>` : ''}
+      <p>状态哈希 ${esc(o.state_hash || '—')}</p>
+    </details>`;
+}
+
+// 概览统计来自 story_state_proposals。事件与记忆提案属于另一份账本，不能用它们的 id 来审核。
+async function openStateInbox() {
+  const workId = state.workId;
+  const data = await api(`/novel/state/proposals?work_id=${workId}&state=pending&limit=50`);
+  if (workId !== state.workId || state.view !== 'ai-board' || state.aiTab !== 'story-state') return;
+  const kinds = new Map(data.kinds.map(k => [k.kind, k]));
+  const rows = data.proposals.filter(p => p.work_id === workId && p.state === 'pending');
+  openModal({
+    title: '待确认的故事状态提案',
+    body: rows.length ? `<p class="muted">每次显示最新 50 条。逐条复核后再决定是否写入故事状态。</p>${rows.map(p => {
+      const ch = state.chapters.find(c => c.id === p.chapter_id);
+      const kind = kinds.get(p.kind);
+      return `<div class="card mb-12">
+        <div class="card-head"><b>${esc(kind?.label || p.kind)} · #${p.id}</b>
+          <button class="btn small secondary" data-action="state-review" data-id="${p.id}" data-work="${workId}">复核</button></div>
+        <div class="muted">${esc(ch?.title || (p.chapter_id ? '章节 #' + p.chapter_id : '全书'))} ${esc(p.note)}</div>
+        ${kind?.destructive ? '<b>这条提案会变更已有记录，请仔细核对。</b>' : ''}
+      </div>`;
+    }).join('')}` : '目前没有待确认的故事状态提案。'
+  });
+}
+
+async function reviewStateProposal(button) {
+  const id = Number(button.dataset.id);
+  const workId = Number(button.dataset.work);
+  if (state.workId !== workId) return;
+  const verdict = await api('/novel/state/proposals/review', { method: 'POST', body: { id } });
+  if (!button.isConnected || state.workId !== workId) return;
+  const p = verdict.proposal;
+  if (p?.work_id !== workId || p.id !== id || p.state !== 'pending') {
+    toast(verdict.reason || '提案状态已变化，请刷新', 'error');
+    closeModal();
+    return refreshDisclosure();
+  }
+  const canApply = verdict.ok === true && Number(verdict.plan_ops) > 0;
+  const facts = p.kind === 'canon_fact' && Array.isArray(p.payload?.facts) ? p.payload.facts : [];
+  const changes = facts.map(f => `<li>${esc(f.subject)} · ${esc(f.predicate)} → ${esc(f.value)}</li>`).join('');
+  const payload = `<pre class="state-payload">${esc(JSON.stringify(p.payload, null, 2))}</pre>`;
+  openModal({
+    title: `复核故事状态提案 #${id}`,
+    body: `<p>${esc(p.note || p.kind)}</p><p>${esc(verdict.reason || (canApply ? `将写入 ${verdict.plan_ops} 项变更` : '提案暂不可用'))}</p>
+      ${changes ? `<ul>${changes}</ul><details><summary>查看全部字段</summary>${payload}</details>` : payload}`,
+    footer: `<button class="btn secondary" data-action="state-inbox">返回列表</button>
+      <button class="btn danger" data-action="state-reject" data-id="${id}" data-work="${workId}">拒绝</button>
+      ${canApply ? `<button class="btn" data-action="state-apply" data-id="${id}" data-work="${workId}">采纳并写入</button>` : ''}`
+  });
+}
+
+async function settleStateProposal(button, accept) {
+  const id = Number(button.dataset.id);
+  const workId = Number(button.dataset.work);
+  if (workId !== state.workId || !id || !confirm(`确定${accept ? '采纳并写入' : '拒绝'}故事状态提案 #${id}？`)) return;
+  button.disabled = true;
+  try {
+    const result = await api(`/novel/state/proposals/${accept ? 'apply' : 'reject'}`, { method: 'POST', body: { id, work_id: workId } });
+    if (state.workId !== workId) return;
+    if (button.isConnected) closeModal();
+    if (result.ok && (accept ? result.applied === 1 : result.state === 'rejected')) {
+      toast(accept ? '已更新故事状态' : '已拒绝提案', 'success');
+    } else toast(result.results?.[0]?.reason || '提案未生效，请重新复核', 'error');
+    state.aiContext = null;
+    if (state.view === 'ai-board' && state.aiTab === 'story-state') await refreshDisclosure();
+  } finally { button.disabled = false; }
 }
 
 async function toggleStoryState() {
@@ -8774,18 +8910,15 @@ async function backfillBootstrapDecide(candidateId, decision, effective = 'openi
 
 // ---------- R11：剧情分支沙盘（候选是提案；采纳/丢弃/取消/重开是作者动作） ----------
 // 服务端每次现算依赖基线与 stale；前端不做缓存、不替作者排序（比较只列差异）。
-async function loadBranch(force = false) {
-  if (state.branch && !force) return state.branch;
-  try {
-    const chapterId = state.currentChapterId || 0;
-    const sandboxes = await api(`/novel/branch/sandboxes?work_id=${state.workId}${chapterId ? `&chapter_id=${chapterId}` : ''}`);
-    let candidates = null;
-    if (chapterId) candidates = await api(`/novel/branch/candidates?work_id=${state.workId}&chapter_id=${chapterId}`);
-    state.branch = { sandboxes, candidates };
-  } catch (_) {
-    state.branch = null; // 旧服务端没有这些接口：如实显示"不可用"，不假装有沙盘
-  }
-  return state.branch;
+function loadBranch() {
+  return readChapterTool('branch', async (workId, chapterId) => {
+    const query = `work_id=${workId}${chapterId ? `&chapter_id=${chapterId}` : ''}`;
+    const [sandboxes, candidates] = await Promise.all([
+      api(`/novel/branch/sandboxes?${query}`),
+      chapterId ? api(`/novel/branch/candidates?${query}`) : null
+    ]);
+    return { sandboxes, candidates };
+  });
 }
 
 /** 给 dsh 会话用的沙盘提示词（只复制到剪贴板，不自动发起任何模型调用）。 */
@@ -8837,7 +8970,7 @@ function renderBranchCard() {
         <button class="btn small secondary" data-action="branch-compare" ${active.length >= 2 ? '' : 'disabled'} title="并列比较只列差异，不替作者打分">比较全部候选</button>
         <button class="btn small secondary" data-action="copy-text" data-copy="${esc(branchPromptText())}" title="复制给 dsh 会话用（复制本身不调用模型）">复制沙盘提示词</button>
       </div>
-      <div class="muted" style="font-size:12px">候选是<b>提案</b>：未采纳前不进正文、不进正典事实/事件/角色知识/上下文层，也不触发记忆同步。采纳只写章节蓝图与契约建议——正文与角色状态一律不动。采纳/丢弃/取消/重开是作者动作（模型侧调用返回 403）。</div>
+      <div class="muted" style="font-size:12px">候选未采纳前不进正文或正典。采纳只更新蓝图与契约建议。只有作者能采纳、丢弃、取消或重开（模型侧调用返回 403）。</div>
       ${state.currentChapterId ? '' : '<div class="muted mt-8">先在「正文写作」里选一个章节：沙盘必须以具体章节为时点（角色知识边界按当前章判定）。</div>'}
       ${sandboxes.length ? `
         <div class="mt-8">
@@ -9088,13 +9221,17 @@ function openWorldEntryModal(entry = null) {
 const REBUILD_STATE_LABEL = { reuse: '可复用', stale: '已过期', pending: '待抽取' };
 
 async function loadRebuild(force = false) {
-  if (state.rebuildLoaded && !force) return state.rebuild;
+  if (state.rebuildLoaded && !force && state.rebuildWorkId === state.workId) return state.rebuild;
+  const workId = state.workId;
   try {
     const data = await api(`/import/rebuild/status?work_id=${state.workId}`);
+    if (workId !== state.workId) return null;
     state.rebuild = data && data.ok ? data : null;
   } catch (_) {
+    if (workId !== state.workId) return null;
     state.rebuild = null; // 旧服务端没有该接口：如实显示不可用，不假装有重建流程
   }
+  state.rebuildWorkId = workId;
   state.rebuildLoaded = true;
   return state.rebuild;
 }
@@ -9149,7 +9286,7 @@ function renderRebuildCard() {
         <button class="btn small secondary" data-action="rebuild-refresh">刷新进度</button>
         ${run && run.status === 'cancelled' ? '<button class="btn small secondary" data-action="rebuild-resume">恢复（复用未过期批次）</button>' : ''}
       </div>
-      <div class="muted" style="font-size:12px">可选的「分析并重建创作状态」：分批抽取 → 作者确认 → 逐批<b>原子</b>写入既有提案设施（确认即应用，失败整批回滚）。候选未确认前不进正文、不进事实/事件/角色知识；正文或抽取配置变化会让旧结果标「已过期」，必须重跑；恢复不会重跑已完成且基线一致的批次。</div>
+      <div class="muted" style="font-size:12px">候选未确认前不进入故事状态。确认后整批写入，已过期的批次需要重新提取。</div>
       ${run ? `
         <div class="mt-8" style="font-size:12px">
           <span class="chip">运行 #${esc(String(run.id))}</span>
@@ -9247,11 +9384,8 @@ async function rebuildCancel() {
 async function renderST(content) {
   const currentChapter = state.chapters.find((c) => c.id === state.currentChapterId) || null;
   content.innerHTML = `
-    <div class="page-head">
-      <div>
-        <h1 class="page-title"> 创作上下文 ${helpDot('creation_context')}</h1>
-        <div class="page-sub">管理角色卡、世界观词条和作者注（本页只加载这三类素材；长期记忆在“小说设定 → 长期记忆”）</div>
-      </div>
+    <div class="tool-line"><h2>创作上下文 ${helpDot('creation_context')}</h2><div class="grow"></div>
+      <button class="btn small secondary" data-action="go-view" data-view="memory">长期记忆与摘要 ›</button>
     </div>
     <div class="card mb-12">
       <div class="card-head"><span class="card-title">作品作者注 ${helpDot('work_note')}</span><button class="btn small secondary" data-action="ai-gen-work-note" title="AI 起草作品作者注"> AI 起草</button><button class="btn small" data-action="save-st-work-note">保存作品作者注</button></div>
@@ -9274,7 +9408,7 @@ async function renderST(content) {
     </div>
     <div class="card mb-12">
       <div class="card-head"><span class="card-title">角色卡</span><button class="btn small" data-action="new-st-character">＋ 新建角色卡</button></div>
-      <div class="muted" style="font-size:12px;margin-bottom:6px">角色卡 / 世界观词条 / 作者注都是喂给 AI 的素材（不影响正文与作品数据）</div>
+      <div class="muted" style="font-size:12px;margin-bottom:6px">角色卡与故事设计共用角色资料。这里可补充对话示例和系统提示。</div>
       <div class="st-character-list">
         ${state.characters.length ? state.characters.map((c) => `
           <div class="st-character-item">
@@ -9314,46 +9448,19 @@ async function renderST(content) {
 // 独立路由：state.aiTab 即 route key（见 AI_TABS），随会话持久化（刷新后回到原页）；
 // 每页只调用自己的 loader——「创作上下文」不再连带加载这五页（旧行为：打开一次全量加载五份数据）。
 
-function aiSubPageHead(title, helpKey, note) {
-  return `
-    <div class="page-head">
-      <div>
-        <h1 class="page-title">${title}${helpKey ? ' ' + helpDot(helpKey) : ''}</h1>
-        <div class="page-sub">${esc(note)}</div>
-      </div>
-      <div class="page-actions">
-        <button class="btn secondary" data-action="go-view" data-view="st">← 创作上下文</button>
-      </div>
-    </div>`;
-}
-
 async function renderEditRulesPage(content) {
   await loadEditRules();
-  content.innerHTML = aiSubPageHead(' 编辑规则', 'edit_rules', '三档编辑 / 创作能力 / 题材；独立读取、保存与生效预览')
-    + renderEditRulesCard();
+  content.innerHTML = renderEditRulesCard();
 }
 
 async function renderAuthorStylePage(content) {
   await loadAuthorStyle();
-  content.innerHTML = aiSubPageHead(' 作者样文与文风档案', 'author_style', '样文 / 文风档案 / 作者意图与版本；样文变化只使风格派生数据失效')
-    + renderAuthorStyleCard();
+  content.innerHTML = renderAuthorStyleCard();
 }
 
 async function renderStoryStatePage(content) {
   await loadStoryState();
-  // v1.2.4（P0F）：本页**只**保留故事状态摘要与入口。
-  // 旧实现在这里依次挂上时态引擎卡 + 影响分析 + 逐章重建 + 存量回填，于是打开一页要滚好几屏
-  // （第二张报障截图就是这样）。那四块全部搬进「时态引擎设置」独立视图；
-  // 后端接口、权限、迁移与预算门禁一个字都没改，这里只是视图层级。
-  const TS = (typeof globalThis !== 'undefined' && globalThis.NovelTemporalSettings) || null;
-  const o = (state.storyState && state.storyState.overview) || {};
-  content.innerHTML = aiSubPageHead(' 故事状态与读者披露', 'disclosure', '时间轴 / 知识视图 / 审批；时态引擎的开关、迁移与重建在独立设置页')
-    + `<div class="row mb-8" style="align-items:center;gap:8px">
-        ${TS ? TS.storyStateSummaryHtml(o) : ''}
-        <div class="grow"></div>
-        ${TS ? TS.entryButtonHtml() : ''}
-      </div>`
-    + renderStoryStateCard();
+  content.innerHTML = renderStoryStateCard();
   applyStoryStateFilter();
 }
 
@@ -9385,7 +9492,7 @@ async function renderTemporalSettingsPage(content) {
   };
   content.innerHTML = (TS
     ? TS.headHtml({ statusText })
-    : aiSubPageHead(' 时态引擎设置', 'temporal_engine', statusText)
+    : `<h1 class="page-title">时态引擎设置 ${helpDot('temporal_engine')}</h1><p>${esc(statusText)}</p>`
       + '<div class="row mb-8"><button class="btn small secondary" data-action="go-view" data-view="ai-board">‹ 返回故事状态</button></div>')
     + (TS
       ? TS.groupsHtml(bodies, 'runtime')
@@ -9394,14 +9501,12 @@ async function renderTemporalSettingsPage(content) {
 
 async function renderBranchPage(content) {
   await loadBranch();
-  content.innerHTML = aiSubPageHead(' 剧情分支沙盘', 'branch_sandbox', '规划候选比较与采用蓝图；沙盘候选与正典隔离')
-    + renderBranchCard();
+  content.innerHTML = renderBranchCard();
 }
 
 async function renderRebuildPage(content) {
   await loadRebuild();
-  content.innerHTML = aiSubPageHead(' 导入后重建创作状态', 'import_rebuild', '导入分析、分批复核与恢复进度；与日常改稿重建共享底层抽取')
-    + renderRebuildCard();
+  content.innerHTML = renderRebuildCard();
 }
 
 // 小说设定 → 长期记忆 / 故事摘要
@@ -9444,7 +9549,6 @@ async function loadMemoryAutoCompress() {
 }
 
 async function renderMemory(content) {
-  const currentChapter = state.chapters.find((c) => c.id === state.currentChapterId) || null;
   content.innerHTML = `
     <div class="page-head">
       <div>
@@ -9468,21 +9572,7 @@ async function renderMemory(content) {
       <div class="muted mt-8">这条记忆与正文写作、AI 上下文联动，保存后会在 AI 写作时作为长期记忆传入。</div>
       <div id="memory-auto-compress" class="mt-8"></div>
     </div>
-    <div class="card mb-12">
-      <div class="card-head"><span class="card-title">章节作者注（联动） ${helpDot('chapter_note')}</span></div>
-      ${state.chapters.length ? `
-        <select id="st-chapter-select" class="mb-8">
-          ${state.chapters.map((ch) => `<option value="${ch.id}" ${currentChapter?.id === ch.id ? 'selected' : ''}>${esc(ch.title)}</option>`).join('')}
-        </select>
-        <textarea id="st-chapter-author-note" rows="3" placeholder="当前章节额外的 AI 提示">${esc(currentChapter?.author_note || '')}</textarea>
-        <div class="row mt-8">
-          <span class="muted">章节级作者注会与作品作者注一起进入 AI 上下文</span>
-          <div class="grow"></div>
-          <button class="btn small secondary" data-action="ai-gen-chapter-note" title="AI 起草当前章节作者注"> AI 起草</button>
-          <button class="btn small" data-action="save-st-chapter-note" data-id="${currentChapter?.id || ''}">保存章节作者注</button>
-        </div>
-      ` : '<div class="muted">当前作品还没有章节</div>'}
-    </div>`;
+    <button class="btn secondary" data-action="go-view" data-view="st">编辑作品与章节作者注 ›</button>`;
   loadStoryMemory();
   loadMemoryAutoCompress();
 }
@@ -9925,7 +10015,7 @@ function openVikingCardHtml() {
     <div class="card mt-12" id="ov-card">
       <div class="card-head">
         <span class="card-title"> OpenViking 记忆库 ${helpDot('openviking')}</span>
-        <button class="btn small secondary" data-action="test-ov-connection">测试连接</button>
+        <button class="btn small secondary" data-action="test-ov-connection">测试已保存的连接</button>
       </div>
       <div class="field">
         <label>服务地址</label>
@@ -10023,12 +10113,11 @@ function renderOpenVikingStatus() {
   }
   const epInput = $('#ov-endpoint-input');
   if (epInput) {
-    epInput.value = s.workshop.endpoint || '';
+    if (!epInput.value) epInput.value = s.workshop.endpoint || '';
     epInput.placeholder = `留空则沿用：${s.endpoint}（来自 ${s.endpoint_source_label}）`;
   }
   const keyInput = $('#ov-key-input');
   if (keyInput) {
-    keyInput.value = '';
     keyInput.placeholder = s.workshop.has_api_key
       ? `已保存 ${s.workshop.api_key_mask}；留空=不改动（服务端当前用：${s.api_key_source_label}）`
       : `留空则沿用：${s.api_key_source_label}${s.has_api_key ? '（已配置）' : '（未配置）'}`;
@@ -10065,7 +10154,7 @@ function renderEnvTools() {
   const d = t.dsh || {};
   const input = $('#dsh-repo-input');
   if (input) {
-    input.value = d.override || '';
+    if (!input.value) input.value = d.override || '';
     input.placeholder = `留空则用自动探测结果：${d.dir || '（没找到）'}`;
   }
   const checked = (d.checked || []).map((c) => `<div class="muted">${c.ok ? '' : '—'} ${esc(c.label)}：<code>${esc(c.dir)}</code></div>`).join('');
@@ -10188,71 +10277,73 @@ function renderStaleBanner() {
   box.innerHTML = stale ? ` ${esc(STALE_SERVER_HINT)}` : '';
 }
 
+function configTestHtml(id) {
+  const test = state.apiTestResults[id];
+  if (!test) return '';
+  return `<span class="status-mark ${test.ok ? 'on' : 'failed'}">${test.ok ? '连接成功' : '连接失败'}</span>
+    ${esc(test.at || '')} ${esc(test.msg || '')}`;
+}
+
+function configRow(c) {
+  const active = c.id === state.activeConfigId;
+  return `<div class="config-row${active ? ' current' : ''}">
+    <div class="config-info">
+      <div class="tool-line"><strong>${esc(c.name)}</strong>${active ? '<span class="status-mark on">当前使用</span>' : ''}</div>
+      <div class="config-meta"><b>${esc(c.model)}</b><span>${esc(c.base_url)}</span></div>
+      <div class="config-meta"><span>温度 ${esc(c.temperature)}</span><span>输出上限 ${esc(c.max_tokens)} tokens</span>
+        <span>密钥 ${c.api_key ? '•••• ' + esc(String(c.api_key).slice(-4)) : '未填写'}</span></div>
+      <div class="config-result" role="status" id="config-test-${c.id}">${configTestHtml(c.id)}</div>
+    </div>
+    <div class="tool-actions">
+      ${active ? '' : `<button class="btn small" data-action="set-active-config" data-id="${c.id}">设为当前</button>`}
+      <button class="btn small secondary" data-action="test-api-config" data-id="${c.id}">测试连接</button>
+      <button class="btn small secondary" data-action="edit-api-config" data-id="${c.id}">编辑</button>
+      <button class="config-remove" data-action="delete-api-config" data-id="${c.id}">删除</button>
+    </div>
+  </div>`;
+}
+
 async function renderAI(content) {
-  const configs = state.apiConfigs;
-  content.innerHTML = `
+  const groups = [
+    ['budget', 'gauge', '费用上限', '一键成书的单次预算', ocbBudgetCardHtml()],
+    ['memory', 'layers', '记忆库', 'OpenViking 地址与访问令牌', openVikingCardHtml()],
+    ['engine', 'bolt', '本地创作内核', 'dsh 路径与写作密钥', dshCardHtml()],
+    ['tools', 'adjust', '工具与环境清单', '检查依赖、插件与版本', toolListCardHtml()],
+    ['errors', 'pulse', 'AI 报错历史', '最近 5 条记录', `<div class="card">
+      <button class="btn small secondary" data-action="refresh-ai-errors">刷新</button>
+      <div id="ai-error-history" class="ai-error-history"><span class="muted">加载中…</span></div></div>`]
+  ];
+  content.innerHTML = `<section class="tool-settings">
     <div class="page-head">
-      <div>
-        <h1 class="page-title">AI 设置 ${helpDot('model_policy')}</h1>
-        <div class="page-sub">API 配置 · OpenViking 记忆库 · 本地创作内核（dsh）· 工具清单</div>
+      <div><h2 class="page-title">${state.workId ? '模型连接' : 'AI 设置'} ${helpDot('model_policy')}</h2>
+        <div class="page-sub">密钥保存在本机。写作与审稿使用内置模型策略。</div>
       </div>
-      <div class="page-actions">
-        <button class="btn" data-action="new-api-config">＋ 新建 API 配置</button>
-      </div>
+      <div class="page-actions"><button class="btn" data-action="new-api-config">＋ 新建 API 配置</button></div>
     </div>
     <div id="stale-banner" class="stale-banner" hidden></div>
-    <div class="card mb-12">
-      <div class="muted">当前使用：<b>${configs.find((c) => c.id === state.activeConfigId)?.name || '未选择'}</b></div>
-      <div class="muted mt-8">API Key 只保存在本机 SQLite 数据库中，不会上传到任何第三方服务器（除你配置的 AI 服务商）。</div>
+    <div class="card config-list">
+      ${state.apiConfigs.map(configRow).join('') || '<div class="empty">尚未配置模型。手动写作和导出仍可使用。</div>'}
     </div>
-    <div class="grid cols-2">
-      ${configs.map((c) => {
-        const t = state.apiTestResults[c.id];
-        const testLine = t
-          ? `<div class="muted mt-8" style="font-size:12px">上次测试：<span style="color:${t.ok ? 'var(--green,#22c55e)' : 'var(--red,#ef4444)'}">${t.ok ? '✓ 连接成功' : '✗ 连接失败'}</span> · ${esc(t.at || '')}${t.msg ? `（${esc(t.msg)}）` : ''}</div>`
-          : '';
-        return `
-        <div class="card">
-          <div class="row">
-            <b>${esc(c.name)}</b>
-            ${state.activeConfigId === c.id ? '<span class="chip">当前</span>' : ''}
-            <div class="grow"></div>
-            <button class="btn small secondary" data-action="set-active-config" data-id="${c.id}">设为当前</button>
-          </div>
-          <div class="muted mt-8">Base URL：${esc(c.base_url)}</div>
-          <div class="muted">模型：${esc(c.model)}</div>
-          <div class="muted" title="最大 token 是单次生成的字数上限（1 token ≈ 0.6 个汉字），普通写作保持默认即可">温度：${c.temperature} · 最大 token：${c.max_tokens}（单次输出上限）</div>
-          <div class="muted">API Key：${c.api_key ? '••••••' + esc(String(c.api_key).slice(-4)) : '未填写'}</div>
-          ${testLine}
-          <div class="row mt-8">
-            <button class="btn small secondary" data-action="test-api-config" data-id="${c.id}">测试连接</button>
-            <button class="btn small secondary" data-action="edit-api-config" data-id="${c.id}">编辑</button>
-            <button class="btn small danger" data-action="delete-api-config" data-id="${c.id}">删除</button>
-          </div>
-        </div>`;
-      }).join('') || '<div class="empty">还没有 API 配置</div>'}
-    </div>
-    ${openVikingCardHtml()}
-    ${ocbBudgetCardHtml()}
-    ${dshCardHtml()}
-    ${toolListCardHtml()}
-    <div class="card mt-12">
-      <div class="card-title">提示</div>
-      <div class="muted">DeepSeek 默认 Base URL：https://api.deepseek.com；兼容 OpenAI Chat Completions 格式。若使用其他服务商，可填写对应的 OpenAI 兼容地址。AI 写作/润色等任务现在优先走直连通道（秒级响应），只有需要调用创作内核（角色卡/世界观/红线）的任务才会经过 Harness。</div>
-    </div>
-    <div class="card mt-12">
-      <div class="card-head">
-        <span class="card-title">AI 报错历史（仅记录最近 5 条，重复错误自动合并）</span>
-        <button class="btn small secondary" data-action="refresh-ai-errors">刷新</button>
-      </div>
-      <div id="ai-error-history" class="ai-error-history"><span class="muted">加载中...</span></div>
-    </div>`;
-  loadAIErrors();
-  // 两张新卡各自异步加载：慢/失败都不阻塞页面渲染（失败也只在自己卡里显示原因）。
-  loadOpenVikingStatus();
-  loadEnvTools();
-  // 费用上限卡同样异步：它读的是服务端真值（来源也要显示），慢一点也不该卡住页面。
-  loadOcbBudget();
+    <h2>费用、服务与诊断</h2>
+    <div class="card tool-folds">${groups.map(([key, icon, label, note, body]) =>
+      `<details data-service="${key}"><summary>${toolIcon(icon)}<b>${label}</b><span>${note}</span></summary>${body}</details>`
+    ).join('')}</div>
+  </section>`;
+  // 首页保留首次环境检测。作品内按展开项取数，工具清单与内核共用一次检测。
+  const loaded = new Set();
+  function once(load) {
+    if (loaded.has(load)) return;
+    loaded.add(load);
+    load();
+  }
+  const requests = { budget: [loadOcbBudget], memory: [loadOpenVikingStatus], engine: [loadEnvTools],
+    tools: [loadEnvTools, loadOpenVikingStatus], errors: [loadAIErrors] };
+  if (!state.workId) Object.values(requests).flat().forEach(once);
+  for (const group of content.querySelectorAll('[data-service]')) {
+    group.addEventListener('toggle', () => {
+      if (group.open && group.isConnected) requests[group.dataset.service].forEach(once);
+    });
+  }
 }
 
 const AI_ACTION_LABELS = {
@@ -14290,7 +14381,7 @@ function proposalsSummaryHtml(proposals) {
   return `<div class="proposal-box">
     <div class="proposal-head"> 候选提案 · ${proposals.length} 条（尚未写入作品账本，需你逐条确认）：</div>
     ${proposals.map(proposalItemHtml).join('')}
-    <div class="muted mt-4">取消勾选可暂时保留，稍后在「小说设定 → 长期记忆」页处理。</div>
+    <div class="muted mt-4">取消勾选可暂时保留，稍后在「故事设计 → 长期记忆」页处理。</div>
   </div>`;
 }
 
@@ -23175,11 +23266,11 @@ async function handleAction(action, actionEl, e) {
         if (board === 'settings') {
           state.settingsTab = tab;
           state.view = 'settings';
-        } else {
-          state.aiTab = tab;
-          state.view = 'ai-board';
-        }
+        } else if (AI_BOARD_TABS.includes(tab)) {
+          goView(tab);
+        } else break;
         await render();
+        if (board === 'ai') document.querySelector('.tool-nav > [aria-current="page"], .tool-more.selected summary')?.focus();
         break;
       }
 
@@ -24660,16 +24751,17 @@ async function handleAction(action, actionEl, e) {
         const id = Number(actionEl.dataset.id);
         if (!confirm('删除该 API 配置？')) break;
         await api(`/api_configs/${id}`, { method: 'DELETE' });
-        if (state.activeConfigId === id) state.activeConfigId = null;
-        if (state.workId) await loadWorkData(true);
-        else await ensureApiConfigs(true);
+        delete state.apiTestResults[id];
+        await ensureApiConfigs(true);
         await render();
         break;
       }
 
       case 'set-active-config': {
-        state.activeConfigId = Number(actionEl.dataset.id);
-        localStorage.setItem('ns_active_config', String(state.activeConfigId));
+        const id = Number(actionEl.dataset.id);
+        if (!state.apiConfigs.some(c => c.id === id)) break;
+        state.activeConfigId = id;
+        try { localStorage.setItem('ns_active_config', String(id)); } catch (_) { /* 仅本次有效 */ }
         toast('已设为当前配置', 'success');
         await render();
         break;
@@ -24691,7 +24783,9 @@ async function handleAction(action, actionEl, e) {
         } finally {
           btn.disabled = false;
           btn.textContent = '测试连接';
-          await render();
+          // 测试完成时可能已切到写作台，或正在填写下方的服务配置。
+          const status = document.getElementById(`config-test-${id}`);
+          if (status) status.innerHTML = configTestHtml(id);
         }
         break;
       }
@@ -24711,6 +24805,7 @@ async function handleAction(action, actionEl, e) {
         btn.textContent = '保存中…';
         try {
           state.ovStatus = await api('/novel/openviking', { method: 'PUT', body });
+          if (keyEl && keyEl.value.trim() === typedKey) keyEl.value = '';
           renderOpenVikingStatus();
           if (state.envTools) renderEnvTools();
           const healthy = state.ovStatus.healthy === true;
@@ -24798,6 +24893,7 @@ async function handleAction(action, actionEl, e) {
         if (!confirm('清除工坊内保存的 OpenViking Key？\n\n清除后会回到配置文件 / 环境变量里的凭证。')) break;
         try {
           state.ovStatus = await api('/novel/openviking', { method: 'PUT', body: { clear_api_key: true } });
+          if ($('#ov-key-input')) $('#ov-key-input').value = '';
           renderOpenVikingStatus();
           if (state.envTools) renderEnvTools();
           toast('已清除工坊内保存的 Key', 'success');
@@ -24927,6 +25023,8 @@ async function handleAction(action, actionEl, e) {
           ? await api(`/api_configs/${id}`, { method: 'PUT', body: data })
           : await api('/api_configs', { method: 'POST', body: data });
         upsertState('apiConfigs', saved);
+        delete state.apiTestResults[saved.id];
+        syncActiveConfig();
         closeModal();
         await render();
         break;
@@ -25059,6 +25157,17 @@ async function handleAction(action, actionEl, e) {
         break;
 
       // R10：故事状态与披露视图
+      case 'state-inbox':
+        await openStateInbox();
+        break;
+      case 'state-review':
+        await reviewStateProposal(actionEl);
+        break;
+      case 'state-apply':
+      case 'state-reject':
+        await settleStateProposal(actionEl, action === 'state-apply');
+        break;
+
       case 'toggle-story-state':
         await toggleStoryState();
         break;
@@ -25174,7 +25283,6 @@ async function handleAction(action, actionEl, e) {
 
       case 'rebuild-refresh': {
         state.rebuild = null; state.rebuildLoaded = false;
-        await loadRebuild(true);
         await render();
         break;
       }
@@ -25571,8 +25679,19 @@ const PALETTE_COMMANDS = [
   { kind: 'command', id: 'outline', icon: '', title: '大纲', hint: '卷、章节与剧情结构', run: () => { if (!state.workId) { toast('请先打开一部作品', 'error'); return; } goView('outline'); return render(); } },
   { kind: 'command', id: 'terms', icon: '◇', title: '设定词条', hint: '管理世界设定与资料', run: () => { if (!state.workId) { toast('请先打开一部作品', 'error'); return; } goView('terms'); return render(); } },
   { kind: 'command', id: 'characters', icon: '', title: '角色档案', hint: '人物、关系与状态', run: () => { if (!state.workId) { toast('请先打开一部作品', 'error'); return; } goView('characters'); return render(); } },
-  { kind: 'command', id: 'story-state', icon: '◈', title: '故事状态', hint: '查看经过确认的故事事实', run: () => { if (!state.workId) { toast('请先打开一部作品', 'error'); return; } goView('story-state'); return render(); } },
-  { kind: 'command', id: 'ai', icon: '', title: '提案与 AI 工具', hint: '打开长期记忆与待确认提案', run: async () => { if (!state.workId) { state.view = 'ai'; return render(); } if (!(await ensureSavedBeforeNavigation())) return; goView('memory'); return render(); } },
+  ...AI_TABS.map(([id, title, , hint]) => ({
+    kind: 'command', id, title, hint, icon: '',
+    run: async () => {
+      if (!state.workId && id !== 'ai') { toast('请先打开一部作品', 'error'); return; }
+      if (!(await ensureSavedBeforeNavigation())) return;
+      goView(id);
+      return render();
+    }
+  })),
+  { kind: 'command', id: 'memory', icon: '', title: '长期记忆', hint: '故事摘要与待确认的事件、记忆提案', run: () => {
+    if (!state.workId) { toast('请先打开一部作品', 'error'); return; }
+    goView('memory'); return render();
+  } },
   { kind: 'command', id: 'theme', icon: '', title: '切换主题', hint: '在浅色与深色之间切换', run: () => toggleTheme() },
   { kind: 'command', id: 'global-search', icon: '', title: '全局搜索', hint: '搜索章节、人物、设定与世界观', run: () => { const input = $('#global-search'); if (input) { input.focus(); input.select(); } } }
 ];
@@ -25795,10 +25914,38 @@ document.addEventListener('change', async (e) => {
     handleImportFile(e.target.files?.[0]);
     return;
   }
-  if (e.target.id === 'st-chapter-select') {
+  if (e.target.id === 'st-chapter-select' || e.target.id === 'tool-chapter') {
     if (!(await ensureSavedBeforeNavigation())) return;
-    state.currentChapterId = Number(e.target.value);
-    await render();
+    const id = Number(e.target.value);
+    const ch = state.chapters.find(c => c.id === id);
+    if (!ch) return;
+    if (e.target.id === 'st-chapter-select') {
+      // 切章节只换章节注，避免清空尚未保存的整书作者注。
+      const note = $('#st-chapter-author-note');
+      const old = state.chapters.find(c => c.id === state.currentChapterId);
+      if (note.value !== (old?.author_note || '') && !confirm('章节作者注未保存，放弃修改并切换章节？')) {
+        e.target.value = String(state.currentChapterId);
+        return;
+      }
+      state.currentChapterId = id;
+      note.value = ch.author_note || '';
+      $('[data-action="save-st-chapter-note"]').dataset.id = String(id);
+      persistSession();
+      setTopbarTitle(state.work?.title || '作品');
+    } else {
+      const dirty = ['style', 'rules'].includes(state.aiTab) && [...document.querySelectorAll('#board-content textarea, #board-content input, #board-content select')].some(el => {
+        if (el.type === 'radio' || el.type === 'checkbox') return el.checked !== el.defaultChecked;
+        if (el.tagName === 'SELECT') return el.selectedIndex !== Math.max(0, [...el.options].findIndex(o => o.defaultSelected));
+        return el.value !== el.defaultValue;
+      });
+      if (dirty && !confirm('本页有未保存的修改，放弃修改并切换章节？')) {
+        e.target.value = String(state.currentChapterId);
+        return;
+      }
+      state.currentChapterId = id;
+      await render();
+    }
+    return;
   }
   // D15：单栏布局下的章节切换器
   if (e.target.id === 'chapter-switcher') {
@@ -26007,7 +26154,7 @@ document.addEventListener('click', async (e) => {
   const btn = e.target.closest('#sidebar-nav button[data-view]');
   if (!btn) return;
   if (!(await ensureSavedBeforeNavigation())) return;
-  state.view = btn.dataset.view;
+  goView(btn.dataset.view);
   await render();
 });
 
