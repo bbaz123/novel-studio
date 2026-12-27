@@ -10,6 +10,10 @@ data/
 # 隔离测试运行产生的数据目录（可再生的数据库副本与日志）
 .test-data-*/
 
+# 一键成书旧离线套件（scripts/test-one-click-book.mjs）生成的临时作品目录（可再生的数据，
+# 其中 ac01d 的 bad.md 是故意非 UTF-8 的输入夹具；不是文本资产，不进库、不参与编码门禁）
+.tmp-ocb-test/
+
 # 聚合器回退的临时输出目录（scripts/ci-offline-checks.mjs 在管道被拒时改用文件重定向）。
 # 正常路径下 runCheck 的 finally 会删掉它；进程被中断时删不掉，于是变成 `?? .ci-out-xxxxxx/`。
 # 脚本启动时会扫掉上一轮的残骸（见 sweepOrphanOutputDirs），这里再兜一层，防止被 git add -A 带走。

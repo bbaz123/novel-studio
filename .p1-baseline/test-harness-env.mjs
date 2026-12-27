@@ -12,7 +12,7 @@
  */
 import { harnessChildEnv, selfBaseUrl, DEFAULT_PORT, dedicatedHomePath, dedicatedHomeUsable, resolveTaskDshHome, taskHomeInfo, DEDICATED_HOME_ENV, DEFAULT_DEDICATED_HOME } from '../ai/harness-env.mjs';
 // 设置文件路径的取得方式住在 harness.js（要跟着专用 home 走）；这里做语义断言而非源码形状断言。
-import { dshSettingsPath } from '../harness.js';
+import { dshSettingsPath, probeDshRepairHealth } from '../harness.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -166,6 +166,42 @@ console.log('\n【8. 接线：审计工具必须能看见专用 home，否则总
   ok('导出了 harnessHomes()', /export function harnessHomes\(/.test(src));
   ok('扫描列表里含专用 home', /\.dsh-novel/.test(src));
   ok('每行标注来自哪个 home（"看不见"不能伪装成"没发生"）', /home: path\.basename/.test(src));
+}
+
+console.log('\n【9. probeDshRepairHealth：DSH 修复前置健康检查（零计费、不启动 dsh）】');
+{
+  const stubs = { harnessAvailable: () => true, resolveLaunch: () => ({ args: ['bin.js'], cwd: hermeticRoot }), findPnpm: () => '' };
+  const homeOk = fs.mkdtempSync(path.join(os.tmpdir(), 'ns-probe-home-'));
+  fs.mkdirSync(path.join(homeOk, 'profiles', 'novel'), { recursive: true });
+  const envOk = { NOVELSTUDIO_DSH_HOME: homeOk };
+  const healthy = probeDshRepairHealth({ env: envOk, profile: 'novel', ...stubs });
+  ok('健康：profile 可写且启动方式可用 → ok:true / OK', healthy.ok === true && healthy.code === 'OK', JSON.stringify(healthy));
+  ok('健康探测报告 profile 与 home，并列出检查过的路径', healthy.profile === 'novel' && healthy.home === homeOk && healthy.checked.length >= 1, JSON.stringify(healthy));
+
+  const homeMissing = fs.mkdtempSync(path.join(os.tmpdir(), 'ns-probe-missing-'));
+  fs.mkdirSync(path.join(homeMissing, 'profiles'), { recursive: true });
+  const missing = probeDshRepairHealth({ env: { NOVELSTUDIO_DSH_HOME: homeMissing }, profile: 'novel', ...stubs });
+  ok('缺 profile 目录 → DSH_PROFILE_MISSING（明确原因）', missing.ok === false && missing.code === 'DSH_PROFILE_MISSING' && missing.reason.includes('novel'), JSON.stringify(missing));
+
+  const homeBad = fs.mkdtempSync(path.join(os.tmpdir(), 'ns-probe-bad-'));
+  fs.mkdirSync(path.join(homeBad, 'profiles'), { recursive: true });
+  fs.writeFileSync(path.join(homeBad, 'profiles', 'novel'), 'not a directory', 'utf8');
+  const bad = probeDshRepairHealth({ env: { NOVELSTUDIO_DSH_HOME: homeBad }, profile: 'novel', ...stubs });
+  ok('profile 路径不可写 → DSH_PROFILE_UNWRITABLE', bad.ok === false && bad.code === 'DSH_PROFILE_UNWRITABLE' && bad.reason.includes('不可写'), JSON.stringify(bad));
+
+  const disabled = probeDshRepairHealth({ env: { ...envOk, NOVELSTUDIO_OCB_DSH_REPAIR: '0' }, profile: 'novel', ...stubs });
+  ok('环境开关关闭 → DSH_REPAIR_DISABLED', disabled.ok === false && disabled.code === 'DSH_REPAIR_DISABLED', JSON.stringify(disabled));
+
+  const noHarness = probeDshRepairHealth({ env: envOk, profile: 'novel', ...stubs, harnessAvailable: () => false });
+  ok('找不到本地 harness → HARNESS_UNAVAILABLE', noHarness.ok === false && noHarness.code === 'HARNESS_UNAVAILABLE', JSON.stringify(noHarness));
+
+  const noLaunch = probeDshRepairHealth({ env: envOk, profile: 'novel', ...stubs, resolveLaunch: () => null, findPnpm: () => '' });
+  ok('无可用启动方式 → DSH_LAUNCH_UNAVAILABLE', noLaunch.ok === false && noLaunch.code === 'DSH_LAUNCH_UNAVAILABLE', JSON.stringify(noLaunch));
+
+  const thrown = probeDshRepairHealth({ env: envOk, profile: 'novel', ...stubs, harnessAvailable: () => { throw new Error('boom') } });
+  ok('探测自身异常不抛错 → DSH_REPAIR_PRECHECK_FAILED', thrown.ok === false && thrown.code === 'DSH_REPAIR_PRECHECK_FAILED', JSON.stringify(thrown));
+
+  for (const dir of [homeOk, homeMissing, homeBad]) { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* 清理尽力而为 */ } }
 }
 
 // 收尾：撤掉自备前置（临时 home + 环境变量），不给同进程后续测试留残留。

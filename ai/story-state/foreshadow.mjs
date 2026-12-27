@@ -82,49 +82,71 @@ export function deriveForeshadowState(row, ctx = {}) {
   }
 
   // ② 声称已回收 —— 必须验证回收站不站得住。
+  // 判据全部基于「同一作品 + 查询时点」的权威章序：事件缺章序 / 章节已删 / 章序缺失 / 跨作品，
+  // 都必须显式诊断并判 mis_resolved，绝不能因为取不到 chapter_index 就跳过检查当作已回收。
   if (f.host_status === 'resolved') {
+    const mis = (code, reason, evidence = {}) => ({
+      state: 'mis_resolved',
+      reason,
+      evidence: { diagnostic: code, host_status: 'resolved', resolves_event_id: f.resolves_event_id, ...evidence },
+    });
     if (!f.resolves_event_id) {
-      return {
-        state: 'mis_resolved',
-        reason: '标记为已回收，但没有记录回收事件（resolves_event_id 为空）',
-        evidence: { host_status: 'resolved', resolves_event_id: null },
-      };
+      return mis('RESOLVE_EVENT_MISSING', '标记为已回收，但没有记录回收事件（resolves_event_id 为空）', { resolves_event_id: null });
     }
     const ev = lookup(f.resolves_event_id);
     if (!ev) {
-      return {
-        state: 'mis_resolved',
-        reason: `标记为已回收，但回收事件 #${f.resolves_event_id} 不存在（可能已被删除）`,
-        evidence: { resolves_event_id: f.resolves_event_id },
-      };
-    }
-    const evIndex = ev.chapter_index === null || ev.chapter_index === undefined ? null : num(ev.chapter_index);
-    if (evIndex !== null && f.chapter_index !== null && evIndex < f.chapter_index) {
-      return {
-        state: 'mis_resolved',
-        reason: `回收事件 #${f.resolves_event_id} 在第 ${ordinal(evIndex)} 章，早于伏笔埋下的第 ${ordinal(f.chapter_index)} 章——回收站不住`,
-        evidence: { resolves_event_id: f.resolves_event_id, event_chapter_index: evIndex, planted_index: f.chapter_index },
-      };
-    }
-    if (evIndex !== null && evIndex > num(cursor.chapter_index)) {
-      return {
-        state: 'mis_resolved',
-        reason: `回收事件 #${f.resolves_event_id} 属于第 ${ordinal(evIndex)} 章（未来章），当前才写到第 ${ordinal(cursor.chapter_index)} 章`,
-        evidence: { resolves_event_id: f.resolves_event_id, event_chapter_index: evIndex, cursor: num(cursor.chapter_index) },
-      };
+      return mis('RESOLVE_EVENT_NOT_FOUND', `标记为已回收，但回收事件 #${f.resolves_event_id} 不存在（可能已被删除）`, { resolves_event_id: f.resolves_event_id });
     }
     const sameWork = ev.work_id === undefined || ev.work_id === null || !f.work_id || Number(ev.work_id) === Number(f.work_id);
     if (!sameWork) {
-      return {
-        state: 'mis_resolved',
-        reason: `回收事件 #${f.resolves_event_id} 不属于本作品`,
-        evidence: { resolves_event_id: f.resolves_event_id, event_work_id: ev.work_id, work_id: f.work_id },
-      };
+      return mis('RESOLVE_EVENT_CROSS_WORK', `回收事件 #${f.resolves_event_id} 不属于本作品`, { event_work_id: ev.work_id, work_id: f.work_id });
+    }
+    if (f.chapter_index === null || f.chapter_index === undefined) {
+      return mis(
+        'RESOLVE_PLANT_CHAPTER_UNORDERED',
+        `伏笔埋下章节 #${f.chapter_id === null || f.chapter_id === undefined ? '?' : f.chapter_id} 不在权威章序中（章节已删除或章序缺失），无法核验回收事件 #${f.resolves_event_id}`,
+        { planted_chapter_id: f.chapter_id, planted_index: null },
+      );
+    }
+    const evIndex = ev.chapter_index === null || ev.chapter_index === undefined ? null : Number(ev.chapter_index);
+    if (evIndex === null || !Number.isFinite(evIndex)) {
+      const state = String(ev.chapter_state || '');
+      const code = state === 'foreign' ? 'RESOLVE_EVENT_CHAPTER_FOREIGN'
+        : (state === 'missing' || state === 'no_chapter' ? 'RESOLVE_EVENT_CHAPTER_MISSING' : 'RESOLVE_EVENT_CHAPTER_UNORDERED');
+      const why = state === 'foreign' ? '的所属章节属于别的作品'
+        : state === 'missing' ? '的所属章节已删除'
+          : state === 'no_chapter' ? '没有归属章节（缺少章序）'
+            : '的所属章节不在权威章序中（章序缺失）';
+      return mis(code, `回收事件 #${f.resolves_event_id}${why}，无法确认回收位置——回收站不住`, {
+        event_chapter_id: ev.chapter_id === undefined ? null : ev.chapter_id,
+        chapter_state: state || 'unresolved',
+      });
+    }
+    if (evIndex < num(f.chapter_index)) {
+      return mis(
+        'RESOLVE_EVENT_BEFORE_PLANTED',
+        `回收事件 #${f.resolves_event_id} 在第 ${ordinal(evIndex)} 章，早于伏笔埋下的第 ${ordinal(f.chapter_index)} 章——回收站不住`,
+        { event_chapter_index: evIndex, planted_index: f.chapter_index },
+      );
+    }
+    if (cursor.chapter_unresolved === true) {
+      return mis(
+        'RESOLVE_QUERY_CHAPTER_UNRESOLVED',
+        `查询章节不在权威章序中（已删除或章序缺失），无法确认回收事件 #${f.resolves_event_id} 是否已发生`,
+        { event_chapter_index: evIndex, cursor_chapter_id: cursor.chapter_id ?? null },
+      );
+    }
+    if (evIndex > num(cursor.chapter_index)) {
+      return mis(
+        'RESOLVE_EVENT_AFTER_CURSOR',
+        `回收事件 #${f.resolves_event_id} 属于第 ${ordinal(evIndex)} 章（未来章），当前才写到第 ${ordinal(cursor.chapter_index)} 章`,
+        { event_chapter_index: evIndex, cursor: num(cursor.chapter_index) },
+      );
     }
     return {
       state: 'resolved',
-      reason: `已由第 ${evIndex === null ? '?' : ordinal(evIndex)} 章的事件 #${f.resolves_event_id} 回收`,
-      evidence: { resolves_event_id: f.resolves_event_id, event_chapter_index: evIndex },
+      reason: `已由第 ${ordinal(evIndex)} 章的事件 #${f.resolves_event_id} 回收`,
+      evidence: { resolves_event_id: f.resolves_event_id, event_chapter_index: evIndex, planted_index: f.chapter_index, cursor: num(cursor.chapter_index) },
     };
   }
 

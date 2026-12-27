@@ -400,12 +400,18 @@ function requireCharacterByAny(ctx, workId, locator, label = '角色') {
  */
 function pendingItemOf(pending, target, matcher = {}) {
   if (!Array.isArray(pending) || pending.length === 0) return null;
+  const foreshadowCandidates = [];
   for (const p of pending) {
     if (p.target !== target || p.op !== 'add') continue;
     const d = isPlainObject(p.data) ? p.data : {};
     if (target === 'character' && matcher.name && textOf(d.name || p.name) === matcher.name) return p;
     if ((target === 'world_entry' || target === 'term' || target === 'plotline') && matcher.name && textOf(d.title || p.name) === matcher.name) return p;
-    if (target === 'foreshadow' && matcher.summary && textOf(d.summary || p.name) === matcher.summary) return p;
+    if (target === 'foreshadow' && matcher.summary) {
+      const pendingSummary = textOf(d.summary || p.name);
+      if (pendingSummary === matcher.summary) return p;
+      if (normalizeSummaryText(pendingSummary) === normalizeSummaryText(matcher.summary)) return p;
+      foreshadowCandidates.push(p);
+    }
     if (target === 'character_relation' && matcher.from && matcher.to) {
       const lk = isPlainObject(p.lookup) ? p.lookup : {};
       if (textOf(lk.from) === matcher.from && textOf(lk.to) === matcher.to) return p;
@@ -417,6 +423,9 @@ function pendingItemOf(pending, target, matcher = {}) {
       if ((!matcher.character || ch === matcher.character) && fk === matcher.factKey) return p;
     }
     if (target === 'story_memory') return p;
+  }
+  if (target === 'foreshadow' && matcher.summary && foreshadowCandidates.length) {
+    return pickUniqueCharMatch(foreshadowCandidates, (p) => textOf((isPlainObject(p.data) ? p.data.summary : '') || p.name), matcher.summary);
   }
   return null;
 }
@@ -551,6 +560,30 @@ function normalizeSummaryText(text) {
   return String(text || '').replace(/[\s\u3000，。、；：！？,.;:!?"'“”‘’（）()【】\[\]《》<>—\-…·~`]/g, '').toLowerCase();
 }
 
+function charContainmentScore(query, candidate) {
+  const q = normalizeSummaryText(query);
+  const c = normalizeSummaryText(candidate);
+  if (q.length < 6 || !c) return 0;
+  const chars = [...new Set(q)];
+  if (!chars.length) return 0;
+  let hit = 0;
+  for (const ch of chars) if (c.includes(ch)) hit += 1;
+  return hit / chars.length;
+}
+
+/** 模型常用简写定位刚新增的伏笔；字符包含度高且唯一最佳时才认，歧义/低分不猜。 */
+function pickUniqueCharMatch(rows, textOfRow, query) {
+  const scored = [];
+  for (const row of rows) {
+    const score = charContainmentScore(query, textOfRow(row));
+    if (score >= 0.85) scored.push({ row, score });
+  }
+  if (!scored.length) return null;
+  scored.sort((a, b) => b.score - a.score);
+  if (scored.length > 1 && scored[0].score - scored[1].score < 0.1) return null;
+  return scored[0].row;
+}
+
 function searchForeshadowRows(ctx, workId) {
   return ctx.prepare(`
     SELECT * FROM story_events WHERE work_id = ? AND kind = 'foreshadow'
@@ -584,6 +617,7 @@ function locateForeshadow(ctx, workId, { id, name, lookup, data }) {
         if (open.length === 1) hit = open[0];
         else fail('AMBIGUOUS_ENTITY', `伏笔摘要「${summary.slice(0, 40)}」匹配到多条，请用 id 指定`, { status: 400 });
       }
+      if (!hit) hit = pickUniqueCharMatch(rows, (r) => r.summary, summary);
     }
   }
   if (!hit) fail('ENTITY_NOT_FOUND', `伏笔「${summary.slice(0, 60)}」不存在`, { status: 404 });
@@ -1396,6 +1430,17 @@ function applyOneItem(ctx, setRow, itemRow, eff, workId, chapterId, resolveChara
     if (!characterId || !characterRow) fail('MISSING_LOCATOR', '角色知识边界缺少 character');
     const factKey = textOf(fields.fact_key);
     if (!factKey) fail('MISSING_LOCATOR', '角色知识边界缺少 fact_key');
+    // 同章/同组多条 add 指向同一 (角色, fact_key) 时合并更新，而不是 INSERT 撞唯一约束。
+    const existingKnowledge = ctx.prepare(
+      'SELECT * FROM character_knowledge WHERE work_id = ? AND character_id = ? AND fact_key = ? ORDER BY id ASC LIMIT 1'
+    ).get(Number(workId), Number(characterId), factKey);
+    if (existingKnowledge) {
+      const before = { ...existingKnowledge };
+      const patch = { ...fields };
+      delete patch.work_id; delete patch.character_id; delete patch.fact_id;
+      updateFields(ctx, 'character_knowledge', existingKnowledge.id, patch, { touchUpdatedAt: false });
+      return finish('character_knowledge', existingKnowledge.id, before);
+    }
     const insertFields = {
       work_id: Number(workId), character_id: Number(characterId), fact_key: factKey,
       state: fields.state || 'known', note: fields.note || '',

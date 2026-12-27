@@ -8,6 +8,7 @@
  */
 import { db } from '../../db.js';
 import { sha16 } from '../story-state/temporal/schema.mjs';
+import { assertRestoreGenerationCurrent } from '../story-state/temporal/restore-fence.mjs';
 
 const RUN_STATUSES = new Set(['queued', 'running', 'paused', 'stale', 'ready', 'applied', 'failed', 'cancelled', 'needs_review', 'reverted']);
 const STEP_STATUSES = new Set(['queued', 'validating', 'kept', 'repairing', 'repaired', 'blocked', 'needs_review', 'failed', 'cancelled', 'stale', 'valid', 'conflict']);
@@ -75,6 +76,7 @@ export function createRun({
   workId, mode = 'analyze', rootChapterId, baseCommitId, workingWorldlineId = null,
   baseline = {}, policy = {}, authorization = {}, coverage = {}, result = {}, idempotencyKey = '',
 } = {}) {
+  assertRestoreGenerationCurrent(undefined, 'repair.createRun');
   const w = Number(workId) || 0;
   if (!w) throw new Error('createRun: 缺少 workId');
   if (!['analyze', 'repair'].includes(String(mode))) throw new Error(`createRun: 未知 mode ${mode}`);
@@ -95,6 +97,7 @@ export function createRun({
 }
 
 export function updateRun(id, patch = {}) {
+  assertRestoreGenerationCurrent(undefined, 'repair.updateRun');
   const run = getRun(id);
   if (!run) throw new Error(`updateRun: 运行不存在 ${id}`);
   const next = {
@@ -113,6 +116,7 @@ export function updateRun(id, patch = {}) {
 
 /** 获取/续租执行租约（T4 runner 用；旧 fencing token 的 worker 不得写入）。 */
 export function acquireLease({ runId, owner, ttlMs = 60 * 1000 } = {}) {
+  assertRestoreGenerationCurrent(undefined, 'repair.acquireLease');
   const run = getRun(runId);
   if (!run) return { ok: false, reason: '运行不存在' };
   const stamp = now();
@@ -125,11 +129,13 @@ export function acquireLease({ runId, owner, ttlMs = 60 * 1000 } = {}) {
 }
 
 export function releaseLease(runId) {
+  assertRestoreGenerationCurrent(undefined, 'repair.releaseLease');
   db.prepare('UPDATE story_repair_runs SET lease_owner = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ?').run(now(), String(runId || ''));
   return getRun(runId);
 }
 
 export function addStep({ runId, workId, chapterId, stepKey = 'main', inputFingerprint = '', status = 'queued', attempt = 1, result = {} } = {}) {
+  assertRestoreGenerationCurrent(undefined, 'repair.addStep');
   if (!STEP_STATUSES.has(String(status))) throw new Error(`addStep: 非法状态 ${status}`);
   const id = 'step_' + sha16(`${runId}|${chapterId}|${stepKey}|${attempt}|${now()}`);
   const ts = now();
@@ -142,6 +148,7 @@ export function addStep({ runId, workId, chapterId, stepKey = 'main', inputFinge
 }
 
 export function updateStep(id, patch = {}) {
+  assertRestoreGenerationCurrent(undefined, 'repair.updateStep');
   const row = db.prepare('SELECT * FROM story_repair_steps WHERE id = ?').get(String(id || ''));
   if (!row) throw new Error(`updateStep: 步骤不存在 ${id}`);
   const step = publicStep(row);

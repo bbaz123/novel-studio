@@ -70,8 +70,12 @@
   `STATE_PROPOSAL_UNDECLARED_FIELDS_DROPPED` 与 warning 事件（events/memory 本身仍按下面全部严格规则校验，
   不裁剪任何事实）；缺 events 或 memory 任一仍按协议漂移停下（`UNDECLARED_FIELDS`）。
   提示词写死「顶层只允许 events 与 memory 两个字段」。
-  **条目级同样严格**：空对象 / 空 summary / summary 非字符串 / 未知 `kind` / 非法
+  **条目级同样严格**：空对象 / 空 summary / summary 非字符串 / 非法
   `foreshadow_status` → 同码停下；不再由 `proposeEvents` 的 `continue` 静默丢弃。
+  **未知 `kind` 归一（2026-12-23 修订）**：`kind` 只是分类标签，不在
+  `event/foreshadow/relationship/state` 内的值（实测 `foreach`）归一为 `event`（与宿主兜底一致），
+  该条 summary 等字段原样严格校验入账；原始条目与值经 `kind_fixes` 写入 step detail `normalized_kinds`、
+  决策 `STATE_PROPOSAL_KIND_NORMALIZED` 与 warning 事件（非静默，不裁剪事实）。
   **超过本章额度（>N 条事件 / memory >4000 字 / summary >500 字 / note >300 字）→ `STATE_PROPOSAL_TOO_LARGE`**：
   N 按 **max(章节目标字数, 实际正文字数)** 缩放（1,000 字 → 10 条，每多 500 字 +2，封顶 20；见
   `stateProposalEventCap`），提示词里的 "事件 0–N 条"、引擎 `parseProposalOutput` 与宿主 `proposeEvents({ maxEvents })`
@@ -153,7 +157,8 @@
 - 回执写入成功即"已提交"；通知/索引失败只记为 `notification: deferred`，不回滚正文。
 - **作者重试只重置当前章的修复/纠正计数，不缓存失败尝试**：`service.retryRun` 重置
   `PROSE_GENERATION` 的 `repairs_used` / `dsh_repair_attempts` / `advisory_repair_used` /
-  `dsh_attempted_fingerprints` / `dsh_applied_fingerprints` 与 `STATE_PROPOSALS`（若存在）的
+  `exception_repair_used` / `dsh_attempted_fingerprints` / `dsh_applied_fingerprints` / `repair_problem_attempts`
+  与 `STATE_PROPOSALS`（若存在）的
   `proposal_correction_used` / `proposal_correction_calls` / `dsh_repair_attempts`；已完成步骤、草稿与已付费
   调用保留。DSH 指纹 `dshRepairFingerprint = sha256(JSON.stringify([runId, chapterId, failureCode,
   inputHash, proposalHash]))` 每章同指纹最多一次 DSH 尝试；只有成功且真正被应用为候选正文的结果才写
@@ -193,8 +198,24 @@
   既有解析与越界校验（DSH 修复不改蓝图，蓝图越界仍走 `BLUEPRINT_OUT_OF_SCOPE`）。任何不符 →
   `DSH_REPAIR_REJECTED` / `DSH_REPAIR_FAILED` → 同轮回退模型；模型也修不好就保持原阻塞，绝不把「已请求修复」
   当「已修复」。门禁类错误（预算/次数/定价/run 不存在）与取消不回落模型，原样上抛。
+- **有界循环与例外修复（2026-12-26）**：默认 `max_repairs_per_chapter = 1`（前端默认值同）；常规轮数用尽后仍有
+  正确性阻断时，仅当 `maxRepairs > 0`、`exception_repair_used` 未用过、且上一次修复消除了至少一条原阻断
+  （`repair_problem_attempts[].before_signatures` 对比当前阻断签名；缺 before_signatures 的旧明细视为可授予）才授予
+  **唯一一次例外修复**（决策 `QUALITY_EXCEPTION_REPAIR_GRANTED`，状态 `exception_repair_used` 持久化，断点恢复不重复授予）；
+  无进展 → `QUALITY_REPAIR_NO_PROGRESS_STOP` + `QUALITY_GATE_FAILED` 阻塞；例外已用 / 未授权 → 直接
+  `QUALITY_GATE_FAILED`。例外修复与常规修复走完全相同的 DSH 优先 / 模型回退 / `#callPaid` 闸门 / 草稿 / 复验路径，
+  `repair_history[].exception_repair = repairsUsed > maxRepairs`。复审次数上界：初检 1 + 每次修复后复核 1（默认最多 3 次
+  `AI_REVIEW`、2 次修复，无无界循环）。
+- **约束前置与送达校验（2026-12-26）**：引擎生成 / 模型修复 / DSH 修复提示词共用 `writingConstraintCatalog()` 的
+  【写前约束对照】块（hard 5 + guard 3 + soft 3，hard+guard ≤8 行、soft ≤3 行、净字符数 ≤ 旧手写约束块 872 字；
+  不传 `constraintList` 的旧调用逐字节不变）。传入时旧手写约束块被替换去重（对话占比 / 元叙述 / 逐句自查 / 章界承接 /
+  字数等只出现一次），20 条统一清单其余项、`ability:*` 长问句、无检查器的数量类要求不进生成 prompt；字数阈值
+  0.9–1.15 只作建议、>1.8 倍只记 minor，不再声称「超出即退回修复」。调用前 `#assertConstraintDelivery` 在最终
+  prompt 上核对整块送达，缺块 → `CONSTRAINT_NOT_DELIVERED`、不调用、不花 token。内置自查只是提示词要求，不当作通过
+  证据；独立 `AI_REVIEW` 与逐字引文校验等既有护栏全部保留。复审结构化 `ruleId` + 程序计算 `span`（仅已知清单 id，
+  span 由正文 indexOf 计算，引文不命中为 null 且 major 仍不阻断），随 `AI_REVIEW` 步骤明细与三处投影保留。
 - **残留与例外如实透出**：COMMIT step `detail` 写 `quality_exception`（仅 `'style_only'` 或 `''`）、
-  `style_exception_codes` 与 `auto_fix: { attempts, dsh_attempts, resolved_codes, remaining_codes,
+  `style_exception_codes` 与 `auto_fix: { attempts, dsh_attempts, exception_repairs, resolved_codes, remaining_codes,
   exception_codes }`；correctness 阻断一律 BLOCKED，只有仅剩 `tier:'style'` 阻断项且预算用尽才带风格例外提交。
   `remaining_codes` 不阻断但必须进入 preview、完成页与 `auto_fix_log`，不得显示成「全部通过」；
   `auto_fix_log` 只含 `{decision, chapter_id, reason, created_at}` 白名单（最多最近 100 条），**不含 prompt /

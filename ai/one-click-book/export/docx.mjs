@@ -6,6 +6,7 @@
  * 这样 Word/WPS/LibreOffice 都能打开，且不依赖模板文件；代价是“标题样式”不是语义 Heading。
  */
 import { createZip, escapeXml } from './zip.mjs'
+import { prepareChapter } from './chapter-headings.mjs'
 
 const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
 const REL_NS = 'http://schemas.openxmlformats.org/package/2006/relationships'
@@ -26,10 +27,13 @@ export function buildDocx({ title, chapters, language = 'zh-CN' }) {
   const body = []
   body.push(paragraph(title, { bold: true, size: 36 }))
   for (const [index, chapter] of chapters.entries()) {
+    // 章题与正文开头去重统一走 chapter-headings：这里只渲染 prepareChapter 给出的 heading/body，
+    // 不再自己删 `#` 行或拼章号（否则中间/后面的题名会被误删，或再叠一次章号）。
+    const { heading, body: chapterBody } = prepareChapter(chapter, index + 1)
     if (index > 0) body.push('<w:p/>')
-    body.push(paragraph(chapter.title, { bold: true, size: 30 }))
-    for (const line of String(chapter.text).split('\n')) {
-      const trimmed = line.replace(/^#+\s*/, '').trim()
+    body.push(paragraph(heading, { bold: true, size: 30 }))
+    for (const line of chapterBody.split('\n')) {
+      const trimmed = line.trim()
       if (trimmed === '') continue
       body.push(paragraph(trimmed))
     }

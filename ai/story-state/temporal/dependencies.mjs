@@ -11,6 +11,7 @@
 import { db, inTransaction, withTransaction } from '../../../db.js';
 import { prep } from './stmt.mjs';
 import { canonicalJson, hashJson, parseCellKey, sha16 } from './schema.mjs';
+import { assertRestoreGenerationCurrent } from './restore-fence.mjs';
 const now = () => new Date().toISOString();
 const DOMAIN_KIND = {
   character: 'character', relation: 'relation', plotline: 'plotline', foreshadow: 'plotline',
@@ -67,6 +68,7 @@ export function dependenciesFromEvents(events, { workId = 0, bindingId = '' } = 
 }
 /** 落库依赖行（幂等：同 binding + 同资源 + 同 expected 只保留一条）。 */
 export function recordDependencies({ workId, bindingId, events }) {
+  assertRestoreGenerationCurrent(undefined, 'temporal.recordDependencies');
   const rows = dependenciesFromEvents(events, { workId, bindingId });
   const write = () => {
     const ts = now();

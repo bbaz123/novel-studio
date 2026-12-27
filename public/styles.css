@@ -2189,3 +2189,57 @@ mark.search-hit {
   background: color-mix(in srgb, var(--warning) 12%, transparent);
   border-color: color-mix(in srgb, var(--warning) 30%, transparent);
 }
+
+/* NS-031：窄屏写作台。桌面偏好（ns_editor_layout = two/three）保持不动，
+   只有窄视口把大纲/参考栏改成按需开合的覆盖抽屉，让编辑正文吃满可用宽度。 */
+.narrow-only { display: none; }
+@media (max-width: 760px) {
+  .narrow-only { display: inline-flex; }
+  .writing-head.page-head { flex-wrap: wrap; gap: 8px; align-items: flex-start; }
+  .writing-head .page-actions { width: 100%; margin-left: 0; flex-wrap: wrap; gap: 6px; }
+  .writing-head .page-actions .btn { flex: 1 1 auto; }
+  .writing-breadcrumb { min-width: 0; flex-wrap: wrap; overflow-wrap: anywhere; }
+  .writing-layout,
+  .writing-layout.two,
+  .writing-layout.three { display: block; height: auto; min-height: calc(100vh - 150px); }
+  .writing-layout .panel { width: 100%; max-width: 100%; }
+  .writing-layout .panel-outline,
+  .writing-layout .panel-reference { display: none; }
+  .writing-layout .panel-editor {
+    display: flex;
+    width: 100%;
+    min-height: calc(100vh - 150px);
+    padding: 0;
+  }
+  .writing-layout.narrow-outline-open .panel-editor,
+  .writing-layout.narrow-ref-open .panel-editor { display: none; }
+  .writing-layout.narrow-outline-open .panel-outline,
+  .writing-layout.narrow-ref-open .panel-reference {
+    display: block;
+    position: fixed;
+    z-index: 60;
+    left: 8px;
+    right: 8px;
+    top: 56px;
+    bottom: 8px;
+    width: auto;
+    max-height: calc(100vh - 64px);
+    overflow-y: auto;
+    padding: 12px;
+    background: var(--bg-card);
+    box-shadow: var(--shadow);
+  }
+  .writing-layout.narrow-ref-open .panel-reference { display: flex; flex-direction: column; }
+  .editor-toolbar { padding: 8px 10px; }
+  .toolbar-group { flex-wrap: wrap; }
+  .editor-meta { padding: 8px 10px; }
+  .editor-meta input { min-width: 0; font-size: 18px; }
+  .editor-content { padding: 14px 12px 18px; font-size: 17px; line-height: 1.9; }
+  .editor-status { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; padding: 6px 10px; overflow-wrap: anywhere; }
+  .editor-status .btn { flex: 0 0 auto; }
+  .chapter-state-panel { padding: 8px 10px 12px; }
+  .topbar-left { flex: 0 1 auto; }
+  .topbar-title { min-width: 0; }
+  .topbar-right { flex-shrink: 0; min-width: 0; }
+  .topbar-right .btn { white-space: nowrap; }
+}

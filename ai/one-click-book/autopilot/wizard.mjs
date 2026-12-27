@@ -10,6 +10,9 @@
  */
 import { createHash } from 'node:crypto'
 import { computeCostMicros, estimateTokensFromChars, formatCny, PRICING_VERSION_DEFAULT } from './pricing.mjs'
+// 整书审读的 60000 字符上限单一真源在 book-audit.mjs（纯模块、只依赖 node:crypto，无环依赖）；
+// 向导在预估阶段用同一常量提示长书会被 TOO_LARGE 跳过，避免两处数字漂移。
+import { BOOK_AUDIT_MAX_CHARS } from './book-audit.mjs'
 
 export const WIZARD_VERSION = 'ocb-wizard-v1'
 export const CONSENT_VERSION = 'ocb-consent-v1'
@@ -288,7 +291,8 @@ export function normalizeAutomation(input = {}) {
     auto_commit_events: bool(a.auto_commit_events, false),
     auto_commit_memory: bool(a.auto_commit_memory, false),
     auto_repair: bool(a.auto_repair, true),
-    max_repairs_per_chapter: int(a.max_repairs_per_chapter, 2, 0, 5),
+    // 默认 1 轮常规修复；仍有正确性问题时引擎最多再授予 1 次例外修复（见 engine 预算用尽分支）。
+    max_repairs_per_chapter: int(a.max_repairs_per_chapter, 1, 0, 5),
     review_enabled: bool(a.review_enabled, false),
     pause_near_budget: bool(a.pause_near_budget, true),
     enter_export_ready: bool(a.enter_export_ready, true),
@@ -311,6 +315,9 @@ export function normalizeAutomation(input = {}) {
     // 这里只透传，绝不 Date.now()——否则 estimate→confirm 的 consent hash 会漂移。
     out.budget_ack_at = str(a.budget_ack_at, 40).trim() || null
   }
+  // 整书一致性审读（可选，默认关闭）：**只有开启时才写键**。关闭/缺省时不新增
+  // `book_audit_enabled`，旧 automation 形状、consent flags 与 hash 才能逐字节不变。
+  if (bool(a.book_audit_enabled, false)) out.book_audit_enabled = true
   return out
 }
 
@@ -393,6 +400,7 @@ export function validateStep(step, rawData, ctx = {}) {
 
   if (step === 'plot') {
     const chapterCount = int(ctx.chapterCount, 0, 0, 500)
+    const warnings = []
     const lines = array(raw.lines, 100).map((l) => ({
       title: str(l?.title, 120).trim(), kind: l?.kind === 'sub' ? 'sub' : 'main',
       goal: str(l?.goal, 1000), start: str(l?.start, 1000), midpoint: str(l?.midpoint, 1000),
@@ -415,12 +423,31 @@ export function validateStep(step, rawData, ctx = {}) {
     if (providedChapters && chapters.length > 0 && chapterCount > 0 && chapters.length > chapterCount) {
       field('chapters', `章节计划 ${chapters.length} 条，超过总章节数 ${chapterCount}`)
     }
+    // 每章都应有非空 goal：不强制拦截（作者可能稍后补，或显式接受占位章节浓缩），但在保存这一步
+    // 就把缺口如实告警，避免直到确认时才撞 409 或被当成有目标的章节跑（P0-2 计划层约束的校验面）。
+    // 不写回任何补全值，旧 plan 的字段集合逐字节不变（见 mergeChapterPlan/buildRunPlan）。
+    if (providedChapters && chapterCount > 0 && chapters.length > 0) {
+      const goalByIndex = new Map(chapters.map((c) => [Number(c.index), String(c.goal || '').trim()]))
+      const missing = []
+      for (let n = 1; n <= chapterCount; n += 1) {
+        if (!goalByIndex.get(n)) missing.push(n)
+      }
+      if (missing.length) {
+        warnings.push({
+          field: 'chapters',
+          code: 'CHAPTER_GOAL_MISSING',
+          missing_count: missing.length,
+          sample: missing.slice(0, 10),
+          message: `${missing.length} 章没有「本章目标」（${missing.length > 10 ? `第 ${missing.slice(0, 10).join('、')} 等` : `第 ${missing.join('、')} 章`}）：确认前请补齐；否则须显式接受按占位章节浓缩，系统不会静默假设本章目标。`,
+        })
+      }
+    }
     const volumes = array(raw.volumes, 60).map((v) => ({
       title: str(v?.title, 120).trim(), summary: str(v?.summary, 2000),
       from: int(v?.from, 1, 1, 500), to: int(v?.to, 1, 1, 500),
     })).filter((v) => v.title)
-    if (errors.length) return { ok: false, errors, data: null }
-    return { ok: true, errors, data: { plot: { lines, ...(providedChapters ? { chapters } : {}), volumes } } }
+    if (errors.length) return { ok: false, errors, warnings, data: null }
+    return { ok: true, errors, warnings, data: { plot: { lines, ...(providedChapters ? { chapters } : {}), volumes } } }
   }
 
   if (step === 'style') {
@@ -481,6 +508,13 @@ export function validateStep(step, rawData, ctx = {}) {
     //    为什么要求金额相等：确认的是"这一次把上限放大到 X 元"，不是"允许随便多大"——
     //    否则作者确认了 10 元、下次把数字改成 50 元可以沿用旧确认。
     const patch = { ...a }
+    // 取消勾选「整书一致性审读」时必须让 patch 明确带 `book_audit_enabled: false`：
+    // normalizeAutomation 在关闭时不写该键（旧形状不变），而 mergeStepData 是浅合并——
+    // 不带键就清不掉已存的 true（取消勾选关不掉审读）。只在请求**明确带了**该键时补，
+    // 旧调用不带该键 → patch 形状逐字节不变。
+    if (Object.prototype.hasOwnProperty.call(raw, 'book_audit_enabled') && a.book_audit_enabled !== true) {
+      patch.book_audit_enabled = false
+    }
     if (a.budget_cny > cap) {
       const ack = Number(raw.budget_ack_cny)
       const ackMatches = Number.isFinite(ack) && ack > 0 && money2(ack) === a.budget_cny
@@ -578,6 +612,9 @@ export function buildConsent({ data, workId, mode, channel, configId, model, est
       // 否则作者改一个估算值就会把整本书的篇幅口径改掉。
       words_hint: automation.words_hint,
       allow_partial_rewrite: data?.style ? data.style.allow_partial_rewrite !== false : true,
+      // 整书一致性审读（可选，默认关闭）：只开启时进 flags——它是范围扩张（多一次付费调用），
+      // 必须进 consent hash；关闭时 flags 不新增键，旧 consent 形状与 hash 逐字节不变。
+      ...(automation.book_audit_enabled === true ? { book_audit_enabled: true } : {}),
     },
     chapter_range: automation.chapter_range,
     max_repairs_per_chapter: automation.max_repairs_per_chapter,
@@ -617,6 +654,12 @@ const CALL_SHAPES = Object.freeze({
   proposals: { input: 7000, output: 500 },
   review: { input: 11000, output: 1200 },
   repair: { input: 11000, output: 2200 },
+  // 整书一致性审读（可选，默认关闭）：完成后额外 1 次独立调用，不随章节数放大。
+  // 输入按 BOOK_AUDIT_MAX_CHARS=60000 字符上限估（中文 1 字 ≈ 1.1 token，与 prose 同口径）
+  // + 固定说明约 1000 token；输出按调用 max_tokens=4096 的上界预占（findings JSON）。
+  // 与 engine.mjs BOOK_AUDIT_MAX_TOKENS=4096 同值；提示词要求整份 JSON ≤ BOOK_AUDIT_OUTPUT_CHARS_HINT=3000 字
+  // （约 3300 token），输出预算与契约自洽（test-one-click-book-book-audit.mjs 有常量联动断言）。
+  book_audit: { input: 67000, output: 4096 },
 })
 
 function usageOf(shape) {
@@ -649,6 +692,22 @@ export function estimateRun({ chapters, wordsPerChapter = 2000, model, priceTabl
   const propose = a.auto_propose_events || a.auto_propose_memory
   const review = a.review_enabled
   const repairsMax = a.auto_repair ? a.max_repairs_per_chapter : 0
+  // 例外修复预留：授权了自动修复且常规轮数 >0 时，最多再发生 1 次有进展才授予的例外修复
+  // （见 engine 的 QUALITY_EXCEPTION_REPAIR_GRANTED）；P50/P90 仍按常规修复口径估算。
+  const exceptionRepairReserve = a.auto_repair && a.max_repairs_per_chapter > 0 ? 1 : 0
+  const totalRepairsMax = repairsMax + exceptionRepairReserve
+  // 整书一致性审读：只有本次授权开启（consent.flags.book_audit_enabled===true 同源）才加这 1 次调用。
+  // 关闭时整个估算对象逐字节不变（旧测试与旧 hash 不得漂移）。
+  const bookAudit = a.book_audit_enabled === true
+  // 长书 60k 上限提示（C2）：按向导口径（章数 × 每章目标字数）估算正文总量；达到/超过
+  // BOOK_AUDIT_MAX_CHARS（30 章 × 2000 字 = 60000 起）时提示：实际正文超过上限时引擎会
+  // TOO_LARGE SKIPPED（不调用模型、不计费、不截断），不做自动分窗计费。
+  // 只在开启审读时出现（关闭时估算对象逐字节不变）。
+  const projectedChars = bookAudit ? chapterCount * words : 0
+  const bookAuditTooLarge = bookAudit && projectedChars >= BOOK_AUDIT_MAX_CHARS
+  const bookAuditWarnings = bookAuditTooLarge
+    ? [`预计正文约 ${projectedChars} 字符（${chapterCount} 章 × 每章 ${words} 字），达到或超过整书审读上限 ${BOOK_AUDIT_MAX_CHARS} 字符：若实际正文超过上限，审读会被跳过（TOO_LARGE），不会调用模型、不产生审读费用；不会自动分窗（分窗审读需作者显式授权，当前版本未提供）。`]
+    : []
   const proseShape = { ...CALL_SHAPES.prose, output: Math.max(600, Math.round(words * 1.1)) }
 
   const price = (shape) => computeCostMicros(model, usageOf(shape), priceTable)
@@ -660,6 +719,7 @@ export function estimateRun({ chapters, wordsPerChapter = 2000, model, priceTabl
     ...(propose ? [CALL_SHAPES.proposals] : []),
     ...(review ? [CALL_SHAPES.review] : []),
     ...(repairsMax > 0 ? [CALL_SHAPES.repair] : []),
+    ...(bookAudit ? [CALL_SHAPES.book_audit] : []),
   ]
   const priced = shapesInPlay.every((shape) => price(shape).status === 'known')
 
@@ -670,11 +730,11 @@ export function estimateRun({ chapters, wordsPerChapter = 2000, model, priceTabl
   const baseCallsPerChapter = 2 + (propose ? 1 : 0) + (review ? 1 : 0)
   const p50CallsPerChapter = baseCallsPerChapter + (repairsMax > 0 ? 0.15 : 0)
   const p90CallsPerChapter = baseCallsPerChapter + (repairsMax > 0 ? 0.6 : 0) + (review ? 0.2 : 0)
-  const maxCallsPerChapter = baseCallsPerChapter + proposalCorrectionCalls + repairsMax + (review ? Math.min(2, repairsMax) : 0)
+  const maxCallsPerChapter = baseCallsPerChapter + proposalCorrectionCalls + totalRepairsMax + (review ? Math.min(2, totalRepairsMax) : 0)
 
-  const callsP50 = Math.ceil(chapterCount * p50CallsPerChapter)
-  const callsP90 = Math.ceil(chapterCount * p90CallsPerChapter)
-  const callsMax = Math.ceil(chapterCount * maxCallsPerChapter)
+  const callsP50 = Math.ceil(chapterCount * p50CallsPerChapter) + (bookAudit ? 1 : 0)
+  const callsP90 = Math.ceil(chapterCount * p90CallsPerChapter) + (bookAudit ? 1 : 0)
+  const callsMax = Math.ceil(chapterCount * maxCallsPerChapter) + (bookAudit ? 1 : 0)
 
   const perChapterCost = (repairs, proposalCorrections = 0) => {
     let total = 0n
@@ -693,24 +753,38 @@ export function estimateRun({ chapters, wordsPerChapter = 2000, model, priceTabl
     return total
   }
 
+  // 整书审读的固定附加费用（每次开启只加一次，不随章节数变化）；未开启为 0n（结果逐字节不变）。
+  const bookAuditCost = bookAudit ? costOf(CALL_SHAPES.book_audit) : 0n
   let p50 = null, p90 = null, max = null
   if (priced && chapterCount > 0) {
     const base = perChapterCost(0)
     const p50RepairCost = repairsMax > 0 ? perChapterCost(1) : base
     const p90RepairCost = repairsMax > 0 ? perChapterCost(Math.min(repairsMax, 1)) : base
-    const maxRepairCost = perChapterCost(repairsMax, proposalCorrectionCalls)
+    const maxRepairCost = perChapterCost(totalRepairsMax, proposalCorrectionCalls)
     if (base !== null && p50RepairCost !== null && p90RepairCost !== null && maxRepairCost !== null) {
       // 用"每章期望 = base + 触发概率 × 单次修复增量"计算，避免把小数章节四舍五入成整章。
       const repairDelta50 = p50RepairCost - base
       const repairDelta90 = p90RepairCost - base
-      p50 = (base * BigInt(chapterCount) + repairDelta50 * BigInt(Math.round(chapterCount * 0.15))).toString()
-      p90 = (base * BigInt(chapterCount) + repairDelta90 * BigInt(Math.ceil(chapterCount * 0.6))).toString()
-      max = (maxRepairCost * BigInt(chapterCount)).toString()
+      const auditCost = bookAuditCost === null ? 0n : BigInt(bookAuditCost)
+      p50 = (base * BigInt(chapterCount) + repairDelta50 * BigInt(Math.round(chapterCount * 0.15)) + auditCost).toString()
+      p90 = (base * BigInt(chapterCount) + repairDelta90 * BigInt(Math.ceil(chapterCount * 0.6)) + auditCost).toString()
+      max = (maxRepairCost * BigInt(chapterCount) + auditCost).toString()
+    }
+  } else if (priced && bookAudit && chapterCount === 0) {
+    // 0 章时旧口径 cost 为 null；开启审读后仍按"开启即 +1 次独立调用"估算这一次审读
+    // （实际执行 0 章会在 NO_CHAPTERS 处 SKIPPED 不调用——宁可多估一次，也不低估）。
+    // 未开启审读时保持旧口径（cost=null）不变。
+    if (bookAuditCost !== null) {
+      p50 = bookAuditCost.toString()
+      p90 = bookAuditCost.toString()
+      max = bookAuditCost.toString()
     }
   }
 
   const inputTokens = chapterCount * (CALL_SHAPES.blueprint.input + proseShape.input + (propose ? CALL_SHAPES.proposals.input : 0) + (review ? CALL_SHAPES.review.input : 0))
+    + (bookAudit ? CALL_SHAPES.book_audit.input : 0)
   const outputTokens = chapterCount * (CALL_SHAPES.blueprint.output + proseShape.output + (propose ? CALL_SHAPES.proposals.output : 0) + (review ? CALL_SHAPES.review.output : 0))
+    + (bookAudit ? CALL_SHAPES.book_audit.output : 0)
   const reasoningTokens = Math.round(outputTokens * 0.35)
   const unknownReason = priced ? null : 'MODEL_NOT_PRICED'
   return {
@@ -739,8 +813,12 @@ export function estimateRun({ chapters, wordsPerChapter = 2000, model, priceTabl
       '重试与自动修复的触发次数取决于质量闸门结果',
       // 自动修复/提案纠正可能走本地 DSH 子进程：宿主不回传 usage，无法按价格表估算，只能提前告知未知。
       '自动修复/提案纠正可能调用本地 DSH 子进程，usage 不可得、实际费用未知',
+      ...(bookAudit ? [`已开启整书一致性审读：估算已含完成后额外 1 次调用（固定按正文 ${BOOK_AUDIT_MAX_CHARS} 字符上限估）；只报告不自动改文，不保证召回`] : []),
+      ...(bookAuditTooLarge ? [`预计正文达到或超过 ${BOOK_AUDIT_MAX_CHARS} 字符：实际超过上限时本次审读会被跳过（TOO_LARGE），不调用模型、不计费用；不做自动分窗，分窗审读需作者显式授权（当前版本未提供）`] : []),
       priced ? '实际费用以 provider 返回的 usage 为准' : '当前价格表没有该模型价格：费用未知，不能当成 0',
     ],
+    // 长书 60k 上限告警只在开启且预计超限时出现；关闭/不超限时字段集合与旧估算逐字节一致。
+    ...(bookAuditWarnings.length ? { warnings: bookAuditWarnings } : {}),
     generated_at: new Date().toISOString(),
   }
 }

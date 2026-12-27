@@ -48,23 +48,36 @@ let txDepth = 0;
 const rawTransactionOpen = () => db.isTransaction === true;
 export function inTransaction() { return txDepth > 0 || rawTransactionOpen(); }
 export function withTransaction(fn) {
-  const outer = txDepth === 0 && !rawTransactionOpen();
-  const savepoint = `sp_${txDepth}`;
+  // 入口深度只在这里改一次、在每条出口恢复一次：COMMIT/RELEASE 失败时不能重复递减，
+  // 否则 txDepth 变负后下一次 SAVEPOINT 会拼出 `sp_-1`（SQLite 语法错误），同进程持续写不进。
+  const depthAtEntry = txDepth;
+  const outer = depthAtEntry === 0 && !rawTransactionOpen();
+  const savepoint = `sp_${depthAtEntry}`;
   db.exec(outer ? 'BEGIN' : `SAVEPOINT ${savepoint}`);
-  txDepth += 1;
+  txDepth = depthAtEntry + 1;
+  let result;
   try {
-    const result = fn();
-    txDepth -= 1;
-    db.exec(outer ? 'COMMIT' : `RELEASE ${savepoint}`);
-    return result;
+    result = fn();
   } catch (e) {
-    txDepth -= 1;
     try {
       if (outer) db.exec('ROLLBACK');
       else { db.exec(`ROLLBACK TO ${savepoint}`); db.exec(`RELEASE ${savepoint}`); }
-    } catch (_) { /* 事务可能已回滚 / 保存点已释放 */ }
+    } catch (_) { /* 事务可能已回滚 / 保存点已释放：回滚失败不得吞掉原始错误 */ }
+    txDepth = depthAtEntry;
     throw e;
   }
+  try {
+    db.exec(outer ? 'COMMIT' : `RELEASE ${savepoint}`);
+  } catch (e) {
+    try {
+      if (outer) db.exec('ROLLBACK');
+      else { db.exec(`ROLLBACK TO ${savepoint}`); db.exec(`RELEASE ${savepoint}`); }
+    } catch (_) { /* 保持原始提交错误 */ }
+    txDepth = depthAtEntry;
+    throw e;
+  }
+  txDepth = depthAtEntry;
+  return result;
 }
 
 db.exec(`
@@ -1410,8 +1423,49 @@ try {
   throw new Error(`设定变更集表初始化失败（拒绝带病启动）：${e.message}`);
 }
 
+// 一键成书 · 事实账本表（P0-1，2026-12-22）：附加式新表，不触碰既有表。
+// 为什么单独一张表而不是复用 story_prop_states / story_facts：后两者是"作者确认后生效"的语义
+// （story_prop_states 仅作者手工登记、story_facts/时态绑定需作者确认）；一键成书的跨章账本
+// 要"随正文同事务落库 + 冲突挂 pending_author + 按 work_id/run_id 归属"，混用会破坏作者确认门禁。
+// 约定同 autopilot 表：CREATE TABLE IF NOT EXISTS 在新库/旧库/重复启动上幂等；失败必须响亮。
+// 读写接口在 ai/one-click-book/autopilot/fact-ledger-store.mjs（列名与 DDL 一一对应）。
+// 注意：test-host-contract.mjs 会从本文件的 CREATE TABLE IF NOT EXISTS 重新导出表清单与契约比对。
+try {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS ocb_fact_ledger (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      work_id INTEGER NOT NULL,
+      run_id TEXT NOT NULL DEFAULT '',
+      entry_id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      attribute TEXT NOT NULL,
+      value_json TEXT NOT NULL DEFAULT 'null',
+      chapter_id INTEGER NOT NULL DEFAULT 0,
+      evidence_quote TEXT NOT NULL DEFAULT '',
+      evidence_offset INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'effective',
+      updated_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS ix_ocb_fact_ledger_scope
+      ON ocb_fact_ledger(work_id, run_id, status);
+    CREATE INDEX IF NOT EXISTS ix_ocb_fact_ledger_entity
+      ON ocb_fact_ledger(work_id, run_id, kind, subject, attribute);
+    -- 唯一键必须包含 value_json 与 status：同一实体在同一章同一句引文里可能同时存在
+    -- effective 事实与新值 pending_author（作者待确认），旧唯一键会让后写入的 pending 静默
+    -- 覆盖 effective。先 DROP 旧定义再按新列重建（幂等迁移；旧库不可能有旧键重复行）。
+    DROP INDEX IF EXISTS ux_ocb_fact_ledger_entry;
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_ocb_fact_ledger_entry
+      ON ocb_fact_ledger(work_id, run_id, entry_id, chapter_id, evidence_quote, value_json, status);
+  `);
+} catch (e) {
+  throw new Error(`事实账本表初始化失败（拒绝带病启动）：${e.message}`);
+}
+
 // 兼容旧数据库：给已存在的表补充新增列；「列已存在」是预期情况静默跳过，其余错误告警（不再全吞）。
-const MIGRATIONS = [
+// 导出给「还原旧版备份」复用：备份的隔离副本走同一份迁移清单，不是另一套口径。
+export const MIGRATIONS = [
   `ALTER TABLE works ADD COLUMN author_note TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE chapters ADD COLUMN author_note TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE characters ADD COLUMN mes_example TEXT NOT NULL DEFAULT ''`,
@@ -1538,13 +1592,19 @@ const MIGRATIONS = [
 //   · 单条迁移若中途失败，库会停在**半迁移**状态，而调用方只看到一句 console.warn。
 // 现在：先查账本（幂等判据只认账本，不认错误文本），再在**一个事务里**执行并记账；
 // 失败整条回滚且账本不写，失败被累计到 MIGRATION_FAILURES 供启动自检/测试断言。
-db.exec(`CREATE TABLE IF NOT EXISTS schema_migrations (
-  id TEXT PRIMARY KEY,
-  sql TEXT NOT NULL DEFAULT '',
-  applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
-)`);
-const MIGRATION_FAILURES = [];
-{
+/**
+ * 在指定连接上执行尚未记账的正式迁移（幂等、单条各自事务）。
+ * 返回失败列表 [{id, sql, message}]；`duplicate column` 视为旧库手工加过列，记账后跳过。
+ * 主库启动与「还原备份的隔离副本」共用这一份实现：副本不能去动主库连接，但迁移口径必须同源。
+ */
+export function applyPendingMigrations(conn) {
+  const db = conn;
+  db.exec(`CREATE TABLE IF NOT EXISTS schema_migrations (
+    id TEXT PRIMARY KEY,
+    sql TEXT NOT NULL DEFAULT '',
+    applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+  )`);
+  const failures = [];
   const applied = new Set(db.prepare('SELECT id FROM schema_migrations').all().map((r) => String(r.id)));
   MIGRATIONS.forEach((sql, i) => {
     const id = `m${String(i + 1).padStart(3, '0')}`;
@@ -1556,7 +1616,7 @@ const MIGRATION_FAILURES = [];
         db.prepare('INSERT OR IGNORE INTO schema_migrations (id, sql) VALUES (?, ?)').run(id, sql);
         db.exec('COMMIT');
       } catch (e) {
-        db.exec('ROLLBACK');
+        try { db.exec('ROLLBACK'); } catch (_) { /* 保留原始迁移错误 */ }
         throw e;
       }
     } catch (e) {
@@ -1565,11 +1625,15 @@ const MIGRATION_FAILURES = [];
       if (/duplicate column/i.test(msg)) {
         db.prepare('INSERT OR IGNORE INTO schema_migrations (id, sql) VALUES (?, ?)').run(id, sql);
       } else {
-        MIGRATION_FAILURES.push({ id, sql, message: msg });
+        failures.push({ id, sql, message: msg });
         console.warn(`[db] 迁移失败（已回滚，账本未写入）：${id} → ${msg}`);
       }
     }
   });
+  return failures;
+}
+const MIGRATION_FAILURES = applyPendingMigrations(db);
+{
   if (MIGRATION_FAILURES.length) {
     // P13（2026-10-18）：**fail-fast**。以前这里只 warn，服务照常 listen——于是 schema 停在
     // 半迁移状态的库会进入可写 ready，之后每个请求都可能踩到缺列/缺表（错误散落在业务路径里）。

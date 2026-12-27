@@ -6,6 +6,7 @@
  * 章节拆成独立 XHTML 文件，toc.ncx 与 content.opf 同步生成。
  */
 import { createZip, escapeXml } from './zip.mjs'
+import { prepareChapter } from './chapter-headings.mjs'
 
 function xhtmlDocument(title, inner) {
   return `<?xml version="1.0" encoding="utf-8"?>
@@ -21,16 +22,19 @@ export function buildEpub({ title, chapters, language = 'zh-CN', author = 'Novel
   chapters.forEach((chapter, index) => {
     const id = `chapter-${String(index + 1).padStart(3, '0')}`
     const file = `OEBPS/${id}.xhtml`
-    const paragraphs = String(chapter.text)
+    // 章题与正文开头去重统一走 chapter-headings：h1 与目录（toc.ncx）同题，
+    // 正文不再自己删 `#` 行——只移除开头那一行重复章题。
+    const { heading, body: chapterBody } = prepareChapter(chapter, index + 1)
+    const paragraphs = chapterBody
       .split('\n')
-      .map((line) => line.replace(/^#+\s*/, '').trim())
+      .map((line) => line.trim())
       .filter(Boolean)
       .map((line) => `<p>${escapeXml(line)}</p>`)
       .join('')
-    files.push({ path: file, data: xhtmlDocument(chapter.title, `<h1>${escapeXml(chapter.title)}</h1>${paragraphs}`) })
+    files.push({ path: file, data: xhtmlDocument(heading, `<h1>${escapeXml(heading)}</h1>${paragraphs}`) })
     manifestItems.push(`<item id="${id}" href="${id}.xhtml" media-type="application/xhtml+xml"/>`)
     spineItems.push(`<itemref idref="${id}"/>`)
-    navPoints.push(`<navPoint id="nav-${id}" playOrder="${index + 1}"><navLabel><text>${escapeXml(chapter.title)}</text></navLabel><content src="${id}.xhtml"/></navPoint>`)
+    navPoints.push(`<navPoint id="nav-${id}" playOrder="${index + 1}"><navLabel><text>${escapeXml(heading)}</text></navLabel><content src="${id}.xhtml"/></navPoint>`)
   })
 
   const opf = `<?xml version="1.0" encoding="utf-8"?>

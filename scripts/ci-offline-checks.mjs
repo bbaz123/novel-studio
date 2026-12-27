@@ -328,6 +328,16 @@ export const CHECKS = [
   // 两条都是零计费、无外部依赖。
   { name: '一键成书 AI 模式（离线：价格/账本/引擎/预算/断点恢复，零计费）', cmd: ['scripts/test-one-click-book-ai.mjs'], why: '"AI 模式"不能拿离线 compose 冒充：必须证明逐章调用、质量门禁、预算与断点都不重复付费' },
   { name: '一键成书 AI 模式 HTTP 端到端（隔离实例 + 伪 provider：向导/逐章/SSE/用量/导出/安全，零计费）', cmd: ['scripts/test-one-click-book-ai-http.mjs'], why: '复用现有 callAIStream/buildNovelContext 的真实接线只有走 HTTP 才能证明；同时验证作者通道/跨源拒绝与导出 hash 门禁' },
+  // 2026-12-21《时光秘境》源码完善：T1 章题完整性（F016）与 T2 整书审读纯模块。
+  // 两条都只测纯函数/导出写出器 + 临时目录，不调模型、零计费。
+  { name: '一键成书章题完整性（F016：唯一章题规则 / 开头重复章题去一行 / 五格式同题，零计费）', cmd: ['scripts/test-one-click-book-export-headings.mjs'], why: 'TXT 叠成“第 N 章 第 N 章”、MD 正文无独立章题：五种导出格式必须共用同一章题规则且恰好输出一次' },
+  { name: '一键成书整书审读纯模块（60000 字符上限 / 提示词全章 / 逐字证据核验 / 稳定哈希 / 阻断判定，零计费）', cmd: ['scripts/test-one-click-book-book-audit.mjs'], why: '审读是模型辅助发现：超限不得调用或截断、伪造/跨范围/单章证据必须剔除、只有 confirmed+blocker/major 阻断、非法输出不得退化成通过' },
+  // 2026-12-22《时光秘境》一键成书优化 P0-1：事实账本纯函数 + 持久化（离线夹具 + 临时 SQLite，零计费）。
+  { name: '一键成书事实账本（P0-1：F001/F003/F004/F006/F008 夹具冲突 / 证据唯一命中 / pending_author 不覆盖 / 事实块预算 / 存储事务，零计费）', cmd: ['scripts/test-one-click-book-fact-ledger.mjs'], why: '跨章一致性不能靠模型记忆：物件/规则/称法/空间/承诺必须落成带逐字证据的结构化账本，冲突进修复/阻断、相反新规则不静默覆盖' },
+  // 2026-12-22 一键成书优化 P1-1：上下文/canon/状态接线（隔离实例 + 本机 fake provider，零计费）。
+  { name: '一键成书上下文/状态接线（P1-1：canon 关键词注入 / 角色去重与状态保留 / 事件伏笔窗口 / CONTEXT 审计字段 / story_state 告警 / 无 goal 收窄，零计费）', cmd: ['scripts/test-one-click-book-wiring.mjs'], why: '写进 canon 的规则必须真的进后文上下文、角色不能重复、story_state 空/待确认不得静默、无 goal 章不得注入 240 章全量大纲' },
+  // 2026-12-22 一键成书优化 P1-2：作者确认后的局部修订闭环（纯模块，零计费）。
+  { name: '一键成书整书审读局部修订（P1-2：hash 不符/重复与整章 target/must_keep 重叠/original 不匹配/CAS 冲突/数字对比/失败不改库，零计费）', cmd: ['scripts/test-one-click-book-book-audit-repair.mjs'], why: '审读确认后的局部修订必须逐条可回滚：补丁只改授权目标、失败绝不整章重写、修后数字与保护项不得漂移' },
   // 运行时 DSH 修复的纯函数层与 harness 隔离选项（2026-12-17）：不 spawn 真实 dsh、零计费。
   { name: '一键成书运行时 DSH 修复通道（离线 fake：runtime-fix 解析/提示词/指纹 + harness 隔离选项，零计费）', cmd: ['scripts/test-one-click-book-runtime-fix.mjs'], why: 'DSH 修复提示词/字段白名单与信封回显/covers 不重不漏/指纹幂等与只读隔离补丁必须是可离线复现的判据；真实 dsh 子进程不在离线 CI 发起' },
   // 2026-12-19 题材内自由发挥 + 设定/伏笔自动入典 + 网文手感 + 检索来源红线：

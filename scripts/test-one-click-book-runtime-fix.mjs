@@ -177,6 +177,12 @@ check('正文修复提示词：逐码定向指令（与 engine buildRepairPrompt
     ['TIC_OVERUSE', { code: 'TIC_OVERUSE', severity: 'minor', message: '看了一眼 4 次' }, '惯性词过量'],
     ['TIC_TAIL_TEMPLATE', { code: 'TIC_TAIL_TEMPLATE', severity: 'minor', message: '章末模板收束' }, '章末收束'],
     ['REPEATED_SCENE', { code: 'REPEATED_SCENE', severity: 'major', message: '复述上一章' }, '复述上一章'],
+    // P0-2：语义复核阻断码 + 两条机械 lint 建议码的定向指令（与 engine.mjs buildRepairPrompt 同文）。
+    ['SEMANTIC_REVIEW_MAJOR', { code: 'SEMANTIC_REVIEW_MAJOR', severity: 'major', message: '语义复核 major：x（引文：「y」）' }, '语义复核阻断项'],
+    ['META_NARRATION', { code: 'META_NARRATION', severity: 'minor', message: '元叙述：「上一章」出现在正文叙述中' }, '元叙述/章节自指'],
+    ['SELF_CONTRADICTION', { code: 'SELF_CONTRADICTION', severity: 'minor', message: '自相矛盾的修饰：「半枚完整」' }, '自相矛盾的措辞'],
+    // P0-1/Phase 2：事实账本冲突（correctness）定向指令（与 engine.mjs buildRepairPrompt 同文）。
+    ['FACT_LEDGER_CONFLICT', { code: 'FACT_LEDGER_CONFLICT', severity: 'major', message: '事实账本冲突 1 条：丑时铜印/name_char_count（name_chars）' }, '本轮重点（事实账本冲突）'],
   ]
   for (const [label, issue, marker] of cases) {
     const p = buildDshProseRepairPrompt({ runId: 'run-1', chapterId: 1, chapterText: '正文', issues: [issue] })
@@ -189,6 +195,17 @@ check('正文修复提示词：逐码定向指令（与 engine buildRepairPrompt
   const merged = buildDshProseRepairPrompt({ runId: 'r', chapterId: 1, chapterText: '正文', issues: [cases[0][1], cases[5][1]] })
   assert(merged.includes('篇幅超长/连续性告警') && merged.includes('对话过载'), '多个问题码的定向指令应同时出现')
   return `${cases.length} 个码`
+})
+
+check('正文修复提示词：事实账本块（factBlock）放在正文之前，空串/缺省不改变旧输出', () => {
+  const base = buildDshProseRepairPrompt({ runId: 'r', chapterId: 1, chapterText: '正文唯一标记XYZ' })
+  assertEqual(buildDshProseRepairPrompt({ runId: 'r', chapterId: 1, chapterText: '正文唯一标记XYZ', factBlock: '' }), base, 'factBlock 空串必须与缺省逐字节一致')
+  assert(!base.includes('【事实账本'), '缺省不得出现事实账本块')
+  const factBlock = '【事实账本（硬约束：不得违背以下已入账事实；与上下文/大纲/记忆冲突时以本账为准）】\n■ 规则\n- 敲三下 → 规矩正一正，冻土退半尺'
+  const withFact = buildDshProseRepairPrompt({ runId: 'r', chapterId: 1, chapterText: '正文唯一标记XYZ', factBlock })
+  assert(withFact.includes(factBlock), 'factBlock 必须原样进入 DSH 修复提示词')
+  assert(withFact.indexOf('事实账本') < withFact.indexOf('正文唯一标记XYZ'), '事实账本块必须在正文之前')
+  return 'factBlock 注入/空串兼容/位置正确'
 })
 
 check('正文修复提示词：超 30000 字拒绝（不截断）', () => {

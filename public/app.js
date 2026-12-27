@@ -147,6 +147,20 @@ const state = {
   // 每章一份"作者手里还没落盘"的稿子。为什么不能只用一个槽：切章随时可能发生（这正是"不得影响操作"
   // 的前提），而单槽会被新章的快照覆盖 —— 被覆盖的那一份就再也没人替它落盘了。
   editorPendingByChapter: new Map(),
+  // NS-005：保存状态按「作品 + 章节 + 编辑代次」记账。legacy 单槽字段（conflict/failed/empty）
+  // 仍是界面与旧调用点读的镜像，但任何一章的成功/失败只动它自己的记录，不再互相清空。
+  editorEditSeq: 0,
+  editorConflictByChapter: new Map(),
+  editorFailedByChapter: new Map(),
+  editorEmptyBlockedByChapter: new Map(),
+  editorInFlightMeta: new Map(),
+  editorLastSavedChapter: 0,
+  editorLastSavedGen: 0,
+  editorLocalDrafts: new Map(),          // 刷新恢复用本地草稿（localStorage，按 作品:章节）
+  editorLocalDraftsLoaded: false,
+  editorMirrorConflict: null,
+  editorMirrorFailed: null,
+  editorMirrorEmpty: null,
   // 本页为每一章见过的**最大正文字数**（只增不减）。空内容护栏的判据用它，而不是用
   // state.chapters[].content —— 后者会被任何一次刷新或他处写入改成空/变短，
   // 于是"正文曾经有 3982 字、现在编辑器是空的"这个事实就再也判不出来了（2026-10-02 事故的根因之一）。
@@ -366,7 +380,8 @@ async function api(path, options = {}) {
       if (data && typeof data === 'object') {
         // defects / defect_summary 是"缺字段可定位"的台账（§3.2）：调用方要能显示
         // "哪条 finding、哪个字段、能不能免费修"，所以随错误对象一起带出去（纯附加字段）。
-        for (const k of ['code', 'current_chars', 'defects', 'defect_summary']) {
+        for (const k of ['code', 'current_chars', 'defects', 'defect_summary',
+          'conflict', 'chapter_id', 'current', 'candidate_draft_id', 'current_updated_at', 'current_content_hash']) {
           if (data[k] !== undefined) err[k] = data[k];
         }
       }
@@ -1224,33 +1239,67 @@ async function loadWorks(force = false) {
   return state.works;
 }
 
-// 作品库使用现有 /chapters 与 /stats 接口做轻量派生，不修改后端返回契约。
-// 失败时保留卡片本身可用，避免统计接口故障阻断“继续写作”。
+// 作品库统计走轻量投影端点 GET /api/works/meta：服务端只回章节数/字数/最近章节/修订号，
+// 不返回任何章节正文。旧服务端没有该端点时如实显示“信息暂不可用”，绝不回退到
+// /chapters?work_id= 把整本书正文搬进内存（NS-030）。
+function workshelfMetaUnavailable(revision = '') {
+  return { chapters: null, words: null, recentTitle: '', recentId: null, recentUpdatedAt: '', status: 'error', revision };
+}
+function workshelfMetaFromItem(item = {}) {
+  const chapters = Number(item.chapters);
+  const words = Number(item.words);
+  const recentId = Number(item.recent_id) || null;
+  return {
+    chapters: Number.isFinite(chapters) ? chapters : null,
+    words: Number.isFinite(words) ? words : null,
+    recentTitle: String(item.recent_title || ''),
+    recentId,
+    recentUpdatedAt: String(item.recent_updated_at || ''),
+    status: Number.isFinite(chapters) ? 'ok' : 'error',
+    revision: String(item.revision || '')
+  };
+}
+async function loadWorksMeta(workIds = []) {
+  const ids = [...new Set((Array.isArray(workIds) ? workIds : [])
+    .map(Number).filter((n) => Number.isInteger(n) && n > 0))];
+  const stamp = (state.workMetaFetchSeq = Number(state.workMetaFetchSeq || 0) + 1);
+  const q = ids.length ? `?ids=${ids.join(',')}` : '';
+  let items = null;
+  try {
+    const data = await api(`/works/meta${q}`);
+    if (Array.isArray(data)) items = data;
+    else if (data && Array.isArray(data.items)) items = data.items;
+  } catch (_) {
+    items = null;
+  }
+  // 等待期间若又有新的书架刷新，只让最后一次落盘（避免旧响应盖掉新修订号）
+  if (stamp !== state.workMetaFetchSeq) return state.workMeta;
+  if (!items) {
+    for (const id of ids) state.workMeta.set(id, workshelfMetaUnavailable());
+    return state.workMeta;
+  }
+  const byId = new Map();
+  for (const it of items) {
+    const id = Number(it && it.work_id) || 0;
+    if (id) byId.set(id, workshelfMetaFromItem(it));
+  }
+  const targetIds = ids.length ? ids : (state.works || []).map((w) => Number(w.id) || 0).filter(Boolean);
+  for (const id of targetIds) {
+    const next = byId.get(id) || workshelfMetaUnavailable();
+    const prev = state.workMeta.get(id);
+    // 修订号未变就复用旧对象，变了立即替换（更新后书架即时刷新）
+    if (prev && prev.status === 'ok' && next.status === 'ok' && prev.revision && prev.revision === next.revision) continue;
+    state.workMeta.set(id, next);
+  }
+  return state.workMeta;
+}
+// 单作品入口保留（供按需调用）；实现复用批量投影，不再拉章节正文。
 async function loadWorkMeta(workId, { force = false } = {}) {
   const id = Number(workId) || 0;
   if (!id) return null;
-  if (!force && state.workMeta.has(id)) return state.workMeta.get(id);
-  try {
-    // /stats 只提供计数，且 total_chapters 是计划值而非完成度；章节列表已经
-    // 包含作品卡需要的真实数量与最近编辑信息，避免为每张卡再发一条请求。
-    const chapters = await api(`/chapters?work_id=${id}`);
-    const rows = Array.isArray(chapters) ? chapters : [];
-    const recent = [...rows].sort((a, b) => String(b.updated_at || b.created_at || '').localeCompare(String(a.updated_at || a.created_at || '')))[0] || null;
-    const meta = {
-      chapters: rows.length,
-      words: rows.reduce((sum, chapter) => sum + chapterWordCount(chapter), 0),
-      recentTitle: recent?.title || '',
-      recentId: recent?.id || null,
-      recentUpdatedAt: recent?.updated_at || recent?.created_at || '',
-      status: 'ok'
-    };
-    state.workMeta.set(id, meta);
-    return meta;
-  } catch (_) {
-    const meta = { chapters: null, words: null, recentTitle: '', recentId: null, recentUpdatedAt: '', status: 'error' };
-    state.workMeta.set(id, meta);
-    return meta;
-  }
+  if (!force && state.workMeta.has(id) && state.workMeta.get(id).status === 'ok') return state.workMeta.get(id);
+  await loadWorksMeta([id]);
+  return state.workMeta.get(id) || workshelfMetaUnavailable();
 }
 
 function formatWorkTime(ts) {
@@ -1734,28 +1783,33 @@ function blueprintFullText(bp) {
 }
 
 function recoveryBarHtml(current) {
+  syncLegacyEditorMirrors();
   const d = state.chapterDraft;
   const r = state.chapterReview;
-  const draftOk = d && Number(d.chapter_id) === Number(current.id);
+  const chapterId = Number(current && current.id) || 0;
+  const draftOk = d && Number(d.chapter_id) === chapterId;
   // r.dismissed：作者已经把「上次审稿」这条提示关掉（2026-10-04）——审稿记录照旧可查，
   // 但这一行不再显示。判据放在这里而不是服务端过滤：关闭是关于"提示"的，
   // 别的入口（例如从审稿页回看）不该因此查不到报告。
-  const reviewOk = r && Number(r.chapter_id) === Number(current.id) && !r.dismissed;
+  const reviewOk = r && Number(r.chapter_id) === chapterId && !r.dismissed;
   const jobs = Array.isArray(state.chapterJobs) ? state.chapterJobs : [];
   // 已保存的蓝图（每章最多 2 份）：只认本章那一批 —— 与草稿/审稿同一条判据。
   const bps = (Array.isArray(state.chapterBlueprints) ? state.chapterBlueprints : [])
-    .filter((b) => Number(b.chapter_id) === Number(current.id));
-  const saveFailed = state.editorSaveFailedSnapshot && Number(state.editorSaveFailedSnapshot.id) === Number(current.id);
+    .filter((b) => Number(b.chapter_id) === chapterId);
+  const failedSnap = state.editorFailedByChapter.get(chapterId) || null;
+  const saveFailed = Boolean(failedSnap);
   // 「编辑器被清空、自动保存已暂停」也是这一条恢复条要说话的状态：两条出路（取回原稿 / 明确清空）
   // 都只有这里能提供。事故复盘：旧实现只把暂停写进状态栏，作者看到"暂停了"却没有任何可点的动作。
-  const bodyEmpty = state.editorEmptyBlocked && Number(state.editorEmptyBlocked.id) === Number(current.id);
+  const bodyEmpty = Boolean(state.editorEmptyBlockedByChapter.get(chapterId));
   // "有改动还没落盘"也要有出路（作者要求：未保存的提醒里必须带"保存"这个动作）。
   // 已被 saveFailed / bodyEmpty 覆盖的情况不重复列，避免同一条恢复条出现两行说同一件事。
   const pendingUnsaved = !saveFailed && !bodyEmpty
-    && ((state.editorSaveSnapshot && Number(state.editorSaveSnapshot.id) === Number(current.id))
-      || state.editorPendingByChapter.has(Number(current.id))
-      || state.editorSaveInFlight.has(Number(current.id)));
-  if (!draftOk && !reviewOk && !jobs.length && !bps.length && !saveFailed && !bodyEmpty && !pendingUnsaved) return '';
+    && ((state.editorSaveSnapshot && Number(state.editorSaveSnapshot.id) === chapterId)
+      || state.editorPendingByChapter.has(chapterId)
+      || state.editorSaveInFlight.has(chapterId));
+  const localDraft = localDraftForChapter(chapterId);
+  const localDraftOk = Boolean(localDraft) && !pendingUnsaved && !bodyEmpty && !saveFailed;
+  if (!draftOk && !reviewOk && !jobs.length && !bps.length && !saveFailed && !bodyEmpty && !pendingUnsaved && !localDraftOk) return '';
   const items = [];
   if (bodyEmpty) {
     const held = knownChapterBodyChars(current.id);
@@ -1765,8 +1819,8 @@ function recoveryBarHtml(current) {
   }
   if (saveFailed) {
     // 空正文被服务端拦下时"重试保存"只会再被拦一次；先给能走通的那两步。
-    const blocked = state.editorSaveFailedSnapshot.code === 'EMPTY_OVERWRITE_BLOCKED';
-    items.push(`<span class="recovery-item">正文${blocked ? '空内容写入被服务端拦下，正文未被改动' : `保存失败：${esc(state.editorSaveFailedSnapshot.message || '请重试')}`}
+    const blocked = failedSnap.code === 'EMPTY_OVERWRITE_BLOCKED';
+    items.push(`<span class="recovery-item">正文${blocked ? '空内容写入被服务端拦下，正文未被改动' : `保存失败：${esc(failedSnap.message || '请重试')}`}
       ${blocked
         ? '<button class="btn small" data-action="editor-empty-restore">取回历史版本</button><button class="btn small secondary" data-action="editor-empty-clear">确认清空本章</button>'
         : '<button class="btn small" data-action="manual-save-chapter">重试保存</button>'}</span>`);
@@ -1774,6 +1828,11 @@ function recoveryBarHtml(current) {
   if (pendingUnsaved) {
     items.push(`<span class="recovery-item">这一章的改动还没保存 <button class="btn small" data-action="editor-save-now">立即保存</button>
       <span class="muted" style="font-size:12px">（后台已在自动重试，不会打断你现在的操作）</span></span>`);
+  }
+  if (localDraftOk) {
+    items.push(`<span class="recovery-item">上次离开前有未保存的本地草稿（${wordCount(localDraft.content)} 字，${esc(fmtTraceTime(localDraft.updatedAt))}）
+      <button class="btn small" data-action="restore-local-draft" data-id="${chapterId}">恢复本地草稿</button>
+      <button class="btn small secondary" data-action="discard-local-draft" data-id="${chapterId}">丢弃本地草稿</button></span>`);
   }
   // 已保存的蓝图：**每一份都要显示出来**（作者 2026-10-06 要求），每条带「生成」「查看」「删除」。
   // 为什么放在长任务之前：它是这一章"接下来要怎么行文"的现行计划，比"某次任务跑完了没"更该先看见。
@@ -2864,13 +2923,8 @@ async function renderWorks() {
   // F-41：demo.work_id 可能是字符串，比较前 Number() 归一化，避免类型不一致导致示例书重复出现。
   const demoWorkId = demoExists && demo.work_id ? Number(demo.work_id) : null;
   const visibleWorks = demoWorkId ? works.filter((w) => w.id !== demoWorkId) : works;
-  // 作品卡需要真实字数时才读章节正文；限制并发，避免作品库打开瞬间把所有长章节
-  // 一起搬进内存。每张卡仍独立失败，不阻断其它作品。
-  const queue = [...visibleWorks];
-  const workers = Array.from({ length: Math.min(3, queue.length) }, async () => {
-    while (queue.length) await loadWorkMeta(queue.shift().id).catch(() => null);
-  });
-  await Promise.all(workers);
+  // 书架统计一次批量轻量请求取回（不含章节正文）；失败时每张卡显示“信息暂不可用”，不拉全文。
+  await loadWorksMeta(visibleWorks.map((w) => w.id)).catch(() => null);
   const sortedWorks = [...visibleWorks].sort((a, b) => {
     const aTime = String(a.updated_at || a.created_at || '');
     const bTime = String(b.updated_at || b.created_at || '');
@@ -4682,6 +4736,7 @@ async function renderWriting(content) {
     <div class="row mb-8">
       <b>目录 / 大纲</b>
       <div class="grow"></div>
+      <button class="btn small secondary narrow-only" data-action="toggle-writing-panel" data-panel="outline">收起大纲</button>
       <button class="btn small" data-action="new-chapter">＋</button>
     </div>
     ${volumes.length ? volumes.map((v) => `
@@ -4706,6 +4761,8 @@ async function renderWriting(content) {
         <div class="page-sub">正文保存与故事状态分开显示；参考资料按需展开</div>
       </div>
       <div class="page-actions">
+        <button class="btn small secondary narrow-only" data-action="toggle-writing-panel" data-panel="outline" aria-expanded="false" title="打开/收起章节大纲">大纲</button>
+        <button class="btn small secondary narrow-only" data-action="toggle-writing-panel" data-panel="reference" aria-expanded="false" title="打开/收起参考面板">参考</button>
         <div class="row" style="gap:4px">
           <button class="btn small ${state.editorLayout === 'single' ? '' : 'secondary'}" data-action="set-layout" data-layout="single">单栏</button>
           <button class="btn small ${state.editorLayout === 'two' ? '' : 'secondary'}" data-action="set-layout" data-layout="two">两栏</button>
@@ -4762,6 +4819,7 @@ async function renderWriting(content) {
           <button data-action="ref-tab" data-tab="context"${helpTitle('context_preview')}>上下文</button>
           <button data-action="ref-tab" data-tab="ai">AI 工具</button>
           <span class="grow"></span>
+          <button class="btn small secondary narrow-only" data-action="toggle-writing-panel" data-panel="reference">收起参考</button>
           <button class="btn small secondary" data-action="ref-preview-toggle" title="展开/收起设定词条的内容预览">${state.refPreview ? '收起预览' : '展开预览'}</button>
         </div>
         <div class="reference-subtabs" aria-label="参考类别">
@@ -4777,6 +4835,8 @@ async function renderWriting(content) {
   if (current) {
     renderReference('terms');
     bindEditorEvents();
+    // 重绘后按按章保存状态恢复状态栏（切回来仍能看到冲突按钮 / 失败原因 / 待保存）
+    renderEditorSaveStatus(current.id);
     // T6：章末状态面板独立异步加载（不阻塞编辑器；迟到响应由 seq 防护拦下）。
     refreshChapterStatePanel(current.id);
   }
@@ -5258,56 +5318,282 @@ function setEditorEmptyHoldStatus(reason) {
   status.innerHTML = `<span class="err"> ${esc(reason)}：已暂停保存，正文未被覆盖</span>` + (n ? ` · <span>原正文 ${n} 字仍在</span>` : '');
 }
 
+// ── NS-005：保存状态按「作品 + 章节 + 编辑代次」管理 ─────────────────────────────
+// 旧实现把 409 冲突 / 失败各放一个全局槽：冲突后继续输入只更新待存快照，重试却只写旧的
+// 冲突快照；乙章保存成功又把甲章的失败槽清空。下面按章记账：每章有最新快照（含代次）、
+// 失败/冲突/空稿暂停/在途各自独立；只有同章且代次不旧的成功才能清理对应快照并显示已保存。
+function editorNextGen() {
+  state.editorEditSeq = Number(state.editorEditSeq || 0) + 1;
+  return state.editorEditSeq;
+}
+function editorSnapshotGen(snap) { return Number(snap && snap.gen) || 0; }
+function editorSnapshotAt(snap) { return Number(snap && snap.at) || 0; }
+function editorChapterWorkId(id, explicit = 0) {
+  return Number(explicit)
+    || Number((state.chapters || []).find((c) => Number(c.id) === Number(id))?.work_id)
+    || Number(state.workId) || 0;
+}
+/** 外部（旧调用点/测试）直接改写 legacy 单槽时，把它收进按章表；被外部清空则对应表也清空。 */
+function syncLegacyEditorMirrors() {
+  if (state.editorConflictSnapshot !== state.editorMirrorConflict) {
+    const c = state.editorConflictSnapshot;
+    if (!c) state.editorConflictByChapter.clear();
+    else if (c.id) state.editorConflictByChapter.set(Number(c.id), c);
+    state.editorMirrorConflict = c || null;
+  }
+  if (state.editorSaveFailedSnapshot !== state.editorMirrorFailed) {
+    const f = state.editorSaveFailedSnapshot;
+    if (!f) state.editorFailedByChapter.clear();
+    else if (f.id) state.editorFailedByChapter.set(Number(f.id), f);
+    state.editorMirrorFailed = f || null;
+  }
+  if (state.editorEmptyBlocked !== state.editorMirrorEmpty) {
+    const e = state.editorEmptyBlocked;
+    if (!e) state.editorEmptyBlockedByChapter.clear();
+    else if (e.id) state.editorEmptyBlockedByChapter.set(Number(e.id), e);
+    state.editorMirrorEmpty = e || null;
+  }
+}
+/** 把按章表的最新一条投影回 legacy 单槽（旧界面/测试仍读它们）。 */
+function publishEditorMirrors() {
+  const last = (map) => { let v = null; for (const x of map.values()) v = x; return v; };
+  state.editorConflictSnapshot = last(state.editorConflictByChapter);
+  state.editorMirrorConflict = state.editorConflictSnapshot;
+  state.editorSaveFailedSnapshot = last(state.editorFailedByChapter);
+  state.editorMirrorFailed = state.editorSaveFailedSnapshot;
+  state.editorEmptyBlocked = last(state.editorEmptyBlockedByChapter);
+  state.editorMirrorEmpty = state.editorEmptyBlocked;
+}
+function chapterHasUnsavedEditorWork(chapterId) {
+  const cid = Number(chapterId) || 0;
+  if (!cid) return false;
+  syncLegacyEditorMirrors();
+  return Boolean((state.editorSaveSnapshot && Number(state.editorSaveSnapshot.id) === cid)
+    || state.editorPendingByChapter.has(cid)
+    || state.editorSaveInFlight.has(cid)
+    || state.editorConflictByChapter.has(cid)
+    || state.editorFailedByChapter.has(cid)
+    || state.editorEmptyBlockedByChapter.has(cid));
+}
+
+// 本地草稿（刷新/误关恢复）：只做“未保存稿”的本地备份，按 作品:章节 存放。
+// 覆盖范围：已捕获但未确认落库的非空正文/标题；确认保存后删除；不与服务端 AI 草稿
+//（chapter_save_versions kind='draft'，/novel/draft）混用。恢复需要作者点恢复条按钮，不自动覆盖。
+const EDITOR_LOCAL_DRAFT_KEY = 'ns_editor_drafts_v1';
+function editorLocalDraftKey(workId, chapterId) { return `${Number(workId) || 0}:${Number(chapterId) || 0}`; }
+function loadEditorLocalDrafts() {
+  if (state.editorLocalDraftsLoaded) return state.editorLocalDrafts;
+  state.editorLocalDraftsLoaded = true;
+  state.editorLocalDrafts = new Map();
+  try {
+    const raw = localStorage.getItem(EDITOR_LOCAL_DRAFT_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (v && typeof v.content === 'string') state.editorLocalDrafts.set(k, v);
+        }
+      }
+    }
+  } catch (_) { /* 存储不可用/损坏：不阻塞写作，只是没有刷新恢复备份 */ }
+  return state.editorLocalDrafts;
+}
+function persistEditorLocalDrafts() {
+  try {
+    localStorage.setItem(EDITOR_LOCAL_DRAFT_KEY, JSON.stringify(Object.fromEntries(state.editorLocalDrafts)));
+  } catch (_) { /* 配额满/不可写：静默放弃本地备份，服务端保存链路不受影响 */ }
+}
+function writeEditorLocalDraft(snap) {
+  const id = Number(snap && snap.id) || 0;
+  if (!id) return;
+  const workId = editorChapterWorkId(id, snap.workId);
+  const key = editorLocalDraftKey(workId, id);
+  loadEditorLocalDrafts();
+  if (editorSnapIsBlank(snap.content)) {
+    if (state.editorLocalDrafts.delete(key)) persistEditorLocalDrafts();
+    return;
+  }
+  state.editorLocalDrafts.set(key, {
+    id, workId, content: String(snap.content || ''), title: String(snap.title || ''),
+    gen: editorSnapshotGen(snap), updatedAt: Date.now()
+  });
+  persistEditorLocalDrafts();
+}
+function clearEditorLocalDraft(workId, chapterId) {
+  loadEditorLocalDrafts();
+  const key = editorLocalDraftKey(Number(workId) || Number(state.workId) || 0, chapterId);
+  if (state.editorLocalDrafts.delete(key)) persistEditorLocalDrafts();
+}
+function localDraftForChapter(chapterId) {
+  const id = Number(chapterId) || 0;
+  if (!id) return null;
+  loadEditorLocalDrafts();
+  const d = state.editorLocalDrafts.get(editorLocalDraftKey(Number(state.workId) || 0, id));
+  if (!d) return null;
+  const row = (state.chapters || []).find((c) => Number(c.id) === id);
+  if (row && typeof row.content === 'string' && row.content === d.content) return null;
+  const held = pendingEditorSnapshotFor(id);
+  if (held && String(held.content) === String(d.content)) return null;
+  return d;
+}
+function discardLocalDraftForChapter(chapterId) {
+  const id = Number(chapterId) || 0;
+  if (!id) return false;
+  clearEditorLocalDraft(Number(state.workId) || 0, id);
+  refreshRecoveryBar(id);
+  toast('已丢弃本地草稿（服务器上的正文未被改动）', 'success');
+  return true;
+}
+async function restoreLocalDraftForChapter(chapterId) {
+  const id = Number(chapterId) || 0;
+  if (!id) return false;
+  const d = localDraftForChapter(id);
+  if (!d) { toast('本地草稿已不存在', 'error'); return false; }
+  const editor = $('#editor-content');
+  if (editor && Number(editor.dataset.chapterId) === id) {
+    editor.innerHTML = sanitizeEditorHtml(d.content);
+    const titleEl = $('#editor-title');
+    if (titleEl && d.title) titleEl.value = d.title;
+    const snap = captureActiveEditorSnapshot();
+    if (snap) {
+      state.editorSaveSnapshot = null;
+      state.editorPendingByChapter.delete(id);
+      publishEditorMirrors();
+      await saveChapterSnapshot(snap).catch(() => { /* 失败已入状态并继续重试 */ });
+    }
+    return true;
+  }
+  // 当前编辑器不在该章：挂回该章待存队列，下一次打开/自动重试会落盘
+  const snap = { id, workId: Number(state.workId) || 0, gen: editorNextGen(), at: Date.now(), content: d.content, title: d.title || '' };
+  holdPendingEditorSnapshot(snap);
+  await render();
+  return true;
+}
+
+/** 编辑器状态栏的唯一写入点：冲突操作栏与字数提示并存（输入不会把冲突按钮冲掉）。 */
+function renderEditorSaveStatus(chapterId = 0, { editing = false } = {}) {
+  const status = $('#editor-status');
+  if (!status || typeof status !== 'object') return;
+  syncLegacyEditorMirrors();
+  const editor = $('#editor-content');
+  const cid = Number(chapterId) || (editor ? Number(editor.dataset.chapterId) : 0) || Number(state.currentChapterId) || 0;
+  let count = 0;
+  if (editor && (!cid || Number(editor.dataset.chapterId) === cid)) {
+    const plain = (typeof editor.innerText === 'string' && editor.innerText) ? editor.innerText : (editor.textContent || '');
+    count = wordCount(plain || '');
+  } else {
+    const row = (state.chapters || []).find((c) => Number(c.id) === cid);
+    count = row ? wordCount(row.content || '') : 0;
+  }
+  const countHtml = `<span id="editor-count">${count}</span> 字`;
+  if (state.editorConflictByChapter.has(cid)) {
+    status.innerHTML = '<span class="err">保存冲突：本地内容已保留</span> '
+      + `<button class="btn small" data-action="editor-conflict-local" data-id="${cid}">以本地为准</button> `
+      + `<button class="btn small secondary" data-action="editor-conflict-server" data-id="${cid}">以服务端为准</button> · <span>${countHtml}</span>`;
+    return;
+  }
+  if (state.editorEmptyBlockedByChapter.has(cid)) {
+    const n = knownChapterBodyChars(cid);
+    status.innerHTML = `<span class="err"> 编辑器为空：已暂停保存，正文未被覆盖</span>` + (n ? ` · <span>原正文 ${n} 字仍在</span>` : '') + ` · <span>${countHtml}</span>`;
+    return;
+  }
+  const inFlight = state.editorSaveInFlight.has(cid);
+  const snapPending = state.editorSaveSnapshot && Number(state.editorSaveSnapshot.id) === cid;
+  if (inFlight || snapPending) {
+    status.innerHTML = `<span>${inFlight ? '保存中…' : '编辑中…'}</span> · <span>${countHtml}</span>`;
+    return;
+  }
+  if (state.editorPendingByChapter.has(cid)) {
+    status.innerHTML = `<span>待保存…</span> · <span>${countHtml}</span>`;
+    return;
+  }
+  const failed = state.editorFailedByChapter.get(cid);
+  if (failed) {
+    status.innerHTML = `<span class="err">保存失败：${esc(failed.message || '请重试')}</span> · <span>${countHtml}</span>`;
+    return;
+  }
+  if (editing) {
+    status.innerHTML = `<span>编辑中…</span> · <span>${countHtml}</span>`;
+    return;
+  }
+  if (Number(state.editorLastSavedChapter) === cid) {
+    status.innerHTML = `<span class="ok">✔ 已自动保存</span> · <span>${countHtml}</span>`;
+  } else {
+    status.innerHTML = `<span>已加载</span> · <span>${countHtml}</span>`;
+  }
+}
+function refreshEditorSaveStatusQuiet(chapterId = 0) {
+  try { renderEditorSaveStatus(chapterId || editorActiveChapterId()); } catch (_) { /* 状态栏刷新失败不影响保存 */ }
+}
+function editorActiveChapterId() {
+  const editor = typeof document !== 'undefined' ? $('#editor-content') : null;
+  return (editor ? Number(editor.dataset.chapterId) : 0) || Number(state.currentChapterId) || 0;
+}
+
+/** 捕获当前编辑器内容为新代次（不排定时器）：自动保存与导出前等待共用。 */
+function captureActiveEditorSnapshot() {
+  syncLegacyEditorMirrors();
+  const editor = $('#editor-content');
+  if (!editor) return null;
+  const pendingId = Number(editor.dataset.chapterId) || 0;
+  if (!pendingId) return null;
+  const title = $('#editor-title');
+  if (state.editorSaveSnapshot && Number(state.editorSaveSnapshot.id) !== pendingId) holdPendingEditorSnapshot(state.editorSaveSnapshot);
+  const row = (state.chapters || []).find((c) => Number(c.id) === pendingId);
+  const snap = {
+    id: pendingId,
+    workId: editorChapterWorkId(pendingId),
+    gen: editorNextGen(),
+    at: Date.now(),
+    content: editor.innerHTML,
+    title: title ? title.value : '',
+    // 把捕获时的服务端基线带在快照上：切作品后重试也能带乐观锁，而不是无条件覆盖
+    ifUpdatedAt: row && row.updated_at ? row.updated_at : undefined
+  };
+  state.editorSaveSnapshot = snap;
+  // 同一章更旧的待存/失败稿被新代次取代；非空新稿也让“编辑器为空已暂停”的旧状态过期
+  state.editorPendingByChapter.delete(pendingId);
+  if (state.editorFailedByChapter.has(pendingId)) state.editorFailedByChapter.delete(pendingId);
+  if (!editorSnapIsBlank(snap.content)) state.editorEmptyBlockedByChapter.delete(pendingId);
+  publishEditorMirrors();
+  // 每敲一次就把"本页见过的该章最大正文"记一遍：护栏的判据因此不依赖任何会被刷新改小的状态。
+  knownChapterBodyChars(pendingId);
+  writeEditorLocalDraft(snap);
+  return snap;
+}
+
 function scheduleSave() {
   clearTimeout(state.editorSaveTimer);
-  const editor = $('#editor-content');
-  const title = $('#editor-title');
-  // 单槽会被新章的快照覆盖：切章留下的那一份先转存到"每章一份"的暂存区，否则它**再也没人落盘**。
-  //（"不得影响用户的操作"意味着作者可以随时切章，所以这一条必须成立。）
-  const pendingId = editor ? Number(editor.dataset.chapterId) : 0;
-  if (state.editorSaveSnapshot && Number(state.editorSaveSnapshot.id) !== pendingId) holdPendingEditorSnapshot(state.editorSaveSnapshot);
-  state.editorSaveSnapshot = {
-    id: editor ? Number(editor.dataset.chapterId) : null,
-    content: editor ? editor.innerHTML : '',
-    title: title ? title.value : ''
-  };
-  // 每敲一次就把"本页见过的该章最大正文"记一遍：护栏的判据因此不依赖任何会被刷新改小的状态。
-  if (state.editorSaveSnapshot.id) knownChapterBodyChars(state.editorSaveSnapshot.id);
+  const snap = captureActiveEditorSnapshot();
+  if (!snap) return;
   if (!state.editorComposing) state.editorSaveTimer = setTimeout(() => {
     state.editorSaveTimer = null;
-    const snap = state.editorSaveSnapshot;
+    const cur = state.editorSaveSnapshot;
+    // 已被更新的输入取代：新代次的定时器会负责它
+    if (!cur || Number(cur.id) !== Number(snap.id) || editorSnapshotGen(cur) !== editorSnapshotGen(snap)) return;
     state.editorSaveSnapshot = null;
-    // 空内容保存护栏（2026-10-02 事故后重做）：正文本来有内容、编辑器却空了 —— 一次误触
-    // （全选删除 / 误按替换 / 另一条写通道把内容换掉了）就会在 800ms 后把整章覆盖成空白。
-    //
-    // 与旧实现的区别（事故复盘）：旧版在这里弹 confirm 让作者确认，而**判据是内存里的
-    // state.chapters[].content**。那一份内存稿一旦已经是空的（例如此前发生过一次空写、
-    // 或该章是从别处被改空的），护栏就永久失效并继续放行；而且它只看得见这条自动保存通道。
-    // 现在：① 判据用"本页见过的最长正文"（只增不减，不受刷新/他处写入影响）；
-    //       ② 交互改成**只暂停，不弹窗**——写入永远不经作者之外的手落到空稿上；
-    //       ③ 服务端另有一道以库里现正文为准的权威护栏（EMPTY_OVERWRITE_BLOCKED）。
-    // 判据只用"编辑器可见文本 + 该章正文长度"，不参与任何生成决策。
-    if (snap && editorSnapIsBlank(snap.content) && knownChapterBodyChars(snap.id) > EMPTY_SAVE_MIN_CHARS) {
-      state.editorEmptyBlocked = snap;
-      setEditorEmptyHoldStatus('编辑器为空');
+    publishEditorMirrors();
+    // 空内容保存护栏（2026-10-02 事故后重做）：判据用"本页见过的最长正文"（只增不减），
+    // 交互只暂停不弹窗；服务端另有权威护栏。
+    if (editorSnapIsBlank(snap.content) && knownChapterBodyChars(snap.id) > EMPTY_SAVE_MIN_CHARS) {
+      state.editorEmptyBlockedByChapter.set(snap.id, { id: snap.id, workId: snap.workId, content: snap.content, title: snap.title, gen: snap.gen, at: Date.now(), ifUpdatedAt: snap.ifUpdatedAt });
+      publishEditorMirrors();
+      renderEditorSaveStatus(snap.id);
       toast('编辑器当前是空的，已暂停自动保存（正文没有被覆盖）——用编辑器上方的恢复条取回原稿，或明确选择清空本章', 'error');
-      // 必须**当场**把恢复条画出来：两条出路（取回原稿 / 确认清空）都在那里，
-      // 否则作者只看到一句"用恢复条…"却找不到任何按钮（2026-10-04 报障原文：
-      // "你没有按钮让我选择清空本章，一刷新又恢复了"）。
-      //  只调 refreshChapterRecovery 不够：它以前只取数据不碰 DOM，而且"该章数据已取过"
-      // （state.recoveryForChapter === snap.id，打开章节后必然如此）时连这个调用都会被跳过。
+      // 恢复条当场画出两条出路（取回原稿 / 确认清空）
       refreshRecoveryBar(snap.id);
       if (snap.id && state.recoveryForChapter !== snap.id) refreshChapterRecovery(snap.id).catch(() => { /* 提示层失败不影响写作 */ });
       return;
     }
-    if (snap && !state.editorConflictSnapshot) saveChapterSnapshot(snap);
-    else if (snap) state.editorSaveSnapshot = snap;
+    // 冲突未解决时不发写请求：最新稿留在待存区，冲突自动处置（先备份服务端版本）会带上它
+    if (state.editorConflictByChapter.has(snap.id)) {
+      holdPendingEditorSnapshot(snap);
+      renderEditorSaveStatus(snap.id);
+      return;
+    }
+    saveChapterSnapshot(snap).catch(() => { /* 失败已在 handleChapterWriteError 记账并排重试 */ });
   }, 800);
-  const status = $('#editor-status');
-  if (status) {
-    const count = editor ? wordCount(editor.innerText || '') : 0;
-    status.innerHTML = `<span>编辑中...</span> · <span id="editor-count">${count}</span> 字`;
-  }
+  renderEditorSaveStatus(snap.id, { editing: true });
 }
 
 // F-01：立即落盘——清掉待执行的定时器并把最新快照同步保存（幂等：无待保存快照时为空操作）。
@@ -5348,122 +5634,185 @@ async function flushSave() {
  * @returns {boolean} true = 当前没有 409 冲突；false = 有冲突（**调用方不得据此拦人**）
  */
 async function flushEditorSaves() {
-  if (state.editorComposing || state.editorConflictSnapshot) return false;
+  syncLegacyEditorMirrors();
+  if (state.editorComposing) return false;
   clearEditorEmptyBlockIfStale();
   clearTimeout(state.editorSaveTimer);
   state.editorSaveTimer = null;
-  // 等待时作者仍可能输入。循环处理最新快照，而不是把旧请求成功当作最新稿成功。
-  while (state.editorSaveSnapshot || state.editorSaveInFlight.size || state.editorPendingByChapter.size) {
-    if (state.editorComposing || state.editorConflictSnapshot) return false;
-    const snap = state.editorSaveSnapshot || takeOldestPendingEditorSnapshot();
-    const fromPending = Boolean(snap) && state.editorSaveSnapshot !== snap;
-    state.editorSaveSnapshot = null;
-    const results = await Promise.all([
-      ...(snap ? [saveChapterSnapshot(snap)] : []),
-      ...state.editorSaveInFlight.values()
-    ]);
-    if (snap && fromPending && results[0] === true) state.editorPendingByChapter.delete(Number(snap.id));
-    if (!results.every(Boolean)) break;
-    clearTimeout(state.editorSaveTimer);
-    state.editorSaveTimer = null;
+  // 等待时作者仍可能输入。循环处理**各章最新快照**（不再把旧请求成功当作最新稿成功）；
+  // 某一章失败/冲突不阻断其它章继续保存（多章同时失败后都可各自恢复）。
+  // 同一次 flush 里每章每个代次只尝试一次：失败就留给退避重试，绝不在循环里连打同一稿。
+  const tried = new Set();
+  for (let guard = 0; guard < 80; guard++) {
+    if (state.editorSaveInFlight.size) {
+      await Promise.allSettled([...state.editorSaveInFlight.values()]);
+      continue;
+    }
+    if (state.editorComposing) break;
+    const snap = nextEditorSnapshotToSave(tried);
+    if (!snap) break;
+    tried.add(`${Number(snap.id)}:${editorSnapshotGen(snap)}`);
+    detachPendingEditorSnapshot(snap);
+    try {
+      const ok = await saveChapterSnapshot(snap);
+      if (!ok && !chapterHasUnsavedEditorWork(snap.id)) {
+        // 兜底：任何失败都必须留稿（正常路径已在 handleChapterWriteError 记账）
+        state.editorFailedByChapter.set(Number(snap.id), {
+          id: Number(snap.id), workId: editorChapterWorkId(snap.id, snap.workId),
+          content: snap.content, title: snap.title, gen: editorSnapshotGen(snap), at: Date.now(),
+          ifUpdatedAt: snap.ifUpdatedAt, message: '保存未完成', code: ''
+        });
+        publishEditorMirrors();
+      }
+    } catch (e) {
+      state.editorFailedByChapter.set(Number(snap.id), {
+        id: Number(snap.id), workId: editorChapterWorkId(snap.id, snap.workId),
+        content: snap.content, title: snap.title, gen: editorSnapshotGen(snap), at: Date.now(),
+        ifUpdatedAt: snap.ifUpdatedAt, message: (e && e.message) || '保存失败', code: (e && e.code) || ''
+      });
+      publishEditorMirrors();
+    }
   }
-  return !state.editorConflictSnapshot;
+  publishEditorMirrors();
+  return state.editorConflictByChapter.size === 0;
+}
+/** 该章当前最新的一份未保存稿（待存 > 在途已收口 > 冲突 > 失败；代次高的优先）。 */
+function latestPendingEditorSnapshotFor(chapterId) {
+  return pendingEditorSnapshotFor(chapterId);
+}
+/** 从待存区取下一份要写的稿子（每章最新；有冲突/空稿暂停/在途的章跳过）。 */
+function nextEditorSnapshotToSave(tried = null) {
+  syncLegacyEditorMirrors();
+  const ids = new Set();
+  if (state.editorSaveSnapshot) ids.add(Number(state.editorSaveSnapshot.id));
+  for (const id of state.editorPendingByChapter.keys()) ids.add(Number(id));
+  for (const id of state.editorFailedByChapter.keys()) ids.add(Number(id));
+  let best = null;
+  for (const id of ids) {
+    if (!id) continue;
+    if (state.editorSaveInFlight.has(id)) continue;
+    if (state.editorConflictByChapter.has(id)) continue;
+    if (state.editorEmptyBlockedByChapter.has(id)) continue;
+    const snap = pendingEditorSnapshotFor(id);
+    if (!snap) continue;
+    if (!snap.gen) snap.gen = editorNextGen();
+    if (tried && tried.has(`${id}:${editorSnapshotGen(snap)}`)) continue;
+    if (!best || editorSnapshotAt(snap) < editorSnapshotAt(best)
+      || (editorSnapshotAt(snap) === editorSnapshotAt(best) && Number(snap.id) < Number(best.id))) best = snap;
+  }
+  return best;
+}
+/** 发起写入前把这份稿子从待存区摘下（失败时 handleChapterWriteError 会写进失败/冲突表）。 */
+function detachPendingEditorSnapshot(snap) {
+  if (!snap) return;
+  const id = Number(snap.id) || 0;
+  const gen = editorSnapshotGen(snap);
+  if (state.editorSaveSnapshot && Number(state.editorSaveSnapshot.id) === id && editorSnapshotGen(state.editorSaveSnapshot) === gen) state.editorSaveSnapshot = null;
+  const p = state.editorPendingByChapter.get(id);
+  if (p && editorSnapshotGen(p) === gen) state.editorPendingByChapter.delete(id);
+  const f = state.editorFailedByChapter.get(id);
+  if (f && editorSnapshotGen(f) === gen) state.editorFailedByChapter.delete(id);
 }
 
 // ---------- 未保存提醒 + 自动保存重试（2026-10-05 作者要求）----------
 /** 自动重试的退避档位（毫秒）；最后一档一直重复，直到保存成功或作者自己处理。 */
 const EDITOR_SAVE_RETRY_DELAYS = [3000, 8000, 20000, 30000];
 
-/** 暂存"作者手里还没落盘"的稿子（见 state.editorPendingByChapter 的注释）。 */
+/** 暂存"作者手里还没落盘"的稿子（每章只留代次最新的一份）。 */
 function holdPendingEditorSnapshot(snap) {
   if (!snap || !snap.id) return;
-  state.editorPendingByChapter.set(Number(snap.id), snap);
-}
-/** 取出最早暂存的一份稿子：先来先服务，越早留下的越容易被后来的操作顶掉。 */
-function takeOldestPendingEditorSnapshot() {
-  for (const [id, snap] of state.editorPendingByChapter) {
-    state.editorPendingByChapter.delete(id);
-    return snap;
-  }
-  return null;
+  const id = Number(snap.id);
+  const prev = state.editorPendingByChapter.get(id);
+  if (prev && editorSnapshotGen(prev) > editorSnapshotGen(snap)) return;
+  if (!snap.gen) snap.gen = editorNextGen();
+  if (!snap.workId) snap.workId = editorChapterWorkId(id);
+  if (!snap.at) snap.at = Date.now();
+  state.editorPendingByChapter.set(id, snap);
 }
 /**
  * 重渲染编辑器时该显示哪一版正文。
  *
- * 优先显示"**作者手里还没落盘那一版**"，而不是服务端那一版。为什么必须有：不再拦导航之后，
- * 切走再切回来会用服务端正文重建编辑器 —— 作者会看到自己刚写的字"消失"（稿子其实还在暂存区、
- * 还会被自动保存）。让作者看到自己那一版，才符合"用户所做的一切为最高优先级"。
- * 例外：被空内容护栏暂停的空白稿**不**顶上来（那等于把服务端正文在界面上抹掉，
- * 而"清空本章"必须是作者显式确认的动作，恢复条上就有那个按钮）。
+ * 优先显示"**作者手里还没落盘那一版**"，而不是服务端那一版。例外：被空内容护栏暂停的
+ * 空白稿**不**顶上来（清空必须是作者显式确认的动作，恢复条上就有那个按钮）。
  */
 function editorDraftHtmlFor(current) {
   const id = Number(current && current.id) || 0;
   if (!id) return (current && current.content) || '';
-  const mine = (snap) => (snap && Number(snap.id) === id ? snap : null);
-  const held = mine(state.editorSaveSnapshot) || mine(state.editorPendingByChapter.get(id))
-    || mine(state.editorConflictSnapshot) || mine(state.editorSaveFailedSnapshot);
-  if (held && typeof held.content === 'string' && held.content) return held.content;
+  syncLegacyEditorMirrors();
+  if (!state.editorEmptyBlockedByChapter.has(id)) {
+    const held = pendingEditorSnapshotFor(id);
+    if (held && typeof held.content === 'string' && held.content) return held.content;
+  }
   return (current && current.content) || '';
 }
 /** 作者手里还有没有没落盘的稿子（只看本页状态，不依赖任何服务端口径）。 */
 function hasUnsavedEditorWork() {
-  if (!state.workId) return false;
+  syncLegacyEditorMirrors();
   if (state.editorSaveSnapshot || state.editorSaveInFlight.size) return true;
   if (state.editorPendingByChapter.size) return true;
-  return Boolean(state.editorSaveFailedSnapshot || state.editorConflictSnapshot || state.editorEmptyBlocked);
+  return Boolean(state.editorConflictByChapter.size || state.editorFailedByChapter.size || state.editorEmptyBlockedByChapter.size);
 }
 /** 没落盘的内容属于哪一章（决定提醒条画在哪一章上）。 */
 function unsavedEditorWorkChapterId() {
+  syncLegacyEditorMirrors();
   for (const c of [state.editorConflictSnapshot, state.editorSaveFailedSnapshot, state.editorEmptyBlocked, state.editorSaveSnapshot]) {
     if (c && c.id) return Number(c.id);
   }
+  for (const id of state.editorConflictByChapter.keys()) return Number(id);
+  for (const id of state.editorFailedByChapter.keys()) return Number(id);
+  for (const id of state.editorEmptyBlockedByChapter.keys()) return Number(id);
   for (const [id] of state.editorPendingByChapter) return Number(id);
+  for (const id of state.editorSaveInFlight.keys()) return Number(id);
   const editor = $('#editor-content');
   return (editor ? Number(editor.dataset.chapterId) : 0) || Number(state.currentChapterId) || 0;
 }
 /** 未保存内容的一句话说明；没有未保存内容时返回 null。
- *  顺序有讲究：空内容暂停排最前 —— 它是唯一"程序不能替你决定"的状态（清空 or 取回），
- *  文案必须原样点出"已暂停保存"，否则作者会以为只是普通保存失败。 */
+ *  顺序有讲究：空内容暂停排最前 —— 它是唯一"程序不能替你决定"的状态（清空 or 取回）。 */
 function unsavedEditorWorkLabel() {
-  if (state.editorEmptyBlocked) return '编辑器是空的，已暂停保存以免覆盖正文';
-  if (state.editorConflictSnapshot) return '这一章在别处被改过，你手上这一版还没保存';
-  if (state.editorSaveFailedSnapshot) return '这一章的改动还没保存成功';
+  syncLegacyEditorMirrors();
+  if (state.editorEmptyBlockedByChapter.size) return '编辑器是空的，已暂停保存以免覆盖正文';
+  if (state.editorConflictByChapter.size) return '这一章在别处被改过，你手上这一版还没保存';
+  if (state.editorFailedByChapter.size) return '这一章的改动还没保存成功';
   if (state.editorSaveSnapshot || state.editorPendingByChapter.size || state.editorSaveInFlight.size) return '这一章的改动还没落盘';
   return null;
 }
 
 /**
  * 该章"只在编辑器里、还没落盘"的那一版内容（没有则 null）。
- *
- * F3（2026-10-06 作者要求）：把新内容写进正文之前，如果作者手里还压着一版没落盘的旧内容，
- * 必须先问一句「旧内容是否保存？」—— 既不静默替作者落盘，也不静默丢掉。
+ * NS-005：冲突后继续输入时，返回**代次最新**的那一份（不再是旧冲突快照）。
  */
 function pendingEditorSnapshotFor(chapterId) {
   const id = Number(chapterId) || 0;
   if (!id) return null;
-  const mine = (snap) => (snap && Number(snap.id) === id ? snap : null);
-  return mine(state.editorSaveSnapshot)
-    || mine(state.editorPendingByChapter.get(id))
-    || mine(state.editorConflictSnapshot)
-    || mine(state.editorSaveFailedSnapshot)
-    || null;
+  syncLegacyEditorMirrors();
+  const cands = [];
+  if (state.editorSaveSnapshot && Number(state.editorSaveSnapshot.id) === id) cands.push(state.editorSaveSnapshot);
+  const p = state.editorPendingByChapter.get(id); if (p) cands.push(p);
+  const c = state.editorConflictByChapter.get(id); if (c) cands.push(c);
+  const f = state.editorFailedByChapter.get(id); if (f) cands.push(f);
+  if (!cands.length) return null;
+  let best = cands[0];
+  for (const s of cands) {
+    if (editorSnapshotGen(s) > editorSnapshotGen(best)) best = s;
+  }
+  return best;
 }
 
 /**
  * 作者明确选择"旧内容不保存"时，把该章手里那一版**丢掉**。
- *
- * 为什么必须真的丢：留着它，自动重试随后还会把它落盘 —— 而那已经是"新内容写完之后"了，
- * 旧稿会反过来盖掉刚写进去的新正文。作者选「否」就是选了不要它。
  */
 function discardPendingEditorWorkFor(chapterId) {
   const id = Number(chapterId) || 0;
   if (!id) return;
+  syncLegacyEditorMirrors();
   const keep = (snap) => (snap && Number(snap.id) === id ? null : snap);
   state.editorSaveSnapshot = keep(state.editorSaveSnapshot);
   state.editorPendingByChapter.delete(id);
-  state.editorConflictSnapshot = keep(state.editorConflictSnapshot);
-  state.editorSaveFailedSnapshot = keep(state.editorSaveFailedSnapshot);
-  state.editorEmptyBlocked = keep(state.editorEmptyBlocked);
+  state.editorConflictByChapter.delete(id);
+  state.editorFailedByChapter.delete(id);
+  state.editorEmptyBlockedByChapter.delete(id);
+  publishEditorMirrors();
+  clearEditorLocalDraft(editorChapterWorkId(id), id);
   state.editorUnsavedNoticeKey = '';
   if (!hasUnsavedEditorWork()) {
     clearTimeout(state.editorSaveRetryTimer);
@@ -5473,21 +5822,21 @@ function discardPendingEditorWorkFor(chapterId) {
 }
 
 /**
- * 采纳写成功后，丢掉该章**已被取代**的旧在途稿子。
- *
- * 为什么必要：作者选了「是，先保存」但那一版没存上（409/空稿暂停）时，它仍然留在手里；
- * 之后自动重试把它落盘，就会把刚采纳的新正文**倒回旧稿**。判据是确定性的 ——
- * 与本次写入的 html 不逐字相同，就一定是采纳前那一版（被覆盖的那一版服务端已存历史版本，不会丢）。
+ * 采纳写成功后，丢掉该章**已被取代**的旧在途稿子（判据：与本次写入 html 不逐字相同）。
  */
 function discardSupersededEditorWorkFor(chapterId, html) {
   const id = Number(chapterId) || 0;
   if (!id) return;
+  syncLegacyEditorMirrors();
   const superseded = (snap) => (snap && Number(snap.id) === id && String(snap.content) !== String(html) ? null : snap);
   state.editorSaveSnapshot = superseded(state.editorSaveSnapshot);
   const pending = state.editorPendingByChapter.get(id);
   if (pending && String(pending.content) !== String(html)) state.editorPendingByChapter.delete(id);
-  state.editorConflictSnapshot = superseded(state.editorConflictSnapshot);
-  state.editorSaveFailedSnapshot = superseded(state.editorSaveFailedSnapshot);
+  const c = state.editorConflictByChapter.get(id);
+  if (c && String(c.content) !== String(html)) state.editorConflictByChapter.delete(id);
+  const f = state.editorFailedByChapter.get(id);
+  if (f && String(f.content) !== String(html)) state.editorFailedByChapter.delete(id);
+  publishEditorMirrors();
 }
 
 /**
@@ -5606,38 +5955,55 @@ function scheduleEditorSaveRetry() {
  * 反过来（先覆盖再备份）等于把别人那一版直接抹掉，不可回退。
  * 空内容暂停**不写**（硬要求：不得自动清空已有正文），只保持提醒与两条出路。
  */
-async function retryUnsavedEditorSaves() {
-  if (state.editorComposing) { scheduleEditorSaveRetry(); return; }      // 组字中不写半成品，等组字结束再试
-  if (state.editorEmptyBlocked) { notifyUnsavedEditorWork(); return; }   // 空稿只能由作者决定：清空 / 取回
-  const conflict = state.editorConflictSnapshot;
-  if (conflict && conflict.id) {
-    let fresh = null;
-    try { fresh = await api(`/chapters/${Number(conflict.id)}`); } catch (_) { fresh = null; }
-    if (!fresh || !fresh.updated_at) { scheduleEditorSaveRetry(); return; }
-    try {
-      await api('/chapter_versions', {
-        method: 'POST',
-        body: {
-          chapter_id: Number(conflict.id), title: fresh.title || conflict.title || '',
-          summary: fresh.summary || '', content: String(fresh.content || '')
-        }
-      });
-      const idx = state.chapters.findIndex((c) => Number(c.id) === Number(conflict.id));
-      if (idx >= 0) state.chapters[idx] = fresh;
-      state.editorConflictSnapshot = null;
-      // 不传 confirmEmpty：自动路径**不替作者确认清空**，空内容仍然会被护栏拦下。
-      const ok = (await writeChapterBody(Number(conflict.id), { content: conflict.content, title: conflict.title })) === 'saved';
-      if (ok) {
-        state.editorSaveFailedSnapshot = null;
-        state.editorPendingByChapter.delete(Number(conflict.id));
+async function autoResolveEditorConflictSnapshot(conflict) {
+  const id = Number(conflict && conflict.id) || 0;
+  if (!id) return false;
+  let fresh = null;
+  try { fresh = await api(`/chapters/${id}`); } catch (_) { return false; }
+  if (!fresh || !fresh.updated_at) return false;
+  try {
+    await api('/chapter_versions', {
+      method: 'POST',
+      body: {
+        chapter_id: id, title: fresh.title || conflict.title || '',
+        summary: fresh.summary || '', content: String(fresh.content || '')
+      }
+    });
+    const idx = state.chapters.findIndex((c) => Number(c.id) === id);
+    if (idx >= 0) state.chapters[idx] = { ...state.chapters[idx], ...fresh };
+    else if (Number(state.workId) === Number(editorChapterWorkId(id, conflict.workId))) state.chapters.push(fresh);
+    // 冲突期间作者继续输入的新稿（代次更高）必须由这次重试真正写出去，不能退回旧冲突快照
+    const latest = pendingEditorSnapshotFor(id) || conflict;
+    const content = latest.content !== undefined ? latest.content : conflict.content;
+    const title = latest.title !== undefined ? latest.title : conflict.title;
+    const gen = Math.max(editorSnapshotGen(latest), editorSnapshotGen(conflict));
+    state.editorConflictByChapter.delete(id);
+    publishEditorMirrors();
+    // 不传 confirmEmpty：自动路径**不替作者确认清空**，空内容仍然会被护栏拦下。
+    const verdict = await writeChapterBody(id, {
+      content, title, gen,
+      workId: editorChapterWorkId(id, conflict.workId), summary: fresh.summary, ifUpdatedAt: fresh.updated_at
+    });
+    if (verdict === 'saved') {
+      if (!chapterHasUnsavedEditorWork(id)) {
         state.editorSaveRetryStep = 0;
         toast('已自动保存：之前冲突的那一版也存进历史版本了，随时可回退', 'success');
-        refreshRecoveryBar(Number(conflict.id));
-        return;
+        refreshRecoveryBar(id);
       }
-    } catch (_) { /* 落到下面统一排下一档重试 */ }
-    scheduleEditorSaveRetry();
-    return;
+      return true;
+    }
+  } catch (_) { /* 落到下面统一排下一档重试 */ }
+  return false;
+}
+async function retryUnsavedEditorSaves() {
+  syncLegacyEditorMirrors();
+  if (state.editorComposing) { scheduleEditorSaveRetry(); return; }      // 组字中不写半成品，等组字结束再试
+  clearEditorEmptyBlockIfStale();
+  // 409 的处置顺序不能反：先给服务端那一版留一条历史版本，再用**最新基线 + 最新本地稿**写入；
+  // 多章同时冲突时逐章处理，一章失败不影响另一章。
+  for (const conflict of [...state.editorConflictByChapter.values()]) {
+    if (state.editorComposing) break;
+    await autoResolveEditorConflictSnapshot(conflict);
   }
   try { await flushEditorSaves(); } catch (_) { /* 忽略：按结果决定是否再排 */ }
   if (hasUnsavedEditorWork()) {
@@ -5659,20 +6025,32 @@ async function retryUnsavedEditorSaves() {
  * 反复弹出那条与当下无关的提示。判据：编辑器此刻**不是空的**、且**装的正是被拦下的那一章**。
  */
 function clearEditorEmptyBlockIfStale() {
-  const blocked = state.editorEmptyBlocked;
-  if (!blocked) return false;
+  syncLegacyEditorMirrors();
+  let cleared = false;
   const editor = $('#editor-content');
-  if (!editor) return false;
-  if (blocked.id && Number(editor.dataset.chapterId) !== Number(blocked.id)) return false;
-  if (editorSnapIsBlank(editor.innerHTML)) return false;   // 真的还是空的：保留暂停态
-  state.editorEmptyBlocked = null;
-  state.editorSaveFailedSnapshot = null;
-  // 恢复条上那条「编辑器是空的，自动保存已暂停」此刻已经过期（正文回来了）：
-  // 不刷新的话它会一直挂着，比不提示更误导。刷新失败不影响保存本身。
-  const box = typeof document !== 'undefined' ? document.getElementById('chapter-recovery') : null;
-  const cur = (state.chapters || []).find((c) => Number(c.id) === Number(blocked.id));
-  if (box && cur) box.innerHTML = recoveryBarHtml(cur);
-  return true;
+  for (const [id] of [...state.editorEmptyBlockedByChapter.entries()]) {
+    const onThis = editor && Number(editor.dataset.chapterId) === Number(id);
+    let nonBlank = false;
+    if (onThis) {
+      const live = editor.innerHTML || editor.textContent || '';
+      if (!editorSnapIsBlank(live)) nonBlank = true;
+    }
+    const pending = pendingEditorSnapshotFor(id);
+    if (pending && !editorSnapIsBlank(pending.content)) nonBlank = true;
+    if (!nonBlank) continue;
+    state.editorEmptyBlockedByChapter.delete(id);
+    const failed = state.editorFailedByChapter.get(id);
+    if (failed && failed.code === 'EMPTY_OVERWRITE_BLOCKED') state.editorFailedByChapter.delete(id);
+    cleared = true;
+  }
+  if (cleared) {
+    publishEditorMirrors();
+    // 恢复条上那条「编辑器是空的」此刻已经过期（正文回来了）：就地重画，不整页渲染
+    const box = typeof document !== 'undefined' ? document.getElementById('chapter-recovery') : null;
+    const cur = (state.chapters || []).find((c) => Number(c.id) === Number(state.currentChapterId)) || null;
+    if (box && cur) box.innerHTML = recoveryBarHtml(cur);
+  }
+  return cleared;
 }
 
 // 参考面板「伏笔」页签：未闭合/已回收/已废弃分组，可跳转章节、标记状态。
@@ -5873,69 +6251,120 @@ async function saveRedlines() {
 // 实现已收敛到 writeChapterBody（唯一写入出口）：本函数只保留"同一章同一时刻只有一个写入在途"
 // 的登记（flushSave / beforeunload 依赖这个 Map 判断"还有稿子没落库"），以及布尔返回值。
 // 空内容判据、409 冲突态、失败留稿这三件事因此不可能再与手动保存走出两套语义。
-async function saveChapterSnapshot({ id, content, title }) {
+async function saveChapterSnapshot(snap) {
+  const id = Number(snap && snap.id) || 0;
   if (!id) return true;
+  syncLegacyEditorMirrors();
+  const workId = editorChapterWorkId(id, snap.workId);
+  const gen = Number(snap.gen) || editorNextGen();
+  const norm = { ...snap, id, workId, gen, content: snap.content !== undefined ? snap.content : '', title: snap.title || '' };
+  // 同章同一时刻只允许一个写入在途（否则两次 PUT 用同一个 _if_updated_at 会自己撞出 409）
+  while (state.editorSaveInFlight.has(id)) {
+    try { await state.editorSaveInFlight.get(id); } catch (_) { /* 上一笔失败已记账，下面按最新状态决定 */ }
+  }
+  if (state.editorConflictByChapter.has(id) || state.editorEmptyBlockedByChapter.has(id)) {
+    holdPendingEditorSnapshot(norm);
+    return false;
+  }
   const request = (async () => {
-    const verdict = await writeChapterBody(id, { content, title });
-    return verdict === 'saved';
+    try {
+      const verdict = await writeChapterBody(id, { content: norm.content, title: norm.title, gen, workId, ifUpdatedAt: norm.ifUpdatedAt });
+      return verdict === 'saved';
+    } catch (e) {
+      if (!chapterHasUnsavedEditorWork(id)) {
+        state.editorFailedByChapter.set(id, {
+          id, workId, content: norm.content, title: norm.title, gen, at: Date.now(),
+          ifUpdatedAt: norm.ifUpdatedAt, message: (e && e.message) || '保存失败', code: (e && e.code) || ''
+        });
+        publishEditorMirrors();
+        refreshEditorSaveStatusQuiet(id);
+      }
+      return false;
+    }
   })();
-  state.editorSaveInFlight.set(Number(id), request);
-  try { return await request; } finally { if (state.editorSaveInFlight.get(Number(id)) === request) state.editorSaveInFlight.delete(Number(id)); }
+  state.editorSaveInFlight.set(id, request);
+  state.editorInFlightMeta.set(id, { gen, workId, content: norm.content, title: norm.title });
+  try { return await request; } finally {
+    if (state.editorSaveInFlight.get(id) === request) state.editorSaveInFlight.delete(id);
+    const meta = state.editorInFlightMeta.get(id);
+    if (meta && Number(meta.gen) === gen) state.editorInFlightMeta.delete(id);
+  }
 }
 
 // 409 冲突不是终止态：作者必须能明确选择保留哪一版，且选择后自动保存闸门恢复。
-function showEditorConflictActions() {
-  const status = $('#editor-status');
-  if (!status) return;
-  status.innerHTML = '<span class="err">保存冲突：本地内容已保留</span> '
-    + '<button class="btn small" data-action="editor-conflict-local">以本地为准</button> '
-    + '<button class="btn small secondary" data-action="editor-conflict-server">以服务端为准</button>';
+// 冲突操作栏与字数提示都由 renderEditorSaveStatus 统一画出（输入新字不会把按钮冲掉）。
+function showEditorConflictActions(chapterId = 0) {
+  const id = Number(chapterId) || Number(state.editorConflictSnapshot?.id) || editorActiveChapterId();
+  if (id && !state.editorConflictByChapter.has(id) && state.editorConflictSnapshot && Number(state.editorConflictSnapshot.id) === id) {
+    state.editorConflictByChapter.set(id, state.editorConflictSnapshot);
+  }
+  renderEditorSaveStatus(id || 0);
 }
 
-async function resolveEditorConflict(choice) {
-  const conflict = state.editorConflictSnapshot;
-  if (!conflict) return false;
-  const id = Number(conflict.id);
+async function resolveEditorConflict(choice, chapterId = 0) {
+  syncLegacyEditorMirrors();
+  const id = Number(chapterId) || Number(state.editorConflictSnapshot?.id)
+    || Number([...state.editorConflictByChapter.keys()][0]) || 0;
   if (!id) return false;
+  const conflict = state.editorConflictByChapter.get(id) || null;
+  if (!conflict) return false;
   if (choice === 'server') {
     try {
       const latest = await api(`/chapters/${id}`);
-      const idx = state.chapters.findIndex((c) => c.id === id);
+      const idx = state.chapters.findIndex((c) => Number(c.id) === id);
       if (idx >= 0) state.chapters[idx] = latest;
       const editor = $('#editor-content');
       const title = $('#editor-title');
       if (editor && Number(editor.dataset.chapterId) === id) editor.innerHTML = sanitizeEditorHtml(latest.content || '');
       if (title && Number(editor?.dataset.chapterId) === id) title.value = latest.title || '';
-      state.editorConflictSnapshot = null;
-      state.editorSaveSnapshot = null;
-      state.editorSaveFailedSnapshot = null;
+      // 作者显式放弃本地稿：该章冲突/待存/失败/空稿暂停全部撤下，本地草稿备份一并丢弃
+      state.editorSaveSnapshot = (state.editorSaveSnapshot && Number(state.editorSaveSnapshot.id) === id) ? null : state.editorSaveSnapshot;
+      state.editorPendingByChapter.delete(id);
+      state.editorConflictByChapter.delete(id);
+      state.editorFailedByChapter.delete(id);
+      state.editorEmptyBlockedByChapter.delete(id);
+      publishEditorMirrors();
+      clearEditorLocalDraft(editorChapterWorkId(id, conflict.workId), id);
       const status = $('#editor-status');
       if (status) status.innerHTML = '<span class="ok">✔ 已采用服务端版本，自动保存已恢复</span>';
       return true;
     } catch (e) {
       toast('读取服务端最新版本失败：' + e.message, 'error');
-      showEditorConflictActions();
+      showEditorConflictActions(id);
       return false;
     }
   }
   if (choice === 'local') {
-    // 先取最新 updated_at，再以本地快照重试；不能关闭乐观锁或复用旧锁值。
+    // 先取最新 updated_at，再以最新本地稿重试；不能关闭乐观锁或复用旧锁值。
     let latest;
     try { latest = await api(`/chapters/${id}`); } catch (e) {
       toast('读取服务端最新版本失败：' + e.message, 'error');
-      showEditorConflictActions();
+      showEditorConflictActions(id);
       return false;
     }
-    const snapshot = { id, content: conflict.content, title: conflict.title };
-    const idx = state.chapters.findIndex((c) => c.id === id);
-    if (idx >= 0) state.chapters[idx] = latest;
-    state.editorConflictSnapshot = null;
+    // 冲突之后作者继续输入的新稿代次更高：写最新稿，不能只写旧冲突快照
+    const latestSnap = pendingEditorSnapshotFor(id) || conflict;
+    const gen = Math.max(editorSnapshotGen(latestSnap), editorSnapshotGen(conflict), editorNextGen());
+    const snapshot = {
+      id,
+      content: latestSnap.content !== undefined ? latestSnap.content : conflict.content,
+      title: latestSnap.title !== undefined ? latestSnap.title : conflict.title
+    };
+    const idx = state.chapters.findIndex((c) => Number(c.id) === id);
+    if (idx >= 0) state.chapters[idx] = { ...state.chapters[idx], ...latest };
+    state.editorConflictByChapter.delete(id);
+    publishEditorMirrors();
     // 冲突已由作者选了"以本地为准"→ 这一次写入是明确的作者意图，不再次询问空内容。
-    const ok = (await writeChapterBody(id, { ...snapshot, confirmEmpty: true })) === 'saved';
+    const ok = (await writeChapterBody(id, {
+      ...snapshot, gen, confirmEmpty: true, workId: editorChapterWorkId(id, conflict.workId), summary: latest.summary,
+      ifUpdatedAt: latest.updated_at || latestSnap.ifUpdatedAt
+    })) === 'saved';
     if (!ok) return false;
-    state.editorSaveSnapshot = null;
-    const status = $('#editor-status');
-    if (status) status.innerHTML = '<span class="ok">✔ 已采用本地版本，自动保存已恢复</span>';
+    if (chapterHasUnsavedEditorWork(id)) refreshEditorSaveStatusQuiet(id);
+    else {
+      const status = $('#editor-status');
+      if (status) status.innerHTML = '<span class="ok">✔ 已采用本地版本，自动保存已恢复</span>';
+    }
     return true;
   }
   return false;
@@ -5945,7 +6374,12 @@ async function saveCurrentChapter() {
   const editor = $('#editor-content');
   const title = $('#editor-title');
   if (!editor || !title) return false;
-  return saveChapterSnapshot({ id: Number(editor.dataset.chapterId), content: editor.innerHTML, title: title.value });
+  const snap = captureActiveEditorSnapshot();
+  if (!snap) return false;
+  state.editorSaveSnapshot = null;
+  state.editorPendingByChapter.delete(Number(snap.id));
+  publishEditorMirrors();
+  return saveChapterSnapshot(snap);
 }
 
 // ---------- manual save / version history ----------
@@ -5963,21 +6397,27 @@ async function manualSaveChapter() {
   const id = Number(editor.dataset.chapterId);
   if (!id) return;
   // F-01：取消待执行的自动保存定时器，避免与本次手动 PUT 重复写入（乐观锁下会误判 409）。
-  //  待写快照不能直接丢：它可能就是**别的章**还没落盘的那一份（作者刚切过来就点了手动保存）。
-  // 属于本章的可以直接丢——本次 PUT 写的就是编辑器里同一份内容。
   if (state.editorSaveTimer) { clearTimeout(state.editorSaveTimer); state.editorSaveTimer = null; }
   if (state.editorSaveSnapshot && Number(state.editorSaveSnapshot.id) !== id) holdPendingEditorSnapshot(state.editorSaveSnapshot);
+  const snap = captureActiveEditorSnapshot();
+  if (!snap) return;
   state.editorSaveSnapshot = null;
+  state.editorPendingByChapter.delete(id);
+  publishEditorMirrors();
   try {
-    const ok = await saveCurrentChapterChecked(id);
-    if (!ok) return; // 空内容 / 409 冲突：都不该再往下创建历史版本，也不该静默通过
+    const verdict = await writeChapterBody(id, { content: snap.content, title: snap.title, gen: snap.gen, workId: snap.workId, ifUpdatedAt: snap.ifUpdatedAt });
+    if (verdict === 'empty') {
+      toast('编辑器是空的：已暂停写入以免覆盖正文。确实要清空本章，请点编辑器上方的「确认清空本章」', 'error');
+      return;
+    }
+    if (verdict !== 'saved') return; // 冲突 / 失败：都不该再往下创建历史版本，也不该静默通过
     const version = await api('/chapter_versions', {
       method: 'POST',
       body: {
         chapter_id: id,
-        title: title.value || '未命名章节',
-        summary: state.chapters.find((c) => c.id === id)?.summary || '',
-        content: sanitizeEditorHtml(editor.innerHTML) // F-03：历史版本同样白名单消毒
+        title: snap.title || '未命名章节',
+        summary: state.chapters.find((c) => Number(c.id) === id)?.summary || '',
+        content: sanitizeEditorHtml(snap.content) // F-03：历史版本同样白名单消毒
       }
     });
     toast(`已手动保存：${version.created_at || ''}`, 'success');
@@ -6001,62 +6441,118 @@ async function manualSaveChapter() {
  *   · onEmptyConfirm  判据命中且未确认时的回调（由调用方决定交互方式）
  * @returns {'saved'|'empty'|'conflict'|'error'}
  */
-async function writeChapterBody(chapterId, { content = null, title = null, summary = undefined, confirmEmpty = false, onEmptyConfirm = null } = {}) {
+async function writeChapterBody(chapterId, opts = {}) {
+  const { content = null, title = null, summary = undefined, confirmEmpty = false, onEmptyConfirm = null, gen: genArg = 0, workId: workArg = 0, ifUpdatedAt: ifUpdatedAtArg = undefined } = opts;
   const id = Number(chapterId) || 0;
   if (!id) return 'error';
+  syncLegacyEditorMirrors();
   const editor = $('#editor-content');
   const titleEl = $('#editor-title');
   const html = content !== null ? content : (editor ? editor.innerHTML : '');
   const useTitle = title !== null ? title : (titleEl ? titleEl.value : '');
-  const chapter = state.chapters.find((c) => c.id === id);
-  // ① 只在"本页见过该章有正文、而这次要写空"时介入。判据是**只增不减**的峰值，
-  //    不是 state.chapters[].content —— 后者可以被刷新/他处写入改成空，护栏会因此永久失效。
+  const chapter = state.chapters.find((c) => Number(c.id) === id);
+  const workId = Number(workArg) || editorChapterWorkId(id);
+  const editGen = Number(genArg) || editorNextGen();
+  const ifUpdatedAt = ifUpdatedAtArg !== undefined ? ifUpdatedAtArg : undefined;
+  const succeed = (updated) => applyEditorSaveSuccess(workId, id, editGen, html, useTitle, updated, { confirmEmpty });
+  // ① 只在"本页见过该章有正文、而这次要写空"时介入。判据是**只增不减**的峰值。
   if (!confirmEmpty && editorSnapIsBlank(html) && knownChapterBodyChars(id) > EMPTY_SAVE_MIN_CHARS) {
     // 先把服务端意见问出来（它才是权威；服务端认为该章正文不多就会放行）。
     try {
-      await api(`/chapters/${id}`, { method: 'PUT', body: buildChapterWriteBody(id, html, useTitle, summary) });
+      const updated = await api(`/chapters/${id}`, { method: 'PUT', body: buildChapterWriteBody(id, html, useTitle, summary, ifUpdatedAt) });
+      succeed(updated);
       return 'saved';
     } catch (e) {
       if (e.code === 'EMPTY_OVERWRITE_BLOCKED') {
-        // 两条拒绝路径（探针被拦 / 正常写入被拦）必须收敛到**同一套状态**：暂停态、可见出路、
-        // 状态栏说明。此前探针这条路只返回 'empty'，界面于是"什么都没发生"——
-        // 作者既看不到暂停提示，也没有恢复条上的两个出路按钮（回归用例抓到的正是这个不对称）。
-        tripEmptyGuardState(e, id, html, useTitle);
+        // 两条拒绝路径（探针被拦 / 正常写入被拦）必须收敛到**同一套状态**：暂停态、可见出路、状态栏说明。
+        tripEmptyGuardState(e, id, html, useTitle, { gen: editGen, workId, ifUpdatedAt });
         if (typeof onEmptyConfirm === 'function') onEmptyConfirm(e);
         return 'empty';
       }
-      return handleChapterWriteError(e, id, html, useTitle);
+      return handleChapterWriteError(e, id, html, useTitle, editGen, workId, ifUpdatedAt);
     }
   }
   try {
-    const body = buildChapterWriteBody(id, html, useTitle, summary);
+    const body = buildChapterWriteBody(id, html, useTitle, summary, ifUpdatedAt);
     if (confirmEmpty) body.confirm_empty = true;
     const updated = await api(`/chapters/${id}`, { method: 'PUT', body });
-    const idx = state.chapters.findIndex((c) => c.id === id);
-    if (idx >= 0) state.chapters[idx] = updated;
-    if (state.workId) state.workMeta.delete(Number(state.workId));
-    state.editorSaveFailedSnapshot = null;
-    // 真的写进去了：把"这一章还没落盘的稿子"从暂存区删掉（否则它会一直被当成未保存内容：
-    // 反复重试 + 关页面时无意义地弹提醒），并让"提醒过的那一次未保存"归零。
-    state.editorPendingByChapter.delete(Number(id));
-    state.editorUnsavedNoticeKey = '';
-    const status = $('#editor-status');
-    if (status) status.innerHTML = '<span class="ok">✔ ' + (confirmEmpty ? '已按确认清空本章' : '已自动保存') + '</span> · <span>' + wordCount(html) + '</span> 字';
+    succeed(updated);
     return 'saved';
   } catch (e) {
-    return handleChapterWriteError(e, id, html, useTitle);
+    return handleChapterWriteError(e, id, html, useTitle, editGen, workId, ifUpdatedAt);
   }
 }
 
+/**
+ * 写入成功后的唯一收口：只有**同章、代次不旧**的快照才被清理；仍更新代的待存稿
+ * 留在队列里继续保存（此时绝不能显示“已自动保存”）；其它章节的状态一概不动。
+ */
+function applyEditorSaveSuccess(workId, id, gen, html, title, updated, { confirmEmpty = false } = {}) {
+  syncLegacyEditorMirrors();
+  const cid = Number(id) || 0;
+  const wid = Number(workId) || 0;
+  const row = updated && typeof updated === 'object' ? { ...updated, id: cid } : { id: cid, title: title || '未命名章节', content: sanitizeEditorHtml(html) };
+  if (!state.workId || wid === 0 || wid === Number(state.workId)) {
+    const idx = state.chapters.findIndex((c) => Number(c.id) === cid);
+    if (idx >= 0) state.chapters[idx] = { ...state.chapters[idx], ...row };
+  }
+  if (state.workId) state.workMeta.delete(Number(state.workId));
+  const stale = (snap) => {
+    if (!snap || Number(snap.id) !== cid) return false;
+    const g = editorSnapshotGen(snap);
+    return g > 0 ? g <= gen : (String(snap.content) === String(html) || confirmEmpty);
+  };
+  if (stale(state.editorSaveSnapshot)) state.editorSaveSnapshot = null;
+  if (stale(state.editorPendingByChapter.get(cid))) state.editorPendingByChapter.delete(cid);
+  const failed = state.editorFailedByChapter.get(cid);
+  if (failed && (editorSnapshotGen(failed) <= gen || String(failed.content) === String(html))) state.editorFailedByChapter.delete(cid);
+  const conflict = state.editorConflictByChapter.get(cid);
+  if (conflict && (editorSnapshotGen(conflict) <= gen || String(conflict.content) === String(html))) state.editorConflictByChapter.delete(cid);
+  const emptyRec = state.editorEmptyBlockedByChapter.get(cid);
+  if (emptyRec && (editorSnapshotGen(emptyRec) <= gen || confirmEmpty)) state.editorEmptyBlockedByChapter.delete(cid);
+  const meta = state.editorInFlightMeta.get(cid);
+  if (meta && Number(meta.gen) === gen) {
+    state.editorInFlightMeta.delete(cid);
+    const req = state.editorSaveInFlight.get(cid);
+    if (req) state.editorSaveInFlight.delete(cid);
+  }
+  publishEditorMirrors();
+  const stillUnsaved = chapterHasUnsavedEditorWork(cid);
+  if (!stillUnsaved) {
+    state.editorLastSavedChapter = cid;
+    state.editorLastSavedGen = gen;
+    clearEditorLocalDraft(wid, cid);
+    if (!hasUnsavedEditorWork()) {
+      state.editorUnsavedNoticeKey = '';
+      clearTimeout(state.editorSaveRetryTimer);
+      state.editorSaveRetryTimer = null;
+      state.editorSaveRetryStep = 0;
+    }
+  }
+  if (editorActiveChapterId() === cid) {
+    if (confirmEmpty && !stillUnsaved) {
+      const status = $('#editor-status');
+      if (status) status.innerHTML = '<span class="ok">✔ 已按确认清空本章</span> · <span>' + wordCount(html) + '</span> 字';
+    } else {
+      renderEditorSaveStatus(cid);
+    }
+  }
+  refreshRecoveryBar(cid);
+  return true;
+}
+
 /** PUT /chapters/:id 的请求体（F-07 部分更新语义：显式带上 title/summary，避免被清空）。 */
-function buildChapterWriteBody(chapterId, html, title, summary = undefined) {
-  const chapter = state.chapters.find((c) => c.id === Number(chapterId));
+function buildChapterWriteBody(chapterId, html, title, summary = undefined, ifUpdatedAt = undefined) {
+  const chapter = state.chapters.find((c) => Number(c.id) === Number(chapterId));
   const body = {
     title: title || '未命名章节',
     content: sanitizeEditorHtml(html), // F-03：保存前白名单消毒
     summary: summary !== undefined ? summary : (chapter?.summary || '')
   };
-  if (chapter?.updated_at) body._if_updated_at = chapter.updated_at;
+  // 当前作品里能查到章节行时以它为准（可能已被本页前一笔成功保存推进过代次）；
+  // 切到别的作品后 state.chapters 不含该章，才回落到快照捕获时带上的基线。
+  const baseline = chapter?.updated_at || ifUpdatedAt;
+  if (baseline) body._if_updated_at = baseline;
   return body;
 }
 
@@ -6064,42 +6560,58 @@ function buildChapterWriteBody(chapterId, html, title, summary = undefined) {
  * 空正文被拒之后的统一收口：把"已暂停、稿子还在、有两个出路"这件事记进状态并显示出来。
  * 三条拒绝路径（客户端探针、直接写入、服务端主动拦截）都走这里，界面不会出现"同名状态、两样表现"。
  */
-function tripEmptyGuardState(err, id, html, title) {
-  state.editorEmptyBlocked = { id, content: html, title };
-  state.editorSaveFailedSnapshot = { id, content: html, title, message: err.message || '保存失败', code: err.code || 'EMPTY_OVERWRITE_BLOCKED' };
+function tripEmptyGuardState(err, id, html, title, { gen = 0, workId = 0, ifUpdatedAt = undefined } = {}) {
+  syncLegacyEditorMirrors();
+  const cid = Number(id) || 0;
+  const wid = editorChapterWorkId(cid, workId);
+  const g = Number(gen) || editorNextGen();
+  const at = Date.now();
+  state.editorEmptyBlockedByChapter.set(cid, { id: cid, workId: wid, content: html, title, gen: g, at, ifUpdatedAt });
+  state.editorFailedByChapter.set(cid, { id: cid, workId: wid, content: html, title, gen: g, at, ifUpdatedAt, message: err.message || '保存失败', code: err.code || 'EMPTY_OVERWRITE_BLOCKED' });
+  publishEditorMirrors();
   setEditorEmptyHoldStatus('服务端拦下了空正文写入');
-  // 先**同步**画一次恢复条（不等网络）：出路必须与"已暂停"这句话同时出现，
-  // 否则作者面对的就是一个"被告知有按钮、却看不到按钮"的界面。
-  refreshRecoveryBar(id);
-  refreshChapterRecovery(id).catch(() => { /* 提示层失败不影响写作 */ });
-  // 提醒一句（节流）：作者要求"未保存的弹窗提醒保存"。这里**不排自动重试** ——
-  // 空稿不该由程序自动写回去（不得自动清空已有正文），作者继续输入非空内容后保存会自动恢复。
+  // 先**同步**画一次恢复条（不等网络）：出路必须与"已暂停"这句话同时出现
+  refreshRecoveryBar(cid);
+  refreshChapterRecovery(cid).catch(() => { /* 提示层失败不影响写作 */ });
+  // 提醒一句（节流）：空稿只能由作者决定（清空 / 取回），这里不排自动写回
   notifyUnsavedEditorWork();
 }
 
 /** 写入失败的两个分支（409 冲突 / 其它错误）走同一条"保留稿子 + 记状态"的路。 */
-function handleChapterWriteError(e, id, html, title) {
-  const chapter = state.chapters.find((c) => c.id === Number(id));
+function handleChapterWriteError(e, id, html, title, gen = 0, workId = 0, ifUpdatedAt = undefined) {
+  syncLegacyEditorMirrors();
+  const cid = Number(id) || 0;
+  const wid = editorChapterWorkId(cid, workId);
+  const g = Number(gen) || editorNextGen();
+  const chapter = state.chapters.find((c) => Number(c.id) === cid);
   if (e.status === 409 && e.code !== 'EMPTY_OVERWRITE_BLOCKED') {
-    state.editorConflictSnapshot = { id, content: html, title, serverUpdatedAt: chapter?.updated_at || null };
+    state.editorConflictByChapter.set(cid, {
+      id: cid, workId: wid, content: html, title, gen: g, at: Date.now(),
+      ifUpdatedAt, serverUpdatedAt: chapter?.updated_at || ifUpdatedAt || null
+    });
+    publishEditorMirrors();
     toast('检测到其他窗口的修改，本地内容已保留；正在为你自动保存（先把服务端那一版存进历史版本，再写入你这一版）', 'error');
-    showEditorConflictActions();
-    // 自动处置：先把服务端那一版留成历史版本，再用最新基线写入作者这一版（见 retryUnsavedEditorSaves）。
+    showEditorConflictActions(cid);
+    // 自动处置：先把服务端那一版留成历史版本，再用最新基线写入作者最新稿（见 retryUnsavedEditorSaves）。
     scheduleEditorSaveRetry();
     return 'conflict';
   }
-  const status = $('#editor-status');
-  if (status) status.innerHTML = `<span class="err">保存失败：${esc(e.message)}</span>`;
   if (e.code === 'EMPTY_OVERWRITE_BLOCKED') {
-    tripEmptyGuardState(e, id, html, title);
-  } else {
-    state.editorSaveFailedSnapshot = { id, content: html, title, message: e.message || '保存失败', code: e.code || '' };
-    refreshRecoveryBar(id);   // 同上：失败提示与"重试保存"按钮必须同时出现，不能只写状态
-    refreshChapterRecovery(id).catch(() => { /* 提示层失败不影响写作 */ });
-    // 保存失败不拦任何操作：后台按退避自动重试，直到写成功（见 scheduleEditorSaveRetry）。
-    scheduleEditorSaveRetry();
+    tripEmptyGuardState(e, cid, html, title, { gen: g, workId: wid, ifUpdatedAt });
+    return 'empty';
   }
-  return e.code === 'EMPTY_OVERWRITE_BLOCKED' ? 'empty' : 'error';
+  state.editorFailedByChapter.set(cid, {
+    id: cid, workId: wid, content: html, title, gen: g, at: Date.now(), ifUpdatedAt,
+    message: e.message || '保存失败', code: e.code || ''
+  });
+  publishEditorMirrors();
+  renderEditorSaveStatus(cid);
+  refreshRecoveryBar(cid);
+  refreshChapterRecovery(cid).catch(() => { /* 提示层失败不影响写作 */ });
+  notifyUnsavedEditorWork();
+  // 保存失败不拦任何操作：后台按退避自动重试最新稿（见 scheduleEditorSaveRetry）。
+  scheduleEditorSaveRetry();
+  return 'error';
 }
 
 /**
@@ -6113,15 +6625,13 @@ async function saveCurrentChapterChecked(chapterId) {
   const editor = $('#editor-content');
   const title = $('#editor-title');
   if (!editor || !title) return false;
-  const verdict = await writeChapterBody(id, { content: editor.innerHTML, title: title.value });
+  const gen = editorNextGen();
+  const verdict = await writeChapterBody(id, { content: editor.innerHTML, title: title.value, gen });
   if (verdict === 'empty') {
     toast('编辑器是空的：已暂停写入以免覆盖正文。确实要清空本章，请点编辑器上方的「确认清空本章」', 'error');
     return false;
   }
   if (verdict !== 'saved') return false;
-  state.editorEmptyBlocked = null;
-  state.editorSaveFailedSnapshot = null;
-  state.editorSaveSnapshot = null;
   clearTimeout(state.editorSaveTimer);
   state.editorSaveTimer = null;
   return true;
@@ -6129,8 +6639,10 @@ async function saveCurrentChapterChecked(chapterId) {
 
 /** 明确选择"清空本章正文"：先确认，再带 confirm_empty 写入（服务端唯一接受空稿的方式）。 */
 async function clearChapterBodyExplicit() {
+  syncLegacyEditorMirrors();
   const editor = $('#editor-content');
-  const id = Number(editor?.dataset.chapterId) || Number(state.editorEmptyBlocked?.id) || 0;
+  const id = Number(editor?.dataset.chapterId) || Number(state.editorEmptyBlocked?.id)
+    || Number([...state.editorEmptyBlockedByChapter.keys()][0]) || 0;
   if (!id) { toast('没有正在编辑的章节', 'error'); return false; }
   if (typeof confirm === 'function'
       && !confirm('要把本章正文清空吗？\n\n当前正文会先存为一条历史版本（可在「历史版本」里恢复），然后本章正文变为空。')) {
@@ -6143,8 +6655,11 @@ async function clearChapterBodyExplicit() {
     confirmEmpty: true
   });
   if (verdict !== 'saved') { toast('清空未完成：内容没有被改动', 'error'); return false; }
-  state.editorEmptyBlocked = null;
-  state.editorSaveFailedSnapshot = null;
+  syncLegacyEditorMirrors();
+  state.editorEmptyBlockedByChapter.delete(id);
+  const failed = state.editorFailedByChapter.get(id);
+  if (failed && failed.code === 'EMPTY_OVERWRITE_BLOCKED') state.editorFailedByChapter.delete(id);
+  publishEditorMirrors();
   const box = document.getElementById('chapter-recovery');
   const cur = state.chapters.find((c) => c.id === id);
   if (box && cur) box.innerHTML = recoveryBarHtml(cur);
@@ -6154,8 +6669,10 @@ async function clearChapterBodyExplicit() {
 
 /** 空内容暂停时的一键救济：取回本页之外最近一次保存过的正文。 */
 async function restoreLastSavedVersion() {
+  syncLegacyEditorMirrors();
   const editor = $('#editor-content');
-  const id = Number(editor?.dataset.chapterId) || Number(state.editorEmptyBlocked?.id) || 0;
+  const id = Number(editor?.dataset.chapterId) || Number(state.editorEmptyBlocked?.id)
+    || Number([...state.editorEmptyBlockedByChapter.keys()][0]) || 0;
   if (!id) { toast('没有正在编辑的章节', 'error'); return false; }
   let list = [];
   try {
@@ -6191,8 +6708,11 @@ async function restoreLastSavedVersion() {
 async function refreshChapterBaselineAfterForeignWrite(chapterId) {
   const id = Number(chapterId) || 0;
   if (!id) return null;
+  syncLegacyEditorMirrors();
   const sameChapter = (snap) => snap && Number(snap.id) === id;
-  if (state.editorConflictSnapshot || sameChapter(state.editorSaveSnapshot) || sameChapter(state.editorEmptyBlocked)) return null;
+  if (state.editorConflictByChapter.has(id) || sameChapter(state.editorSaveSnapshot)
+    || state.editorEmptyBlockedByChapter.has(id) || state.editorFailedByChapter.has(id)
+    || state.editorPendingByChapter.has(id)) return null;
   const editor = $('#editor-content');
   if (editor && Number(editor.dataset.chapterId) === id && state.editorSaveInFlight.has(id)) return null;
   try {
@@ -6280,12 +6800,17 @@ async function restoreSaveVersion(id) {
     if (idx >= 0) state.chapters[idx] = updated;
     state.currentChapterId = updated.id;
     state.loadedWorkId = null;
-    // 恢复是"从历史换回正文"：被换掉的正文已经备份，残留的暂停/失败/冲突态随之失效，
-    // 否则下一次自动保存仍会以为自己处在"待处理"状态。
-    state.editorEmptyBlocked = null;
-    state.editorSaveFailedSnapshot = null;
-    state.editorConflictSnapshot = null;
-    state.editorSaveSnapshot = null;
+    // 恢复是"从历史换回正文"：被换掉的正文已经备份，残留的暂停/失败/冲突态随之失效。
+    // 只清被恢复的这一章（别章的稿子仍要落盘）。
+    syncLegacyEditorMirrors();
+    const restoredId = Number(updated.id);
+    if (state.editorSaveSnapshot && Number(state.editorSaveSnapshot.id) === restoredId) state.editorSaveSnapshot = null;
+    state.editorPendingByChapter.delete(restoredId);
+    state.editorConflictByChapter.delete(restoredId);
+    state.editorFailedByChapter.delete(restoredId);
+    state.editorEmptyBlockedByChapter.delete(restoredId);
+    publishEditorMirrors();
+    clearEditorLocalDraft(editorChapterWorkId(restoredId), restoredId);
     clearTimeout(state.editorSaveTimer);
     state.editorSaveTimer = null;
     closeModal();
@@ -18921,9 +19446,11 @@ async function settleReviewMergeLocally(targetChapterId, html, adoptResult = nul
   }
   // 空内容暂停 / 保存失败 / 409 冲突都是**按章**记的：属于被合并这一章的一律作废
   //（正文刚刚被这次合并填满/换掉，那些状态描述的是合并前的那一版）。
-  if (mine(state.editorEmptyBlocked)) state.editorEmptyBlocked = null;
-  if (mine(state.editorSaveFailedSnapshot)) state.editorSaveFailedSnapshot = null;
-  if (mine(state.editorConflictSnapshot)) state.editorConflictSnapshot = null;
+  syncLegacyEditorMirrors();
+  if (mine(state.editorEmptyBlocked)) state.editorEmptyBlockedByChapter.delete(id);
+  if (mine(state.editorSaveFailedSnapshot)) state.editorFailedByChapter.delete(id);
+  if (mine(state.editorConflictSnapshot)) state.editorConflictByChapter.delete(id);
+  publishEditorMirrors();
   // F3 补充（2026-10-06）：与本次写入不一致的该章在途稿子都是**合并前那一版**，一并撤下 ——
   // 否则自动重试随后会把它落盘，把刚合并进来的正文倒回旧稿（与 afterAdoptApplied 同一条理由）。
   discardSupersededEditorWorkFor(id, html);
@@ -18956,9 +19483,91 @@ async function downloadExport(path, fallbackName) {
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    return true;
   } catch (e) {
     toast('导出失败：' + e.message, 'error');
+    return false;
   }
+}
+
+const EXPORT_UNSAVED_LABELS = {
+  pending: '仍在保存中/待保存', inflight: '仍在保存中', failed: '保存失败',
+  conflict: '存在保存冲突', empty: '空内容暂停保存', composing: '输入法组字中'
+};
+/** 导出范围（单章 / 整书）内还有哪些章没落盘。返回 [{ id, status, message }]。 */
+function pendingExportChapters(chapterIds = null) {
+  syncLegacyEditorMirrors();
+  const scope = Array.isArray(chapterIds) ? new Set(chapterIds.map(Number)) : null;
+  const inScope = (id) => !scope || scope.has(Number(id));
+  const rows = new Map();
+  const mark = (id, status, message = '', workId = 0) => {
+    const cid = Number(id) || 0;
+    if (!cid || !inScope(cid)) return;
+    // 整书导出只算当前作品；别的作品残留的待存/失败稿不在这里拦人
+    if (!scope && Number(workId) && Number(state.workId) && Number(workId) !== Number(state.workId)) return;
+    const prev = rows.get(cid);
+    // 冲突/空暂停优先于失败/待保存：那两种必须作者明确决策
+    const rank = { conflict: 5, empty: 4, failed: 3, composing: 2, inflight: 1, pending: 0 };
+    if (!prev || (rank[status] || 0) > (rank[prev.status] || 0)) rows.set(cid, { id: cid, status, message });
+  };
+  if (state.editorComposing) mark(editorActiveChapterId(), 'composing');
+  if (state.editorSaveSnapshot) mark(state.editorSaveSnapshot.id, 'pending', '', state.editorSaveSnapshot.workId);
+  for (const [id, s] of state.editorPendingByChapter) mark(id, 'pending', '', s?.workId);
+  for (const [id, meta] of state.editorInFlightMeta) mark(id, 'inflight', '', meta?.workId);
+  for (const [id] of state.editorSaveInFlight) mark(id, 'inflight');
+  for (const [id, f] of state.editorFailedByChapter) mark(id, 'failed', f?.message || '', f?.workId);
+  for (const [id, c] of state.editorConflictByChapter) mark(id, 'conflict', '', c?.workId);
+  for (const [id, e] of state.editorEmptyBlockedByChapter) mark(id, 'empty', '', e?.workId);
+  return [...rows.values()];
+}
+
+/**
+ * NS-044：导出前先等目标代次保存完成（编辑后立刻导出不能悄悄下载旧稿）。
+ * 仍保存不完（失败/离线/冲突/空稿暂停）时明示原因，由作者决定取消或显式导出已保存版本。
+ */
+async function exportSavedDownload(path, fallbackName, { chapterIds = null, scopeLabel = '' } = {}) {
+  syncLegacyEditorMirrors();
+  const scope = Array.isArray(chapterIds) ? new Set(chapterIds.map(Number)) : null;
+  const inScope = (id) => !scope || scope.has(Number(id));
+  const editor = $('#editor-content');
+  const activeId = editor ? Number(editor.dataset.chapterId) || 0 : 0;
+  if (editor && activeId && inScope(activeId) && !state.editorComposing) {
+    const titleEl = $('#editor-title');
+    const row = state.chapters.find((c) => Number(c.id) === activeId);
+    const latest = latestPendingEditorSnapshotFor(activeId)
+      || state.editorConflictByChapter.get(activeId) || state.editorFailedByChapter.get(activeId);
+    const html = editor.innerHTML;
+    const title = titleEl ? titleEl.value : '';
+    const baseHtml = latest ? latest.content : (row ? row.content : '');
+    const baseTitle = latest ? latest.title : (row ? row.title : '');
+    const changed = html !== baseHtml || (title !== baseTitle);
+    if (changed) {
+      // 空白正文不在这里自动落库（清空必须走空稿护栏/作者显式确认），按未保存处理并提示
+      if (!(editorSnapIsBlank(html) && knownChapterBodyChars(activeId) > EMPTY_SAVE_MIN_CHARS)) {
+        captureActiveEditorSnapshot();
+      }
+    }
+  }
+  try { await flushEditorSaves(); } catch (_) { /* 失败如实进入下方提示 */ }
+  const unsaved = pendingExportChapters(chapterIds);
+  if (unsaved.length) {
+    const reasons = [...new Set(unsaved.map((u) => EXPORT_UNSAVED_LABELS[u.status] || '未保存'))].join('、');
+    const names = unsaved.slice(0, 3).map((u) => {
+      const c = (state.chapters || []).find((x) => Number(x.id) === Number(u.id));
+      return c ? c.title : `#${u.id}`;
+    }).join('、') + (unsaved.length > 3 ? ' 等' : '');
+    const msg = `${scopeLabel || '导出'}已暂停：${unsaved.length} 章还有未保存的改动（${reasons}；${names}）。\n\n现在下载只会得到服务器上已保存的旧版本，不包含你刚写的改动；未保存的内容仍保留在编辑器里。\n\n仍要导出已保存版本吗？\n选「取消」先处理保存问题（推荐）。`;
+    const proceed = typeof confirm === 'function' ? confirm(msg) : false;
+    if (!proceed) {
+      toast('已取消导出：还有未保存的改动，没有下载任何文件', 'error');
+      return false;
+    }
+    const marked = String(fallbackName || 'export').replace(/(\.[A-Za-z0-9]+)?$/, (ext) => `_已保存版本${ext || ''}`);
+    const ok = await downloadExport(path, marked);
+    if (ok) toast('已导出服务器上已保存的版本（不含本次未保存的改动）', 'info');
+    return ok;
+  }
+  return downloadExport(path, fallbackName);
 }
 
 // ---------- P4：共享资料库（跨作品写作参考资料） ----------
@@ -19382,11 +19991,13 @@ async function afterAdoptApplied(targetChapterId, html, newUpdatedAt = '') {
   const id = Number(targetChapterId) || 0;
   //  只清**这一章**的槽位：单槽里的快照可能属于作者刚切过去的另一章，
   // 无条件清掉等于把那一章还没落盘的字丢掉（这些槽位是"作者的东西"，不是本次采纳的附属品）。
+  syncLegacyEditorMirrors();
   const keepOther = (snap) => (snap && Number(snap.id) === id ? null : snap);
   state.editorSaveSnapshot = keepOther(state.editorSaveSnapshot);
-  state.editorEmptyBlocked = keepOther(state.editorEmptyBlocked);
-  state.editorSaveFailedSnapshot = keepOther(state.editorSaveFailedSnapshot);
-  state.editorConflictSnapshot = keepOther(state.editorConflictSnapshot);
+  state.editorEmptyBlockedByChapter.delete(id);
+  state.editorFailedByChapter.delete(id);
+  state.editorConflictByChapter.delete(id);
+  publishEditorMirrors();
   // F3 补充（2026-10-06）：这一章任何"与本次写入不一致"的在途稿子都是采纳前那一版。
   // 不撤掉它，自动重试随后会把它落盘，把刚采纳的新正文倒回旧稿 ——
   // 作者点的这一次写入必须**留在**正文里（覆盖掉的那些服务端已存历史版本，不会丢内容）。
@@ -20856,7 +21467,12 @@ async function batchGenerateChapters(count) {
   } catch (e) {
     return toast('查询空章节失败：' + e.message, 'error');
   }
-  const targets = (empty.chapters || []).slice(0, count);
+  // NS-037：选定目标时把每章当时的 updated_at 记为版本基线；写回时交给服务端在事务内校验
+  //（expected_updated_at + require_empty）。排队后作者手工保存过的章会 409，而不是被 AI 稿覆盖。
+  const targets = (empty.chapters || []).slice(0, count).map((c) => ({
+    ...c,
+    baselineUpdatedAt: c && c.updated_at !== undefined && c.updated_at !== null ? String(c.updated_at) : undefined
+  }));
   if (!targets.length) return toast('没有空章节可生成（可先在正文写作页新建章节）', 'error');
   const jobBase = {
     timeout: longAiTimeout(),
@@ -20875,6 +21491,8 @@ async function batchGenerateChapters(count) {
   // 交互路径正是因此自己重扫一次。扫描是本地正则，零 AI 成本。
   // 缺失它时，批量生成的章节命中了多少反 AI 腔词句，作者永远不知道（红线自检没有别的展示面）。
   const scanRows = [];
+  // 写入冲突的章（人工稿保留；服务端已把 AI 候选另存为 draft，可逐章取回/比较）
+  const conflictRows = [];
   // 每章的实际耗时：收尾如实报出"这一批到底跑了多久"，让"提速有没有生效"当场可核对
   // （而不是只能事后翻日志猜——日志里长任务此前根本不会被打成 slow，见 logger.js 的阈值口径）。
   const chapterMs = [];
@@ -20957,10 +21575,34 @@ async function batchGenerateChapters(count) {
         reportClientLog({ level: 'warn', kind: 'batch_redline_scan_failed', message: `[批量生成] ${ch.title} 红线自检不可用：${e.message}` });
       }
       // 5) 写回章节（旧稿自动存历史版本）
-      await api('/novel/chapter_save', {
-        method: 'POST',
-        body: { chapter_id: ch.id, content: textToParagraphsHtml(article), summary: (bp?.scene_goal || '').slice(0, 200) }
-      });
+      // NS-037：带选中时的版本基线 + 仍为空章约束；服务端在写事务内校验，
+      // 人工保存过的章返回 409 CHAPTER_WRITE_CONFLICT（不写正文、不留历史），候选另存为 draft。
+      try {
+        await api('/novel/chapter_save', {
+          method: 'POST',
+          body: {
+            chapter_id: ch.id,
+            content: textToParagraphsHtml(article),
+            summary: (bp?.scene_goal || '').slice(0, 200),
+            ...(ch.baselineUpdatedAt !== undefined ? { expected_updated_at: ch.baselineUpdatedAt } : {}),
+            require_empty: true
+          }
+        });
+      } catch (e) {
+        if (e && (e.code === 'CHAPTER_WRITE_CONFLICT' || e.conflict === true || e.status === 409)) {
+          // 冲突章：人工稿保持不动，候选由服务端另存为草稿；局部冲突不中断整批，也不谎报成功
+          conflictRows.push({ id: ch.id, title: ch.title, draftId: Number(e.candidate_draft_id || e.draft_id) || 0 });
+          reportClientLog({
+            level: 'warn', kind: 'batch_write_conflict',
+            message: `[批量生成] ${ch.title} 写回冲突：排队后正文已变，人工稿保留，AI 候选另存为草稿`,
+            context: { chapter_id: ch.id, candidate_draft_id: Number(e.candidate_draft_id || 0) || null }
+          });
+          toast(`第 ${done}/${targets.length} 章《${ch.title}》未写回：排队后这一章已被人工保存或修改，人工稿保留；AI 候选已另存为草稿，可在该章恢复条「取回生成稿」查看`, 'error');
+          if (Number(state.currentChapterId) === Number(ch.id)) refreshChapterRecovery(ch.id).catch(() => { /* 提示层失败不影响批量 */ });
+          continue;
+        }
+        throw e;
+      }
       // 写回推进了该章的 updated_at：把本地基线拉回来，否则这一轮结束后打开该章编辑，
       // 第一次自动保存会因为"本地标记过期"而误报冲突（本人刚做的写回被当成别人改的）。
       await refreshChapterBaselineAfterForeignWrite(ch.id);
@@ -20998,8 +21640,14 @@ async function batchGenerateChapters(count) {
     const more = scanRows.filter((r) => r.total > 0).length > 3 ? ' 等' : '';
     scanLine = `红线自检命中 ${scannedTotal} 处（${detail}${more}）`;
   }
-  toast(`批量生成完成：${done} 章已写入正文${timeLine ? `，${timeLine}` : ''}。${scanLine}。AI 提交的事件/记忆提案可在「长期记忆 → 待确认提案」处理`,
-    scannedTotal > 0 ? 'error' : 'success');
+  const writtenCount = chapterMs.length;
+  const conflictCount = conflictRows.length;
+  let batchSummary;
+  if (conflictCount === 0) batchSummary = `批量生成完成：${writtenCount} 章已写入正文`;
+  else if (writtenCount === 0) batchSummary = `批量生成结束：${conflictCount} 章因冲突未写回（人工稿保留，AI 候选已另存为草稿）`;
+  else batchSummary = `批量生成完成：${writtenCount} 章已写入正文，${conflictCount} 章因冲突未写回（人工稿保留，AI 候选已另存为草稿）`;
+  toast(`${batchSummary}${timeLine ? `，${timeLine}` : ''}。${scanLine}。AI 提交的事件/记忆提案可在「长期记忆 → 待确认提案」处理`,
+    (scannedTotal > 0 || conflictCount > 0) ? 'error' : 'success');
   await refreshProposalBadge(); // 本批可能新增提案：角标立刻反映，别等下次进那个面板
   await loadWorkData(true);
   await render();
@@ -22488,17 +23136,17 @@ async function handleAction(action, actionEl, e) {
       }
 
       case 'export-work-txt':
-        if (state.workId) downloadExport(`/export/txt?work_id=${state.workId}`, `${state.work?.title || 'novel'}.txt`);
+        if (state.workId) await exportSavedDownload(`/export/txt?work_id=${state.workId}`, `${state.work?.title || 'novel'}.txt`, { scopeLabel: '整书 TXT 导出' });
         break;
 
       case 'export-work-md':
-        if (state.workId) downloadExport(`/export/md?work_id=${state.workId}`, `${state.work?.title || 'novel'}.md`);
+        if (state.workId) await exportSavedDownload(`/export/md?work_id=${state.workId}`, `${state.work?.title || 'novel'}.md`, { scopeLabel: '整书 MD 导出' });
         break;
 
       case 'export-chapter-txt': {
         const id = Number(actionEl.dataset.id);
         const ch = state.chapters.find((c) => c.id === id);
-        if (id) downloadExport(`/export/txt?chapter_id=${id}`, `${ch?.title || 'chapter'}.txt`);
+        if (id) await exportSavedDownload(`/export/txt?chapter_id=${id}`, `${ch?.title || 'chapter'}.txt`, { chapterIds: [id], scopeLabel: '本章 TXT 导出' });
         break;
       }
 
@@ -22828,6 +23476,23 @@ async function handleAction(action, actionEl, e) {
         state.editorLayout = actionEl.dataset.layout;
         localStorage.setItem('ns_editor_layout', state.editorLayout);
         await render();
+        break;
+      }
+
+      case 'toggle-writing-panel': {
+        // NS-031：窄屏下大纲/参考栏按需开合（覆盖抽屉）；不动桌面偏好与未保存文本。
+        const layout = $('#writing-layout');
+        if (!layout) break;
+        const panel = actionEl.dataset.panel === 'reference' ? 'reference' : 'outline';
+        const cls = panel === 'outline' ? 'narrow-outline-open' : 'narrow-ref-open';
+        const other = panel === 'outline' ? 'narrow-ref-open' : 'narrow-outline-open';
+        const opened = !layout.classList.contains(cls);
+        layout.classList.remove(other);
+        layout.classList.toggle(cls, opened);
+        const headBtn = typeof document !== 'undefined' && document.querySelector
+          ? document.querySelector(`.writing-head [data-action="toggle-writing-panel"][data-panel="${panel}"]`)
+          : null;
+        if (headBtn && headBtn.setAttribute) headBtn.setAttribute('aria-expanded', opened ? 'true' : 'false');
         break;
       }
 
@@ -23389,11 +24054,19 @@ async function handleAction(action, actionEl, e) {
         break;
 
       case 'editor-conflict-local':
-        await resolveEditorConflict('local');
+        await resolveEditorConflict('local', Number(actionEl.dataset.id) || 0);
         break;
 
       case 'editor-conflict-server':
-        await resolveEditorConflict('server');
+        await resolveEditorConflict('server', Number(actionEl.dataset.id) || 0);
+        break;
+
+      case 'restore-local-draft':
+        await restoreLocalDraftForChapter(Number(actionEl.dataset.id) || 0);
+        break;
+
+      case 'discard-local-draft':
+        discardLocalDraftForChapter(Number(actionEl.dataset.id) || 0);
         break;
 
       case 'open-save-history':
@@ -25292,13 +25965,18 @@ window.addEventListener('popstate', () => {
   reviewWorkspaceOnHistory().catch(() => { /* 历史恢复失败不影响当前页 */ });
 });
 
+function shouldWarnBeforeUnload() {
+  try { syncLegacyEditorMirrors(); } catch (_) { /* 忽略 */ }
+  return Boolean(state.editorSaveSnapshot || state.editorSaveInFlight.size || state.editorPendingByChapter.size
+    || state.editorConflictByChapter.size || state.editorFailedByChapter.size
+    || state.editorEmptyBlockedByChapter.size
+    || state.editorConflictSnapshot || state.editorSaveFailedSnapshot || state.editorEmptyBlocked);
+}
 window.addEventListener('beforeunload', (e) => {
-  // editorEmptyBlocked 也算"未保存内容"：它是被空内容护栏暂停的一版稿子，
-  // 直接放行离开等于让护栏白做（刷新后那版被清空的编辑就真没了）。
-  // 2026-10-05：加上"每章暂存稿"（切章留下的那一版）—— 关页面是唯一会把它们真的丢掉的动作，
-  // 所以这里恰恰**要**提醒（这是作者要的"未保存的弹窗提醒"，不是操作闸门：站内任何操作都不拦）。
-  if (state.editorSaveSnapshot || state.editorSaveInFlight.size || state.editorPendingByChapter.size
-      || state.editorConflictSnapshot || state.editorSaveFailedSnapshot || state.editorEmptyBlocked) {
+  // editorEmptyBlocked 也算"未保存内容"：它是被空内容护栏暂停的一版稿子。
+  // 2026-10-05：加上"每章暂存稿"——关页面是唯一会把它们真的丢掉的动作。
+  // NS-005：冲突/失败/已在途/多章同时失败都按章记账，任何一条都仍要保留离开提醒。
+  if (shouldWarnBeforeUnload()) {
     e.preventDefault();
     e.returnValue = '当前章节还有未保存内容';
   }

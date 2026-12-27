@@ -138,6 +138,16 @@ export function createReviewAudit(input = {}) {
   });
   if (!created.ok) return created;
   if (!created.created) {
+    // NS-011：复用已有复核任务前必须核对归属（作品 + 章节 + 审稿 + 类型），
+    // 不能让别的作品/章节/审稿借同一个幂等键拿走本任务的 run。
+    const existing = created.row || {};
+    const sameScope = String(existing.kind || '') === 'review'
+      && Number(existing.work_id) === workId
+      && Number(existing.chapter_id) === chapterId
+      && Number(existing.review_id) === Number(input.reviewId);
+    if (!sameScope) {
+      return auditError(ERROR_CODES.AUDIT_SCOPE_MISMATCH, 'idempotency_key 已被其他作品/章节/审稿的复核任务占用：拒绝复用其他范围的任务');
+    }
     // 幂等命中：不重复下发 token（调用方应使用已有 token；这里返回 run 与"未新建"标记）。
     return { ok: true, run: created.row, token: '', integrity, reused: true };
   }

@@ -13,6 +13,7 @@
  */
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { ERROR_CODES } from './contracts.mjs';
+import { checkWriteOrigin } from '../http/origin.mjs';
 
 const LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]', '0.0.0.0']);
 
@@ -48,16 +49,36 @@ export function isLocalOrigin(originHeader) {
 
 /**
  * 审计相关请求的本机校验。
- * @returns {{ok:true}|{ok:false, code:string, detail:string}}
+ *
+ * NS-032：作者写入口与通用写入口必须共用同一套同源判据（`ai/http/origin.mjs` 的
+ * `checkWriteOrigin`）——协议 + 主机 + **实际监听端口**，异端口 / 不透明（`null`）/
+ * 外部来源一律拒绝。旧实现只判断"主机名属于本机"，于是同机另一个端口的页面（或本地开发
+ * 服务器）也能取消/启动/合并审计。
+ * 无 Origin 的非浏览器客户端（已授权的 DSH token 工具通道）仍按 Host + 端口放行：
+ * 它们的凭据是一次性 `x-audit-token`，不是浏览器会话。
+ *
+ * @param {{headers?:object, method?:string, socket?:{localPort?:number}}} req
+ * @param {{port?:number}} [opts] port 缺省取 `req.socket.localPort`（实际监听端口），
+ *   再退回 `process.env.PORT`；都拿不到时 checkWriteOrigin 会 fail-closed。
+ * @returns {{ok:true}|{ok:false, code:string, detail:string, reason?:string}}
  */
-export function checkAuditRequest(req) {
-  const host = req && req.headers ? req.headers.host : '';
-  const origin = req && req.headers ? req.headers.origin : '';
+export function checkAuditRequest(req, opts = {}) {
+  const headers = (req && req.headers) || {};
+  const host = headers.host;
   if (!isLocalHostHeader(host)) {
     return { ok: false, code: ERROR_CODES.AUDIT_FORBIDDEN_ORIGIN, detail: `Host 非本机：${String(host || '(空)').slice(0, 80)}` };
   }
-  if (!isLocalOrigin(origin)) {
-    return { ok: false, code: ERROR_CODES.AUDIT_FORBIDDEN_ORIGIN, detail: `Origin 非本机：${String(origin).slice(0, 120)}` };
+  const port = Number(opts.port) || Number(req && req.socket && req.socket.localPort) || Number(process.env.PORT) || 0;
+  // 用写方法判据强制检查 Origin（即使当前是读取请求）：Origin 存在时必须完整同源；
+  // 缺失时由 Host + 端口证明目标就是本工作台。
+  const gate = checkWriteOrigin({ method: 'POST', headers }, { port });
+  if (!gate.ok) {
+    return {
+      ok: false,
+      code: ERROR_CODES.AUDIT_FORBIDDEN_ORIGIN,
+      reason: gate.code || '',
+      detail: `来源校验未通过（${gate.code || 'ORIGIN_REJECTED'}）：${gate.reason || '来源不被允许'}`,
+    };
   }
   return { ok: true };
 }

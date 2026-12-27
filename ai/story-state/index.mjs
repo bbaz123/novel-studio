@@ -44,7 +44,7 @@ import { scanInjection, wrapAsData } from './injection.mjs';
 import { preflight as preflightCore } from './preflight.mjs';
 import {
   readFacts, readTimeline, readKnowledge, readEntities, readForeshadows, readContract,
-  chapterIndexOf, isEnabled, readState, stateHash,
+  chapterIndexOf, authoritativeChapterIndex, isEnabled, readState, stateHash,
 } from './store.mjs';
 
 /**
@@ -58,7 +58,13 @@ export function compositionOf(workId, chapterId) {
   if (!w) return null;
   if (!isEnabled(w)) return null;
   const chapterIndex = chapterId ? chapterIndexOf(chapterId) : 0;
-  const cursor = { chapter_index: chapterIndex, scene_index: null, chapter_id: chapterId ?? null };
+  const cursorInfo = (chapterId && chapterId !== null) ? authoritativeChapterIndex(w, chapterId) : { found: true, chapter_index: chapterIndex, scene_index: null };
+  const cursor = {
+    chapter_index: chapterIndex,
+    scene_index: chapterId ? (cursorInfo.scene_index ?? null) : null,
+    chapter_id: chapterId ?? null,
+    ...(cursorInfo.found ? {} : { chapter_unresolved: true }),
+  };
 
   const facts = readFacts(w);
   const timeline = readTimeline(w);

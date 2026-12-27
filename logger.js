@@ -71,8 +71,8 @@ const stmtCache = new Map();
 // `node:internal/modules/package_json_reader:301`——真正的原因（找不到哪个包）被彻底丢掉。
 // 现在的顺序：① 真正的错误行（`XxxError [CODE]: 原因`）→ ② 第一个既非栈帧、也非源码定位、也非噪声的行
 // → ③ 退回旧行为（首行）。这样普通错误（无 "Error:" 前缀的人话）行为不变，崩溃报告才被纠正。
-const SOURCE_LOCATION_RE = /^(?:[A-Za-z]:[\\/][^\s:]+|node:internal[\\/][^\s:]+|file:\/\/\S+|[^\s:\\/]+\.(?:c|m)?js):\d+(?::\d+)?$/;
-const ERROR_SUMMARY_RE = /(?:^|\s)[A-Za-z_$][\w$.]*Error(?:\s*\[[A-Za-z0-9_]+\])?\s*:\s*\S/;
+const SOURCE_LOCATION_RE = /^(?:node:[a-z_]+[\\/][^\s:]+:\d+(?::\d+)?|node:[a-z_]+:\d+(?::\d+)?|[A-Za-z]:[\\/][^\s:]+:\d+(?::\d+)?|file:\/\/\S+|[^\s:\\/]+\.(?:c|m)?js:\d+(?::\d+)?)$/;
+const ERROR_SUMMARY_RE = /(?:^|\s)(?:[A-Za-z_$][\w$.]*)?Error(?:\s*\[[A-Za-z0-9_]+\])?\s*:\s*\S/;
 
 export function readableErrorMessage(err, fallback = '未知错误') {
   const text = String(err?.message || err || '').trim();
@@ -180,7 +180,7 @@ function errorFrames(error) {
     const f = parseFrameLine(lines[i]);
     if (f) { frame = f; break; }
   }
-  return { frame, stackText: stackText.slice(0, 16000) };
+  return { frame, stackText };
 }
 
 // ---------- 文件日志（滚动 JSONL） ----------
@@ -279,32 +279,149 @@ function consoleEcho(record, where) {
  *   · 只改**看起来像凭证**的值，其余原样保留（日志的可诊断性优先）；
  *   · 递归但**有深度上限**，避免把大对象走成性能问题。
  */
-const SECRET_KEY_RE = /(api[_-]?key|apikey|token|bearer|authorization|secret|password|passwd|credential|cookie)/i;
-const SECRET_VALUE_RE = /\b(sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{16,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.)/g;
+const SECRET_KEY_RE = /(api[_-]?key|apikey|x-novel-agent-token|agent[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|token|bearer|authorization|secret|password|passwd|credential|cookie)/i;
+// 用量统计字段（prompt_tokens 等）不是凭证，保持可诊断。
+const SAFE_TOKEN_METRIC_RE = /(prompt|completion|total|input|output|reasoning|cache|cached|usage)[_-]?tokens?|tokens?[_-]?(used|count|prompt|completion|total|in|out|input|output)/i;
+const SECRET_VALUE_RE = /\b(sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{16,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.|xox[baprs]-[A-Za-z0-9-]{10,})/g;
+const QUOTED_SECRET_RE = /(("[^"]*"|'[^']*')\s*:\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')/g;
+const PAIR_SECRET_RE = /((?<![A-Za-z0-9_-])(?:api[_-]?key|apikey|x-novel-agent-token|agent[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|token|authorization|secret|password|passwd|credential|cookie)(?![A-Za-z0-9_-])\s*[:=]\s*)([^\s"'&,;}\]]+)/gi;
 export const REDACTED = '[REDACTED]';
-export function redactText(v) {
-  const s = String(v == null ? '' : v);
-  return s.replace(SECRET_VALUE_RE, REDACTED);
+export function isSecretKey(key) {
+  const k = String(key || '');
+  if (!k || !SECRET_KEY_RE.test(k)) return false;
+  return !SAFE_TOKEN_METRIC_RE.test(k);
 }
-export function redactValue(v, key = '', depth = 0) {
-  if (v == null) return v;
-  if (typeof v === 'string') {
-    if (SECRET_KEY_RE.test(key) && v) return REDACTED;
-    return redactText(v);
+export function redactText(v) {
+  let s = String(v == null ? '' : v);
+  const secretPayloads = [];
+  const rememberPayload = (raw) => {
+    const val = String(raw == null ? '' : raw).trim();
+    if (val.length >= 6 && !/\s/.test(val) && val !== REDACTED && !val.includes(REDACTED)
+      && !['undefined', 'null', 'true', 'false', 'bearer'].includes(val.toLowerCase())) {
+      secretPayloads.push(val);
+    }
+  };
+  s = s.replace(SECRET_VALUE_RE, (m) => {
+    rememberPayload(m);
+    // 同一凭证的前缀/主体若在同一段文本里单独出现一次，也一并遮蔽。
+    if (m.startsWith('sk-')) rememberPayload(m.slice(3));
+    return REDACTED;
+  });
+  s = s.replace(/\bBearer\s+([A-Za-z0-9._~+/=-]+)/gi, (m, token) => {
+    rememberPayload(token);
+    if (token.startsWith('sk-')) rememberPayload(token.slice(3));
+    return `Bearer ${REDACTED}`;
+  });
+  // JSON 形态的敏感键（"api_key":"..."）按字段名遮蔽整个值。
+  s = s.replace(QUOTED_SECRET_RE, (m, pre, rawKey, val) => {
+    const key = String(rawKey || '').slice(1, -1);
+    if (!isSecretKey(key)) return m;
+    const q = val[0];
+    rememberPayload(val.slice(1, -1));
+    return `${pre}${q}${REDACTED}${q}`;
+  });
+  // 文本/表单形态：api_key=... / password: ... / token=...
+  s = s.replace(PAIR_SECRET_RE, (m, pre, value) => {
+    // 已经是脱敏占位（例如查询回显二次脱敏）时原样保留，避免把 [REDACTED] 再切坏。
+    if (String(value).startsWith('[REDACTED')) return m;
+    if (value !== 'Bearer') rememberPayload(value);
+    return `${pre}${REDACTED}`;
+  });
+  // 上述匹配到的凭证值（或其 sk- 主体）若在同一段文本中再次出现，也一并遮蔽。
+  for (const payload of new Set(secretPayloads)) {
+    if (!payload || payload === REDACTED) continue;
+    s = s.split(payload).join(REDACTED);
   }
-  if (typeof v === 'number' || typeof v === 'boolean') return v;
-  if (depth >= 4) return '[depth-limit]';
-  if (Array.isArray(v)) return v.slice(0, 50).map((x) => redactValue(x, key, depth + 1));
-  if (typeof v === 'object') {
-    const out = {};
-    for (const [k, val] of Object.entries(v)) out[k] = redactValue(val, k, depth + 1);
+  return s;
+}
+function clipText(s, max) {
+  const text = String(s == null ? '' : s);
+  return text.length > max ? text.slice(0, max) + '…' : text;
+}
+// 超长普通字符串不再保留前 N 字预览：先脱敏，若仍超长就只留长度摘要（NS-013）。
+const MAX_CONTEXT_STRING_CHARS = 2000;
+function boundContextString(raw) {
+  const s = String(raw == null ? '' : raw);
+  const redacted = redactText(s);
+  if (redacted.length <= MAX_CONTEXT_STRING_CHARS) return redacted;
+  return `[truncated ${s.length} chars]`;
+}
+export function redactValue(v, key = '', depth = 0, seen = null) {
+  if (v == null) return v;
+  const secretField = isSecretKey(key);
+  if (typeof v === 'string') {
+    if (secretField && v) return REDACTED;
+    return boundContextString(v);
+  }
+  if (typeof v === 'number' || typeof v === 'boolean') {
+    return secretField ? REDACTED : v;
+  }
+  if (typeof v === 'bigint') return secretField ? REDACTED : String(v);
+  if (typeof v === 'function' || typeof v === 'symbol') return `[${typeof v}]`;
+  if (v instanceof Error) {
+    if (secretField) return REDACTED;
+    const out = {
+      name: clipText(redactText(v.name || 'Error'), 200),
+      message: clipText(redactText(v.message || ''), 4000),
+    };
+    if (v.code !== undefined) out.code = clipText(redactText(String(v.code)), 200);
+    if (v.stack) out.stack = clipText(redactText(v.stack), 16000);
     return out;
   }
-  return redactText(v);
+  if (secretField) return REDACTED; // 敏感键下的对象/数组整体遮蔽，不再递归泄漏内部值
+  if (depth >= 6) return '[depth-limit]';
+  const set = seen || new WeakSet();
+  if (set.has(v)) return '[Circular]';
+  set.add(v);
+  try {
+    if (Array.isArray(v)) return v.slice(0, 50).map((x) => redactValue(x, key, depth + 1, set));
+    if (v instanceof Date) return Number.isNaN(v.getTime()) ? 'Invalid Date' : v.toISOString();
+    if (v instanceof Map) {
+      const out = {};
+      let n = 0;
+      for (const [k, val] of v) {
+        if (n++ >= 100) { out.__truncated_keys = true; break; }
+        out[String(k)] = redactValue(val, String(k), depth + 1, set);
+      }
+      return out;
+    }
+    if (v instanceof Set) return [...v].slice(0, 50).map((x) => redactValue(x, key, depth + 1, set));
+    const out = {};
+    let n = 0;
+    for (const [k, val] of Object.entries(v)) {
+      if (n++ >= 100) { out.__truncated_keys = true; break; }
+      out[k] = redactValue(val, k, depth + 1, set);
+    }
+    return out;
+  } finally {
+    set.delete(v);
+  }
 }
 export function redactContext(context) {
   if (!context || typeof context !== 'object') return context || {};
-  return redactValue(context, '', 0);
+  try { return redactValue(context, '', 0); } catch (_) { return {}; }
+}
+
+/**
+ * 入口先对结构化值脱敏，再限长序列化（NS-013）。
+ * 旧入口 `/api/logs` 先 `JSON.stringify(ctx).slice(...)` 成 preview 字符串，后续按字段名
+ * 脱敏时已经丢失结构，超长 context 里的敏感字段会原样落盘。这里保证超限裁剪只发生在脱敏后。
+ */
+export function sanitizeLogContext(context, { maxChars = 8000 } = {}) {
+  const clean = redactContext(context);
+  let json;
+  try { json = JSON.stringify(clean); } catch (_) { json = '{}'; }
+  if (!json) json = '{}';
+  if (json.length <= maxChars) return clean;
+  // JSON 字符串转义会放大长度（引号/反斜杠），逐步收缩直到整个返回对象也不超过 maxChars。
+  let keep = Math.max(0, maxChars - 120);
+  for (let i = 0; i < 24; i++) {
+    const out = { truncated: true, preview: redactText(json.slice(0, keep)) };
+    if (JSON.stringify(out).length <= maxChars) return out;
+    if (keep <= 0) break;
+    keep = Math.floor(keep * 0.8);
+  }
+  return { truncated: true, preview: '' };
 }
 
 export function log(entry = {}) {
@@ -313,7 +430,7 @@ export function log(entry = {}) {
     const layer = LAYERS.includes(entry.layer) ? entry.layer : 'server';
     const kind = String(entry.kind || 'event').slice(0, 40);
     const message = redactText(String(entry.message ?? '')).slice(0, 4000);
-    const context = redactContext((entry.context && typeof entry.context === 'object') ? entry.context : {});
+    const context = sanitizeLogContext((entry.context && typeof entry.context === 'object') ? entry.context : {}, { maxChars: 8000 });
 
     // 防刷屏：同 layer+kind+message 在 dedup 窗口内只记第一条。
     const dedupKey = `${layer}|${level}|${kind}|${message.slice(0, 160)}`;
@@ -333,18 +450,27 @@ export function log(entry = {}) {
     let codeFunc = '';
     let stackText = '';
     if (entry.remote) {
-      codeFile = String(entry.code_file || '').slice(0, 2000);
+      // 先脱敏再限长：先 slice 可能把凭证模式截断成无法匹配的片段。
+      codeFile = redactText(String(entry.code_file || '')).slice(0, 2000);
       codeLine = Number.isInteger(Number(entry.code_line)) ? Number(entry.code_line) : null;
-      codeFunc = String(entry.code_func || '').slice(0, 200);
-      stackText = String(entry.stack || '').slice(0, 16000);
+      codeFunc = redactText(String(entry.code_func || '')).slice(0, 200);
+      stackText = redactText(String(entry.stack || '')).slice(0, 16000);
     } else if (entry.error) {
       const { frame, stackText: st } = errorFrames(entry.error);
-      if (frame) { codeFile = frame.file; codeLine = frame.line; codeFunc = frame.func; }
-      stackText = st;
+      if (frame) {
+        codeFile = redactText(frame.file).slice(0, 2000);
+        codeLine = frame.line;
+        codeFunc = redactText(frame.func).slice(0, 200);
+      }
+      stackText = redactText(st).slice(0, 16000);
     } else if (level === 'warn' || level === 'slow' || level === 'error') {
       // 仅 warn/slow/error 解析调用栈；高频 info/debug 省去 new Error().stack 的开销。
       const caller = captureCaller();
-      if (caller) { codeFile = caller.file; codeLine = caller.line; codeFunc = caller.func; }
+      if (caller) {
+        codeFile = redactText(caller.file).slice(0, 2000);
+        codeLine = caller.line;
+        codeFunc = redactText(caller.func).slice(0, 200);
+      }
     }
 
     const record = {
@@ -569,18 +695,19 @@ export function queryLogs({ level = '', layer = '', kind = '', q = '', limit = 1
   let total = 0;
   for (const r of statsRows) { byLevel[r.level] = r.c; total += r.c; }
 
+  // 查询回显也走同一份脱敏/限长：历史行（修复前落库）或外部写入的栈/上下文也不会原样回显。
   const entries = rows.map((r) => ({
     id: r.id,
     ts: r.ts,
     layer: r.layer,
     level: r.level,
     kind: r.kind,
-    message: r.message,
-    code_file: r.code_file,
+    message: redactText(r.message).slice(0, 4000),
+    code_file: redactText(r.code_file).slice(0, 2000),
     code_line: r.code_line,
-    code_func: r.code_func,
-    stack: r.stack,
-    context: parseContext(r.context)
+    code_func: redactText(r.code_func).slice(0, 200),
+    stack: redactText(r.stack).slice(0, 16000),
+    context: sanitizeLogContext(parseContext(r.context), { maxChars: 8000 })
   }));
   return { entries, stats: { total, by_level: byLevel } };
 }
@@ -626,7 +753,13 @@ function migrateAiErrorLogs() {
         error_code: row.error_code || '',
         migrated: true
       };
-      insert?.run(normalizeTs(row.created_at), String(row.message || '').slice(0, 4000), String(row.stack || '').slice(0, 16000), JSON.stringify(context), key);
+      insert?.run(
+        normalizeTs(row.created_at),
+        redactText(String(row.message || '')).slice(0, 4000),
+        redactText(String(row.stack || '')).slice(0, 16000),
+        safeStringify(sanitizeLogContext(context, { maxChars: 8000 }), 8000),
+        key
+      );
     }
     logDb.prepare("INSERT INTO app_settings (key, value) VALUES ('ai_errors_migrated', '1') ON CONFLICT(key) DO UPDATE SET value = excluded.value").run();
   } catch (_) { /* 迁移失败不阻塞启动 */ }

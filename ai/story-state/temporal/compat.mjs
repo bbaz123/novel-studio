@@ -11,8 +11,10 @@
  */
 import { db } from '../../../db.js';
 import { characterViewsOf, relationViewsOf } from './projection.mjs';
+import { assertRestoreGenerationCurrent } from './restore-fence.mjs';
 
 export function refreshCompatProjection({ workId, state, commitId = '' } = {}) {
+  assertRestoreGenerationCurrent(undefined, 'temporal.refreshCompatProjection');
   const w = Number(workId) || 0;
   if (!w || !state) return { ok: false, reason: '缺少作品或状态' };
   const now = new Date().toISOString();

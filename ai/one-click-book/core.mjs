@@ -8,6 +8,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
+import { prepareChapter } from './export/chapter-headings.mjs'
 
 // ── 状态机（方案 §2.1 核心状态）──────────────────────────────────────────────
 export const STATES = [
@@ -616,8 +617,12 @@ export function impactGraph({ chapterId, chapters }) {
 
 // ── 导出（BOOK-BASE-007 / AC-12）────────────────────────────────────────────
 export function buildMarkdown({ title, chapters }) {
-  const body = chapters.map((chapter) => chapter.text.trim()).join('\n\n')
-  return `# ${title}\n\n## 目录\n\n${chapters.map((c, i) => `${i + 1}. ${c.title}`).join('\n')}\n\n${body}\n`
+  // 章题与正文开头去重统一走 chapter-headings（F016）：目录与正文 `## 章题` 同题，
+  // 每章恰好一次；不再把正文里 `# 题名` 原样留作正文，也不在题名已带章号时再叠一次。
+  const entries = chapters.map((chapter, index) => prepareChapter(chapter, index + 1))
+  const toc = entries.map(({ heading }, index) => `${index + 1}. ${heading}`).join('\n')
+  const body = entries.map(({ heading, body: chapterBody }) => `## ${heading}\n\n${chapterBody}`).join('\n\n')
+  return `# ${title}\n\n## 目录\n\n${toc}\n\n${body}\n`
 }
 
 export function exportBook({ bookDir, title, chapters, approvals, secretHits }) {

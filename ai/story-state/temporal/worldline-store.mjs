@@ -12,10 +12,12 @@ import { db } from '../../../db.js';
 import { prep } from './stmt.mjs';
 import { hashJson, sha16 } from './schema.mjs';
 import { ensureOrderVersion, getOrderVersion } from './order.mjs';
+import { assertRestoreGenerationCurrent } from './restore-fence.mjs';
 
 const now = () => new Date().toISOString();
 
 export function ensureMainWorldline(workId) {
+  assertRestoreGenerationCurrent(undefined, 'temporal.ensureMainWorldline');
   const w = Number(workId) || 0;
   const existing = prep("SELECT * FROM story_worldlines WHERE work_id = ? AND kind = 'main' AND status = 'open'").get(w);
   if (existing) return existing;
@@ -56,16 +58,50 @@ export function manifestOf(commit) {
   };
 }
 
-/** 主世界线当前提交（必要时创建 genesis：空清单 + 当前章序版本）。 */
+/**
+ * 主世界线当前提交（必要时创建 genesis：空清单 + 当前章序版本）。
+ *
+ * 章序同步（根因修复）：章节增删/重排后 `ensureOrderVersion` 会产生新章序版本，但历史实现里
+ * HEAD 提交仍引用旧章序（例如作品创建时是空章序、之后一键成书才插入 240 章）。此后 `stateBefore`
+ * 在新章节上返回 `chapter_not_in_order`（ok:false），时态分析上下文报「章前状态不可用」，分析任务
+ * 永远失败，也就永远不会产生“确认”来把 HEAD 推进到新章序 → 死锁。
+ * 这里在 HEAD 提交的章序版本落后于当前真实章序时，建一个只更新 `order_version_id` 的子提交
+ * （清单里的章节绑定与 initial_binding_id 原样继承）并 CAS 推进 HEAD；旧提交保留原章序供历史查询。
+ */
 export function ensureMainCommit(workId) {
-  const wl = ensureMainWorldline(workId);
-  if (wl.head_commit_id) return getCommit(wl.head_commit_id);
-  const order = ensureOrderVersion(workId);
+  assertRestoreGenerationCurrent(undefined, 'temporal.ensureMainCommit');
+  const w = Number(workId) || 0;
+  const wl = ensureMainWorldline(w);
+  const order = ensureOrderVersion(w);
+  if (wl.head_commit_id) {
+    const head = getCommit(wl.head_commit_id);
+    if (!head) return null;
+    const m = manifestOf(head);
+    if (String(m.order_version_id || '') !== String(order.id)) {
+      const syncOnce = (parent) => commitManifest({
+        workId: w, worldlineId: wl.id, parentCommitId: parent.id,
+        orderVersionId: order.id, chapters: {},
+        note: `order_sync:${order.id}`, expectedHead: parent.id,
+      });
+      try {
+        return syncOnce(head).commit;
+      } catch (e) {
+        if (!e || e.code !== 'HEAD_CAS_MISMATCH') throw e;
+        // 并发：HEAD 已被别的提交推进。若新 HEAD 已是目标章序直接返回，否则在其上再同步一次。
+        const freshWl = getWorldline(wl.id);
+        const fresh = freshWl && freshWl.head_commit_id ? getCommit(freshWl.head_commit_id) : null;
+        if (fresh && String(manifestOf(fresh).order_version_id || '') === String(order.id)) return fresh;
+        if (fresh) return syncOnce(fresh).commit;
+        return head;
+      }
+    }
+    return head;
+  }
   const manifest = { version: 1, order_version_id: order.id, chapters: {} };
   const manifestHash = hashJson(manifest);
   const id = 'cmt_' + sha16(`${wl.id}|genesis|${order.id}`);
   prep(`INSERT OR IGNORE INTO story_commits (id, work_id, worldline_id, parent_commit_id, order_version_id, manifest_json, manifest_hash, note, created_at)
-    VALUES (?, ?, ?, NULL, ?, ?, ?, 'genesis', ?)`).run(id, Number(workId) || 0, wl.id, order.id, JSON.stringify(manifest), manifestHash, now());
+    VALUES (?, ?, ?, NULL, ?, ?, ?, 'genesis', ?)`).run(id, w, wl.id, order.id, JSON.stringify(manifest), manifestHash, now());
   prep('UPDATE story_worldlines SET head_commit_id = ? WHERE id = ?').run(id, wl.id);
   return getCommit(id);
 }
@@ -75,6 +111,7 @@ export function ensureMainCommit(workId) {
  * @returns {{commit: object, manifest: object}}
  */
 export function commitManifest({ workId, worldlineId, parentCommitId, orderVersionId = null, chapters, initialBindingId = undefined, note = '', expectedHead = null } = {}) {
+  assertRestoreGenerationCurrent(undefined, 'temporal.commitManifest');
   const wl = getWorldline(worldlineId);
   if (!wl) throw new Error('WORLDLINE_NOT_FOUND');
   if (Number(wl.work_id) !== (Number(workId) || 0)) throw new Error('WORLDLINE_WORK_MISMATCH');

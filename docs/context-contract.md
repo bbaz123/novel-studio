@@ -503,3 +503,25 @@ node scripts/test-one-click-book-ai-http.mjs # E20：手工路径短契约 200�
 - 证据：`tests/temporal/12-context-temporal.test.mjs` 的 C1c——12 条长剧情线把 story_state 推过
   cap 2400（manifest `truncated:true`）后，契约标记与人物弧标记仍在 `assembled`，且契约索引小于
   后续状态段索引。
+
+---
+
+## 十、一键成书优化（2026-12-22）：窗口选条、corpus 扩展与事实块
+
+> 本节是 2026-12-22《时光秘境》一键成书优化的上下文相关增量。**不改层数/层序/cap/预算/下限**（`ai/context/layers.mjs` 与 §二/§三 数字全部不变；`test-host-contract`/`verify-layer-constants` 仍绿）；只改「层里选哪些条」与「OCB 提示词顶部的固定块」。
+
+### 10.1 事件层与伏笔层的选条（`layer id` 不变，cap 不变）
+
+- **events（30 条 × 200 字）**：原先纯取最近 30 条 → 早先写入的规则/关键承诺会被挤出窗口（本次 run 的 canon `world_entry`/早期规则事件即因此失效）。现在 `selectContextEvents` = **最近 12 条 + 按「未闭合承诺 / 规则句（`RULE_FACT_KEYWORDS` 等）/ 与本章材料（title/summary/goal/blueprint 等 corpus）相关度」打分补齐到 30 条**，仍按原时间序输出。`buildNovelContext` 的 `allEventsRaw` 上限 500（取候选池），排序用 `julianday(created_at)`。
+- **foreshadows（20 条 × 160 字）**：`listOpenForeshadowEvents(workId, 240)` 取全量未闭合伏笔，`selectOpenForeshadowEvents` = **最近 10 + 最早 10 条开篇承诺**（不足互相补足）；早先被 200 事件窗口截断的开篇伏笔（如《时光秘境》ch1 的 #2103/#2104）回到上下文。
+- **时间格式**：`story_events.created_at` 统一 ISO 8601（`isoEventCreatedAt`/`normalizeStoryEventTimestamps`，canon 应用后与 server 启动时幂等归一，只改格式不改时刻）——避免空格格式与 `T` 格式在字符串排序下错乱。
+- **world/terms/角色命中 corpus（`pickWorldEntries` / `pickTerms` / 角色名命中）**：在原作品 title/description、本章 title/summary/已写正文、上一章 title/summary 之外，**补入本章蓝图 JSON 与 `run.plan` 当前章目标**（`goal / must_include / hook / title`；`castPlanCorpus` 同步）——否则新章几乎无词条可命中。`world_entries.keywords` 为空的历史行在**读取时**按 `suggestWorldEntryKeywords` 从标题/内容派生（与写入同源，不改库）。
+- **大纲层无 goal 收窄**：`ocbAutopilotBuildContext` 能定位到本章 `planEntry` 就传 `chapterPlan`（不再以 goal 非空为前提）；`buildNovelContext` 的 `renderPlanScopedOutline` 对无 goal 章也收窄为 当前线摘要 + 章节前后各 1 章（回落章摘要），不再注入全量 240 章（24,000+ 字被 2800 cap 截成前 30 + 最近 40 的旧行为）。未传 `chapterPlan` 的调用（非 OCB 路径）输出逐字节不变。
+
+### 10.2 事实块 `factBlock`（OCB 提示词级固定块，不是上下文层）
+
+- **位置**：`ai/one-click-book/autopilot/engine.mjs` 的 `buildBlueprintPrompt` / `buildProsePrompt` / `buildRepairPrompt` / `buildProposalPrompt`（以及 `buildDshProseRepairPrompt`）——作为独立参数 `factBlock` 插入，位于 `contextText.slice(0,26000)` **之前**、与 `mandatory` 同区，**不经过**上下文装配器的层 cap/预算收缩，也不会被 `slice(0,26000)` 截掉。
+- **来源与上限**：`formatFactBlock(entries, { maxChars: 1200, chapterId })`（`ai/one-click-book/autopilot/fact-ledger.mjs`，只含 `effective` 条目；硬上限 1200 字，可传 800；超预算追加「另有 N 条已省略」）。结构：物件（数量/位置/持有者/字数/笔锋…）、规则（触发→效果）、称法（正名/别名）、承诺、空间。
+- **不在上下文层/预算里**：`ai/context/layers.mjs` 的 `LAYERS`、`TOTAL_BUDGET`、`FLOOR`、`computeFloor` **均未改动**（15 层/26,000 预算/§三 下限数字逐值不变）；事实块是 OCB 引擎在 prompt 顶部额外携带的**固定块**（计入模型调用成本但不占上下文 26,000 字装配预算）。
+- **缺省兼容**：`loadFactLedger` 未接线或账本为空时 `factBlock = ''`，各提示词输出与旧调用**逐字节相同**（旧 sha 冻结断言只在 P0-2 生成端硬约束处有意更新并写明理由）；`trimmed_layers` / `CONTEXT` 审计字段（`sources` 读 `sourceId`、`layer_sources` 逐层 `sourceIds/bodyLength/emitted/dropped/truncated`）由宿主返回，见 `docs/one-click-book/ai-mode.md` §五「上下文 / canon / 状态接线」。
+- **提交前核对**：`checkFactsAgainstLedger` 在门禁阶段对正文做确定性核对（`FACT_LEDGER_CONFLICT`），事实账本本身同事务落 `ocb_fact_ledger`（见 ai-mode.md §五）。

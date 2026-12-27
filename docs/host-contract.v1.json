@@ -1,7 +1,7 @@
 {
   "$comment": "Host Contract 的可机读契约面（由真实代码导出，不是手抄）。任何字段的变化都必须走主体变更流程：改代码 → 改本文件 → 改 docs/host-contract.md → 跑 .p1-baseline/test-host-contract.mjs。",
-  "host_contract": "1.24.0",
-  "frozen_at": "2026-12-16",
+  "host_contract": "1.25.0",
+  "frozen_at": "2026-12-22",
   "host": {
     "service": "novel-studio",
     "engine": "novel-core",
@@ -570,6 +570,7 @@
       "novel_index_style",
       "novel_index_threads",
       "novel_index_world",
+      "ocb_fact_ledger",
       "ov_projection_audit",
       "plotline_characters",
       "plotline_events",
@@ -720,6 +721,9 @@
     "tables_added_in_v1_23": [
       "character_arcs",
       "plotline_events"
+    ],
+    "tables_added_in_v1_25": [
+      "ocb_fact_ledger"
     ]
   },
   "plugin_adapter": {
@@ -1027,6 +1031,11 @@
       "version": "1.24.0",
       "frozen_at": "2026-12-16",
       "note": "附加式：AI 味检测与改写复核。新增只读端点 POST /api/novel/ai_flavor（work_id + 可选 chapter_id/text/compare_text/skip_dialogue；确定性、零模型调用、不写库）与模型工具 novel_ai_flavor（action=detect|revise；只读）。检测汇总红线词句（scanAgainstRedlines）+ 作者已启用的确定性编辑诊断（scanEditing，abilities 只读作者现有 selection、不接受请求体覆盖）+ 与能力开关无关的结构测量（narrativeStyleDiagnosis），并附语义复核清单（policy_rule_id 挂回 ai/writing/policy.mjs）；compare_text 给出前后红线/诊断减少·新增·残留项、结构测量差值、数字/编号锁检查。不新增上下文层、表或字段；默认生成路径与既有端点/工具语义不变。"
+    },
+    {
+      "version": "1.25.0",
+      "frozen_at": "2026-12-22",
+      "note": "附加式：一键成书事实账本（P0-1）。新增表 ocb_fact_ledger（work_id/run_id 归属；entry_id/kind/subject/attribute/value_json/chapter_id/evidence_quote/evidence_offset/status/updated_at/created_at；三索引含 UNIQUE(work_id, run_id, entry_id, chapter_id, evidence_quote, value_json, status)），由 db.js 的 CREATE TABLE IF NOT EXISTS 检查式迁移建立；只增不改既有表/上下文层/端点/工具面，默认生成路径与既有 CRUD 语义不变。"
     }
   ]
 }

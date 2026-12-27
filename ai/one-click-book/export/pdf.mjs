@@ -17,6 +17,7 @@ import path from 'node:path'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
 import { escapeXml } from './zip.mjs'
+import { prepareChapter } from './chapter-headings.mjs'
 
 // 内置候选只写死盘符路径；`NOVELSTUDIO_EDGE_PATH` 在**每次调用时**读取，
 // 而不是模块加载时快照——否则运行中改环境变量（测试、换浏览器路径）永远不生效。
@@ -59,14 +60,17 @@ export function edgeIdentity(edgePath) {
 }
 
 export function buildPrintHtml({ title, chapters, language = 'zh-CN' }) {
-  const body = chapters.map((chapter) => {
-    const paragraphs = String(chapter.text)
+  const body = chapters.map((chapter, index) => {
+    // 章题与正文开头去重统一走 chapter-headings：每章只留一个 h2 章题；
+    // 正文不再自己删 `#` 行——只移除开头那一行重复章题。
+    const { heading, body: chapterBody } = prepareChapter(chapter, index + 1)
+    const paragraphs = chapterBody
       .split('\n')
-      .map((line) => line.replace(/^#+\s*/, '').trim())
+      .map((line) => line.trim())
       .filter(Boolean)
       .map((line) => `<p>${escapeXml(line)}</p>`)
       .join('')
-    return `<section><h2>${escapeXml(chapter.title)}</h2>${paragraphs}</section>`
+    return `<section><h2>${escapeXml(heading)}</h2>${paragraphs}</section>`
   }).join('')
   return `<!DOCTYPE html><html lang="${escapeXml(language)}"><head><meta charset="utf-8"><title>${escapeXml(title)}</title>
 <style>
@@ -84,21 +88,30 @@ function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 }
 
-/** 实测：Edge 退出码 0 时 PDF 仍可能尚未落盘；必须同步轮询到大小稳定。 */
-function waitForStableFile(file, timeoutMs = 30_000) {
-  const deadline = Date.now() + timeoutMs
+/**
+ * 等 PDF 文件出现并落盘稳定（NS-029）：Edge 启动器进程退出 ≠ 渲染完成，渲染子进程会在父进程退出后
+ * 数百毫秒才写出文件；必须先等到文件出现，再确认连续两次轮询大小不变，而不是立即判定失败。
+ * @returns {{ok: boolean, seen: boolean}}
+ */
+function waitForStablePdf(file, waitMs) {
+  const deadline = Date.now() + Math.max(0, waitMs)
   let last = -1
-  while (Date.now() < deadline) {
+  let seen = false
+  while (true) {
     try {
       const size = fs.statSync(file).size
-      if (size > 0 && size === last) return true
-      last = size
+      if (size > 0) {
+        seen = true
+        if (size === last) return { ok: true, seen: true }
+        last = size
+      }
     } catch {
       last = -1
     }
-    sleepSync(200)
+    const left = deadline - Date.now()
+    if (left <= 0) return { ok: false, seen }
+    sleepSync(Math.min(200, left))
   }
-  return false
 }
 
 export const PDF_RENDER_TIMEOUT_DEFAULT_MS = 45_000
@@ -113,6 +126,77 @@ export function pdfRenderTimeoutMs(env = process.env) {
   const raw = Number(env.NOVELSTUDIO_PDF_RENDER_TIMEOUT_MS)
   if (!Number.isFinite(raw) || raw <= 0) return PDF_RENDER_TIMEOUT_DEFAULT_MS
   return Math.min(300_000, Math.max(5_000, Math.round(raw)))
+}
+
+/**
+ * PDF 不可用/失败的约定错误码集合：这些错误都表示“本次 PDF 产物没有产出”
+ * （Edge 缺失或关闭 / 启动失败 / 超时 / 输出非法）。导出入口应把它们如实记进 unsupported
+ * （带 reason + detail），而不是让 md/txt/docx/epub 一起失败——PDF 本就是“视 Edge 能力”的可选格式。
+ * 注意：这不是把失败说成成功——没有 pdf 产物、unsupported 里明确写了原因。
+ */
+const PDF_UNAVAILABLE_CODES = Object.freeze(new Set(['UNSUPPORTED_EXPORT', 'PDF_RENDER_TIMEOUT', 'PDF_RENDER_FAILED', 'PDF_INVALID']))
+export function isPdfUnavailableError(error) {
+  return Boolean(error) && PDF_UNAVAILABLE_CODES.has(String(error.code || ''))
+}
+
+const PDF_LOCK_DIR_NAME = '.pdf-render.lock'
+const PDF_LOCK_STALE_MS = 5 * 60 * 1000
+/** 陈旧锁（上次渲染崩溃遗留，超过 5 分钟）视为可回收；活跃锁直接让本次 PDF 降级，避免多实例争用。 */
+function acquirePdfRenderLock(absWorkDir) {
+  const lockDir = path.join(absWorkDir, PDF_LOCK_DIR_NAME)
+  const release = () => {
+    try { fs.rmSync(lockDir, { recursive: true, force: true }) } catch { /* 清理失败不影响结果 */ }
+  }
+  const create = () => {
+    fs.mkdirSync(lockDir)
+    try { fs.writeFileSync(path.join(lockDir, 'owner.json'), JSON.stringify({ pid: process.pid, at: new Date().toISOString() })) } catch { /* 仅诊断用 */ }
+    return { ok: true, lockDir, release }
+  }
+  try {
+    return create()
+  } catch (e) {
+    if (e?.code !== 'EEXIST') return { ok: false, reason: `无法创建 PDF 渲染锁（${e?.code || e?.message || e}）：${lockDir}` }
+    let stale = false
+    try { stale = (Date.now() - fs.statSync(lockDir).mtimeMs) > PDF_LOCK_STALE_MS } catch { stale = false }
+    if (stale) {
+      try { fs.rmSync(lockDir, { recursive: true, force: true }) } catch { /* 交给下面的重试/失败判定 */ }
+      try { return create() } catch { /* 另一个渲染抢先拿锁 → 按忙碌处理 */ }
+    }
+    return {
+      ok: false,
+      reason: `已有另一个 PDF 渲染进行中（锁：${lockDir}）：为避免多实例/遗留无头 Edge 进程冲突，本次跳过 PDF，其它格式不受影响`,
+    }
+  }
+}
+
+/**
+ * 清理陈旧（> maxAgeMs，默认 30 分钟）的 ocb-edge-profile-* 临时目录（进程中途被杀遗留）。
+ * 只动自己的前缀、只删足够旧的目录；任何异常都忽略（清理是尽力而为，不影响渲染）。
+ */
+export function cleanupStaleEdgeProfiles({ tmpDir = os.tmpdir(), maxAgeMs = 30 * 60 * 1000, now = Date.now() } = {}) {
+  let removed = 0
+  try {
+    for (const name of fs.readdirSync(tmpDir)) {
+      if (!name.startsWith('ocb-edge-profile-')) continue
+      const target = path.join(tmpDir, name)
+      try {
+        const st = fs.statSync(target)
+        if (st.isDirectory() && now - st.mtimeMs > maxAgeMs) {
+          fs.rmSync(target, { recursive: true, force: true })
+          removed += 1
+        }
+      } catch { /* 单个目录清理失败不影响其它 */ }
+    }
+  } catch { /* tmpdir 不可读时跳过 */ }
+  return removed
+}
+
+/** Windows 上 spawnSync 超时只终止直接子进程；Edge 的渲染子进程树用 taskkill /T 一并清理，避免孤儿进程。 */
+function killProcessTree(pid) {
+  if (!pid || process.platform !== 'win32') return
+  try {
+    spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { timeout: 5000, stdio: 'ignore', windowsHide: true })
+  } catch { /* 清理失败不影响错误语义 */ }
 }
 
 /** @returns {{buffer: Buffer, tool_version: string}} */
@@ -133,6 +217,22 @@ export function renderPdf({ html, workDir, title = 'book', spawn = spawnSync }) 
   // 绝对路径是硬要求：相对路径会让 Edge “退出码 0 但没文件”（实测）。
   const absWorkDir = path.resolve(workDir)
   fs.mkdirSync(absWorkDir, { recursive: true })
+  // 渲染前做锁/进程冲突检查：同一 workDir 已有活跃渲染 → 本次 PDF 按不可用降级（不拖垮其它格式）。
+  const renderLock = acquirePdfRenderLock(absWorkDir)
+  if (!renderLock.ok) {
+    const err = new Error(renderLock.reason)
+    err.code = 'PDF_RENDER_FAILED'
+    throw err
+  }
+  try {
+    try { cleanupStaleEdgeProfiles() } catch { /* 尽力而为 */ }
+    return renderPdfLocked({ html, absWorkDir, title, spawn, edge })
+  } finally {
+    renderLock.release()
+  }
+}
+
+function renderPdfLocked({ html, absWorkDir, title = 'book', spawn = spawnSync, edge }) {
   const stamp = `${process.pid}-${Date.now()}`
   const htmlFile = path.join(absWorkDir, `print-${stamp}.html`)
   const pdfFile = path.join(absWorkDir, `print-${stamp}.pdf`)
@@ -148,35 +248,47 @@ export function renderPdf({ html, workDir, title = 'book', spawn = spawnSync }) 
     const startedAt = Date.now()
     // `spawn` 默认就是 spawnSync；只在测试里注入假浏览器（真实创建 --user-data-dir 后退出），
     // 用来验证失败路径对 Edge profile 目录的清理（NR-32）。
-    const result = spawn(edge, [
-      '--headless=new',
-      '--disable-gpu',
-      '--no-first-run',
-      '--no-default-browser-check',
-      '--no-pdf-header-footer',
-      `--user-data-dir=${profileDir}`,
-      `--print-to-pdf=${pdfFile}`,
-      pathToFileURL(htmlFile).href,
-    ], { timeout: timeoutMs, killSignal: 'SIGKILL', stdio: 'ignore', windowsHide: true })
+    let result
+    try {
+      result = spawn(edge, [
+        '--headless=new',
+        // 打印的是本进程生成的静态 HTML（所有动态文本已 escapeXml，无脚本/远程资源）；
+        // 受限会话里 Chromium 沙箱/插件 broker 不可用时无头打印会一直不产出文件，关闭浏览器沙箱才能正常退出。
+        '--no-sandbox',
+        '--disable-gpu',
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--no-pdf-header-footer',
+        `--user-data-dir=${profileDir}`,
+        `--print-to-pdf=${pdfFile}`,
+        pathToFileURL(htmlFile).href,
+      ], { timeout: timeoutMs, killSignal: 'SIGKILL', stdio: 'ignore', windowsHide: true })
+    } catch (e) {
+      const err = new Error(`Edge 启动失败：${e?.message || e}`)
+      err.code = 'PDF_RENDER_FAILED'
+      throw err
+    }
     const elapsed = Date.now() - startedAt
-    if (result.error && result.error.code === 'ETIMEDOUT') {
+    if (result?.error && result.error.code === 'ETIMEDOUT') {
+      killProcessTree(result.pid)
       const err = new Error(`Edge 打印超过 ${timeoutMs}ms 仍未产出 PDF（已终止）`)
       err.code = 'PDF_RENDER_TIMEOUT'
       throw err
     }
-    if (result.error) {
+    if (result?.error) {
       const err = new Error(`Edge 启动失败：${result.error.message || result.error}`)
       err.code = 'PDF_RENDER_FAILED'
       throw err
     }
-    if (!fs.existsSync(pdfFile)) {
-      const err = new Error(`Edge 已退出（exit ${result.status}${result.signal ? `/${result.signal}` : ''}，${elapsed}ms），没有产出 PDF`)
-      err.code = 'PDF_RENDER_FAILED'
-      throw err
-    }
-    // 进程已退出不等于文件已写完（实测"退出码 0 但 PDF 还在落盘"）：必须等大小稳定。
-    if (!waitForStableFile(pdfFile, Math.min(8000, timeoutMs))) {
-      const err = new Error('Edge 已退出，但 PDF 文件未落盘稳定')
+    // 启动器先退出 ≠ 失败（NS-029）：Edge 的渲染子进程可能在启动器退出后数百毫秒才写完 PDF。
+    // 在总超时内等文件出现并大小稳定；退出后等待窗口不超过 min(8s, 剩余总超时)。
+    const remaining = Math.max(0, timeoutMs - (Date.now() - startedAt))
+    const waitMs = Math.min(8000, remaining)
+    const settled = waitForStablePdf(pdfFile, waitMs)
+    if (!settled.ok) {
+      const why = settled.seen ? 'PDF 文件未落盘稳定' : '没有产出 PDF'
+      const exit = `${result?.status ?? 'null'}${result?.signal ? `/${result.signal}` : ''}`
+      const err = new Error(`Edge 已退出（exit ${exit}，${elapsed}ms），${why}（等待 ${waitMs}ms）`)
       err.code = 'PDF_RENDER_FAILED'
       throw err
     }

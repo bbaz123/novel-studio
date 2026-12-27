@@ -10,6 +10,7 @@ import { db } from '../../../db.js';
 import { prep } from './stmt.mjs';
 import { htmlToPlain } from '../../../text-utils.js';
 import { NORMALIZER_VERSION, hashJson, sha16 } from './schema.mjs';
+import { assertRestoreGenerationCurrent } from './restore-fence.mjs';
 
 const now = () => new Date().toISOString();
 
@@ -59,6 +60,7 @@ export function revisionsByIds(ids = [], { lite = false } = {}) {
  *   dedup=true 表示与最近一次修订内容完全一致（重复保存 / 无变化），未新增行。
  */
 export function recordRevision({ workId, chapterId, contentHtml, origin = {} } = {}) {
+  assertRestoreGenerationCurrent(undefined, 'temporal.recordRevision');
   const w = Number(workId) || 0;
   const c = Number(chapterId) || 0;
   if (!w || !c) throw new Error('recordRevision: 缺少 work_id 或 chapter_id');

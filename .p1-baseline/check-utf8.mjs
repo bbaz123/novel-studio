@@ -70,7 +70,10 @@ if (process.argv.includes('--self-test')) {
   const EXTS = ['.mjs', '.js', '.md', '.yml', '.yaml', '.json', '.ts', '.html', '.css', '.txt', '.ps1', '.cmd', '.bat'];
   // `.agents` 是本机多会话共存时的外部 worktree 根（`git ls-files .agents` 为空、被 .agents/worktrees/.gitignore 忽略）：
 // 里面的证据捕获文件是别的会话按字节留存的原始输出，不属于本仓库的文本资产，不该由本门禁判红。
-const SKIP = ['node_modules', '.git', '.agents', 'data', 'gate-data', 'stress-data', 'suite-data', '.rehearsal', '.verify', '.blind', '.exp-settings', '.revert-matrix'];
+// `.tmp-ocb-test`：一键成书旧离线套件（scripts/test-one-click-book.mjs）在仓库根生成的临时作品
+// 目录（可再生的测试数据；其中 ac01d/bad.md 是故意非 UTF-8 的「坏编码输入」夹具）。它不是本仓库
+// 的文本资产，作为测试副产物豁免——与 `.test-data-*` 同类，只是目录名固定。
+const SKIP = ['node_modules', '.git', '.agents', 'data', 'gate-data', 'stress-data', 'suite-data', '.rehearsal', '.verify', '.blind', '.exp-settings', '.revert-matrix', '.tmp-ocb-test'];
 
   let bad = 0, bomMissing = 0, total = 0;
   const walk = (dir) => {

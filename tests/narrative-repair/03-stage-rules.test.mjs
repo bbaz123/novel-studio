@@ -31,8 +31,11 @@ const blockFor = (stage, task = 'write') => buildEditingRuleBlock(sel, { task, s
     && base.stage === null && base.audit.stage === '(unspecified)'
     && base.audit.stage_variants_used.length === 0 && base.audit.base_fallbacks.length === 0,
     JSON.stringify({ stage: base.stage, variants: base.audit.stage_variants_used.length }));
+  // 2026-12-22（P2-1 判据单源化）：`ai/editing/rules.mjs` 的 scene-logic 补齐「同一时刻只有一个位置 /
+  // 物件清点·持有状态自洽」，规则文本有意变更 → EDITING_RULE_VERSION 1.5.0 → 1.5.1（能力 ID 与旧设置兼容不变）。
+  // 这是显式契约更新（不是弱化）：旧作者设置/旧报告仍可读（edit_abilities 字符串与能力 ID 未变）。
   check('E02-b', '能力 ID 与版本号仍是同一套（旧作者设置/旧报告可读）',
-    EDITING_RULE_VERSION === '1.5.0'
+    EDITING_RULE_VERSION === '1.5.1'
     && editingSelectionToSettings(resolveEditingSelection({ edit_rules_enabled: '1', edit_abilities: 'fiction-humanizer' })).edit_abilities === 'fiction-humanizer'
     && editingRuleCatalog().abilities.some((a) => a.id === 'fiction-humanizer' && a.default_enabled === false),
     EDITING_RULE_VERSION);

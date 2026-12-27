@@ -169,6 +169,13 @@
     const fallbackId = 'R-' + String(Number(index) + 1).padStart(4, '0');
     const idRaw = asString(f.id != null && f.id !== '' ? f.id : f.finding_id).trim();
     const type = asString(f.type).trim();
+    // 结构化判定字段（可选）：一键成书复审的 rule_id / span 在归一化后要保留，不能丢。
+    const ruleId = asString(f.rule_id != null && f.rule_id !== '' ? f.rule_id : f.ruleId).trim();
+    const spanRaw = f.span && typeof f.span === 'object' ? f.span : null;
+    const spanStart = spanRaw ? Number(spanRaw.start) : NaN;
+    const spanEnd = spanRaw ? Number(spanRaw.end) : NaN;
+    const span = Number.isFinite(spanStart) && Number.isFinite(spanEnd) && spanStart >= 0 && spanEnd >= spanStart
+      ? { start: Math.floor(spanStart), end: Math.floor(spanEnd) } : null;
     return {
       id: idRaw || fallbackId,
       id_generated: !idRaw,
@@ -181,6 +188,8 @@
       counterevidence: asString(f.counterevidence).trim(),
       evidence: normalizeEvidence(f.evidence),
       acceptance: normalizeAcceptance(f.acceptance),
+      rule_id: ruleId,
+      span,
       legacy: false,
     };
   }

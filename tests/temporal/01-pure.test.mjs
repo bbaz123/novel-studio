@@ -121,6 +121,70 @@ suite('temporal/01-pure', [
     db.prepare('UPDATE chapters SET position = ? WHERE id = ?').run(1, a);
     db.prepare('UPDATE chapters SET position = ? WHERE id = ?').run(2, b);
     assert.deepEqual(T.orderOfCommit(T.getCommit(commit.id)).chapters, [a, b], '旧提交仍按旧顺序');
-    void c;
+    // 章序同步（根因修复）：章节新增/重排后 ensureMainCommit 应把 HEAD 推进到引用新章序的提交；
+    // 否则新章节被判 chapter_not_in_order，时态分析永远失败「章前状态不可用」。
+    const synced = T.ensureMainCommit(workId);
+    assert.notEqual(synced.id, commit.id, '章序变化后 ensureMainCommit 应建立章序同步提交');
+    assert.deepEqual(T.orderOfCommit(synced).chapters, [c, a, b], '新 HEAD 按当前章序（position 0/1/2）');
+    assert.deepEqual(T.orderOfCommit(T.getCommit(commit.id)).chapters, [a, b], '旧提交仍按旧顺序（历史不被改写）');
+  }],
+  ['storyStateDiagnosis / analysisContext：状态层不静默为空、失败可诊断、绝不自动确认 binding', () => {
+    const now = new Date().toISOString();
+    db.prepare('INSERT INTO works (title, description, created_at, updated_at) VALUES (?, ?, ?, ?)').run('状态诊断', '测试', now, now);
+    const w = Number(db.prepare('SELECT id FROM works ORDER BY id DESC LIMIT 1').get().id);
+    db.prepare('INSERT INTO chapters (work_id, title, content, position, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)').run(w, '第1章', '<p>旧正文</p>', 0, now, now);
+    const c1 = Number(db.prepare('SELECT id FROM chapters ORDER BY id DESC LIMIT 1').get().id);
+    T.setTemporalConfig(w, { temporal_enabled: true, auto_analysis_enabled: false, repair_enabled: false });
+    // 章序同步：genesis → 当前章序
+    const head = T.ensureMainCommit(w);
+    assert.deepEqual(T.orderOfCommit(head).chapters, [c1]);
+    // 保存正文：recordContentSave 同步章序并建 pending 绑定；不得自动确认
+    const saved = T.recordContentSave({ workId: w, chapterId: c1, contentHtml: '<p>新的正文</p>', origin: { kind: 'test' } });
+    assert.equal(saved.recorded, true);
+    assert(saved.binding_id, '保存必须建立 pending 绑定');
+    const pendingBindings = T.listBindings(w, { chapterId: c1, limit: 20 });
+    assert(pendingBindings.length >= 1 && pendingBindings.every((b) => b.validity === 'pending'), '保存后只能是 pending，不得自动确认');
+    const diagPending = T.storyStateDiagnosis({ workId: w, chapterId: c1 });
+    assert.equal(diagPending.enabled, true);
+    assert.equal(diagPending.status, 'pending', `status=${diagPending.status} ${JSON.stringify(diagPending.warnings)}`);
+    assert(diagPending.warnings.some((x) => x.startsWith('story_state: pending')), JSON.stringify(diagPending.warnings));
+    assert(diagPending.facts.pending_bindings >= 1 && diagPending.facts.valid_bindings === 0, JSON.stringify(diagPending.facts));
+    // 分析失败可见：最近错误进告警，但 binding 仍保持 pending
+    const failed = T.finishAnalysis({ workId: w, chapterId: c1, bindingId: saved.binding_id, status: 'failed', error: '模型 500：测试失败' });
+    assert.equal(failed.ok, true);
+    const diagFailed = T.storyStateDiagnosis({ workId: w, chapterId: c1 });
+    assert.equal(diagFailed.status, 'pending');
+    assert(diagFailed.analysis_failed >= 1);
+    assert(diagFailed.warnings.join(' ').includes('模型 500'), JSON.stringify(diagFailed.warnings));
+    assert(T.listBindings(w, { chapterId: c1, limit: 20 }).every((b) => b.validity === 'pending'), '分析失败后仍保持 pending，不自动确认');
+    const ctx = T.analysisContext({ workId: w, chapterId: c1 });
+    assert.equal(ctx.ok, true);
+    assert.equal(ctx.trusted, true);
+    assert(Array.isArray(ctx.known.characters), '已知实体名随分析上下文提供');
+    // 章序里定位不到的坏章（父章属于另一作品 → 自己的章序里找不到）：analysisContext 给出可诊断 code/advisory
+    db.prepare('INSERT INTO works (title, created_at, updated_at) VALUES (?, ?, ?)').run('别家作品', now, now);
+    const wOther = Number(db.prepare('SELECT id FROM works ORDER BY id DESC LIMIT 1').get().id);
+    db.prepare('INSERT INTO chapters (work_id, title, content, position, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)').run(wOther, '别家章', '', 0, now, now);
+    const foreignParent = Number(db.prepare('SELECT id FROM chapters ORDER BY id DESC LIMIT 1').get().id);
+    db.prepare('INSERT INTO chapters (work_id, title, content, parent_id, position, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(w, '坏章', '<p>坏章正文</p>', foreignParent, 9, now, now);
+    const bad = Number(db.prepare('SELECT id FROM chapters ORDER BY id DESC LIMIT 1').get().id);
+    const savedBad = T.recordContentSave({ workId: w, chapterId: bad, contentHtml: '<p>坏章正文</p>', origin: { kind: 'test' } });
+    assert.equal(savedBad.recorded, true);
+    const badCtx = T.analysisContext({ workId: w, chapterId: bad });
+    assert.equal(badCtx.ok, false);
+    assert.equal(badCtx.code, 'chapter_not_in_order');
+    assert(String(badCtx.reason).includes('章前状态不可用'), `reason=${badCtx.reason}`);
+    assert(badCtx.diagnosis && badCtx.diagnosis.code === 'chapter_not_in_order');
+    assert(String(badCtx.diagnosis.advisory).includes('不会自动确认'));
+    assert(T.listBindings(w, { chapterId: bad, limit: 20 }).every((b) => b.validity === 'pending'), '失败诊断不得自动确认绑定');
+    const diagBad = T.storyStateDiagnosis({ workId: w, chapterId: bad });
+    assert.equal(diagBad.status, 'failed');
+    assert(diagBad.warnings.some((x) => x.includes('chapter_not_in_order')), JSON.stringify(diagBad.warnings));
+    // 未开启作品：诊断如实 disabled
+    db.prepare('INSERT INTO works (title, created_at, updated_at) VALUES (?, ?, ?)').run('未开启作品', now, now);
+    const wOff = Number(db.prepare('SELECT id FROM works ORDER BY id DESC LIMIT 1').get().id);
+    const diagOff = T.storyStateDiagnosis({ workId: wOff });
+    assert.equal(diagOff.enabled, false);
+    assert.equal(diagOff.status, 'disabled');
   }],
 ]);

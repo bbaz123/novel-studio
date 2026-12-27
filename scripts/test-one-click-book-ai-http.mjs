@@ -20,6 +20,8 @@ import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import { estimateRun } from '../ai/one-click-book/autopilot/wizard.mjs'
 import { builtinReferenceTable } from '../ai/one-click-book/autopilot/pricing.mjs'
+import { chapterDisplayTitle } from '../ai/one-click-book/export/chapter-headings.mjs'
+import { readZip } from '../zip-reader.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const REPO = path.resolve(HERE, '..')
@@ -65,6 +67,14 @@ function assertEqual(actual, expected, message) {
 function sha256Buffer(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex')
 }
+function escapeXml(text) {
+  return String(text)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;')
+}
 function freePort() {
   return new Promise((resolve, reject) => {
     const srv = net.createServer()
@@ -91,6 +101,90 @@ let planCallCount = 0
 //   note_long    首次 note 301 字 → 纠正为短备注
 let proposalMode = 'default'
 let canonRetryExtraction = 0
+// 整书一致性审读（T3）测试模式：
+//   pass      合法通过（verdict pass / 0 findings）
+//   blocking  2 条阻断（blocker + major confirmed、跨章逐字引文）+ 1 条提示（minor hypothesis）+ 1 条伪造引文（应被剔除）
+//   failing   审读请求返回 HTTP 500（模型调用失败：不重试、只 1 次）
+//   too_large 普通正文请求返回逐章唯一的超长填充正文（每章 15050 字；4 章 = 60200 > 60000 → 审读 SKIPPED TOO_LARGE）
+let bookAuditMode = 'pass'
+let auditHold = null
+let giantProseSeq = 0
+function holdNextBookAudit() {
+  let resolveStarted
+  let resolveReleased
+  const started = new Promise((resolve) => { resolveStarted = resolve })
+  const released = new Promise((resolve) => { resolveReleased = resolve })
+  const hold = {
+    claimed: false, clientClosed: false, started, released,
+    markStarted: () => resolveStarted(),
+    release: () => resolveReleased(),
+  }
+  auditHold = hold
+  return hold
+}
+async function waitFor(promise, ms, message) {
+  return await Promise.race([
+    promise,
+    sleep(ms).then(() => { throw new Error(message || `超时 ${ms}ms`) }),
+  ])
+}
+function uniqueGiantProse(chars, seed) {
+  // 逐章唯一的填充正文：纯汉字池 + 线性同余伪随机；不含对白引号 / 默认惯性词 / 章末模板，
+  // 且相邻章没有可重叠的 8 字片段（不触发 REPEATED_SCENE）。
+  const pool = '林川老周旧站台灯管铁轨车门票根登记簿笔记本石阶立柱走廊风声铁楔铜印纸签冻土粮道钟声窗口泥缝木板砖墙灰烬寒气月光水面影子脚步钟表指针门缝粮袋布袋印泥铜锈水汽冷雾屋檐雨滴铁链锁扣砖缝'
+  let x = (seed * 7919 + 104729) % 233280
+  const next = () => {
+    x = (x * 9301 + 49297) % 233280
+    return pool[Math.floor((x / 233280) * pool.length) % pool.length]
+  }
+  let body = ''
+  while (body.length < chars) body += next()
+  body = body.slice(0, chars)
+  const pars = []
+  for (let i = 0; i < body.length; i += 300) pars.push(body.slice(i, i + 300))
+  return pars.join('\n\n')
+}
+function fakeBookAuditOutput(user, mode) {
+  const ids = [...String(user).matchAll(/chapter_id=(\d+)/g)].map((m) => Number(m[1]))
+  const ch1 = ids[0] || 1
+  const ch2 = ids[1] || ch1
+  const q1 = '林川把车票压在掌心，纸边被汗浸软。'
+  const q2 = '通道尽头有一张桌子，桌上放着一本登记簿。林川翻开第一页，看见一个名字，笔迹很新。'
+  if (mode === 'blocking') {
+    return JSON.stringify({
+      verdict: 'issues',
+      summary: '发现车票归属与登记簿位置两类跨章冲突',
+      findings: [
+        {
+          severity: 'blocker', confidence: 'confirmed', action: 'author_decide', scope: 'cross_chapter', topic: '物件归属',
+          summary: '同一张车票在两章里的归属互相矛盾', why: '同一件物品不可能同时在两处',
+          author_question: '车票究竟归谁？请选一套口径统一两章',
+          options: ['以第五章为准：车票归林川', '以后段为准：车票归老周'],
+          acceptance: '两章里车票的归属与持有人一致',
+          must_keep: ['旧站台与夜班车的原始配置'],
+          do_not_add: ['未经作者确认的第三张车票'],
+          evidence: [{ chapter_id: ch1, quote: q1 }, { chapter_id: ch2, quote: q2 }],
+        },
+        {
+          severity: 'major', confidence: 'confirmed', action: 'auto_fix', scope: 'cross_chapter', topic: '空间位置',
+          summary: '登记簿的位置前后互斥', why: '同一本登记簿不可能同时出现在两处',
+          evidence: [{ chapter_id: ch1, quote: q2 }, { chapter_id: ch2, quote: q1 }],
+        },
+        {
+          severity: 'minor', confidence: 'hypothesis', topic: '称呼',
+          summary: '称呼可能不一致（提示级）', why: '可能是有意保留的称呼差异',
+          evidence: [{ chapter_id: ch1, quote: q1 }, { chapter_id: ch2, quote: q1 }],
+        },
+        {
+          severity: 'major', confidence: 'confirmed', topic: '伪造证据',
+          summary: '引文不在正文里（应被剔除）', why: '模型编造的引文',
+          evidence: [{ chapter_id: ch1, quote: '这条引文不在任何章节正文里' }, { chapter_id: ch2, quote: '这条也不在正文里' }],
+        },
+      ],
+    })
+  }
+  return JSON.stringify({ verdict: 'pass', summary: '未发现可举证的跨章冲突', findings: [] })
+}
 function fakeProposalEvents(count, prefix) {
   return Array.from({ length: count }, (_, i) => ({
     kind: 'event',
@@ -189,7 +283,15 @@ const provider = http.createServer((req, res) => {
     // user 正文也留一份：P2-01 要证明"同一份必达约束只注入一次"，只能数真实请求里的区块头。
     providerLog.push({ model: parsed.model, stream: parsed.stream === true, chars: user.length, user })
     let content
-    if (user.includes('状态记录员')) {
+    if (user.includes('整书一致性审读员')) {
+      if (bookAuditMode === 'failing') {
+        // 审读模型调用失败（HTTP 500）：引擎/账本只能记 1 次调用、不重试。
+        res.writeHead(500, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: { message: 'fake audit provider down' } }))
+        return
+      }
+      content = fakeBookAuditOutput(user, bookAuditMode)
+    } else if (user.includes('状态记录员')) {
       // 状态提案抽取 / 提案纠正共用同一个 system（状态记录员）；纠正提示词带 covers 要求，用它区分。
       content = fakeProposalOutput(user, proposalMode)
     } else if (user.includes('结构编辑')) {
@@ -208,15 +310,30 @@ const provider = http.createServer((req, res) => {
     } else if (user.includes('设定编辑')) {
       content = JSON.stringify([{ title: '灯塔', content: '海岸边的旧灯塔', keywords: '灯塔,海岸', priority: 60 }])
     } else {
-      content = SAFE_PROSE
+      content = bookAuditMode === 'too_large' ? uniqueGiantProse(15050, ++giantProseSeq) : SAFE_PROSE
     }
-    res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache' })
-    const half = Math.ceil(content.length / 2)
-    res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: content.slice(0, half) } }] })}\n\n`)
-    res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: content.slice(half) } }] })}\n\n`)
-    res.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 120, completion_tokens: 60, total_tokens: 180, prompt_cache_hit_tokens: 20, prompt_cache_miss_tokens: 100, completion_tokens_details: { reasoning_tokens: 20 } } })}\n\n`)
-    res.write('data: [DONE]\n\n')
-    res.end()
+    const sendContent = () => {
+      if (res.destroyed) return
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache' })
+      const half = Math.ceil(content.length / 2)
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: content.slice(0, half) } }] })}\n\n`)
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: content.slice(half) } }] })}\n\n`)
+      res.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 120, completion_tokens: 60, total_tokens: 180, prompt_cache_hit_tokens: 20, prompt_cache_miss_tokens: 100, completion_tokens_details: { reasoning_tokens: 20 } } })}\n\n`)
+      res.write('data: [DONE]\n\n')
+      res.end()
+    }
+    const hold = auditHold
+    if (hold && !hold.claimed && user.includes('整书一致性审读员')) {
+      hold.claimed = true
+      res.on('close', () => { if (!res.writableEnded) hold.clientClosed = true })
+      hold.markStarted()
+      hold.released.then(() => {
+        if (hold.clientClosed || res.destroyed) return
+        sendContent()
+      })
+      return
+    }
+    sendContent()
   })
 })
 
@@ -624,10 +741,62 @@ try {
     assert(manifest.gates && manifest.gates.chapter_hashes_verified === 2, 'manifest 必须记录导出前门禁证据')
     const pdfFile = path.join(path.dirname(r.json.manifest_path), '..', 'export', 'book.pdf')
     assert(!fs.existsSync(pdfFile), '不支持的格式不得留下空文件')
+    // F016 残留：HTTP 导出断言（MD 有 ## heading、TXT 无「第 N 章 第 N 章」、DOCX/EPUB 题名恰一次）
+    const preview = await api('GET', `/api/one-click-book/runs/${runId}/preview`)
+    const expectedHeadings = preview.json.chapters.map((c) => chapterDisplayTitle({ index: c.index, title: c.title }))
+    assertEqual(expectedHeadings.length, 2, '两章预期章题')
+    const recordByFormat = Object.fromEntries(r.json.formats.map((f) => [f.format, f]))
+    const mdText = fs.readFileSync(recordByFormat.md.path, 'utf8')
+    const txtText = fs.readFileSync(recordByFormat.txt.path, 'utf8')
+    assertEqual(mdText.split('\n').filter((line) => line === '## 目录').length, 1, 'MD 保留 ## 目录')
+    assertEqual(txtText.split('\n')[0], manifest.title, 'TXT 首行书名')
+    assert(!txtText.startsWith(`${manifest.title}\n\n\n\n`), 'TXT 书名与第一章之间只留一个空行')
+    for (const heading of expectedHeadings) {
+      assertEqual(mdText.split('\n').filter((line) => line === `## ${heading}`).length, 1, `MD 每章一个 ## 章题：${heading}`)
+      assertEqual(txtText.split('\n').filter((line) => line === heading).length, 1, `TXT 章题独占一行恰一次：${heading}`)
+      assert(!txtText.includes(`${heading} ${heading}`), `TXT 不得叠成「${heading} ${heading}」`)
+    }
+    assert(!/第\s*\d+\s*章\s*第\s*\d+\s*章/.test(txtText), 'TXT 不得出现「第 N 章 第 N 章」')
+    const docxXml = readZip(fs.readFileSync(recordByFormat.docx.path)).get('word/document.xml').toString('utf8')
+    const epubEntries = readZip(fs.readFileSync(recordByFormat.epub.path))
+    const epubNcx = epubEntries.get('OEBPS/toc.ncx').toString('utf8')
+    for (const [i, heading] of expectedHeadings.entries()) {
+      assertEqual(docxXml.split(escapeXml(heading)).length - 1, 1, `DOCX 题名恰一次：${heading}`)
+      const xhtml = epubEntries.get(`OEBPS/chapter-${String(i + 1).padStart(3, '0')}.xhtml`).toString('utf8')
+      assertEqual(xhtml.split(`<h1>${escapeXml(heading)}</h1>`).length - 1, 1, `EPUB 章节题名恰一次：${heading}`)
+      assertEqual(epubNcx.split(`<text>${escapeXml(heading)}</text>`).length - 1, 1, `EPUB 目录题名恰一次：${heading}`)
+    }
+    // 导出门禁留痕：gates 增记 legacy/sourced/total 与限量 hits 摘要（只含 pattern/kind/count/sourced）
+    for (const key of ['legacy_total', 'sourced_total', 'redline_total']) {
+      assert(Number.isInteger(manifest.gates[key]) && manifest.gates[key] >= 0, `manifest.gates.${key} 必须是非负整数`)
+    }
+    assertEqual(manifest.gates.redline_total, manifest.gates.legacy_total + manifest.gates.sourced_total, 'redline_total = legacy_total + sourced_total')
+    assertEqual(manifest.gates.redline_scan_mode, 'per_chapter', 'manifest.gates.redline_scan_mode')
+    assertEqual(manifest.gates.redline_chapters_scanned, 2, 'manifest.gates.redline_chapters_scanned')
+    assert(Array.isArray(manifest.gates.redline_hits), 'manifest.gates.redline_hits 必须为数组')
+    for (const hit of manifest.gates.redline_hits) {
+      assertEqual(Object.keys(hit).sort().join(','), 'count,kind,pattern,sourced', 'redline_hits 字段白名单 pattern/kind/count/sourced')
+      assert(typeof hit.count === 'number' && hit.count > 0, 'redline_hits 计数为正整数')
+    }
     const detail = await api('GET', `/api/one-click-book/runs/${runId}`)
     assertEqual(detail.json.run.status, 'COMPLETED', '导出后 COMPLETED')
     assertEqual(detail.json.exports.length, 4, '导出记录 4 条')
-    return `4 格式 / PDF 不支持已登记 / ${manifest.deliverable_hash.slice(0, 12)}…`
+    // 部分重导出合并：只重导 md → 清单保留其余同正文格式记录，deliverable_hash 不变，导出记录不重复追加。
+    const partial = await api('POST', `/api/one-click-book/runs/${runId}/export`, { confirmed: true, formats: ['md'] })
+    assertEqual(partial.status, 200, `部分重导出 HTTP ${partial.status} ${partial.text.slice(0, 300)}`)
+    assertEqual(partial.json.formats.length, 4, '合并后清单仍有 4 种格式（含保留的旧格式）')
+    assert(Array.isArray(partial.json.batch_formats) && partial.json.batch_formats.join(',') === 'md', 'batch_formats 只记本次请求')
+    assertEqual(partial.json.produced_formats.join(','), 'md', 'produced_formats 只记本次实际产出')
+    assertEqual(partial.json.deliverable_hash, r.json.deliverable_hash, '同正文部分重导出不改变交付 hash')
+    const manifest2 = JSON.parse(fs.readFileSync(partial.json.manifest_path, 'utf8'))
+    assertEqual(manifest2.formats.length, 4, '清单合并保留旧格式')
+    assertEqual(manifest2.formats.find((f) => f.format === 'md').sha256, recordByFormat.md.sha256, 'md 记录更新为本次产物')
+    assert(manifest2.merged_previous_formats.includes('txt') && manifest2.merged_previous_formats.includes('docx')
+      && manifest2.merged_previous_formats.includes('epub'), '合并来源可辨（txt/docx/epub 来自旧清单）')
+    assert(manifest2.unsupported.some((u) => u.kind === 'pdf'), '旧 unsupported 记录保留')
+    const detail2 = await api('GET', `/api/one-click-book/runs/${runId}`)
+    assertEqual(detail2.json.exports.length, 5, '导出记录只追加本次实际产出的 1 条（4+1）')
+    return `4 格式 / PDF 不支持已登记 / MD ## 章题 / TXT 无叠号 / DOCX/EPUB 题名恰一次 / gates 分项 / 部分重导出合并 / ${manifest.deliverable_hash.slice(0, 12)}…`
   })
 
   await step('E8 完成页数据：token/费用/未知原因/价格表版本', async () => {
@@ -1329,6 +1498,135 @@ try {
   function countEventProposals(workId) {
     return withDb((testDb) => Number(testDb.prepare('SELECT COUNT(*) AS n FROM story_event_proposals WHERE work_id = ?').get(workId)?.n) || 0)
   }
+
+  await step('E21 真实 HTTP 导出门禁：legacy 2 放行 / +1→3 阻断、sourced 仅提示、force/override/skip_redline 无效、409 留痕、显式 override 写 manifest/决策', async () => {
+    const runInfo = await api('GET', `/api/one-click-book/runs/${runId}`)
+    assertEqual(runInfo.status, 200, '读取 E7 run')
+    assertEqual(runInfo.json.run.status, 'COMPLETED', 'E7 run 为 COMPLETED（可重导出）')
+    const workId = withDb((testDb) => Number(testDb.prepare('SELECT work_id FROM ocb_runs WHERE run_id = ?').get(runId)?.work_id) || 0)
+    assert(workId > 0, 'E7 run 必须绑定作品')
+    const preview = await api('GET', `/api/one-click-book/runs/${runId}/preview`)
+    const chapter1Title = preview.json.chapters[0].title
+    assert(chapter1Title, '第一章标题')
+    // 工作级 legacy 规则（无 catalog_key → sourced=false）：
+    //   · '林川把车票' 两章各 1 次 → legacy 2
+    //   · 种子 sourced 正则「不是…而是」两章各 1 次 → sourced 2
+    // 合计 total 4：旧口径 total≥3 会拦，新口径仅 legacy≥3 阻断 → 应 200。
+    withDb((testDb) => {
+      testDb.prepare('INSERT INTO writing_redlines (work_id, kind, pattern, note, exceptions, enabled) VALUES (?, ?, ?, ?, ?, 1)')
+        .run(workId, 'word', '林川把车票', 'E21 legacy 规则', '')
+    })
+    let exportRows = Number(runInfo.json.exports?.length) || 0
+    let r = await api('POST', `/api/one-click-book/runs/${runId}/export`, { confirmed: true, formats: ['md'] })
+    assertEqual(r.status, 200, `legacy 2 + sourced 2 应放行（实际 ${r.status} ${r.text.slice(0, 400)}）`)
+    exportRows += 1
+    let manifest = JSON.parse(fs.readFileSync(r.json.manifest_path, 'utf8'))
+    assertEqual(manifest.gates.legacy_total, 2, 'legacy 2（旧 total=4 不再误拦）')
+    assertEqual(manifest.gates.sourced_total, 2, '种子 sourced 规则 2 处仅提示')
+    assertEqual(manifest.gates.redline_total, 4, 'total 仍如实记录 4')
+    assertEqual(manifest.gates.redline_scan_mode, 'per_chapter')
+    assert(!('redline_override' in manifest.gates), '未 override 不写 redline_override')
+
+    // 再加 1 条只在第一章命中的 legacy 规则（章题前缀 '# <title>' 只出现在第 1 章扫描文本）：
+    // legacy 3 + sourced 2 = total 5 → 409 EXPORT_REDLINE_BLOCKED。
+    withDb((testDb) => {
+      testDb.prepare('INSERT INTO writing_redlines (work_id, kind, pattern, note, exceptions, enabled) VALUES (?, ?, ?, ?, ?, 1)')
+        .run(workId, 'word', `# ${chapter1Title}`, 'E21 legacy 规则 2', '')
+    })
+    r = await api('POST', `/api/one-click-book/runs/${runId}/export`, { confirmed: true, formats: ['md'] })
+    assertEqual(r.status, 409, `legacy 3 必须 409（实际 ${r.status} ${r.text.slice(0, 300)}）`)
+    assertEqual(r.json.code, 'EXPORT_REDLINE_BLOCKED')
+    assertEqual(r.json.detail.legacy_total, 3)
+    assertEqual(r.json.detail.sourced_total, 2)
+    assertEqual(r.json.detail.total, 5)
+    assertEqual(r.json.detail.threshold, 3)
+    const detailHits = Array.isArray(r.json.detail.hits) ? r.json.detail.hits : []
+    assertEqual(detailHits.length, 3, 'detail.hits 规则级摘要 3 条')
+    for (const hit of detailHits) assertEqual(Object.keys(hit).sort().join(','), 'count,kind,pattern,sourced', 'detail.hits 字段白名单')
+    const byPattern = (pattern, sourced) => detailHits.find((h) => h.pattern === pattern && h.sourced === sourced)
+    assertEqual(byPattern('林川把车票', false)?.count, 2, 'legacy 林川把车票×2')
+    assertEqual(byPattern(`# ${chapter1Title}`, false)?.count, 1, 'legacy 章题前缀×1')
+    assertEqual(byPattern('不是[^。！？\\n]{1,24}而是', true)?.count, 2, 'sourced 正则×2 仅提示')
+    assert(!r.text.includes('林川把车票压在掌心'), '响应 detail 不带命中示例正文')
+
+    // 409 留痕：decisions 有 EXPORT_REDLINE_BLOCKED、events 有 export_blocked（code+计数，无正文/密钥）
+    const afterBlocked = await api('GET', `/api/one-click-book/runs/${runId}`)
+    const blockDecisions = afterBlocked.json.decisions.filter((d) => d.decision === 'EXPORT_REDLINE_BLOCKED')
+    assert(blockDecisions.length >= 1, '409 必须写 EXPORT_REDLINE_BLOCKED 决策')
+    const lastBlockDecision = blockDecisions[blockDecisions.length - 1]
+    assert(lastBlockDecision.evidence_refs.includes('legacy_total:3'), '决策 evidence_refs 带 legacy_total:3')
+    const blockEvents = afterBlocked.json.events.filter((e) => e.type === 'export_blocked')
+    assert(blockEvents.length >= 1, '409 必须写 export_blocked 事件')
+    const lastBlockEvent = blockEvents[blockEvents.length - 1]
+    assertEqual(lastBlockEvent.payload.code, 'EXPORT_REDLINE_BLOCKED')
+    assertEqual(lastBlockEvent.payload.legacy_total, 3)
+    assertEqual(lastBlockEvent.payload.sourced_total, 2)
+    assert(!JSON.stringify(lastBlockEvent.payload).includes('林川把车票压在掌心'), '事件 payload 不带正文')
+    assert(!JSON.stringify(lastBlockEvent.payload).includes('sk-test-secret'), '事件 payload 不带密钥')
+    assertEqual(afterBlocked.json.exports.length, exportRows, '被拒后不新增导出记录')
+
+    // 请求体未授权字段不得改变门禁结果
+    r = await api('POST', `/api/one-click-book/runs/${runId}/export`, { confirmed: true, formats: ['md'], force: true, override: true, skip_redline: true, bypass: true })
+    assertEqual(r.status, 409, 'force/override/skip_redline 不得放行')
+    assertEqual(r.json.code, 'EXPORT_REDLINE_BLOCKED')
+    assertEqual((await api('GET', `/api/one-click-book/runs/${runId}`)).json.exports.length, exportRows, '未授权字段未产生导出')
+
+    // override 非法：假确认/短理由/超长/缺理由 → 400 EXPORT_OVERRIDE_INVALID；不留覆盖决策
+    for (const [override, reasonCode] of [
+      [{ confirmed: false, reason: '作者已知 legacy 红线，决定保留原稿' }, 'OVERRIDE_CONFIRM_REQUIRED'],
+      [{ confirmed: true, reason: ' 好 ' }, 'OVERRIDE_REASON_TOO_SHORT'],
+      [{ confirmed: true, reason: '长'.repeat(501) }, 'OVERRIDE_REASON_TOO_LONG'],
+      [{ confirmed: true }, 'OVERRIDE_REASON_REQUIRED'],
+    ]) {
+      r = await api('POST', `/api/one-click-book/runs/${runId}/export`, { confirmed: true, formats: ['md'], redline_override: override })
+      assertEqual(r.status, 400, `非法 override 必须 400（实际 ${r.status} ${r.text.slice(0, 200)}）`)
+      assertEqual(r.json.code, 'EXPORT_OVERRIDE_INVALID')
+      assertEqual(r.json.detail.reason_code, reasonCode)
+    }
+    const afterInvalid = await api('GET', `/api/one-click-book/runs/${runId}`)
+    assertEqual(afterInvalid.json.decisions.filter((d) => d.decision === 'EXPORT_REDLINE_OVERRIDDEN').length, 0, '非法 override 不得写覆盖决策')
+    assertEqual(afterInvalid.json.exports.length, exportRows, '非法 override 不得产生导出')
+
+    // override 绝不跳过 hash 门禁：已篡改的 existingRun 即便带合法 override 仍先被 hash 拒绝
+    const tampered = await api('POST', `/api/one-click-book/runs/${existingRunId}/export`, { confirmed: true, formats: ['md'], redline_override: { confirmed: true, reason: '作者已知红线，决定保留原稿导出' } })
+    assertEqual(tampered.status, 409, 'override 不得跳过 hash 门禁')
+    assertEqual(tampered.json.code, 'EXPORT_HASH_MISMATCH')
+
+    // 合法显式 override：二次确认 + 理由 → 200；manifest 写 override 摘要+理由，决策账本写 EXPORT_REDLINE_OVERRIDDEN
+    const overrideReason = '  作者已知 3 处 legacy 红线，决定保留原稿导出  '
+    r = await api('POST', `/api/one-click-book/runs/${runId}/export`, {
+      confirmed: true, formats: ['md'], redline_override: { confirmed: true, reason: overrideReason },
+    })
+    assertEqual(r.status, 200, `合法 override 应导出成功（实际 ${r.status} ${r.text.slice(0, 400)}）`)
+    exportRows += 1
+    manifest = JSON.parse(fs.readFileSync(r.json.manifest_path, 'utf8'))
+    const gate = manifest.gates
+    assertEqual(gate.legacy_total, 3)
+    assertEqual(gate.sourced_total, 2)
+    assertEqual(gate.redline_total, 5)
+    assert(gate.redline_override && typeof gate.redline_override === 'object', 'manifest.gates.redline_override 必须存在')
+    assertEqual(gate.redline_override.reason, '作者已知 3 处 legacy 红线，决定保留原稿导出', 'override 理由 trim 后落 manifest')
+    assert(gate.redline_override.at && !Number.isNaN(Date.parse(gate.redline_override.at)), 'override 时间 ISO')
+    assertEqual(gate.redline_override.legacy_total, 3)
+    assertEqual(gate.redline_override.sourced_total, 2)
+    assertEqual(gate.redline_override.total, 5)
+    assert(Array.isArray(gate.redline_override.hits) && gate.redline_override.hits.length === 3, 'override 摘要带限量 hits')
+    assert(!JSON.stringify(gate).includes('林川把车票压在掌心'), 'manifest gates 不含正文')
+    assert(!JSON.stringify(gate).includes('sk-test-secret'), 'manifest gates 不含密钥')
+    const afterOverride = await api('GET', `/api/one-click-book/runs/${runId}`)
+    assertEqual(afterOverride.json.run.status, 'COMPLETED', 'override 后仍 COMPLETED')
+    assertEqual(afterOverride.json.exports.length, exportRows, 'override 导出新增 1 条导出记录')
+    const overrideDecisions = afterOverride.json.decisions.filter((d) => d.decision === 'EXPORT_REDLINE_OVERRIDDEN')
+    assertEqual(overrideDecisions.length, 1, '决策账本恰 1 条 EXPORT_REDLINE_OVERRIDDEN')
+    assertEqual(overrideDecisions[0].reason, '作者已知 3 处 legacy 红线，决定保留原稿导出', '决策理由=作者理由')
+    for (const ref of ['legacy_total:3', 'sourced_total:2', 'redline_total:5', 'override_confirmed:true']) {
+      assert(overrideDecisions[0].evidence_refs.includes(ref), `决策 evidence_refs 含 ${ref}`)
+    }
+    const startedEvents = afterOverride.json.events.filter((e) => e.type === 'export_started')
+    assert(startedEvents.some((e) => e.payload?.redline_override?.reason === overrideDecisions[0].reason), 'export_started 事件标记 override')
+    assertEqual(r.json.redline_override?.reason, overrideDecisions[0].reason, '响应带 override 摘要')
+    return 'legacy 2 放行 → +1 阻断；sourced 仅提示；未授权字段无效；409 留痕；override 写 manifest/决策/事件；hash 不可绕过'
+  })
   async function estimateProposalRun({ title, proposeEvents }) {
     const work = await api('POST', '/api/works', { title, description: '估算口径测试', default_chapter_words: 600 })
     assertEqual(work.status, 201, `建作品 HTTP ${work.status} ${work.text.slice(0, 200)}`)
@@ -1394,8 +1692,8 @@ try {
     const off = await estimateProposalRun({ title: '估算关闭提案', proposeEvents: false })
     assertEqual(on.chapters, 1, 'propose 开启：1 个可运行章')
     assertEqual(off.chapters, 1, 'propose 关闭：1 个可运行章')
-    assertEqual(off.estimate.calls.max, 4, `propose 关闭 max 调用数应为 4（实际 ${off.estimate.calls.max}）`)
-    assertEqual(on.estimate.calls.max, 6, `propose 开启 max 调用数应为 6（旧口径 5 + 纠错 1；实际 ${on.estimate.calls.max}）`)
+    assertEqual(off.estimate.calls.max, 5, `propose 关闭 max 调用数应为 5（基础 2 + 2 常规修复 + 1 例外修复；实际 ${off.estimate.calls.max}）`)
+    assertEqual(on.estimate.calls.max, 7, `propose 开启 max 调用数应为 7（基础 3 + 纠错 1 + 2 常规修复 + 1 例外修复；实际 ${on.estimate.calls.max}）`)
     assertEqual(Number(on.estimate.calls.p50) - Number(off.estimate.calls.p50), 1, 'P50 只多提案抽取 1 次（纠正只在 MAX 预留）')
     const oracle = (automation) => estimateRun({
       chapters: 1, wordsPerChapter: 600, model: 'deepseek-flash', priceTable: builtinReferenceTable(), automation,
@@ -1422,7 +1720,7 @@ try {
     assertEqual(
       Number(oracleOn.cost_micros.max),
       Number(baseNoRepair.cost_micros.max) + proposalShape * 2 + repairPairShape,
-      'MAX 费用 = 蓝图+正文 + 2 次提案形态（抽取+纠正）+ 2 次修复',
+      'MAX 费用 = 蓝图+正文 + 2 次提案形态（抽取+纠正）+ 3 次修复（2 常规 + 1 例外）',
     )
     assert(Array.isArray(on.estimate.uncertainty) && on.estimate.uncertainty.some((s) => s.includes('自动修复/提案纠正可能调用本地 DSH 子进程，usage 不可得、实际费用未知')), 'uncertainty 必须含 DSH 子进程费用未知说明')
     assert(off.estimate.uncertainty.some((s) => s.includes('自动修复/提案纠正可能调用本地 DSH 子进程，usage 不可得、实际费用未知')), 'propose 关闭也必须提示自动修复可能调用 DSH')
@@ -1787,6 +2085,937 @@ try {
     assert(JSON.stringify(cappedLog).includes('上限测试记录 150'), '最近一条必须保留')
     assert(!JSON.stringify(cappedLog).includes('上限测试记录 1"'), '最早的记录应被上限裁掉')
     return '仅收修复/纠正/例外决策；字段白名单；上限 100 保留最近记录；无 prompt/正文/密钥'
+  })
+
+  // ── 5. T3 整书一致性审读：运行 / 视图 / ack / 导出门禁（隔离实例 + 伪 provider，零计费）──
+  const sameJsonT3 = (a, b) => JSON.stringify(a) === JSON.stringify(b)
+  function bookAuditPromptCount(log = providerLog) {
+    return log.filter((x) => String(x.user || '').includes('整书一致性审读员')).length
+  }
+  async function makeBookAuditRun({
+    title, auditMode = 'pass', auditEnabled = true, chapters = 2, chapterTargetWords = 600, automation = {},
+  } = {}) {
+    bookAuditMode = auditMode
+    // 复位状态提案桩（前序 T5 用例把它留在了 eleven_ok 等模式）：默认 1 条事件 + memory，不触发纠正调用，
+    // 这样每章固定 3 次调用（蓝图/正文/提案），审读 +1 次可被精确断言。
+    proposalMode = 'default'
+    canonRetryExtraction = 0
+    giantProseSeq = 0
+    const work = await api('POST', '/api/works', { title, description: `整书审读测试 ${auditMode}`, default_chapter_words: chapterTargetWords })
+    assertEqual(work.status, 201, `建作品 HTTP ${work.status} ${work.text.slice(0, 200)}`)
+    const workId = work.json.id
+    const chapterIds = []
+    for (let i = 1; i <= chapters; i += 1) {
+      const ch = await api('POST', '/api/chapters', { work_id: workId, title: `第${i}章`, content: '', position: i - 1, target_words: chapterTargetWords })
+      assertEqual(ch.status, 201, `建章 HTTP ${ch.status} ${ch.text.slice(0, 200)}`)
+      chapterIds.push(ch.json.id)
+      const saved = await api('PUT', `/api/chapters/${ch.json.id}`, { detail_json: JSON.stringify({ goal: `第${i}章目标：查清旧站台登记簿上的名字` }) })
+      assertEqual(saved.status, 200, `写细纲 HTTP ${saved.status}`)
+    }
+    const wiz = await api('POST', '/api/one-click-book/wizard', { mode: 'existing', work_id: workId, channel: 'direct', config_id: configId })
+    assertEqual(wiz.status, 201, `建向导 HTTP ${wiz.status} ${wiz.text.slice(0, 200)}`)
+    const wid = wiz.json.wizard.wizard_id
+    const auto = {
+      generate_empty_chapters: true, skip_existing_content: true, overwrite_existing_content: false,
+      auto_propose_events: true, auto_propose_memory: false, auto_commit_events: false, auto_commit_memory: false,
+      auto_repair: true, max_repairs_per_chapter: 1, review_enabled: false, pause_near_budget: true,
+      enter_export_ready: true, budget_cny: 2, api_call_limit: 80, words_hint: chapterTargetWords,
+      ...(auditEnabled ? { book_audit_enabled: true } : {}),
+      ...automation,
+    }
+    const stepSave = await api('POST', `/api/one-click-book/wizard/${wid}/step`, { step: 'automation', data: auto })
+    assertEqual(stepSave.status, 200, `保存自动化 HTTP ${stepSave.status} ${stepSave.text.slice(0, 200)}`)
+    assertEqual(stepSave.json.wizard.data.automation.book_audit_enabled === true, auditEnabled, 'automation.book_audit_enabled 持久化符合预期')
+    if (!auditEnabled) assert(!('book_audit_enabled' in stepSave.json.wizard.data.automation), '未开启时 automation 不含 book_audit_enabled 键')
+    const pre = await api('POST', `/api/one-click-book/wizard/${wid}/preflight`)
+    assertEqual(pre.status, 200, `预检 HTTP ${pre.status}`)
+    await api('POST', `/api/one-click-book/wizard/${wid}/preflight`, { accepted_warning_ids: pre.json.preflight.warning_ids || [] })
+    const est = await api('POST', `/api/one-click-book/wizard/${wid}/estimate`)
+    assertEqual(est.status, 200, `估算 HTTP ${est.status} ${est.text.slice(0, 200)}`)
+    assertEqual(est.json.consent.scope.flags.book_audit_enabled === true, auditEnabled, 'consent.flags.book_audit_enabled 符合预期')
+    if (!auditEnabled) assert(!('book_audit_enabled' in est.json.consent.scope.flags), '未开启时 consent.flags 不含该键')
+    const ok = await api('POST', `/api/one-click-book/wizard/${wid}/confirm`, {
+      confirmed: true, consent_hash: est.json.consent.hash, accept_warnings: true, accept_placeholder_chapters: true,
+    })
+    assertEqual(ok.status, 201, `确认 HTTP ${ok.status} ${ok.text.slice(0, 300)}`)
+    const runId = ok.json.run.run_id
+    const detail = await waitRun(runId)
+    return { runId, workId, wid, chapterIds, detail, estimate: est.json.estimate }
+  }
+
+  await step('T3-1 向导/估算/consent：整书审读仅开启时进形状；显式 false 清掉已存 true；估算 +1 次调用且关闭时旧值不变', async () => {
+    const work = await api('POST', '/api/works', { title: '整书审读开关之书', description: '开关契约测试', default_chapter_words: 600 })
+    assertEqual(work.status, 201, '建作品')
+    const ch = await api('POST', '/api/chapters', { work_id: work.json.id, title: '第1章', content: '', position: 0, target_words: 600 })
+    assertEqual(ch.status, 201, '建章')
+    await api('PUT', `/api/chapters/${ch.json.id}`, { detail_json: JSON.stringify({ goal: '查清登记簿名字' }) })
+    const wiz = await api('POST', '/api/one-click-book/wizard', { mode: 'existing', work_id: work.json.id, channel: 'direct', config_id: configId })
+    const wid = wiz.json.wizard.wizard_id
+    const baseAuto = {
+      generate_empty_chapters: true, skip_existing_content: true, overwrite_existing_content: false,
+      auto_propose_events: true, auto_propose_memory: false, auto_commit_events: false, auto_commit_memory: false,
+      auto_repair: true, max_repairs_per_chapter: 2, review_enabled: false, pause_near_budget: true,
+      enter_export_ready: true, budget_cny: 2, api_call_limit: 60, words_hint: 600,
+    }
+    const pre = await api('POST', `/api/one-click-book/wizard/${wid}/preflight`)
+    assertEqual(pre.status, 200, '预检 HTTP')
+    await api('POST', `/api/one-click-book/wizard/${wid}/preflight`, { accepted_warning_ids: pre.json.preflight.warning_ids || [] })
+    const save = (extra) => api('POST', `/api/one-click-book/wizard/${wid}/step`, { step: 'automation', data: { ...baseAuto, ...extra } })
+    // 未开启（旧调用：不带键）→ 形状不含键，估算旧口径
+    let s = await save({})
+    assertEqual(s.status, 200, '保存（不带键）')
+    assert(!('book_audit_enabled' in s.json.wizard.data.automation), '旧调用：automation 不含键')
+    const estOff = await api('POST', `/api/one-click-book/wizard/${wid}/estimate`)
+    assertEqual(estOff.status, 200, `估算（关闭）HTTP ${estOff.status}`)
+    assert(!('book_audit_enabled' in estOff.json.consent.scope.flags), '关闭：consent.flags 不含键')
+    const offCalls = estOff.json.estimate.calls
+    const offMax = Number(estOff.json.estimate.cost_micros.max)
+    // 勾选 → true 写入 + 进 consent flags + 估算 +1 次调用
+    s = await save({ book_audit_enabled: true })
+    assertEqual(s.status, 200, '保存（开启）')
+    assertEqual(s.json.wizard.data.automation.book_audit_enabled, true, '开启：automation 写 true')
+    const estOn = await api('POST', `/api/one-click-book/wizard/${wid}/estimate`)
+    assertEqual(estOn.status, 200, `估算（开启）HTTP ${estOn.status}`)
+    assertEqual(estOn.json.consent.scope.flags.book_audit_enabled, true, '开启：consent.flags 含 true')
+    assert(estOn.json.consent.hash !== estOff.json.consent.hash, '开启改变 consent hash')
+    for (const k of ['p50', 'p90', 'max']) assertEqual(estOn.json.estimate.calls[k], offCalls[k] + 1, `估算 calls.${k} +1`)
+    assert(Number(estOn.json.estimate.cost_micros.max) > offMax, '开启后估算费用增加')
+    assert(estOn.json.estimate.tokens.input > estOff.json.estimate.tokens.input, '开启后估算 tokens 同步增加')
+    // 取消勾选（显式 false）→ 必须真的清掉已存的 true，估算/hash 回到旧值
+    s = await save({ book_audit_enabled: false })
+    assertEqual(s.status, 200, '保存（取消勾选）')
+    assert(!('book_audit_enabled' in s.json.wizard.data.automation), '显式 false 清掉已存的 true（normalized 输出不含键）')
+    const estBack = await api('POST', `/api/one-click-book/wizard/${wid}/estimate`)
+    assertEqual(estBack.status, 200, '估算（取消后）')
+    assert(!('book_audit_enabled' in estBack.json.consent.scope.flags), '取消后 consent.flags 回到不含键')
+    assertEqual(estBack.json.consent.hash, estOff.json.consent.hash, '取消后 consent hash 回到旧值')
+    assertEqual(estBack.json.estimate.calls.max, offCalls.max, '取消后 calls 回到旧值')
+    assertEqual(Number(estBack.json.estimate.cost_micros.max), offMax, '取消后费用回到旧值')
+    return `关闭 calls.max=${offCalls.max}；开启 +1 且 hash 变；显式 false 清掉 true 并恢复旧值`
+  })
+
+  let blockingRun = null
+  await step('T3-2 开启审读的阻断运行（伪 provider 返回阻断+提示+伪造引文）：恰 1 次额外调用、落步骤/决策、视图 done 且证据映射两侧章节、不改正文', async () => {
+    const beforeLog = providerLog.length
+    blockingRun = await makeBookAuditRun({ title: '审读阻断之书', auditMode: 'blocking', auditEnabled: true, chapters: 2, chapterTargetWords: 600 })
+    const d = blockingRun.detail
+    assertEqual(d.run.status, 'EXPORT_READY', `应完成（实际 ${d.run.status} / ${d.run.failure_code || ''} / ${d.run.failure_message || ''}）`)
+    assertEqual(d.run.consent.flags.book_audit_enabled, true, 'consent.flags 记录开启')
+    const auditReqs = bookAuditPromptCount(providerLog.slice(beforeLog))
+    assertEqual(auditReqs, 1, `审读模型请求恰 1 次（实际 ${auditReqs}）`)
+    assertEqual(d.usage.calls, 7, `2章×3 + 审读 1 = 7 次调用（实际 ${d.usage.calls}）`)
+    const usage = await api('GET', `/api/one-click-book/runs/${blockingRun.runId}/usage`)
+    const auditCalls = usage.json.calls.filter((c) => c.stage === 'BOOK_AUDIT')
+    assertEqual(auditCalls.length, 1, 'usage 账本 1 条 BOOK_AUDIT')
+    assertEqual(auditCalls[0].chapter_id, 0, 'usage chapter_id=0')
+    assertEqual(auditCalls[0].retry_index, 0, '不重试')
+    const step = d.steps.find((s) => s.step === 'BOOK_AUDIT' && Number(s.chapter_id) === 0)
+    assert(step, '必须有 BOOK_AUDIT 步骤（chapter_id=0）')
+    assertEqual(step.status, 'DONE', '步骤 DONE')
+    assertEqual(step.detail.findings.length, 3, '3 条存活（伪造引文被剔除）')
+    assertEqual(step.detail.dropped_count, 1, 'dropped_count=1')
+    assertEqual(step.detail.findings[0].id, 'BA-1', '稳定 ID')
+    assertEqual(step.detail.findings[0].blocking, true, 'BA-1 blocking')
+    assertEqual(step.detail.findings[1].blocking, true, 'BA-2 blocking')
+    assertEqual(step.detail.findings[2].blocking, false, 'BA-3 仅提示')
+    assert(d.decisions.some((x) => x.decision === 'BOOK_AUDIT_RECORDED'), '决策账本记 BOOK_AUDIT_RECORDED')
+    assert(!d.decisions.some((x) => String(x.decision).startsWith('BOOK_AUDIT_FAILED')), '不得记失败')
+    const ba = d.book_audit
+    assertEqual(ba.requested, true, '视图 requested true')
+    assertEqual(ba.status, 'done', '视图 status done')
+    assertEqual(ba.summary, step.detail.summary, '视图 summary')
+    assertEqual(ba.audit_hash, step.detail.audit_hash, '视图 audit_hash')
+    assertEqual(ba.content_hash, step.detail.content_hash, '视图 content_hash 与引擎审计时一致')
+    assertEqual(ba.findings.length, 3, '视图 findings 3')
+    const f0 = ba.findings[0]
+    assertEqual(f0.id, 'BA-1', 'view id')
+    assertEqual(f0.severity, 'blocker', 'view severity')
+    assertEqual(f0.confidence, 'confirmed', 'view confidence')
+    assertEqual(f0.topic, '物件归属', 'view topic')
+    assertEqual(f0.blocking, true, 'view blocking')
+    assertEqual(f0.confirmed, true, 'view confirmed')
+    assertEqual(f0.acknowledged, false, 'view 初始未确认')
+    assertEqual(f0.ack_note, '', 'view ack_note 空串')
+    assertEqual(f0.acknowledged_at, '', 'view acknowledged_at 空串')
+    assertEqual(f0.evidence.length, 2, 'view 证据 2 条')
+    assertEqual(f0.evidence[0].chapter_id, blockingRun.chapterIds[0], '证据 chapter_id 第1章')
+    assertEqual(f0.evidence[0].chapter_index, 1, '证据 chapter_index=1（1 起章序）')
+    assertEqual(f0.evidence[0].chapter_title, '第1章', '证据 chapter_title=当前章节标题')
+    assertEqual(f0.evidence[1].chapter_id, blockingRun.chapterIds[1], '证据 chapter_id 第2章')
+    assertEqual(f0.evidence[1].chapter_index, 2, '证据 chapter_index=2')
+    assertEqual(f0.evidence[1].chapter_title, '第2章', '证据 chapter_title 第2章')
+    assert(sameJsonT3(ba.counts, { blocker: 1, major: 1, minor: 1, total: 3, blocking: 2, acknowledged: 0, unacknowledged_blockers: 2 }), `视图 counts（实际 ${JSON.stringify(ba.counts)}）`)
+    // 审读只报告不改正文：preview 的 sha256 与提交步骤 stored_sha256 一致
+    const preview = await api('GET', `/api/one-click-book/runs/${blockingRun.runId}/preview`)
+    assertEqual(preview.json.summary.committed, 2, '2 章已提交')
+    for (const c of preview.json.chapters) {
+      const commit = d.steps.find((s) => Number(s.chapter_id) === Number(c.chapter_id) && s.step === 'COMMIT' && s.status === 'DONE')
+      assertEqual(c.sha256, commit.detail.stored_sha256, `第 ${c.index} 章 preview sha256 与提交一致（审读未改正文）`)
+      assert(c.content.includes('林川把车票压在掌心'), '正文仍是提交的正文')
+    }
+    return '1 次审读调用 / 步骤 DONE / 视图 done（3 findings、2 阻断未确认）/ 证据映射两侧章节 / 正文未改'
+  })
+
+  await step('T3-3 导出 409 白名单 → 理由/假 finding 拒绝 → 逐条 ack → 导出成功且 manifest.gates.book_audit 留痕（不含整章正文/密钥）', async () => {
+    const runId = blockingRun.runId
+    let r = await api('POST', `/api/one-click-book/runs/${runId}/export`, { confirmed: true, formats: ['md'] })
+    assertEqual(r.status, 409, `未确认阻断必须 409（实际 ${r.status} ${r.text.slice(0, 200)}）`)
+    assertEqual(r.json.code, 'EXPORT_AUTHOR_DECISION_REQUIRED', '错误码')
+    const df = r.json.detail && r.json.detail.findings
+    assert(Array.isArray(df) && df.length === 2, `detail.findings 只列未确认阻断项（实际 ${Array.isArray(df) ? df.length : typeof df}）`)
+    assertEqual(df[0].id, 'BA-1', 'detail 首条 BA-1')
+    assert(sameJsonT3(Object.keys(df[0]), ['id', 'severity', 'summary', 'why', 'evidence']), `detail findings 字段白名单（实际 ${Object.keys(df[0]).join(',')}）`)
+    assertEqual(r.json.detail.counts.unacknowledged_blockers, 2, 'detail.counts.unacknowledged_blockers=2')
+    assert(!r.text.includes('sk-test-secret'), 'detail 不含密钥')
+    assert(!r.text.includes('林川把车票压在掌心，纸边被汗浸软。林川翻开'), 'detail 不含整章正文')
+    const ack = (body) => api('POST', `/api/one-click-book/runs/${runId}/book-audit/ack`, body)
+    let bad = await ack({ finding_id: 'BA-1', note: '' })
+    assertEqual(bad.status, 400, '空理由 400'); assertEqual(bad.json.code, 'BOOK_AUDIT_NOTE_INVALID', '空理由码')
+    bad = await ack({ finding_id: 'BA-1', note: '   ' })
+    assertEqual(bad.status, 400, '空白理由 400')
+    bad = await ack({ finding_id: 'BA-1', note: ' 好 ' })
+    assertEqual(bad.status, 400, 'trim 后 1 字 400'); assertEqual(bad.json.code, 'BOOK_AUDIT_NOTE_INVALID', '短理由码')
+    bad = await ack({ finding_id: 'BA-1', note: '长'.repeat(501) })
+    assertEqual(bad.status, 400, '超 500 字 400'); assertEqual(bad.json.code, 'BOOK_AUDIT_NOTE_INVALID', '长理由码')
+    bad = await ack({ finding_id: 'BA-999', note: '已知并保留' })
+    assertEqual(bad.status, 404, '假 finding 404'); assertEqual(bad.json.code, 'BOOK_AUDIT_FINDING_NOT_FOUND', '假 finding 码')
+    const ok1 = await ack({ finding_id: 'BA-1', note: '  作者已知车票归属冲突，保留原稿  ' })
+    assertEqual(ok1.status, 200, `ack BA-1 HTTP ${ok1.status} ${ok1.text.slice(0, 200)}`)
+    assertEqual(ok1.json.ok, true, 'ack ok')
+    assertEqual(ok1.json.finding_id, 'BA-1', 'finding_id')
+    assertEqual(ok1.json.ack_note, '作者已知车票归属冲突，保留原稿', 'ack_note trim 后')
+    assert(ok1.json.acknowledged_at, 'acknowledged_at 非空')
+    assertEqual(ok1.json.book_audit.status, 'done', '刷新视图 done')
+    assertEqual(ok1.json.book_audit.findings[0].acknowledged, true, '视图标已确认')
+    assertEqual(ok1.json.book_audit.findings[0].ack_note, '作者已知车票归属冲突，保留原稿', '视图 ack_note')
+    assertEqual(ok1.json.book_audit.findings[0].acknowledged_at, ok1.json.acknowledged_at, '视图时间与响应一致')
+    assertEqual(ok1.json.book_audit.counts.acknowledged, 1, 'acknowledged 1')
+    assertEqual(ok1.json.book_audit.counts.unacknowledged_blockers, 1, 'unacknowledged_blockers 1')
+    const afterAck1 = await api('GET', `/api/one-click-book/runs/${runId}`)
+    const ackDecisions = afterAck1.json.decisions.filter((x) => x.decision === 'BOOK_AUDIT_ACKNOWLEDGED')
+    assertEqual(ackDecisions.length, 1, '决策账本 1 条 BOOK_AUDIT_ACKNOWLEDGED')
+    assertEqual(ackDecisions[0].reason, '作者已知车票归属冲突，保留原稿', 'reason=note')
+    assert(ackDecisions[0].evidence_refs.includes('finding:BA-1'), 'evidence_refs 带 finding:BA-1')
+    assert(ackDecisions[0].evidence_refs.includes(`audit:${afterAck1.json.book_audit.audit_hash}`), 'evidence_refs 带 audit:<hash>')
+    assert(ackDecisions[0].evidence_refs.includes(`content:${afterAck1.json.book_audit.content_hash}`), 'evidence_refs 带 content:<hash>')
+    r = await api('POST', `/api/one-click-book/runs/${runId}/export`, { confirmed: true, formats: ['md'] })
+    assertEqual(r.status, 409, '仍有一条未确认 → 409')
+    assertEqual(r.json.detail.findings.length, 1, '只剩 BA-2')
+    assertEqual(r.json.detail.findings[0].id, 'BA-2', '待确认 BA-2')
+    const ok2 = await ack({ finding_id: 'BA-2', note: '已核实登记簿位置冲突，作者决定保留' })
+    assertEqual(ok2.status, 200, `ack BA-2 HTTP ${ok2.status}`)
+    r = await api('POST', `/api/one-click-book/runs/${runId}/export`, { confirmed: true, formats: ['md', 'txt'] })
+    assertEqual(r.status, 200, `全部确认后导出成功（实际 ${r.status} ${r.text.slice(0, 300)}）`)
+    assertEqual(r.json.formats.length, 2, 'md+txt 两种格式')
+    const manifest = JSON.parse(fs.readFileSync(r.json.manifest_path, 'utf8'))
+    const gate = manifest.gates && manifest.gates.book_audit
+    assert(gate, 'manifest.gates.book_audit 必须存在')
+    assertEqual(gate.status, 'done', 'gate.status done')
+    assertEqual(gate.audit_hash, blockingRun.detail.book_audit.audit_hash, 'gate.audit_hash')
+    assertEqual(gate.content_hash, blockingRun.detail.book_audit.content_hash, 'gate.content_hash')
+    assert(sameJsonT3(gate.counts, { blocker: 1, major: 1, minor: 1, total: 3, blocking: 2, acknowledged: 2, unacknowledged_blockers: 0 }), `gate.counts（实际 ${JSON.stringify(gate.counts)}）`)
+    assert(sameJsonT3(gate.acknowledged, [
+      { finding_id: 'BA-1', note: '作者已知车票归属冲突，保留原稿' },
+      { finding_id: 'BA-2', note: '已核实登记簿位置冲突，作者决定保留' },
+    ]), `gate.acknowledged（实际 ${JSON.stringify(gate.acknowledged)}）`)
+    const gateText = JSON.stringify(gate)
+    assert(!gateText.includes('林川把车票压在掌心，纸边被汗浸软。林川'), 'gates 不含整章正文')
+    assert(!gateText.includes('sk-test-secret'), 'gates 不含密钥')
+    const done = await api('GET', `/api/one-click-book/runs/${runId}`)
+    assertEqual(done.json.run.status, 'COMPLETED', '导出后 COMPLETED')
+    assertEqual(done.json.book_audit.status, 'done', '完成页视图仍 done')
+    assertEqual(done.json.book_audit.counts.unacknowledged_blockers, 0, '完成页无未确认阻断')
+    // TXT 章题走统一规则（T1）：题名自带章号时不叠加（不再出现“第 1 章 第1章”），每章题只出现一次
+    const txtRec = r.json.formats.find((f) => f.format === 'txt')
+    const txt = fs.readFileSync(txtRec.path, 'utf8')
+    assertEqual(txt.split('第1章').length - 1, 1, 'TXT 第1章 题名恰出现一次')
+    assertEqual(txt.split('第2章').length - 1, 1, 'TXT 第2章 题名恰出现一次')
+    assert(!txt.includes('第 1 章 第1章') && !txt.includes('第1章 第1章'), 'TXT 不得叠加章题')
+    return '409 白名单 → 理由/假 finding 拒绝 → 逐条 ack → 导出 200；manifest.gates.book_audit 留痕；TXT 章题唯一'
+  })
+
+  await step('T3-4 审读后正文被改：视图 stale、ack 409 BOOK_AUDIT_STALE、导出被既有 hash 门禁拒绝', async () => {
+    const runId = blockingRun.runId
+    const chId = blockingRun.chapterIds[0]
+    const put = await api('PUT', `/api/chapters/${chId}`, { content: '<p>第一章正文被作者改写：车票归属改成了老周。</p>' })
+    assertEqual(put.status, 200, `改正文 HTTP ${put.status}`)
+    const detail = await api('GET', `/api/one-click-book/runs/${runId}`)
+    assertEqual(detail.json.book_audit.status, 'stale', '改正文后审读视图 stale')
+    assertEqual(detail.json.book_audit.findings.length, 3, 'stale 仍给旧发现供回看')
+    assertEqual(detail.json.book_audit.findings[0].acknowledged, true, '旧确认记录保留（历史事实）')
+    const ack = await api('POST', `/api/one-click-book/runs/${runId}/book-audit/ack`, { finding_id: 'BA-3', note: '作者已知并保留' })
+    assertEqual(ack.status, 409, `stale ack 必须 409（实际 ${ack.status}）`)
+    assertEqual(ack.json.code, 'BOOK_AUDIT_STALE', 'stale ack 错误码 BOOK_AUDIT_STALE')
+    const r = await api('POST', `/api/one-click-book/runs/${runId}/export`, { confirmed: true, formats: ['md'] })
+    assertEqual(r.status, 409, '改正文后导出 409')
+    assertEqual(r.json.code, 'EXPORT_HASH_MISMATCH', '既有 hash 门禁在审读门禁之前')
+    return 'stale 视图 / ack 409 BOOK_AUDIT_STALE / 导出 409 EXPORT_HASH_MISMATCH'
+  })
+
+  await step('T3-5 开启审读但模型调用失败：只 1 次调用不重试、步骤 FAILED、视图 failed 且导出不阻断、gates 如实记 failed', async () => {
+    const beforeLog = providerLog.length
+    const run = await makeBookAuditRun({ title: '审读失败之书', auditMode: 'failing', auditEnabled: true, chapters: 1, chapterTargetWords: 600 })
+    const d = run.detail
+    assertEqual(d.run.status, 'EXPORT_READY', `普通失败不把运行改成 BLOCKED（实际 ${d.run.status} / ${d.run.failure_code || ''}）`)
+    assertEqual(bookAuditPromptCount(providerLog.slice(beforeLog)), 1, '审读请求恰 1 次（模型失败也不重试）')
+    const usage = await api('GET', `/api/one-click-book/runs/${run.runId}/usage`)
+    const auditCalls = usage.json.calls.filter((c) => c.stage === 'BOOK_AUDIT')
+    assertEqual(auditCalls.length, 1, 'usage 1 条 BOOK_AUDIT（失败也记账）')
+    assertEqual(auditCalls[0].retry_index, 0, 'retry_index=0')
+    const step = d.steps.find((s) => s.step === 'BOOK_AUDIT' && Number(s.chapter_id) === 0)
+    assertEqual(step.status, 'FAILED', '步骤 FAILED')
+    assertEqual(step.detail.error_code, 'MODEL_CALL_FAILED', '短错误码 MODEL_CALL_FAILED')
+    assert(d.decisions.some((x) => x.decision === 'BOOK_AUDIT_FAILED'), '决策记 BOOK_AUDIT_FAILED')
+    const ba = d.book_audit
+    assertEqual(ba.requested, true, 'requested true')
+    assertEqual(ba.status, 'failed', '视图 failed')
+    assert(ba.summary.includes('MODEL_CALL_FAILED'), 'summary 如实带错误码')
+    assertEqual(ba.findings.length, 0, '无 findings')
+    assertEqual(ba.audit_hash, '', '无 audit_hash')
+    assertEqual(ba.counts.unacknowledged_blockers, 0, '无阻断项')
+    const preview = await api('GET', `/api/one-click-book/runs/${run.runId}/preview`)
+    assertEqual(preview.json.summary.committed, 1, '已提交章节保留')
+    const exp = await api('POST', `/api/one-click-book/runs/${run.runId}/export`, { confirmed: true, formats: ['md'] })
+    assertEqual(exp.status, 200, `failed 导出不阻断（实际 ${exp.status} ${exp.text.slice(0, 200)}）`)
+    const manifest = JSON.parse(fs.readFileSync(exp.json.manifest_path, 'utf8'))
+    assertEqual(manifest.gates.book_audit.status, 'failed', 'manifest.gates.book_audit.status=failed')
+    assertEqual(manifest.gates.book_audit.audit_hash, '', 'failed gates 无 audit_hash')
+    assertEqual(manifest.gates.book_audit.acknowledged.length, 0, 'failed gates 无确认记录')
+    assert(!JSON.stringify(manifest.gates.book_audit).includes('"pass"'), 'failed gates 不得写 pass')
+    const ack = await api('POST', `/api/one-click-book/runs/${run.runId}/book-audit/ack`, { finding_id: 'BA-1', note: '已知并保留' })
+    assertEqual(ack.status, 409, 'failed 状态 ack 拒绝')
+    assertEqual(ack.json.code, 'BOOK_AUDIT_FINDING_NOT_FOUND', 'failed ack 错误码')
+    return '1 次失败调用不重试 / 步骤 FAILED / 视图 failed / 导出 200 且 gates=failed / ack 拒绝'
+  })
+
+  await step('T3-6 已开启但正文超过 60000 字符：不调用审读、步骤 SKIPPED(TOO_LARGE)、视图 skipped 且导出不阻断', async () => {
+    const beforeLog = providerLog.length
+    const run = await makeBookAuditRun({ title: '审读过限之书', auditMode: 'too_large', auditEnabled: true, chapters: 4, chapterTargetWords: 15050 })
+    const d = run.detail
+    assertEqual(d.run.status, 'EXPORT_READY', `应完成（实际 ${d.run.status} / ${d.run.failure_code || ''} / ${d.run.failure_message || ''}）`)
+    assertEqual(bookAuditPromptCount(providerLog.slice(beforeLog)), 0, '超限时不得发起审读模型请求')
+    assertEqual(d.usage.calls, 12, `4章×3 = 12 次调用（实际 ${d.usage.calls}）`)
+    const step = d.steps.find((s) => s.step === 'BOOK_AUDIT' && Number(s.chapter_id) === 0)
+    assertEqual(step.status, 'SKIPPED', '步骤 SKIPPED')
+    assertEqual(step.detail.code, 'TOO_LARGE', 'code TOO_LARGE')
+    assert(step.detail.chars > 60000, `chars > 60000（实际 ${step.detail.chars}）`)
+    assert(step.detail.summary.includes('TOO_LARGE'), 'summary 含 TOO_LARGE')
+    assert(d.decisions.some((x) => x.decision === 'BOOK_AUDIT_SKIPPED'), '决策记 BOOK_AUDIT_SKIPPED')
+    const ba = d.book_audit
+    assertEqual(ba.requested, true, 'requested true')
+    assertEqual(ba.status, 'skipped', '视图 skipped')
+    assert(ba.summary.includes('TOO_LARGE'), '视图 summary 如实说明超限')
+    assertEqual(ba.findings.length, 0, '无 findings')
+    assertEqual(ba.audit_hash, '', '无 audit_hash')
+    const preview = await api('GET', `/api/one-click-book/runs/${run.runId}/preview`)
+    assertEqual(preview.json.summary.committed, 4, '4 章已提交保留')
+    const exp = await api('POST', `/api/one-click-book/runs/${run.runId}/export`, { confirmed: true, formats: ['md'] })
+    assertEqual(exp.status, 200, `skipped 导出不阻断（实际 ${exp.status} ${exp.text.slice(0, 200)}）`)
+    const manifest = JSON.parse(fs.readFileSync(exp.json.manifest_path, 'utf8'))
+    assertEqual(manifest.gates.book_audit.status, 'skipped', 'gates.status=skipped')
+    assertEqual(manifest.gates.book_audit.counts.total, 0, 'skipped gates counts.total=0')
+    const ack = await api('POST', `/api/one-click-book/runs/${run.runId}/book-audit/ack`, { finding_id: 'BA-1', note: '已知并保留' })
+    assertEqual(ack.status, 409, 'skipped 状态 ack 拒绝')
+    assertEqual(ack.json.code, 'BOOK_AUDIT_FINDING_NOT_FOUND', 'skipped ack 错误码')
+    return `4 章 ${step.detail.chars} 字符：0 次审读请求、SKIPPED(TOO_LARGE)、视图 skipped、导出 200 + gates skipped`
+  })
+
+  await step('T3-7 未开启审读（旧行为）：调用数/consent 形状不变，视图 not_requested，导出成功且 gates 如实记 not_requested', async () => {
+    const beforeLog = providerLog.length
+    const run = await makeBookAuditRun({ title: '未开启审读之书', auditMode: 'pass', auditEnabled: false, chapters: 1, chapterTargetWords: 600 })
+    const d = run.detail
+    assertEqual(d.run.status, 'EXPORT_READY', `未开启应照常完成（实际 ${d.run.status} / ${d.run.failure_code || ''}）`)
+    assertEqual(bookAuditPromptCount(providerLog.slice(beforeLog)), 0, '未开启不得发起审读请求')
+    assertEqual(d.usage.calls, 3, `1章×3 = 3 次调用（实际 ${d.usage.calls}）`)
+    assert(!d.steps.some((s) => s.step === 'BOOK_AUDIT'), '未开启不得有 BOOK_AUDIT 步骤')
+    assert(!d.decisions.some((x) => String(x.decision).startsWith('BOOK_AUDIT')), '未开启不得有 BOOK_AUDIT 决策')
+    assert(!('book_audit_enabled' in d.run.consent.flags), '未开启 consent.flags 不含键')
+    assert(sameJsonT3(d.book_audit, {
+      requested: false, status: 'not_requested', summary: '', audit_hash: '', content_hash: '',
+      findings: [], dropped_count: 0, truncated: false,
+      counts: { blocker: 0, major: 0, minor: 0, total: 0, blocking: 0, acknowledged: 0, unacknowledged_blockers: 0 },
+    }), `未开启视图必须如实 not_requested（实际 ${JSON.stringify(d.book_audit)}）`)
+    const exp = await api('POST', `/api/one-click-book/runs/${run.runId}/export`, { confirmed: true, formats: ['md'] })
+    assertEqual(exp.status, 200, `未开启导出不阻断（实际 ${exp.status} ${exp.text.slice(0, 200)}）`)
+    const manifest = JSON.parse(fs.readFileSync(exp.json.manifest_path, 'utf8'))
+    assertEqual(manifest.gates.book_audit.status, 'not_requested', 'gates.status=not_requested')
+    assertEqual(manifest.gates.book_audit.acknowledged.length, 0, '未开启无确认记录')
+    return '未开启：0 次审读请求、3 次调用、无步骤/决策、视图 not_requested、导出 200 + gates not_requested'
+  })
+
+  // ── P1-2（证据报告 T3-5/T3-6）：作者决定 / 局部修订闭环 / 重新审读 ─────────────
+  let decisionRun = null
+  await step('T3-8 作者决定端点（P1-2）：405/403/400/404/409 校验 → defer 不解除 → author_decision(选方案)+keep → 导出 200 且 manifest.gates.book_audit 带 decisions/告警字段（不含正文/密钥）', async () => {
+    decisionRun = await makeBookAuditRun({ title: '审读决定之书', auditMode: 'blocking', auditEnabled: true, chapters: 2, chapterTargetWords: 600 })
+    const runId = decisionRun.runId
+    const detail = decisionRun.detail
+    assertEqual(detail.run.status, 'EXPORT_READY', `应完成（实际 ${detail.run.status} / ${detail.run.failure_code || ''}）`)
+    const ba = detail.book_audit
+    assertEqual(ba.status, 'done', '视图 done')
+    const f1 = ba.findings.find((f) => f.id === 'BA-1')
+    const f2 = ba.findings.find((f) => f.id === 'BA-2')
+    assert(f1 && f2, '前置：BA-1/BA-2 存在')
+    // 视图透传 v2 字段
+    assertEqual(f1.action, 'author_decide', '视图透传 action')
+    assertEqual(f1.scope, 'cross_chapter', '视图透传 scope')
+    assertEqual(f1.author_question, '车票究竟归谁？请选一套口径统一两章', '视图透传 author_question')
+    assert(sameJsonT3(f1.options, ['以第五章为准：车票归林川', '以后段为准：车票归老周']), `视图透传 options（实际 ${JSON.stringify(f1.options)}）`)
+    assertEqual(f1.acceptance, '两章里车票的归属与持有人一致', '视图透传 acceptance')
+    assert(sameJsonT3(f1.must_keep, ['旧站台与夜班车的原始配置']), '视图透传 must_keep')
+    assert(sameJsonT3(f1.do_not_add, ['未经作者确认的第三张车票']), '视图透传 do_not_add')
+    assertEqual(f1.weak, false, '视图 weak=false')
+    assertEqual(f1.decision, null, '初始没有决定')
+    assertEqual(f2.action, 'auto_fix', 'BA-2 action=auto_fix')
+    assertEqual(ba.model_verdict, 'issues', '视图透传 model_verdict')
+    assertEqual(ba.issue_without_findings, false, '视图透传 issue_without_findings')
+    assertEqual(ba.dropped_count, 1, '视图保留 dropped_count')
+    const auditHash = ba.audit_hash
+    const contentHash = ba.content_hash
+    const post = (sub, body, headers) => api('POST', `/api/one-click-book/runs/${runId}/book-audit/${sub}`, body, headers)
+    // 405：GET 三个 P1-2 端点
+    for (const sub of ['decision', 'repair', 'reaudit']) {
+      const g = await api('GET', `/api/one-click-book/runs/${runId}/book-audit/${sub}`)
+      assertEqual(g.status, 405, `GET ${sub} 必须 405（实际 ${g.status}）`)
+    }
+    // 403：模型通道 / 跨源写
+    let r = await post('decision', { finding_id: 'BA-1', audit_hash: auditHash, content_hash: contentHash, decision: 'keep', note: '作者决定保留' }, { 'X-Novel-Agent': '1' })
+    assertEqual(r.status, 403, '模型通道 X-Novel-Agent 必须 403')
+    r = await post('decision', { finding_id: 'BA-1', audit_hash: auditHash, content_hash: contentHash, decision: 'keep', note: '作者决定保留' }, { Origin: 'http://evil.example' })
+    assertEqual(r.status, 403, '跨源写必须 403')
+    const base = { finding_id: 'BA-1', audit_hash: auditHash, content_hash: contentHash, decision: 'keep' }
+    // 400：note / decision
+    let bad = await post('decision', { ...base, note: ' ' })
+    assertEqual(bad.status, 400, '空理由 400'); assertEqual(bad.json.code, 'BOOK_AUDIT_NOTE_INVALID')
+    bad = await post('decision', { ...base, note: '长'.repeat(501) })
+    assertEqual(bad.status, 400, '超 500 字 400'); assertEqual(bad.json.code, 'BOOK_AUDIT_NOTE_INVALID')
+    bad = await post('decision', { ...base, decision: 'nope', note: '作者决定保留' })
+    assertEqual(bad.status, 400, '未知决定 400'); assertEqual(bad.json.code, 'BOOK_AUDIT_DECISION_INVALID')
+    // 404：不存在 finding
+    bad = await post('decision', { ...base, finding_id: 'BA-999', note: '作者决定保留' })
+    assertEqual(bad.status, 404, '假 finding 404'); assertEqual(bad.json.code, 'BOOK_AUDIT_FINDING_NOT_FOUND')
+    // 409：哈希不符（stale）
+    bad = await post('decision', { ...base, audit_hash: 'deadbeef', note: '作者决定保留' })
+    assertEqual(bad.status, 409, '哈希不符 409'); assertEqual(bad.json.code, 'BOOK_AUDIT_STALE'); assertEqual(bad.json.detail.reason, 'HASH_MISMATCH')
+    // 400：option 校验（author_decision 必须带合法 option；author_decide 的 fix 也必须有方案）
+    bad = await post('decision', { ...base, decision: 'author_decision', note: '选定口径' })
+    assertEqual(bad.status, 400, '缺 option_id 400'); assertEqual(bad.json.code, 'BOOK_AUDIT_OPTION_INVALID')
+    bad = await post('decision', { ...base, decision: 'author_decision', option_id: 'opt-9', note: '选定口径' })
+    assertEqual(bad.status, 400, '越界 option 400'); assertEqual(bad.json.code, 'BOOK_AUDIT_OPTION_INVALID')
+    bad = await post('decision', { ...base, decision: 'fix', note: '按方案局部修订' })
+    assertEqual(bad.status, 400, 'author_decide 的 fix 缺方案 400'); assertEqual(bad.json.code, 'BOOK_AUDIT_OPTION_INVALID')
+    // defer 不解除阻断
+    let dec = await post('decision', { ...base, finding_id: 'BA-2', decision: 'defer', note: '暂缓处理待作者复核' })
+    assertEqual(dec.status, 200, `defer HTTP ${dec.status} ${dec.text.slice(0, 200)}`)
+    let d = await api('GET', `/api/one-click-book/runs/${runId}`)
+    assertEqual(d.json.book_audit.counts.unacknowledged_blockers, 2, 'defer 不解除阻断（仍 2 条未处理）')
+    let exp = await api('POST', `/api/one-click-book/runs/${runId}/export`, { confirmed: true, formats: ['md'] })
+    assertEqual(exp.status, 409, 'defer 后导出仍 409'); assertEqual(exp.json.code, 'EXPORT_AUTHOR_DECISION_REQUIRED')
+    // author_decision 选方案 opt-2 → 解除 BA-1 阻断
+    dec = await post('decision', { ...base, decision: 'author_decision', option_id: 'opt-2', note: '以后段为准：车票归老周' })
+    assertEqual(dec.status, 200, `author_decision HTTP ${dec.status} ${dec.text.slice(0, 200)}`)
+    assertEqual(dec.json.decision.decision, 'author_decision', '响应 decision=author_decision')
+    assertEqual(dec.json.decision.option_id, 'opt-2', '响应 option_id=opt-2')
+    assertEqual(dec.json.decision.note, '以后段为准：车票归老周', '响应 note')
+    assertEqual(dec.json.book_audit.findings.find((f) => f.id === 'BA-1').decision.decision, 'author_decision', '视图 finding.decision 已更新')
+    assertEqual(dec.json.book_audit.counts.unacknowledged_blockers, 1, 'unacknowledged_blockers=1')
+    d = await api('GET', `/api/one-click-book/runs/${runId}`)
+    const decRows = d.json.decisions.filter((x) => x.decision === 'BOOK_AUDIT_DECISION')
+    assertEqual(decRows.length, 2, '决策账本 2 条 BOOK_AUDIT_DECISION（defer + author_decision）')
+    const row1 = decRows.find((x) => x.evidence_refs.includes('finding:BA-1'))
+    assert(row1.evidence_refs.includes(`audit:${auditHash}`) && row1.evidence_refs.includes(`content:${contentHash}`), 'evidence_refs 带 audit/content 哈希')
+    assert(row1.evidence_refs.includes('action:author_decision') && row1.evidence_refs.includes('option:opt-2'), 'evidence_refs 带 action/option')
+    assertEqual(row1.reason, '以后段为准：车票归老周', 'reason=note')
+    // keep 覆盖 BA-2 的 defer（重复决定取最新）
+    dec = await post('decision', { ...base, finding_id: 'BA-2', decision: 'keep', note: '作者确认保留原稿并已复核' })
+    assertEqual(dec.status, 200, `keep HTTP ${dec.status}`)
+    assertEqual(dec.json.decision.decision, 'keep', '最新决定 keep')
+    assertEqual(dec.json.decision.option_id, '', 'keep 不带 option_id')
+    d = await api('GET', `/api/one-click-book/runs/${runId}`)
+    assertEqual(d.json.book_audit.counts.unacknowledged_blockers, 0, '全部处理后 unacknowledged_blockers=0')
+    // 导出成功 + manifest decisions/告警字段（不含正文/密钥）
+    exp = await api('POST', `/api/one-click-book/runs/${runId}/export`, { confirmed: true, formats: ['md'] })
+    assertEqual(exp.status, 200, `决定后导出成功（实际 ${exp.status} ${exp.text.slice(0, 300)}）`)
+    const manifest = JSON.parse(fs.readFileSync(exp.json.manifest_path, 'utf8'))
+    const gate = manifest.gates && manifest.gates.book_audit
+    assert(gate, 'manifest.gates.book_audit 必须存在')
+    assert(Array.isArray(gate.decisions) && gate.decisions.length === 2, `gate.decisions 应为 2（实际 ${JSON.stringify(gate.decisions)}）`)
+    const gd1 = gate.decisions.find((x) => x.finding_id === 'BA-1')
+    const gd2 = gate.decisions.find((x) => x.finding_id === 'BA-2')
+    assertEqual(gd1.decision, 'author_decision', 'gate BA-1 author_decision')
+    assertEqual(gd1.option_id, 'opt-2', 'gate BA-1 option_id')
+    assertEqual(gd1.note, '以后段为准：车票归老周', 'gate BA-1 note')
+    assertEqual(gd2.decision, 'keep', 'gate BA-2 keep')
+    assertEqual(gate.issue_without_findings, false, 'gate.issue_without_findings=false')
+    assertEqual(gate.truncated, false, 'gate.truncated=false')
+    assertEqual(gate.model_verdict, 'issues', 'gate.model_verdict=issues')
+    const gateText = JSON.stringify(gate)
+    assert(!gateText.includes('林川把车票压在掌心'), 'manifest gates 不含正文')
+    assert(!gateText.includes('sk-test-secret'), 'manifest gates 不含密钥')
+    return '决定端点 405/403/400/404/409 → defer 不解除 → author_decision(opt-2)+keep → 导出 200 + manifest decisions/告警字段'
+  })
+
+  await step('T3-9 局部修订闭环（P1-2）：预览不写库 → fix 决定 → 应用(CAS/版本/回执/决策) → stale 拒绝 → reaudit（confirm/预算/次数 409；成功 +1 次调用/usage）→ 导出 hash 链 + manifest gates(story_state/fact_ledger/decisions) → 篡改 409', async () => {
+    const run = await makeBookAuditRun({ title: '审读修订之书', auditMode: 'blocking', auditEnabled: true, chapters: 2, chapterTargetWords: 600 })
+    const runId = run.runId
+    const ch1 = run.chapterIds[0]
+    const ch2 = run.chapterIds[1]
+    let d = await api('GET', `/api/one-click-book/runs/${runId}`)
+    const ba = d.json.book_audit
+    assertEqual(ba.status, 'done', '初始视图 done')
+    const auditHash = ba.audit_hash
+    const contentHash = ba.content_hash
+    const f2 = ba.findings.find((f) => f.id === 'BA-2')
+    assertEqual(f2.action, 'auto_fix', 'BA-2 action=auto_fix')
+    const q2 = f2.evidence.find((ev) => Number(ev.chapter_id) === Number(ch1)).quote
+    const replacement = q2.replace('笔迹很新。', '字迹很新。')
+    assert(replacement !== q2 && q2.includes('笔迹很新。') && replacement.includes('字迹很新。'), '替换文本与原文有差异')
+    const repairPost = (body, headers) => api('POST', `/api/one-click-book/runs/${runId}/book-audit/repair`, body, headers)
+    // 405 / 403
+    assertEqual((await api('GET', `/api/one-click-book/runs/${runId}/book-audit/repair`)).status, 405, 'GET repair 405')
+    assertEqual((await repairPost({}, { 'X-Novel-Agent': '1' })).status, 403, '修复端点模型通道 403')
+    assertEqual((await repairPost({}, { Origin: 'http://evil.example' })).status, 403, '修复端点跨源 403')
+    // 400 / 404 / 422 校验
+    let bad = await repairPost({})
+    assertEqual(bad.status, 400, '缺 finding_id 400'); assertEqual(bad.json.code, 'BOOK_AUDIT_REPAIR_PAYLOAD_INVALID')
+    bad = await repairPost({ finding_id: 'BA-999', chapter_id: ch1, audit_hash: auditHash, content_hash: contentHash, plan: true, patches: [] })
+    assertEqual(bad.status, 404, '假 finding 404'); assertEqual(bad.json.code, 'BOOK_AUDIT_FINDING_NOT_FOUND')
+    bad = await repairPost({ finding_id: 'BA-2', chapter_id: 9999, audit_hash: auditHash, content_hash: contentHash, plan: true, patches: [{ original: q2, op: 'replace', replacement }] })
+    assertEqual(bad.status, 400, '跨证据章节 400'); assertEqual(bad.json.code, 'BOOK_AUDIT_REPAIR_CHAPTER_INVALID')
+    bad = await repairPost({ finding_id: 'BA-2', chapter_id: ch1, audit_hash: auditHash, content_hash: contentHash, plan: true, patches: [{ original: '不存在的引文片段', op: 'replace', replacement: 'x' }] })
+    assertEqual(bad.status, 422, '未授权引文 422'); assertEqual(bad.json.code, 'BOOK_AUDIT_REPAIR_PAYLOAD_INVALID')
+    // 预览 plan:true（无需 decision）：不写库、不调用模型、返回完整 PatchV2
+    const prevBefore = await api('GET', `/api/one-click-book/runs/${runId}/preview`)
+    const contentBefore = prevBefore.json.chapters.find((c) => Number(c.chapter_id) === Number(ch1)).content
+    const promptBefore0 = bookAuditPromptCount(providerLog)
+    const pv = await repairPost({ finding_id: 'BA-2', chapter_id: ch1, audit_hash: auditHash, content_hash: contentHash, plan: true, patches: [{ original: q2, op: 'replace', replacement }] })
+    assertEqual(pv.status, 200, `预览 HTTP ${pv.status} ${pv.text.slice(0, 400)}`)
+    assertEqual(pv.json.plan, true, '预览 plan:true')
+    assertEqual(pv.json.dry_run, true, '预览 dry_run:true')
+    const payload = pv.json.payload
+    assert(payload && payload.schema_version === 2 && payload.base_hash && payload.snapshot_id, '返回完整 PatchV2 payload')
+    assert(Array.isArray(payload.patches) && payload.patches.length === 1, 'payload 1 条补丁')
+    assertEqual(payload.patches[0].original, q2, '补丁 original=目标引文整段')
+    assertEqual(payload.patches[0].replacement, replacement, '补丁 replacement=替换文本')
+    assertEqual(payload.patches[0].op, 'replace', '补丁 op=replace')
+    assert(String(payload.patches[0].span_id).startsWith('ba-BA-2-t'), `span_id 由 Host 授权表生成（实际 ${payload.patches[0].span_id}）`)
+    assert(pv.json.updated_text.includes('字迹很新。') && !pv.json.updated_text.includes('笔迹很新。'), '预览 updated_text 已修改')
+    assertEqual(pv.json.gates.numbers.ok, true, '预览数字门禁 ok')
+    assertEqual(pv.json.gates.safety.ok, true, '预览安全门禁 ok')
+    assertEqual(bookAuditPromptCount(providerLog), promptBefore0, '预览不调用模型（零计费）')
+    const prevAfter = await api('GET', `/api/one-click-book/runs/${runId}/preview`)
+    assertEqual(prevAfter.json.chapters.find((c) => Number(c.chapter_id) === Number(ch1)).content, contentBefore, '预览不写库')
+    d = await api('GET', `/api/one-click-book/runs/${runId}`)
+    assert(!d.json.steps.some((s) => s.step === 'BOOK_AUDIT_REPAIR'), '预览不写 BOOK_AUDIT_REPAIR 步骤')
+    // 应用前必须有 fix / author_decision 决定
+    let ap = await repairPost({ finding_id: 'BA-2', chapter_id: ch1, audit_hash: auditHash, content_hash: contentHash, plan: false, patches: payload })
+    assertEqual(ap.status, 409, '未决定应用 409'); assertEqual(ap.json.code, 'BOOK_AUDIT_REPAIR_DECISION_REQUIRED')
+    d = await api('GET', `/api/one-click-book/runs/${runId}`)
+    const blockersBeforeFix = d.json.book_audit.counts.unacknowledged_blockers
+    assert(blockersBeforeFix >= 1, '初始存在待处理阻断项')
+    let expFix = await api('POST', `/api/one-click-book/runs/${runId}/export`, { confirmed: true, formats: ['md'] })
+    assertEqual(expFix.status, 409, '未处理审读阻断前导出 409'); assertEqual(expFix.json.code, 'EXPORT_AUTHOR_DECISION_REQUIRED')
+    let dec = await api('POST', `/api/one-click-book/runs/${runId}/book-audit/decision`, { finding_id: 'BA-2', audit_hash: auditHash, content_hash: contentHash, decision: 'fix', note: '作者确认局部修订：修正措辞' })
+    assertEqual(dec.status, 200, `decision fix HTTP ${dec.status} ${dec.text.slice(0, 200)}`)
+    // CR-04：仅记录 fix（未应用修订）不得解除导出门禁
+    d = await api('GET', `/api/one-click-book/runs/${runId}`)
+    const baAfterFix = d.json.book_audit
+    const f2AfterFix = baAfterFix.findings.find((f) => f.id === 'BA-2')
+    assertEqual(f2AfterFix.decision.decision, 'fix', 'fix 决定已记录')
+    assertEqual(f2AfterFix.repair_applied, false, '未应用修订时 repair_applied=false')
+    assertEqual(baAfterFix.counts.unacknowledged_blockers, blockersBeforeFix, '仅记录 fix 不减少未处理阻断数')
+    expFix = await api('POST', `/api/one-click-book/runs/${runId}/export`, { confirmed: true, formats: ['md'] })
+    assertEqual(expFix.status, 409, '仅记录 fix 未应用时导出仍 409'); assertEqual(expFix.json.code, 'EXPORT_AUTHOR_DECISION_REQUIRED')
+    // 模拟应用失败（base_hash 不符）：正文未改，fix 仍不算已处理，导出继续阻断
+    const badPayload = { ...payload, base_hash: `sha256:${'0'.repeat(64)}` }
+    const badApply = await repairPost({ finding_id: 'BA-2', chapter_id: ch1, audit_hash: auditHash, content_hash: contentHash, plan: false, patches: badPayload })
+    assertEqual(badApply.status, 409, '应用失败（hash 不符）409'); assertEqual(badApply.json.code, 'BOOK_AUDIT_REPAIR_HASH_MISMATCH')
+    expFix = await api('POST', `/api/one-click-book/runs/${runId}/export`, { confirmed: true, formats: ['md'] })
+    assertEqual(expFix.status, 409, '应用失败后 fix 仍不解除导出阻断'); assertEqual(expFix.json.code, 'EXPORT_AUTHOR_DECISION_REQUIRED')
+    // 应用（预览 payload 带 snapshot_id/base_hash；服务端重读正文做 CAS）
+    ap = await repairPost({ finding_id: 'BA-2', chapter_id: ch1, audit_hash: auditHash, content_hash: contentHash, plan: false, patches: payload })
+    assertEqual(ap.status, 200, `应用 HTTP ${ap.status} ${ap.text.slice(0, 400)}`)
+    assertEqual(ap.json.applied, true, 'applied true')
+    assertEqual(ap.json.revision_of, `commit:${runId}:${ch1}`, 'revision_of 指向上一份授权回执（COMMIT）')
+    assert(ap.json.receipt && ap.json.receipt.before_sha256 && ap.json.receipt.after_sha256 && ap.json.receipt.stored_sha256, '回执含 before/after/stored sha256')
+    assertEqual(ap.json.book_audit.status, 'stale', '修订后审读视图 stale')
+    const prevApplied = await api('GET', `/api/one-click-book/runs/${runId}/preview`)
+    const ch1New = prevApplied.json.chapters.find((c) => Number(c.chapter_id) === Number(ch1))
+    assert(ch1New.content.includes('字迹很新。') && !ch1New.content.includes('笔迹很新。'), '第 1 章正文已局部修订')
+    assertEqual(ch1New.sha256, ap.json.receipt.stored_sha256, 'preview sha256 以修订回执为准')
+    assert(prevApplied.json.chapters.find((c) => Number(c.chapter_id) === Number(ch2)).content.includes('笔迹很新。'), '未授权章节正文未被改动')
+    d = await api('GET', `/api/one-click-book/runs/${runId}`)
+    const repStep = d.json.steps.find((s) => s.step === 'BOOK_AUDIT_REPAIR' && Number(s.chapter_id) === Number(ch1))
+    assert(repStep && repStep.status === 'DONE', 'BOOK_AUDIT_REPAIR 步骤 DONE')
+    assertEqual(repStep.detail.stored_sha256, ap.json.receipt.stored_sha256, '步骤 detail.stored_sha256')
+    assertEqual(repStep.detail.receipt.before_sha256, ap.json.receipt.before_sha256, '步骤 detail.receipt 保留回执')
+    assert(Array.isArray(repStep.detail.patch_plan?.patches) && repStep.detail.patch_plan.patches.length === 1, '步骤 detail.patch_plan 摘要')
+    assert(!JSON.stringify(repStep.detail).includes('字迹很新'), '步骤 detail 不存改写正文全文')
+    const appliedDec = d.json.decisions.find((x) => x.decision === 'BOOK_AUDIT_REPAIR_APPLIED')
+    assert(appliedDec && appliedDec.evidence_refs.includes(`stored_sha256:${ap.json.receipt.stored_sha256}`), '留 BOOK_AUDIT_REPAIR_APPLIED 决策（含回执哈希）')
+    const versions = withDb((testDb) => testDb.prepare('SELECT content FROM chapter_save_versions WHERE chapter_id = ? ORDER BY id DESC LIMIT 5').all(ch1))
+    assert(versions.some((v) => String(v.content).includes('笔迹很新。')), '旧版正文已备份进 chapter_save_versions（manual 版本）')
+    // stale 后旧决定/ack/修订全部拒绝
+    bad = await api('POST', `/api/one-click-book/runs/${runId}/book-audit/decision`, { finding_id: 'BA-1', audit_hash: auditHash, content_hash: contentHash, decision: 'keep', note: '作者已知并保留' })
+    assertEqual(bad.status, 409, 'stale 后 decision 409'); assertEqual(bad.json.code, 'BOOK_AUDIT_STALE')
+    bad = await api('POST', `/api/one-click-book/runs/${runId}/book-audit/ack`, { finding_id: 'BA-1', note: '作者已知并保留' })
+    assertEqual(bad.status, 409, 'stale 后 ack 409'); assertEqual(bad.json.code, 'BOOK_AUDIT_STALE')
+    bad = await repairPost({ finding_id: 'BA-2', chapter_id: ch1, audit_hash: auditHash, content_hash: contentHash, plan: false, patches: payload })
+    assertEqual(bad.status, 409, 'stale 后 repair 409'); assertEqual(bad.json.code, 'BOOK_AUDIT_STALE')
+    // 修订后导出：hash 链以修订回执通过，先被审读 stale 拒绝（EXPORT_BOOK_AUDIT_STALE 而非 HASH_MISMATCH）
+    let exp = await api('POST', `/api/one-click-book/runs/${runId}/export`, { confirmed: true, formats: ['md'] })
+    assertEqual(exp.status, 409, '修订后导出 409'); assertEqual(exp.json.code, 'EXPORT_BOOK_AUDIT_STALE', `hash 链应通过修订回执、由审读 stale 拒绝（实际 ${exp.json && exp.json.code}）`)
+    // reaudit：确认/预算/次数门禁
+    let rr = await api('POST', `/api/one-click-book/runs/${runId}/book-audit/reaudit`, {})
+    assertEqual(rr.status, 400, 'reaudit 未确认 400'); assertEqual(rr.json.code, 'BOOK_AUDIT_REAUDIT_CONFIRM_REQUIRED')
+    // CR-08：预算投影预检（已花费 + 本次 reserve > 上限）必须在写授权前拒绝，且不改账本
+    const usagePre = (await api('GET', `/api/one-click-book/runs/${runId}/usage`)).json
+    const spentPre = Number(usagePre.summary.spent_micros) || 0
+    const decisionsBeforeGate = (await api('GET', `/api/one-click-book/runs/${runId}`)).json.decisions
+    const authBeforeGate = decisionsBeforeGate.filter((x) => x.decision === 'BOOK_AUDIT_REAUDIT_AUTHORIZED').length
+    const failedBeforeGate = decisionsBeforeGate.filter((x) => x.decision === 'BOOK_AUDIT_REAUDIT_FAILED').length
+    withDb((testDb) => testDb.prepare('UPDATE ocb_runs SET budget_limit_micros = ? WHERE run_id = ?').run(spentPre + 1, runId))
+    rr = await api('POST', `/api/one-click-book/runs/${runId}/book-audit/reaudit`, { confirmed: true })
+    assertEqual(rr.status, 409, 'reaudit 预算投影超限 409'); assertEqual(rr.json.code, 'BUDGET_REACHED')
+    const decisionsAfterGate = (await api('GET', `/api/one-click-book/runs/${runId}`)).json.decisions
+    assertEqual(decisionsAfterGate.filter((x) => x.decision === 'BOOK_AUDIT_REAUDIT_AUTHORIZED').length, authBeforeGate, '预算投影拒绝前不写 BOOK_AUDIT_REAUDIT_AUTHORIZED 决策')
+    assertEqual(decisionsAfterGate.filter((x) => x.decision === 'BOOK_AUDIT_REAUDIT_FAILED').length, failedBeforeGate, '预算投影拒绝不写 BOOK_AUDIT_REAUDIT_FAILED 消费标记')
+    withDb((testDb) => testDb.prepare('UPDATE ocb_runs SET budget_limit_micros = 2000000 WHERE run_id = ?').run(runId))
+    withDb((testDb) => {
+      const u = testDb.prepare('SELECT COUNT(*) AS n FROM ocb_usage WHERE run_id = ?').get(runId)
+      testDb.prepare('UPDATE ocb_runs SET api_call_limit = ? WHERE run_id = ?').run(Number(u.n) || 1, runId)
+    })
+    rr = await api('POST', `/api/one-click-book/runs/${runId}/book-audit/reaudit`, { confirmed: true })
+    assertEqual(rr.status, 409, 'reaudit 超调用次数 409'); assertEqual(rr.json.code, 'API_CALL_LIMIT_REACHED')
+    withDb((testDb) => testDb.prepare('UPDATE ocb_runs SET api_call_limit = 80 WHERE run_id = ?').run(runId))
+    // 第二轮：伪 provider 切到 pass；作者显式确认 → 异步启动（立即返回）+ 事件轮询到完成 + 计 1 次调用/usage 记账
+    bookAuditMode = 'pass'
+    const usageBefore = (await api('GET', `/api/one-click-book/runs/${runId}/usage`)).json
+    const auditCallsBefore = usageBefore.calls.filter((c) => c.stage === 'BOOK_AUDIT').length
+    const promptBefore = bookAuditPromptCount(providerLog)
+    const baselineSeq = Number((await api('GET', `/api/one-click-book/runs/${runId}`)).json.latest_seq) || 0
+    rr = await api('POST', `/api/one-click-book/runs/${runId}/book-audit/reaudit`, { confirmed: true })
+    assertEqual(rr.status, 200, `reaudit HTTP ${rr.status} ${rr.text.slice(0, 300)}`)
+    assertEqual(rr.json.reaudit_authorized, true, 'reaudit_authorized')
+    assertEqual(rr.json.reaudit_started, true, 'reaudit_started（异步立即返回）')
+    assertEqual(rr.json.async, true, 'reaudit POST 不再同步等待模型调用')
+    let afterReaudit = null
+    let lastDetail = null
+    for (let i = 0; i < 400; i += 1) {
+      const cur = await api('GET', `/api/one-click-book/runs/${runId}`)
+      lastDetail = cur.json
+      const finishedEvent = (Array.isArray(cur.json.events) ? cur.json.events : [])
+        .find((e) => e && e.type === 'book_audit_reaudit_finished' && Number(e.seq || 0) > baselineSeq)
+      if (finishedEvent) { afterReaudit = cur.json; break }
+      await sleep(50)
+    }
+    assert(afterReaudit, `未等到 book_audit_reaudit_finished 事件（status=${lastDetail && lastDetail.book_audit && lastDetail.book_audit.status}）`)
+    assertEqual(afterReaudit.run.status, 'EXPORT_READY', `reaudit 后回到 EXPORT_READY（实际 ${afterReaudit.run.status} / ${afterReaudit.run.failure_code || ''}）`)
+    const usageAfter = (await api('GET', `/api/one-click-book/runs/${runId}/usage`)).json
+    assertEqual(usageAfter.calls.filter((c) => c.stage === 'BOOK_AUDIT').length, auditCallsBefore + 1, 'reaudit 恰好 +1 次 BOOK_AUDIT 调用（usage 记账）')
+    assertEqual(bookAuditPromptCount(providerLog), promptBefore + 1, 'reaudit 模型请求 +1')
+    assertEqual(afterReaudit.book_audit.status, 'done', 'reaudit 后视图 done')
+    assertEqual(afterReaudit.book_audit.findings.length, 0, '第二轮 pass → 0 findings')
+    assert(afterReaudit.book_audit.content_hash !== contentHash, 'reaudit content_hash 已更新为修订后正文哈希')
+    assert(afterReaudit.book_audit.audit_hash !== auditHash, 'reaudit audit_hash 已更新')
+    const newAuditStep = afterReaudit.steps.find((s) => s.step === 'BOOK_AUDIT' && Number(s.chapter_id) === 0)
+    assertEqual(newAuditStep.status, 'DONE', '新 BOOK_AUDIT 步骤 DONE')
+    assertEqual(newAuditStep.detail.content_hash, afterReaudit.book_audit.content_hash, '新步骤 content_hash 与视图一致')
+    assert(afterReaudit.decisions.some((x) => x.decision === 'BOOK_AUDIT_REAUDIT_AUTHORIZED' && x.evidence_refs.includes('confirmed:true') && x.evidence_refs.includes('estimated_calls:1')), '留 BOOK_AUDIT_REAUDIT_AUTHORIZED 决策（confirmed/estimated_calls）')
+    // 注入 story_state/fact_ledger 摘要源数据（ocb_commits detail），验证 runDetail 与 manifest.gates（不阻断、不含正文/密钥）
+    withDb((testDb) => {
+      const rows = testDb.prepare('SELECT key, detail_json FROM ocb_commits WHERE run_id = ?').all(runId)
+      for (const row of rows) {
+        const det = JSON.parse(row.detail_json || '{}')
+        det.story_state = { status: 'pending', summary: 'story_state: pending（待确认绑定 2 条）', warnings: ['story_state: pending（待确认绑定 2 条）'], pending_bindings: 2, valid_bindings: 0, analysis_failed: 0, trusted: false }
+        det.fact_ledger = { entries: 5, effective: 2, pending: 1, conflicts: 1 }
+        testDb.prepare('UPDATE ocb_commits SET detail_json = ? WHERE key = ?').run(JSON.stringify(det), row.key)
+      }
+    })
+    const d2 = await api('GET', `/api/one-click-book/runs/${runId}`)
+    assert(d2.json.story_state_summary && d2.json.story_state_summary.status === 'pending', 'runDetail 透传 story_state_summary=pending')
+    assertEqual(d2.json.story_state_summary.pending_bindings, 2, 'story_state_summary.pending_bindings')
+    assertEqual(d2.json.story_state_summary.blocking, false, 'story_state_summary 不阻断')
+    assert(d2.json.fact_ledger_summary && d2.json.fact_ledger_summary.pending_author === 1, 'runDetail 透传 fact_ledger_summary pending_author=1')
+    assertEqual(d2.json.fact_ledger_summary.entries, 5, 'fact_ledger_summary.entries')
+    assert(d2.json.book_audit.story_state_summary && d2.json.book_audit.story_state_summary.status === 'pending', 'bookAuditView 同时透传 story_state_summary')
+    assertEqual(d2.json.book_audit.fact_ledger_summary && d2.json.book_audit.fact_ledger_summary.pending_author, 1, 'bookAuditView 同时透传 fact_ledger_summary')
+    exp = await api('POST', `/api/one-click-book/runs/${runId}/export`, { confirmed: true, formats: ['md'] })
+    assertEqual(exp.status, 200, `reaudit 后导出成功（实际 ${exp.status} ${exp.text.slice(0, 300)}）`)
+    const manifest = JSON.parse(fs.readFileSync(exp.json.manifest_path, 'utf8'))
+    const gate = manifest.gates.book_audit
+    assertEqual(gate.status, 'done', 'manifest gate.status=done')
+    assert(Array.isArray(gate.decisions) && gate.decisions.length === 0, '新一轮审读下旧决定失效（decisions=[]）')
+    assertEqual(gate.issue_without_findings, false, 'gate.issue_without_findings=false')
+    assertEqual(gate.truncated, false, 'gate.truncated=false')
+    assertEqual(gate.model_verdict, 'pass', 'gate.model_verdict=pass')
+    assert(manifest.gates.story_state && manifest.gates.story_state.status === 'pending' && manifest.gates.story_state.blocking === false, 'manifest.gates.story_state 摘要（不阻断）')
+    assert(manifest.gates.fact_ledger && manifest.gates.fact_ledger.pending_author === 1 && manifest.gates.fact_ledger.blocking === false, 'manifest.gates.fact_ledger 摘要（不阻断）')
+    const manifestGateText = JSON.stringify(manifest.gates)
+    assert(!manifestGateText.includes('林川把车票压在掌心'), 'manifest gates 不含正文')
+    assert(!manifestGateText.includes('sk-test-secret'), 'manifest gates 不含密钥')
+    // 导出 hash 链防篡改：绕过回执直接改库正文 → 409 EXPORT_HASH_MISMATCH；恢复后可再导出
+    const savedRaw = withDb((testDb) => testDb.prepare('SELECT content FROM chapters WHERE id = ?').get(ch1).content)
+    withDb((testDb) => testDb.prepare('UPDATE chapters SET content = ? WHERE id = ?').run(savedRaw + '<p>篡改。</p>', ch1))
+    exp = await api('POST', `/api/one-click-book/runs/${runId}/export`, { confirmed: true, formats: ['md'] })
+    assertEqual(exp.status, 409, '篡改后导出 409'); assertEqual(exp.json.code, 'EXPORT_HASH_MISMATCH', 'hash 链拒绝绕过回执的正文改动')
+    withDb((testDb) => testDb.prepare('UPDATE chapters SET content = ? WHERE id = ?').run(savedRaw, ch1))
+    exp = await api('POST', `/api/one-click-book/runs/${runId}/export`, { confirmed: true, formats: ['md'] })
+    assertEqual(exp.status, 200, '恢复正文后重新导出成功（仍以修订回执+新审读为准）')
+    // reaudit on done run → 409 NOT_ALLOWED
+    rr = await api('POST', `/api/one-click-book/runs/${runId}/book-audit/reaudit`, { confirmed: true })
+    assertEqual(rr.status, 409, '已完成审读不可重复 reaudit'); assertEqual(rr.json.code, 'BOOK_AUDIT_REAUDIT_NOT_ALLOWED')
+    // 未开启审读的 run → reaudit 409 BOOK_AUDIT_NOT_REQUESTED
+    const plainRun = await makeBookAuditRun({ title: '未开启重审之书', auditMode: 'pass', auditEnabled: false, chapters: 1, chapterTargetWords: 600 })
+    bookAuditMode = 'pass'
+    rr = await api('POST', `/api/one-click-book/runs/${plainRun.runId}/book-audit/reaudit`, { confirmed: true })
+    assertEqual(rr.status, 409, '未开启审读 reaudit 409'); assertEqual(rr.json.code, 'BOOK_AUDIT_NOT_REQUESTED')
+    return '预览不写库 → fix 决定 → 应用（CAS/版本/回执/决策）→ stale 拒绝 → reaudit（409 校验 + 成功 +1 调用/usage）→ 导出 200（hash 链 + manifest story_state/fact_ledger/decisions）→ 篡改 409'
+  })
+
+  await step('T3-10 事实账本 pending_author 作者出口（CR-05）：列出明细/确认采用/拒绝/幂等/状态冲突/作者通道/不自动确认时态', async () => {
+    const run = await makeBookAuditRun({ title: '事实账本确认之书', auditMode: 'pass', auditEnabled: false, chapters: 1, chapterTargetWords: 600 })
+    const runId = run.runId
+    const chId = run.chapterIds[0]
+    const workId = run.workId
+    const entryId = 'fl:item:铁楔:count'
+    const holderId = 'fl:item:铁楔:holder'
+    const quote = '三根铁楔。'
+    withDb((testDb) => {
+      const now = new Date().toISOString()
+      const ins = testDb.prepare(`INSERT INTO ocb_fact_ledger (work_id, run_id, entry_id, kind, subject, attribute, value_json, chapter_id, evidence_quote, evidence_offset, status, updated_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`)
+      ins.run(workId, runId, entryId, 'item', '铁楔', 'count', '3', chId, quote, 'effective', now, now)
+      ins.run(workId, runId, entryId, 'item', '铁楔', 'count', '2', chId, quote, 'pending_author', now, now)
+      ins.run(workId, runId, holderId, 'item', '铁楔', 'holder', JSON.stringify('林川'), chId, quote, 'pending_author', now, now)
+    })
+    const countsOf = () => withDb((testDb) => ({
+      bindings: Number(testDb.prepare('SELECT COUNT(*) AS n FROM story_chapter_bindings WHERE work_id = ?').get(workId)?.n) || 0,
+      props: Number(testDb.prepare('SELECT COUNT(*) AS n FROM story_prop_states WHERE work_id = ?').get(workId)?.n) || 0,
+      facts: Number(testDb.prepare('SELECT COUNT(*) AS n FROM story_facts WHERE work_id = ?').get(workId)?.n) || 0,
+    }))
+    const temporalBefore = countsOf()
+    const decideBody = { entry_id: entryId, chapter_id: chId, evidence_quote: quote, value: 2, action: 'confirm' }
+    const postDecide = (body, headers) => api('POST', `/api/one-click-book/runs/${runId}/fact-ledger/decide`, body, headers)
+    // 0) N-04：运行尚未进入导出准备/完成时，作者确认/拒绝必须被拒（否则下一章提交会用旧快照覆盖）
+    withDb((testDb) => testDb.prepare('UPDATE ocb_runs SET status = ? WHERE run_id = ?').run('RUNNING', runId))
+    const activeDecide = await postDecide(decideBody)
+    assertEqual(activeDecide.status, 409, '运行中确认事实账本必须 409')
+    assertEqual(activeDecide.json.code, 'FACT_LEDGER_RUN_NOT_READY', '运行中确认错误码')
+    const ledgerWhileActive = await api('GET', `/api/one-click-book/runs/${runId}/fact-ledger`)
+    assert(ledgerWhileActive.json.entries.some((e) => e.id === entryId && Number(e.value) === 2 && e.status === 'pending_author'), '运行中被拒后条目仍为 pending_author')
+    withDb((testDb) => testDb.prepare('UPDATE ocb_runs SET status = ? WHERE run_id = ?').run('EXPORT_READY', runId))
+    // 1) 视图暴露实时计数与待确认明细（含当前生效对照）
+    let d = await api('GET', `/api/one-click-book/runs/${runId}`)
+    assert(d.json.fact_ledger_live && d.json.fact_ledger_live.pending_author >= 2, 'runDetail 实时 fact_ledger_live 可见 2 条 pending')
+    assert(Array.isArray(d.json.fact_ledger_pending), 'runDetail 带 fact_ledger_pending 明细')
+    const pendCount = d.json.fact_ledger_pending.find((e) => e.id === entryId && Number(e.chapter_id) === Number(chId) && e.status === 'pending_author' && Number(e.value) === 2)
+    assert(pendCount, '待确认明细含 铁楔.count=2')
+    assert(Array.isArray(pendCount.current_effective) && pendCount.current_effective.some((x) => Number(x.value) === 3), '待确认条目带当前生效对照 effective=3')
+    // 2) GET /runs/:id/fact-ledger 完整条目与 pending（含冲突来源）
+    let flr = await api('GET', `/api/one-click-book/runs/${runId}/fact-ledger`)
+    assertEqual(flr.status, 200, 'GET fact-ledger 200')
+    assertEqual(flr.json.available, true, '账本可用')
+    assert(flr.json.entries.some((e) => e.id === entryId && Number(e.value) === 3 && e.status === 'effective'), '完整条目含 effective 3')
+    assert(flr.json.entries.some((e) => e.id === entryId && Number(e.value) === 2 && e.status === 'pending_author'), '完整条目含 pending 2（同句不同值并存）')
+    const flPending = flr.json.pending.find((e) => e.id === holderId)
+    assert(flPending && Array.isArray(flPending.current_effective) && flPending.current_effective.length === 0, 'pending 条目带 current_effective（无旧值时为空）')
+    // 3) 作者通道 / 同源 403；错误定位 404
+    assertEqual((await postDecide(decideBody, { 'X-Novel-Agent': '1' })).status, 403, '事实账本确认拒绝模型通道')
+    assertEqual((await postDecide(decideBody, { Origin: 'http://evil.example' })).status, 403, '事实账本确认拒绝跨源')
+    let bad = await postDecide({ ...decideBody, evidence_quote: '不存在的引文' })
+    assertEqual(bad.status, 404, '错误引文 404'); assertEqual(bad.json.code, 'FACT_LEDGER_ENTRY_NOT_FOUND')
+    bad = await postDecide({ ...decideBody, action: 'nope' })
+    assertEqual(bad.status, 404, '未知动作 404'); assertEqual(bad.json.code, 'FACT_LEDGER_ACTION_INVALID')
+    // 4) 确认采用：目标变 effective，同实体旧 effective 标 superseded
+    let r = await postDecide(decideBody)
+    assertEqual(r.status, 200, `confirm HTTP ${r.status} ${r.text.slice(0, 200)}`)
+    assertEqual(r.json.action, 'confirm', '响应 action=confirm')
+    assertEqual(r.json.status, 'effective', '响应 status=effective')
+    assert(r.json.entry && r.json.entry.value === 2 && r.json.entry.status === 'effective', '响应 entry 为新生效值 2')
+    flr = await api('GET', `/api/one-click-book/runs/${runId}/fact-ledger`)
+    const countRows = flr.json.entries.filter((e) => e.id === entryId)
+    assert(countRows.some((e) => Number(e.value) === 2 && e.status === 'effective'), '新值 2 生效')
+    assert(countRows.some((e) => Number(e.value) === 3 && e.status === 'superseded'), '旧 effective 值 3 标 superseded（保留历史）')
+    assert(!flr.json.pending.some((e) => e.id === entryId), '确认后不再 pending')
+    d = await api('GET', `/api/one-click-book/runs/${runId}`)
+    const confirmedDecisions = d.json.decisions.filter((x) => x.decision === 'FACT_LEDGER_CONFIRMED')
+    assertEqual(confirmedDecisions.length, 1, '写 1 条 FACT_LEDGER_CONFIRMED 决策')
+    assert(confirmedDecisions[0].evidence_refs.includes(`entry:${entryId}`) && confirmedDecisions[0].evidence_refs.includes(`chapter:${chId}`) && confirmedDecisions[0].evidence_refs.includes('status:effective'), '确认决策 evidence_refs 完整')
+    assert(d.json.events.some((e) => e.type === 'fact_ledger_entry_decided' && e.payload && e.payload.action === 'confirm' && e.payload.entry_id === entryId), '写 fact_ledger_entry_decided 事件')
+    // 4b) N-05：确认后摘要/导出清单必须反映实时账本（3 entries / 1 effective / 1 pending / 1 superseded / 0 unresolved conflicts）
+    assert(d.json.fact_ledger_summary && d.json.fact_ledger_summary.summary_source === 'live_ledger', 'runDetail fact_ledger_summary 以实时账本为准')
+    assertEqual(d.json.fact_ledger_summary.entries, 3, '确认后 summary.entries=3')
+    assertEqual(d.json.fact_ledger_summary.effective, 1, '确认后 summary.effective=1')
+    assertEqual(d.json.fact_ledger_summary.pending_author, 1, '确认后 summary.pending_author=1')
+    assertEqual(d.json.fact_ledger_summary.superseded, 1, '确认后 summary.superseded=1')
+    assertEqual(d.json.fact_ledger_summary.conflicts, 0, '确认后未解决冲突=0')
+    assertEqual(d.json.fact_ledger_live.conflicts, 0, 'live counts 同步给出 conflicts=0')
+    let manifestExp = await api('POST', `/api/one-click-book/runs/${runId}/export`, { confirmed: true, formats: ['md'] })
+    assertEqual(manifestExp.status, 200, `确认后导出成功（实际 ${manifestExp.status} ${manifestExp.text.slice(0, 200)}）`)
+    let manifest = JSON.parse(fs.readFileSync(manifestExp.json.manifest_path, 'utf8'))
+    const flGateAfterConfirm = manifest.gates && manifest.gates.fact_ledger
+    assert(flGateAfterConfirm && flGateAfterConfirm.pending_author === 1 && flGateAfterConfirm.effective === 1 && flGateAfterConfirm.superseded === 1 && flGateAfterConfirm.conflicts === 0,
+      `manifest.gates.fact_ledger 反映确认后的实时状态（实际 ${JSON.stringify(flGateAfterConfirm)}）`)
+    // 5) 重复确认幂等：不再改状态、不重复写决策
+    r = await postDecide(decideBody)
+    assertEqual(r.status, 200, '重复确认 200'); assertEqual(r.json.idempotent, true, '重复确认幂等')
+    d = await api('GET', `/api/one-click-book/runs/${runId}`)
+    assertEqual(d.json.decisions.filter((x) => x.decision === 'FACT_LEDGER_CONFIRMED').length, 1, '重复确认不重复写决策')
+    // 6) 拒绝 pending：标 superseded；重复拒绝幂等；对 superseded 再确认 409
+    const rejectBody = { entry_id: holderId, chapter_id: chId, evidence_quote: quote, value: '林川', action: 'reject' }
+    r = await postDecide(rejectBody)
+    assertEqual(r.status, 200, `reject HTTP ${r.status} ${r.text.slice(0, 200)}`)
+    assertEqual(r.json.status, 'superseded', '拒绝后状态 superseded')
+    r = await postDecide(rejectBody)
+    assertEqual(r.status, 200, '重复拒绝 200'); assertEqual(r.json.idempotent, true, '重复拒绝幂等')
+    flr = await api('GET', `/api/one-click-book/runs/${runId}/fact-ledger`)
+    assert(flr.json.entries.some((e) => e.id === holderId && e.status === 'superseded'), '拒绝条目保留为 superseded 历史')
+    d = await api('GET', `/api/one-click-book/runs/${runId}`)
+    assertEqual(d.json.decisions.filter((x) => x.decision === 'FACT_LEDGER_REJECTED').length, 1, '写 1 条 FACT_LEDGER_REJECTED 决策')
+    // N-05：拒绝后摘要与再次导出的清单都更新为 0 pending / 2 superseded
+    assertEqual(d.json.fact_ledger_summary.pending_author, 0, '拒绝后 summary.pending_author=0')
+    assertEqual(d.json.fact_ledger_summary.effective, 1, '拒绝后 summary.effective=1')
+    assertEqual(d.json.fact_ledger_summary.superseded, 2, '拒绝后 summary.superseded=2')
+    assertEqual(d.json.fact_ledger_summary.conflicts, 0, '拒绝后 conflicts=0')
+    manifestExp = await api('POST', `/api/one-click-book/runs/${runId}/export`, { confirmed: true, formats: ['md'] })
+    assertEqual(manifestExp.status, 200, `拒绝后再次导出成功（实际 ${manifestExp.status} ${manifestExp.text.slice(0, 200)}）`)
+    manifest = JSON.parse(fs.readFileSync(manifestExp.json.manifest_path, 'utf8'))
+    const flGateAfterReject = manifest.gates && manifest.gates.fact_ledger
+    assert(flGateAfterReject && flGateAfterReject.pending_author === 0 && flGateAfterReject.effective === 1 && flGateAfterReject.superseded === 2 && flGateAfterReject.conflicts === 0,
+      `manifest.gates.fact_ledger 反映拒绝后的实时状态（实际 ${JSON.stringify(flGateAfterReject)}）`)
+    r = await postDecide({ ...rejectBody, action: 'confirm' })
+    assertEqual(r.status, 409, '已拒绝条目不能直接确认 409'); assertEqual(r.json.code, 'FACT_LEDGER_STATUS_CONFLICT')
+    // 7) 不自动确认时态/状态：不写 story_chapter_bindings / story_prop_states / story_facts
+    const temporalAfter = countsOf()
+    assertEqual(temporalAfter.bindings, temporalBefore.bindings, '不写 story_chapter_bindings')
+    assertEqual(temporalAfter.props, temporalBefore.props, '不写 story_prop_states')
+    assertEqual(temporalAfter.facts, temporalBefore.facts, '不写 story_facts')
+    return 'GET 明细 + confirm（新值生效/旧值 superseded/决策+事件）+ reject（superseded）+ 幂等 + 409 冲突 + 403/404 + 不碰时态表'
+  })
+
+  await step('T3-11 重新审读生命周期（N-02/N-03）：进行中导出 409 且视图=重新审读中；取消中止在途请求、授权 FAILED/CANCELLED、步骤非 DONE', async () => {
+    const run = await makeBookAuditRun({ title: '重审生命周期之书', auditMode: 'pass', auditEnabled: true, chapters: 2, chapterTargetWords: 600 })
+    const runId = run.runId
+    const ch1 = run.chapterIds[0]
+    const ch2 = run.chapterIds[1]
+    assertEqual((await api('PUT', `/api/chapters/${ch1}`, { content: '<p>第一章正文被作者改写，用于触发审读过期。</p>' })).status, 200, '改正文触发 stale')
+    let d = await api('GET', `/api/one-click-book/runs/${runId}`)
+    assertEqual(d.json.book_audit.status, 'stale', '改正文后审读 stale')
+    bookAuditMode = 'pass'
+    // ① N-02：延迟重审期间，导出门禁不得因视图临时 failed/skipped 而放行
+    const hold1 = holdNextBookAudit()
+    let baselineSeq = Number(d.json.latest_seq) || 0
+    let rr = await api('POST', `/api/one-click-book/runs/${runId}/book-audit/reaudit`, { confirmed: true })
+    assertEqual(rr.status, 200, `reaudit 启动 HTTP ${rr.status} ${rr.text.slice(0, 300)}`)
+    assertEqual(rr.json.async, true, 'reaudit 异步立即返回')
+    await waitFor(hold1.started, 20000, '延迟重审未到达 provider')
+    d = await api('GET', `/api/one-click-book/runs/${runId}`)
+    assertEqual(d.json.book_audit.status, 'reaudit_in_progress', '重审进行中视图=reaudit_in_progress（不是 failed/skipped）')
+    assert(d.json.book_audit.summary.includes('重新审读进行中'), '进行中视图带明确说明')
+    const dupReaudit = await api('POST', `/api/one-click-book/runs/${runId}/book-audit/reaudit`, { confirmed: true })
+    assertEqual(dupReaudit.status, 409, '重审进行中再次发起必须 409')
+    assertEqual(dupReaudit.json.code, 'BOOK_AUDIT_REAUDIT_IN_PROGRESS', '重审进行中重复发起错误码')
+    const blockedExp = await api('POST', `/api/one-click-book/runs/${runId}/export`, { confirmed: true, formats: ['md'] })
+    assertEqual(blockedExp.status, 409, '重审进行中导出必须 409')
+    assertEqual(blockedExp.json.code, 'EXPORT_BOOK_AUDIT_REAUDIT_IN_PROGRESS', '重审进行中导出错误码')
+    assertEqual(d.json.run.status, 'EXPORT_READY', '重审中 run 仍为 EXPORT_READY')
+    hold1.release()
+    let finished = null
+    for (let i = 0; i < 800; i += 1) {
+      const cur = await api('GET', `/api/one-click-book/runs/${runId}`)
+      const ev = (cur.json.events || []).find((e) => e && e.type === 'book_audit_reaudit_finished' && Number(e.seq || 0) > baselineSeq)
+      if (ev) { finished = cur.json; break }
+      await sleep(25)
+    }
+    assert(finished, '未等到第一次重审 finished 事件')
+    assertEqual(finished.book_audit.status, 'done', '第一次重审完成后 done')
+    assertEqual(finished.book_audit.findings.length, 0, '第一次重审 pass 0 findings')
+    assertEqual(finished.run.status, 'EXPORT_READY', '第一次重审后 run 保持 EXPORT_READY')
+    // ② N-03：再次 stale → 延迟重审 → 取消，必须中止在途请求并按失败消费授权
+    assertEqual((await api('PUT', `/api/chapters/${ch2}`, { content: '<p>第二章正文被作者改写，用于触发第二次过期。</p>' })).status, 200, '再次改正文触发 stale')
+    d = await api('GET', `/api/one-click-book/runs/${runId}`)
+    assertEqual(d.json.book_audit.status, 'stale', '第二次 stale')
+    const hold2 = holdNextBookAudit()
+    baselineSeq = Number(d.json.latest_seq) || 0
+    const usageBeforeCancel = (await api('GET', `/api/one-click-book/runs/${runId}/usage`)).json
+    const successAuditBefore = usageBeforeCancel.calls.filter((c) => c.stage === 'BOOK_AUDIT' && c.success === true).length
+    rr = await api('POST', `/api/one-click-book/runs/${runId}/book-audit/reaudit`, { confirmed: true })
+    assertEqual(rr.status, 200, `第二次 reaudit 启动 HTTP ${rr.status} ${rr.text.slice(0, 300)}`)
+    await waitFor(hold2.started, 20000, '第二次重审未到达 provider')
+    const cancel = await api('POST', `/api/one-click-book/runs/${runId}/cancel`, {})
+    assertEqual(cancel.status, 200, `取消 HTTP ${cancel.status} ${cancel.text.slice(0, 200)}`)
+    assertEqual(cancel.json.run.status, 'CANCELLED', '取消后 run=CANCELLED')
+    for (let i = 0; i < 250 && !hold2.clientClosed; i += 1) await sleep(20)
+    let cancelledDetail = null
+    for (let i = 0; i < 800; i += 1) {
+      const cur = await api('GET', `/api/one-click-book/runs/${runId}`)
+      const ev = (cur.json.events || []).find((e) => e && e.type === 'book_audit_reaudit_finished' && Number(e.seq || 0) > baselineSeq)
+      if (ev) { cancelledDetail = cur.json; break }
+      await sleep(25)
+    }
+    hold2.release()
+    assertEqual(hold2.clientClosed, true, '取消后 provider 观察到模型请求已被中止（连接关闭）')
+    assert(cancelledDetail, '取消后应写 reaudit finished 事件')
+    assertEqual(cancelledDetail.run.status, 'CANCELLED', '取消后 run 保持 CANCELLED')
+    const cancelledStep = cancelledDetail.steps.find((s) => s.step === 'BOOK_AUDIT' && Number(s.chapter_id) === 0)
+    assert(cancelledStep && cancelledStep.status !== 'DONE', `取消后 BOOK_AUDIT 不得为 DONE（实际 ${cancelledStep && cancelledStep.status}）`)
+    assertEqual(cancelledStep.status, 'FAILED', '取消后新 BOOK_AUDIT 步骤 FAILED')
+    const finishEv = (cancelledDetail.events || []).find((e) => e && e.type === 'book_audit_reaudit_finished' && Number(e.seq || 0) > baselineSeq)
+    assertEqual(finishEv.payload.outcome, 'failed', '取消后 finished outcome=failed')
+    assertEqual(finishEv.payload.code, 'CANCELLED', '取消后 finished code=CANCELLED')
+    const authIdCancel = Number(finishEv.payload.authorization_decision_id) || 0
+    const failedDec = cancelledDetail.decisions.find((x) => x.decision === 'BOOK_AUDIT_REAUDIT_FAILED' && Array.isArray(x.evidence_refs) && x.evidence_refs.includes(`authorization:${authIdCancel}`))
+    assert(failedDec && failedDec.evidence_refs.includes('code:CANCELLED'), '取消授权按 FAILED/CANCELLED 消费')
+    assert(!cancelledDetail.decisions.some((x) => x.decision === 'BOOK_AUDIT_REAUDIT_COMPLETED' && Array.isArray(x.evidence_refs) && x.evidence_refs.includes(`authorization:${authIdCancel}`)), '取消的授权不得写 COMPLETED')
+    const usageAfterCancel = (await api('GET', `/api/one-click-book/runs/${runId}/usage`)).json
+    const successAuditAfter = usageAfterCancel.calls.filter((c) => c.stage === 'BOOK_AUDIT' && c.success === true).length
+    assertEqual(successAuditAfter, successAuditBefore, '取消后不得新增成功的 BOOK_AUDIT 调用')
+    auditHold = null
+    return '进行中视图=reaudit_in_progress、导出 409；取消中止模型请求、授权 FAILED/CANCELLED、步骤 FAILED、run CANCELLED'
+  })
+
+  await step('T3-12 已提交章节被删除后重审（N-06）：service 与 engine 的章节集合/哈希同口径，重审成功', async () => {
+    const run = await makeBookAuditRun({ title: '删章重审之书', auditMode: 'pass', auditEnabled: true, chapters: 2, chapterTargetWords: 600 })
+    const runId = run.runId
+    const ch2 = run.chapterIds[1]
+    const del = await api('DELETE', `/api/chapters/${ch2}`)
+    assertEqual(del.status, 200, `删除章节 HTTP ${del.status} ${del.text.slice(0, 200)}`)
+    let d = await api('GET', `/api/one-click-book/runs/${runId}`)
+    assertEqual(d.json.book_audit.status, 'stale', '删章后审读 stale')
+    const baselineSeq = Number(d.json.latest_seq) || 0
+    bookAuditMode = 'pass'
+    const rr = await api('POST', `/api/one-click-book/runs/${runId}/book-audit/reaudit`, { confirmed: true })
+    assertEqual(rr.status, 200, `删章后 reaudit HTTP ${rr.status} ${rr.text.slice(0, 300)}`)
+    let finished = null
+    for (let i = 0; i < 800; i += 1) {
+      const cur = await api('GET', `/api/one-click-book/runs/${runId}`)
+      const ev = (cur.json.events || []).find((e) => e && e.type === 'book_audit_reaudit_finished' && Number(e.seq || 0) > baselineSeq)
+      if (ev) { finished = cur.json; break }
+      await sleep(25)
+    }
+    assert(finished, '未等到删章后重审 finished 事件')
+    assertEqual(finished.book_audit.status, 'done', `删章后重审应成功（实际 ${finished.book_audit.status} / ${finished.book_audit.summary}）`)
+    const freshStep = finished.steps.find((s) => s.step === 'BOOK_AUDIT' && Number(s.chapter_id) === 0)
+    assertEqual(freshStep.status, 'DONE', '新 BOOK_AUDIT 步骤 DONE')
+    assertEqual(freshStep.detail.chapter_count, 1, '已删章节不计入审读输入（只审剩余 1 章）')
+    assertEqual(finished.book_audit.content_hash, freshStep.detail.content_hash, '视图与引擎 content_hash 同口径')
+    assert(!finished.decisions.some((x) => x.decision === 'BOOK_AUDIT_REAUDIT_FAILED' && Array.isArray(x.evidence_refs) && x.evidence_refs.includes('code:BOOK_AUDIT_REAUDIT_NOT_AUTHORIZED')), '重审不得因删章哈希不一致被拒')
+    return '删章后视图 stale → 重审授权哈希与引擎一致 → 1 章 DONE、0 NOT_AUTHORIZED'
+  })
+
+  await step('T3-13 选书前拦截数据源：work-options 暴露 active_run（含 EXPORT_READY），关闭任务后清空', async () => {
+    const run = await makeBookAuditRun({ title: '进行中任务拦截之书', auditMode: 'pass', auditEnabled: false, chapters: 1, chapterTargetWords: 600 })
+    assertEqual(run.detail.run.status, 'EXPORT_READY', `前提：运行应到 EXPORT_READY（实际 ${run.detail.run.status}）`)
+    const before = await api('GET', '/api/one-click-book/work-options')
+    const w = before.json.works.find((x) => x.work_id === run.workId)
+    assert(w && w.active_run && w.active_run.run_id === run.runId, `work-options 必须给出进行中任务的 run_id（实际 ${JSON.stringify(w && w.active_run)}）`)
+    assertEqual(w.active_run.status, 'EXPORT_READY', 'active_run.status')
+    assertEqual(w.active_run.can_cancel, true, 'active_run.can_cancel')
+    const cancel = await api('POST', `/api/one-click-book/runs/${run.runId}/cancel`, {})
+    assertEqual(cancel.status, 200, `关闭任务 HTTP ${cancel.status}`)
+    const after = await api('GET', '/api/one-click-book/work-options')
+    const w2 = after.json.works.find((x) => x.work_id === run.workId)
+    assertEqual(w2.active_run, null, '任务关闭后 active_run 必须清空')
+    return 'EXPORT_READY 占用锁 → active_run 非空；关闭后为 null'
   })
 } catch (e) {
   console.error('E2E 初始化失败：', e && e.message)

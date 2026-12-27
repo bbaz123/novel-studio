@@ -277,6 +277,24 @@ export const WRITING_RULES = [
   }
 ];
 
+/**
+ * P2-1 判据单源化：OCB 语义复核清单在 policy.mjs 的锚点。
+ *
+ * 这些 id 必须存在于 WRITING_RULES 且 type='diagnostic'（由离线测试断言）。
+ * 复核清单中的「状态回归 / 空间跨度 / 题材边界与正典 / 伏笔真假」直接引用这些规则原文；
+ * 其余类别来自 rules.mjs（scene-logic / narrative-distance）与 ocb-text-lint.mjs（机械/文本类）。
+ *
+ * 为什么不把这些类别新加进 WRITING_RULES：`writingPolicySnapshot()` 与前端
+ * `public/app.js` 的 `WRITING_POLICY_FALLBACK_RULES` 被 frontend-test P0-4b 逐条比对，
+ * 加规则/改版本必须在同一次改动里同步前端兜底（属 Lead/M4 写范围）；本轮只加锚点不改快照。
+ */
+export const OCB_REVIEW_POLICY_ANCHORS = Object.freeze({
+  state_regression: 'diag_state_regression',
+  space_gap: 'diag_space_gap',
+  world_boundary: 'diag_world_boundary',
+  false_foreshadow: 'diag_false_foreshadow',
+});
+
 /** 按阶段（+类型/优先级）编译规则。返回副本，调用方改不到真源。 */
 export function compileWritingRules(scope, { types = null, minPriority = 0 } = {}) {
   const s = String(scope || '');

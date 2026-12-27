@@ -14,6 +14,7 @@ import { resolveCommit, } from './history.mjs';
 import { manifestOf, orderOfCommit } from './worldline-store.mjs';
 import { bindingsByIds, setBindingValidity, setBindingTrustBulk } from './event-store.mjs';
 import { bindingsDependingOn, resourceKeyOfCell } from './dependencies.mjs';
+import { assertRestoreGenerationCurrent } from './restore-fence.mjs';
 const INVALIDATABLE = new Set(['valid', 'pending', 'needs_review', 'conflict', 'blocked', 'waived']);
 /**
  * 生成失效计划（只算不写）。
@@ -35,13 +36,16 @@ export function invalidationPlan({ workId, fromChapterId, commitId = null, reaso
   const chapters = Array.isArray(orderChapters) && orderChapters.length
     ? orderChapters.map(Number)
     : (Array.isArray(order.chapters) ? order.chapters : []);
-  let fromIndex = chapters.indexOf(Number(fromChapterId));
-  if (fromIndex < 0) {
-    const row = prep('SELECT parent_id FROM chapters WHERE id = ?').get(Number(fromChapterId));
+  // fromChapterId=0 是「从章序最开头起全部纳入失效」的显式入口：章序变化发生在第 0 位时，
+  // 新首章的前置集合已改变（旧位置上的它曾依赖后来才出现的前置），不能只失效它之后的章节。
+  const fromId = Number(fromChapterId) || 0;
+  let fromIndex = fromId === 0 ? -1 : chapters.indexOf(fromId);
+  if (fromIndex < 0 && fromId !== 0) {
+    const row = prep('SELECT parent_id FROM chapters WHERE id = ?').get(fromId);
     if (row && row.parent_id !== null && row.parent_id !== undefined) fromIndex = chapters.indexOf(Number(row.parent_id));
   }
-  if (fromIndex < 0) {
-    return { ok: false, work_id: w, commit_id: commit.id, from_chapter_id: Number(fromChapterId) || 0, from_index: -1, actions: [], totals: { downstream: 0, will_stale: 0, already_bad: 0, missing_binding: 0, explicit_hits: 0 }, resources: [], note: '章节不在该提交的章序版本中：先补章序/绑定，再做失效。' };
+  if (fromId !== 0 && fromIndex < 0) {
+    return { ok: false, work_id: w, commit_id: commit.id, from_chapter_id: fromId, from_index: -1, actions: [], totals: { downstream: 0, will_stale: 0, already_bad: 0, missing_binding: 0, explicit_hits: 0 }, resources: [], note: '章节不在该提交的章序版本中：先补章序/绑定，再做失效。' };
   }
   const resources = [...new Set((changedCells || []).map(String))].map(resourceKeyOfCell);
   const hitRows = resources.length ? bindingsDependingOn(w, resources) : [];
@@ -91,6 +95,7 @@ export function invalidationPlan({ workId, fromChapterId, commitId = null, reaso
 }
 /** 应用失效计划（写 binding.validity='stale'）。返回实际改动数。 */
 export function applyInvalidationPlan(plan) {
+  assertRestoreGenerationCurrent(undefined, 'temporal.applyInvalidationPlan');
   if (!plan || plan.ok !== true || !Array.isArray(plan.actions)) return { changed: 0, skipped: 0 };
   const commitId = plan.commit_id ? String(plan.commit_id) : null;
   const write = () => {
@@ -142,8 +147,9 @@ export function applyInvalidationPlan(plan) {
   return inTransaction() ? write() : withTransaction(write);
 }
 /** 便捷入口：上游发生变化后的保守失效。 */
-export function markDownstreamStale({ workId, fromChapterId, commitId = null, reason = 'upstream_content_changed', changedCells = [], sameStateHash = null } = {}) {
-  const plan = invalidationPlan({ workId, fromChapterId, commitId, reason, changedCells, sameStateHash });
+export function markDownstreamStale({ workId, fromChapterId, commitId = null, reason = 'upstream_content_changed', changedCells = [], sameStateHash = null, orderChapters = null } = {}) {
+  assertRestoreGenerationCurrent(undefined, 'temporal.markDownstreamStale');
+  const plan = invalidationPlan({ workId, fromChapterId, commitId, reason, changedCells, sameStateHash, orderChapters });
   const applied = applyInvalidationPlan(plan);
   return { ...plan, applied };
 }

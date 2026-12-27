@@ -628,6 +628,83 @@ export function harnessRuntimeInfo() {
 }
 
 /**
+ * 运行时 DSH 修复前置健康检查（轻量、零计费、不启动 dsh）：
+ *   · 开关关闭 / 找不到 harness / profile 目录缺失 / cordis.patch.yml 不可写 / profile 目录真实写不进去 /
+ *     没有可用启动方式 → 明确报告原因，调用方据此在**付费运行开始前**禁用 DSH 修复，而不是每章试一次失败再回退模型。
+ *   · 写探测用 profile 目录下的临时文件（写完即删），能抓到 Windows ACL 拒绝这类 accessSync 看不出的问题。
+ * 不抛错：任何异常都折算成 { ok:false, code, reason }。
+ */
+export function probeDshRepairHealth({
+  env = process.env, profile = DSH_PROFILE,
+  harnessAvailable = isHarnessAvailable, resolveLaunch = resolveDshLaunch, findPnpm = findPnpmJs,
+} = {}) {
+  const out = { ok: false, code: 'DSH_REPAIR_UNHEALTHY', reason: '', profile: String(profile || ''), home: '', checked: [] }
+  if (String(env.NOVELSTUDIO_OCB_DSH_REPAIR || '') === '0') {
+    out.code = 'DSH_REPAIR_DISABLED'
+    out.reason = '运行时 DSH 修复通道已关闭（NOVELSTUDIO_OCB_DSH_REPAIR=0）'
+    return out
+  }
+  try {
+    const info = taskHomeInfo(env)
+    const home = info.home || String(env.DSH_HOME || '').trim() || path.join(os.homedir(), '.dsh')
+    out.home = home
+    if (!harnessAvailable()) {
+      out.code = 'HARNESS_UNAVAILABLE'
+      out.reason = '未找到本地 DeepSeek Harness（dsh 仓库/入口不可用）'
+      return out
+    }
+    const profileDir = path.join(home, 'profiles', profile)
+    out.checked.push(profileDir)
+    if (!fs.existsSync(profileDir)) {
+      out.code = 'DSH_PROFILE_MISSING'
+      out.reason = `profile 目录不存在：${profileDir}`
+      return out
+    }
+    const patchPath = path.join(profileDir, 'cordis.patch.yml')
+    out.checked.push(patchPath)
+    if (fs.existsSync(patchPath)) {
+      try {
+        fs.accessSync(patchPath, fs.constants.R_OK | fs.constants.W_OK)
+      } catch (e) {
+        out.code = 'DSH_PROFILE_UNWRITABLE'
+        out.reason = `profile 补丁不可写（${e?.code || ''}）：${patchPath}`
+        return out
+      }
+    }
+    const probeFile = path.join(profileDir, `.ocb-preflight-${process.pid}-${Date.now()}.tmp`)
+    try {
+      fs.writeFileSync(probeFile, 'ok', 'utf8')
+      fs.rmSync(probeFile, { force: true })
+    } catch (e) {
+      try { fs.rmSync(probeFile, { force: true }) } catch { /* 清理失败不改变结论 */ }
+      out.code = 'DSH_PROFILE_UNWRITABLE'
+      out.reason = `profile 目录不可写（${e?.code || ''} ${String(e?.message || e).slice(0, 120)}）：${profileDir}`
+      return out
+    }
+    let launch = null
+    try { launch = resolveLaunch() } catch (e) {
+      out.code = 'DSH_LAUNCH_UNAVAILABLE'
+      out.reason = `dsh 启动方式解析失败：${String(e?.message || e).slice(0, 160)}`
+      return out
+    }
+    const pnpmJs = launch ? null : findPnpm()
+    if (!launch && !pnpmJs) {
+      out.code = 'DSH_LAUNCH_UNAVAILABLE'
+      out.reason = '未找到 dsh 启动方式（无 scripts.dsh 且未找到 pnpm 的 corepack 入口）'
+      return out
+    }
+    out.ok = true
+    out.code = 'OK'
+    out.reason = `DSH 修复通道可用（profile=${profile}，home=${home}）`
+    return out
+  } catch (e) {
+    out.code = 'DSH_REPAIR_PRECHECK_FAILED'
+    out.reason = String(e?.message || e).slice(0, 200)
+    return out
+  }
+}
+
+/**
  * 源码入口 → 预构建产物的路径推导（纯函数，便于离线断言）。
  * dsh 仓库用 tsdown：`apps/cli/src/bin.ts` 的产物就是 `apps/cli/lib/bin.js`。
  * 推不出对应关系时返回 null（宁可不换，也不猜一个路径）。
@@ -1421,7 +1498,7 @@ export function harnessFailureMessage(stderr, code, cwd = '', home = '') {
     return `本地创作内核（DSH）依赖缺失：找不到包 ${missing[1]}。请${where} pnpm install 后重试`;
   }
   if (/AUTH: Authentication Fails|api key[^:\r\n]*\bis invalid/i.test(text)) {
-    const where = home ? `${home}\\.credentials.yaml 里的 DEEPSEEK_API_KEY` : '本地内核实际使用的 DEEPSEEK_API_KEY';
+    const where = home ? `${dshCredentialFilePath(home)} 里的 DEEPSEEK_API_KEY` : '本地内核实际使用的 DEEPSEEK_API_KEY';
     return `${first}。请把 ${where} 换成有效 Key（或用 dsh web 的 Models 页写入）后重启工坊`;
   }
   return first;

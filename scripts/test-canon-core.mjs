@@ -1691,6 +1691,139 @@ try {
     idTrue.ok === false && idArr.ok === false && idSci.ok === false && chTrue.ok === false && catArr.ok === false
     && decTrue.ok === false && decArr.ok === false && idTrim.ok === true && idTrim.changes[0].id === 2);
 
+  // ── NR-27B：add 的顶层 id 只是模型占位（实测一键成书蓝图 op=add, id:0 卡死整章）──
+  // add 是新建，不靠 id 定位已有实体；忽略它不会误改实体，其它 op 的严格校验保持不变。
+  const addIdZero = changesMod.normalizeChanges([{ op: 'add', target: 'foreshadow', id: 0, name: '占位伏笔', data: { summary: '占位 id 0 的伏笔' } }]);
+  const addIdJunk = changesMod.normalizeChanges([{ op: 'add', target: 'foreshadow', id: true, data: { summary: '占位 id true 的伏笔' } }]);
+  const updIdZero = changesMod.normalizeChanges([{ op: 'update', target: 'character', id: 0, name: '甲', data: { status: 'x' } }]);
+  const rmIdZero = changesMod.normalizeChanges([{ op: 'remove', target: 'character', id: 0, name: '甲' }]);
+  ok('NR-27B add 忽略顶层 id（id:0/非法占位不再卡死）；update/remove 的 id:0 仍拒绝',
+    addIdZero.ok === true && addIdZero.changes[0].id === null
+    && addIdJunk.ok === true && addIdJunk.changes[0].id === null
+    && updIdZero.ok === false && updIdZero.errors.some((e) => e.code === 'INVALID_ID')
+    && rmIdZero.ok === false && rmIdZero.errors.some((e) => e.code === 'INVALID_ID'));
+  // 2026-12-24 实测：STATE_PROPOSALS 返回 target=relationship 被整批拒绝，卡停成书。
+  const relAliasLookup = changesMod.normalizeChanges([{ op: 'add', target: 'relationship', lookup: { from: '林迟', to: '周砚' }, data: { relation: '师徒', description: '修表铺师徒' }, reason: '正文明确', evidence: '周砚三年前收过林迟' }]);
+  const relAliasData = changesMod.normalizeChanges([{ op: 'add', target: 'relationship', data: { from: '林迟', to: '周砚', relation: '师徒' }, reason: '正文明确', evidence: '周砚三年前收过林迟' }]);
+  const relUnknown = changesMod.normalizeChanges([{ op: 'add', target: 'relationship_typo_xyz', data: { from: '甲', to: '乙', relation: '朋友' } }]);
+  ok('NR-27D relationship 别名归一为 character_relation（lookup/data 两种定位）；未知 target 仍拒绝',
+    relAliasLookup.ok === true && relAliasLookup.changes[0].target === 'character_relation'
+    && relAliasData.ok === true && relAliasData.changes[0].target === 'character_relation'
+    && relAliasData.changes[0].lookup.from === '林迟' && relAliasData.changes[0].lookup.to === '周砚'
+    && relUnknown.ok === false && relUnknown.errors.some((e) => e.code === 'UNKNOWN_TARGET'));
+  const wId0 = insertWork('占位id作品', '一个现代都市里的普通生活故事');
+  const chId0 = insertChapter(wId0, '第一章', '');
+  const setId0 = store.createChangeSet({ workId: wId0, chapterId: chId0, changes: [{ op: 'add', target: 'foreshadow', id: 0, data: { summary: '占位 id 0 的伏笔' } }] });
+  const appliedId0 = store.applyChangeSet(setId0.change_set.id);
+  ok('NR-27C 含 id:0 的 add 伏笔可建集并应用（不再卡死整章）',
+    appliedId0.ok === true
+    && Boolean(db.prepare("SELECT id FROM story_events WHERE work_id = ? AND summary = '占位 id 0 的伏笔'").get(wId0)));
+
+  // ── NR-27D：AI 通道 canon_changes 宿主规范化（模型只给语义意图，主键/章节归属由宿主确定）──
+  const existsStub = (target, id) => (({ plotline: [51], character_knowledge: [9001] }[target] || []).includes(Number(id)));
+  const adapted1 = changesMod.adaptAiCanonChanges([
+    { op: 'add', target: 'foreshadow', id: 0, data: { summary: 'S', chapter_id: 9 } },
+    { op: 'add', target: 'story_event', data: { summary: 'E', chapter_id: 8 } },
+    { op: 'update', target: 'character_knowledge', lookup: { character: '辰舟' }, data: { fact_key: 'K', state: 'known', note: 'N' } },
+    { op: 'update', target: 'plotline', id: 4, name: '粮道支线', data: { summary: '推进' } },
+  ], { existsEntity: existsStub });
+  const n1 = changesMod.normalizeChanges(adapted1.changes);
+  ok('NR-27D adaptAiCanonChanges：丢弃 add id 与 data.chapter_id；character_knowledge update→add；无效 plotline id 让位给 name',
+    n1.ok === true && n1.changes.length === 4
+    && n1.changes[0].id === null && !('chapter_id' in n1.changes[0].data)
+    && n1.changes[1].id === null && !('chapter_id' in n1.changes[1].data)
+    && n1.changes[2].op === 'add'
+    && n1.changes[3].id === null && n1.changes[3].name === '粮道支线'
+    && adapted1.repairs.some((r) => r.code === 'ADD_ID_IGNORED')
+    && adapted1.repairs.some((r) => r.code === 'CHAPTER_ID_IGNORED')
+    && adapted1.repairs.some((r) => r.code === 'KNOWLEDGE_UPDATE_TO_ADD')
+    && adapted1.repairs.some((r) => r.code === 'INVALID_ID_DROPPED'));
+  const adaptedKeep = changesMod.adaptAiCanonChanges([
+    { op: 'update', target: 'plotline', id: 51, data: { summary: '保持真 id' } },
+  ], { existsEntity: existsStub });
+  const adaptedStoryEvent = changesMod.adaptAiCanonChanges([
+    { op: 'update', target: 'story_event', id: 4, name: '旧事件', data: { summary: 'x' } },
+  ], { existsEntity: existsStub });
+  ok('NR-27E adaptAiCanonChanges：真实存在的 id 保留；story_event 无效 id 不丢（该 target 只认 id，丢 id 只会改错报错）',
+    adaptedKeep.changes[0].id === 51 && adaptedKeep.repairs.length === 0
+    && adaptedStoryEvent.changes[0].id === 4 && adaptedStoryEvent.repairs.length === 0);
+
+  // ── P1-1：canon 注入辅助（world_entry 关键词生成 / add character 合并 / 默认置顶）──
+  const kwRule = changesMod.suggestWorldEntryKeywords({ title: '铁楔与粮道规矩', content: '粮道最窄处钉有三根铁楔。用铁楔敲门板三下可使规矩正一正、冻土退半尺。' });
+  const kwEmpty = changesMod.suggestWorldEntryKeywords({ title: '', content: '' });
+  const kwShort = changesMod.suggestWorldEntryKeywords({ title: '楔', content: '' });
+  ok('P1-1a suggestWorldEntryKeywords 从标题/内容生成关键词；空输入返回空串不硬造',
+    kwRule.split(',').includes('铁楔') && kwRule.split(',').includes('粮道') && kwRule.length <= 160
+    && kwRule.split(',').length <= 12 && kwEmpty === '' && kwShort === '',
+    JSON.stringify({ kwRule, kwEmpty, kwShort }));
+  const adaptedP11 = changesMod.adaptAiCanonChanges([
+    { op: 'add', target: 'world_entry', data: { title: '粮道冻土敲击规则', content: '敲三下可使冻土退半尺，敲多则合得更快。', keywords: '' } },
+    { op: 'add', target: 'world_entry', data: { title: '刻字铁楔', content: '楔帽錾着四个字。' } },
+    { op: 'add', target: 'world_entry', data: { title: '已有词条', content: '已有内容', keywords: '作者词,保留' } },
+    { op: 'add', target: 'world_entry', data: { title: '楔', content: '' } },
+  ], { existingCharacters: [] });
+  const kwNorm = changesMod.normalizeChanges(adaptedP11.changes);
+  const kwOf = (title) => {
+    const c = adaptedP11.changes.find((x) => x.data && x.data.title === title);
+    return c && c.data ? c.data.keywords : undefined;
+  };
+  ok('P1-1b adaptAiCanonChanges：keywords 空/缺失自动生成；显式关键词原样保留；生成不出时 add 默认置顶',
+    kwNorm.ok === true
+    && String(kwOf('粮道冻土敲击规则')).includes('冻土') && String(kwOf('粮道冻土敲击规则')).includes('敲击')
+    && String(kwOf('刻字铁楔')).includes('铁楔')
+    && kwOf('已有词条') === '作者词,保留'
+    && adaptedP11.changes.find((x) => x.data && x.data.title === '楔').data.is_pinned === 1
+    && adaptedP11.repairs.filter((r) => r.code === 'WORLD_ENTRY_KEYWORDS_GENERATED').length === 2
+    && adaptedP11.repairs.some((r) => r.code === 'WORLD_ENTRY_PINNED_FALLBACK'),
+    JSON.stringify({ kw1: kwOf('粮道冻土敲击规则'), kw2: kwOf('刻字铁楔'), repairs: adaptedP11.repairs }));
+  const existingChars = [
+    { id: 110, name: '娄七娘（掌灯人，领子时格·噬夜鼠窟）', aliases: '', archived: 0 },
+    { id: 87, name: ' 辰舟', aliases: '', archived: 0 },
+    { id: 120, name: '铁楔女人', aliases: '', archived: 1 },
+    { id: 94, name: '子鼠（秘境里叫它“啮夜”，它认这个名字）', aliases: '', archived: 0 },
+  ];
+  const mergeAdapted = changesMod.adaptAiCanonChanges([
+    { op: 'add', target: 'character', data: { name: '娄七娘', identity: '掌灯人', status: '在粮道' } },
+    { op: 'add', target: 'character', data: { name: '辰舟', status: '新状态' } },
+    { op: 'add', target: 'character', data: { name: '铁楔女人', identity: '走廊女人' } },
+    { op: 'add', target: 'character', data: { name: '啮夜', status: '粮道巨鼠' } },
+    { op: 'add', target: 'character', data: { name: '全新角色', identity: '新' } },
+  ], { existingCharacters: existingChars });
+  const mChanges = mergeAdapted.changes;
+  const mNorm = changesMod.normalizeChanges(mChanges);
+  ok('P1-1c adaptAiCanonChanges：add character 按规范化名/别名/核心名合并为 update，不误合并归档卡/无关名字',
+    mNorm.ok === true
+    && mChanges[0].op === 'update' && mChanges[0].id === 110 && mChanges[0].data.identity === '掌灯人'
+    && String(mChanges[0].data.aliases).includes('娄七娘') && !('name' in mChanges[0].data)
+    && mChanges[1].op === 'update' && mChanges[1].id === 87 && mChanges[1].data.status === '新状态'
+    && mChanges[2].op === 'add' && !mChanges[2].id && mChanges[2].data.name === '铁楔女人'
+    && mChanges[3].op === 'update' && mChanges[3].id === 94 && mChanges[3].data.status === '粮道巨鼠'
+    && mChanges[4].op === 'add' && mChanges[4].data.name === '全新角色'
+    && mergeAdapted.repairs.filter((r) => r.code === 'CHARACTER_ADD_MERGED').length === 3,
+    JSON.stringify({ mNorm, changes: mChanges.map((c) => ({ op: c.op, id: c.id, name: c.name, data: c.data })), repairs: mergeAdapted.repairs }));
+  const wP11 = insertWork('P1-1 合并作品', '一个现代都市里的普通生活故事');
+  const chP11 = insertChapter(wP11, '第一章', '旧正文');
+  db.prepare("INSERT INTO characters (work_id, name, status, archived) VALUES (?, '娄七娘（掌灯人，领子时格·噬夜鼠窟）', '旧状态', 0)").run(wP11);
+  const liOld = db.prepare("SELECT * FROM characters WHERE work_id = ? AND name LIKE '娄七娘%'").get(wP11);
+  const adaptedDb = changesMod.adaptAiCanonChanges([
+    { op: 'add', target: 'character', data: { name: '娄七娘', identity: '掌灯人', status: '新状态' } },
+    { op: 'add', target: 'world_entry', data: { title: '粮道冻土敲击规则', content: '敲三下可使冻土退半尺。', keywords: '' } },
+  ], { existingCharacters: existingChars.map((c) => (c.id === 110 ? { ...c, id: Number(liOld.id) } : c)) });
+  const dbSet = store.createChangeSet({ workId: wP11, chapterId: chP11, changes: changesMod.normalizeChanges(adaptedDb.changes).changes });
+  const dbApplied = store.applyChangeSet(dbSet.change_set.id);
+  const charRows = db.prepare('SELECT * FROM characters WHERE work_id = ?').all(wP11);
+  const weRowP11 = db.prepare("SELECT * FROM world_entries WHERE work_id = ? AND title = '粮道冻土敲击规则'").get(wP11);
+  ok('P1-1d 合并实际落库：角色不重复（1 张卡，别名/状态更新），world_entry 自动关键词落库',
+    dbApplied.ok === true && charRows.length === 1 && charRows[0].status === '新状态'
+    && String(charRows[0].aliases).includes('娄七娘')
+    && weRowP11 && String(weRowP11.keywords).includes('冻土'),
+    JSON.stringify({ ok: dbApplied.ok, chars: charRows.length, aliases: charRows[0] && charRows[0].aliases, keywords: weRowP11 && weRowP11.keywords }));
+  const dbReverted = store.revertChangeSet(dbSet.change_set.id);
+  const charAfterRevert = db.prepare('SELECT * FROM characters WHERE work_id = ?').all(wP11);
+  ok('P1-1e 合并可回退：revert 恢复旧状态（作者回退语义）',
+    dbReverted.ok === true && charAfterRevert.length === 1 && charAfterRevert[0].status === '旧状态',
+    JSON.stringify({ ok: dbReverted.ok, status: charAfterRevert[0] && charAfterRevert[0].status }));
+
   // ── NR-28：可写文本字段长度上限（主键 ≤200，其余 ≤20k；作者 edit 同样受限） ──
   const longName = changesMod.normalizeChanges([{ op: 'add', target: 'character', data: { name: '名'.repeat(201) } }]);
   const longBg = changesMod.normalizeChanges([{ op: 'add', target: 'character', data: { name: '长背景', background: '背'.repeat(20001) } }]);
@@ -1940,6 +2073,64 @@ try {
   ok('D26 幂等重放：replayed=true 且角色不重复',
     adoptReplay.status === 200 && adoptReplay.json.replayed === true
     && charsAfterReplay.json.filter((c) => c.name === '陈默').length === 1);
+
+  // ── 固定别名表 + 形状归一（lookup vs data）+ 审计修复码 ──
+  {
+    const aliasTable = [
+      ['relationship', 'character_relation'], ['relation', 'character_relation'], ['relations', 'character_relation'],
+      ['world', 'world_entry'], ['worlds', 'world_entry'], ['term', 'term'], ['terms', 'term'], ['glossary', 'term'],
+      ['knowledge', 'character_knowledge'], ['characterknowledge', 'character_knowledge'],
+      ['event', 'story_event'], ['events', 'story_event'], ['memory', 'story_memory'], ['memories', 'story_memory'],
+      ['plot', 'plotline'], ['plotlines', 'plotline'], ['foreshadow', 'foreshadow'], ['foreshadows', 'foreshadow'],
+    ];
+    let aliasAllOk = true
+    for (const [raw, expected] of aliasTable) {
+      const mapped = changesMod.CANON_TARGET_ALIASES[raw] || raw
+      if (mapped !== expected || !changesMod.CANON_TARGETS.includes(mapped)) aliasAllOk = false
+    }
+    ok('NORM-01 固定别名表：world/term/knowledge/plot/event/memory/relationship 等全部映射到合法 target', aliasAllOk)
+    const unknown = changesMod.adaptAiCanonChanges([{ op: 'add', target: 'no_such_target', data: {} }], {})
+    const unknownNorm = changesMod.normalizeChanges(unknown.changes)
+    ok('NORM-02 未知 target 仍被拒绝（别名表不是模糊匹配）',
+      unknownNorm.ok === false && unknownNorm.errors.some((e) => e.code === 'UNKNOWN_TARGET'))
+    const adaptedAlias = changesMod.adaptAiCanonChanges([
+      { op: 'add', target: 'world', lookup: { title: '铁楔规矩' }, data: { content: '敲三下' } },
+      { op: 'add', target: 'knowledge', data: { character: '林迟', fact_key: '表停了', state: 'known' } },
+      { op: 'add', target: 'relationship', data: { from: '林迟', to: '周砚', relation: '师徒' } },
+      { op: 'add', target: 'plot', name: '主线', data: { summary: '查旧表' } },
+    ], { existsEntity: () => false })
+    const aliasNorm = changesMod.normalizeChanges(adaptedAlias.changes)
+    ok('NORM-03 别名 target 归一切实生效并写入 CANON_TARGET_NORMALIZED',
+      aliasNorm.ok === true
+      && adaptedAlias.changes.map((c) => c.target).join(',') === 'world_entry,character_knowledge,character_relation,plotline'
+      && adaptedAlias.repairs.filter((r) => r.code === 'CANON_TARGET_NORMALIZED').length === 4
+      && adaptedAlias.repairs.some((r) => r.code === 'CANON_TARGET_NORMALIZED' && r.detail === 'world→world_entry'),
+      JSON.stringify(adaptedAlias.repairs))
+    ok('NORM-04 形状归一：world lookup.title→data.title、knowledge data.character→lookup.character、relationship data.from/to→lookup、plot name→data.title',
+      adaptedAlias.changes[0].data.title === '铁楔规矩'
+      && adaptedAlias.changes[1].lookup.character === '林迟' && adaptedAlias.changes[1].lookup.fact_key === '表停了'
+      && adaptedAlias.changes[2].lookup.from === '林迟' && adaptedAlias.changes[2].lookup.to === '周砚'
+      && adaptedAlias.changes[3].data.title === '主线'
+      && adaptedAlias.repairs.filter((r) => r.code === 'CANON_SHAPE_NORMALIZED').length === 4,
+      JSON.stringify(adaptedAlias.changes.map((c) => ({ target: c.target, lookup: c.lookup, data: c.data }))))
+    // 形状已是规范位置时不产生多余修复码（旧行为零变化）
+    const clean = changesMod.adaptAiCanonChanges([
+      { op: 'add', target: 'character_relation', lookup: { from: '甲', to: '乙' }, data: { relation: '朋友' } },
+    ], {})
+    ok('NORM-05 规范形状不产生多余修复记录', clean.repairs.length === 0, JSON.stringify(clean.repairs))
+  }
+
+  // ── 服务端审计：recordOcbCanonRepairs 对 target/形状归一写 CANON_TARGET_NORMALIZED（静态断言接线）──
+  {
+    const serverSrc = fs.readFileSync(new URL('../server.js', import.meta.url), 'utf8')
+    const fnStart = serverSrc.indexOf('function recordOcbCanonRepairs(')
+    const fnEnd = fnStart >= 0 ? serverSrc.indexOf('\n/** 本作品既有角色', fnStart) : -1
+    const fnSrc = fnStart >= 0 && fnEnd > fnStart ? serverSrc.slice(fnStart, fnEnd) : ''
+    ok('NORM-06 服务端 recordOcbCanonRepairs 写 CANON_TARGET_NORMALIZED 审计决策（识别 target/形状归一修复码）',
+      fnSrc.includes("decision: 'CANON_TARGET_NORMALIZED'")
+      && fnSrc.includes("'CANON_TARGET_NORMALIZED'")
+      && fnSrc.includes("'CANON_SHAPE_NORMALIZED'"))
+  }
 
   // ── D27：旧 adopt（不传 canon 字段）行为不变（响应无 adopt.canon）──
   const legacyAdopt = await api('POST', '/api/novel/adopt', {

@@ -8,6 +8,7 @@
  * 全部默认 0；未启用作品的上下文/端点/默认生成路径与接入前一致。
  */
 import { db, withTransaction } from '../../../db.js';
+import { assertRestoreGenerationCurrent } from './restore-fence.mjs';
 
 const now = () => new Date().toISOString();
 
@@ -36,6 +37,7 @@ export function isTemporalEnabled(workId) {
 
 /** 至少开启 temporal_enabled 才能写时态数据；其他开关只影响自动行为。 */
 export function setTemporalConfig(workId, patch = {}, note = '') {
+  assertRestoreGenerationCurrent(undefined, 'temporal.setTemporalConfig');
   const w = Number(workId) || 0;
   const current = getTemporalConfig(w);
   const next = {

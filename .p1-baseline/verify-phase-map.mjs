@@ -2266,6 +2266,8 @@ export const PHASES = [
     title: '一键成书（核心流水线 + 增强层，离线确定性）',
     files: [
       'ai/one-click-book/',
+      // 2026-12-22 一键成书优化（P0-2）：OCB 正文语义 lint 共享模块（对白外元叙述 / 自相矛盾等机械码）。
+      'ai/editing/ocb-text-lint.mjs',
       'fixtures/ocb/',
       'scripts/one-click-book-cli.mjs',
       'scripts/one-click-book-finalize.mjs',
@@ -2273,6 +2275,11 @@ export const PHASES = [
       'scripts/test-one-click-book.mjs',
       'scripts/test-one-click-book-ai.mjs',
       'scripts/test-one-click-book-ai-http.mjs',
+      'scripts/test-one-click-book-export-headings.mjs',
+      'scripts/test-one-click-book-book-audit.mjs',
+      'scripts/test-one-click-book-fact-ledger.mjs',
+      'scripts/test-one-click-book-wiring.mjs',
+      'scripts/test-one-click-book-book-audit-repair.mjs',
       'scripts/test-ocb-egress.mjs',
       'public/one-click-book.js',
       'public/one-click-book-view.js',
@@ -2314,6 +2321,8 @@ export const PHASES = [
       + '**AI 模式（autopilot）**：新增 `ai/one-click-book/autopilot/`、`public/one-click-book-view.js|css` 与两条离线套件；'
       + '复用既有 `buildNovelContext` / `callAIStream` / 提案与章节版本原语，正文写入正式 SQLite 作品库；'
       + '旧离线状态机、端点与审批 hash 不变。'
+      + '**整书审读与章题规则（2026-12-21）**：新增 `export/chapter-headings.mjs`（F016 章题唯一化，MD/TXT/DOCX/EPUB/PDF 共用）与 `autopilot/book-audit.mjs`（可选整书一致性审读纯模块；默认关闭，关闭时 consent 形状/hash/估算不变），配 `scripts/test-one-click-book-export-headings.mjs`、`scripts/test-one-click-book-book-audit.mjs`；由 `engine/service/wizard/server` 接线。'
+      + '**时光秘境一键成书优化（2026-12-22，P0–P2）**：新增 `autopilot/gate-policy.mjs`（导出门禁纯函数：legacy≥3 阻断 + 逐章汇总 + 显式可审计 redline override）、`autopilot/fact-ledger.mjs` + `fact-ledger-store.mjs`（P0-1 结构化事实账本与 `ocb_fact_ledger` 表）、`autopilot/book-audit-repair.mjs`（作者确认后的局部修订闭环）、`ai/editing/ocb-text-lint.mjs`（OCB 共享正文 lint），配 `scripts/test-one-click-book-fact-ledger.mjs`、`scripts/test-one-click-book-book-audit-repair.mjs` 等；由 `engine/service/wizard/server/commit` 接线；host-contract 1.25.0 只增 `ocb_fact_ledger` 表。'
       + '**回滚**：删 `ai/one-click-book/`、`book-project/`、`fixtures/ocb/`、`docs/one-click-book/` 与本组报告，再撤 `server.js` 的路由块与 `index.html` 的一行 script。'
       + '**边界**：docx/epub 必出；pdf 视 Edge 能力（缺则 UNSUPPORTED，不伪造成功）；不自动发布。',
   },
@@ -2458,6 +2467,8 @@ export const PHASES = [
       'docs/one-click-book/ai-mode.md',
       'docs/one-click-book/anti-drift.md',
       'docs/CHANGELOG.md',
+      '优化方案.md',
+      '一键成书修复闭环改造方案.md',
       '.p1-baseline/verify-phase-map.mjs',
       'docs/phase-map.md',
     ],
@@ -2535,6 +2546,54 @@ export const PHASES = [
       + '`public/app.js` 的设定判断/审阅/红线 UI 段、`ai/one-click-book/autopilot/` 的 canon 接线段、策略与提示词改动；'
       + '用户原有未提交改动按基线快照（仓库外 `C:\\Users\\a1941\\Desktop\\DeepSeek\\novel-studio-baseline-20261219\\`）逐文件核对恢复；'
       + '再跑 `node .p1-baseline/verify-phase-map.mjs --write` 重生成阶段映射。',
+  },
+  {
+    id: 'REVIEW-1225',
+    title: '2026-12-25 审查报告最终版整改（NS-001～NS-047）的新增文件与回归脚本认领',
+    files: [
+      'ai/http/agent-channel.mjs',
+      'ai/http/ai-transport.mjs',
+      'public/theme-boot.js',
+      'reports/code-review-2026-12-22.md',
+      'reports/code-review-2026-12-23-round2.md',
+      'reports/review-remediation-2026-12-25.md',
+      'scripts/test-review-api-hardening.mjs',
+      'scripts/test-review-api-independent.mjs',
+      'scripts/test-review-api-stream.mjs',
+      'scripts/test-review-core-data.mjs',
+      'scripts/test-review-format-gates.mjs',
+      'scripts/test-review-format-import-export.mjs',
+      'scripts/test-review-format-pdf.mjs',
+      'scripts/test-review-ocb-core.mjs',
+      'scripts/test-review-ocb-http.mjs',
+      'scripts/test-review-ocb-harness.mjs',
+      'scripts/test-review-ocb-review-batch.mjs',
+      'scripts/test-review-ns007-restore-fence.mjs',
+      'scripts/test-review-p0-independent.mjs',
+      'scripts/test-review-story-quality.mjs',
+    ],
+    evidence: [
+      'scripts/test-review-p0-independent.mjs',
+      'scripts/test-review-api-independent.mjs',
+      'scripts/test-review-api-hardening.mjs',
+      'scripts/test-review-api-stream.mjs',
+      'scripts/test-review-core-data.mjs',
+      'scripts/test-review-story-quality.mjs',
+      'scripts/test-review-format-import-export.mjs',
+      'scripts/test-review-format-pdf.mjs',
+      'scripts/test-review-format-gates.mjs',
+      'scripts/test-review-ocb-core.mjs',
+      'scripts/test-review-ocb-http.mjs',
+      'scripts/test-review-ocb-harness.mjs',
+      'scripts/test-review-ocb-review-batch.mjs',
+      'scripts/test-review-ns007-restore-fence.mjs',
+      'public/theme-boot.js',
+    ],
+    note: '**目的**：认领 2026-12-25 按《Novel Studio 代码审查与真实测试报告 · 最终版》完成的整改新增文件、'
+      + '此前两份审查报告与全部离线回归脚本。业务代码改动落在各既有阶段共同认领的文件（server.js / db.js / '
+      + 'public/app.js / ai/** 等），本阶段只补齐新增文件归属，不改变这些文件的回滚边界。'
+      + '**回滚**：删除本阶段新增的测试脚本/新模块/报告并撤销对应代码改动；因新模块被生产代码 import，'
+      + '按依赖推导不能单独回滚，需与相关共享文件一起整体回滚。',
   },
 ];
 

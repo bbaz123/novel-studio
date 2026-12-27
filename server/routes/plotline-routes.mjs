@@ -42,6 +42,20 @@ export function createPlotlineRoutes(deps = {}) {
   const OWNED_SUBS = new Set(['plotline_event', 'plotline_events', 'plotline_health', 'character_arc', 'character_arcs']);
 
   async function handle(ctx = {}) {
+    try {
+      return await handleInner(ctx);
+    } catch (e) {
+      const code = String(e?.code || '');
+      const status = code === 'PAYLOAD_TOO_LARGE' ? 413 : (code === 'INVALID_JSON' || code === 'INVALID_BODY_TYPE' ? 400 : 0);
+      if (status && ctx?.res && !ctx.res.headersSent) {
+        sendError(ctx.res, status, e.message || '请求体不合法', { code });
+        return true;
+      }
+      throw e;
+    }
+  }
+
+  async function handleInner(ctx = {}) {
     const { req, res, method, segments = [], query = {}, body } = ctx;
     if (!Array.isArray(segments) || segments[1] !== 'novel') return false;
     const sub = segments[2];

@@ -4,18 +4,8 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Novel Studio · 小说创作工坊</title>
-  <script>
-    (() => {
-      try {
-        const saved = localStorage.getItem('ns_theme');
-        const mode = saved === 'light' || saved === 'dark' ? saved
-          : (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
-        document.documentElement.dataset.theme = mode;
-      } catch (_) {
-        document.documentElement.dataset.theme = 'light';
-      }
-    })();
-  </script>
+  <!-- 主题早于样式生效；外链同源脚本满足 CSP script-src 'self'（不再被内联策略拦截）。 -->
+  <script src="/theme-boot.js"></script>
   <link rel="stylesheet" href="/styles.css">
   <!-- 一键成书 · 独立全屏视图（AI 模式）样式：沿用 styles.css 的设计令牌。 -->
   <link rel="stylesheet" href="/one-click-book.css">

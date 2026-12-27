@@ -1,4 +1,4 @@
-# Host Contract 1.24.0（宿主契约 · 冻结）
+# Host Contract 1.25.0（宿主契约 · 冻结）
 
 > **这份文档是 novel-writing 插件阶段的稳定地面。**
 > 冻结的是**已经验收过的行为与接口**，不是"理论完美"；任何新增宿主行为都必须以后再走主体变更流程（质量门 → 行为门 → 兼容门），
@@ -6,7 +6,7 @@
 >
 > - 机读契约面（由真实代码导出，不是手抄）：`docs/host-contract.v1.json`
 > - 契约测试（离线、零计费）：`node .p1-baseline/test-host-contract.mjs`
-> - 版本：**host-contract 1.24.0**（`HOST_CONTRACT_VERSION` 在 `server.js`；`GET /api/novel/ping` 会回报它）
+> - 版本：**host-contract 1.25.0**（`HOST_CONTRACT_VERSION` 在 `server.js`；`GET /api/novel/ping` 会回报它）
 > - 1.0.0 冻结于 **2026-09-25**（依据：`docs/main-v2-acceptance-2026-09-25.md` 的 A PASS 验收结论）
 > - 1.1.0 冻结于 **2026-09-26**（**附加式**扩展：确定性故事状态内核；预算常量、层顺序、默认生成路径均未变，逐字节基线 50/50 复验。见 §13）
 > - 1.2.0 冻结于 **2026-09-26**（**附加式**：只读事实端点 `GET /api/novel/state/facts`；并修正派生视图的章序展示——内部 0 基下标，展示一律 +1。见 §13）
@@ -38,6 +38,7 @@
 
 > - 1.23.0 冻结于 **2026-12-06**（**附加式 · 剧情线关联与人物弧里程碑**：新增表 `plotline_events`（事件↔剧情线多对多，role = start/beat/turn/resolve，`UNIQUE(work_id, plotline_id, event_id, role)`）与 `character_arcs`（人物弧里程碑：`phase` planned/achieved，挂 `chapter_index` + `evidence_event_id`）；`story_events` 追加 `prerequisite_event_ids`（默认 `[]`，事件的因果前置）。同一版本并入 M1 预算账校正：4 个门控层 `kind: cond → flex` 并声明 floor，`TOTAL_BUDGET.settings` 19000 → 22000。既有表结构、端点语义、默认生成路径不变；未开门控的作品 `assembled`/`manifest` 逐字节不变。同一版本还并入**必达条目层** `mandatory`（失败时 409 `MANDATORY_CONTEXT_INCOMPLETE`）、信封字段 `perspective_mode` 与状态码 409 的登记，详见 §1）
 > - 1.24.0 冻结于 **2026-12-16**（**附加式 · AI 味检测与改写复核**：新增只读端点 `POST /api/novel/ai_flavor`（`work_id` + 可选 `chapter_id`/`text`/`compare_text`/`skip_dialogue`；确定性、零模型调用、不写库）与只读模型工具 `novel_ai_flavor`（`action=detect|revise`）。检测汇总红线词句、作者已启用的确定性编辑诊断与与能力开关无关的结构测量，并附挂回 `ai/writing/policy.mjs` 的语义复核清单；`compare_text` 给出前后减少/新增/残留项、结构测量差值与数字/编号锁检查。不改正文/状态、不建审批；不新增上下文层、表或字段，默认生成路径与既有端点/工具语义不变）
+> - 1.25.0 冻结于 **2026-12-22**（**附加式 · 一键成书事实账本**：新增表 `ocb_fact_ledger`（一键成书 P0-1 事实账本：`work_id`/`run_id` 归属；`entry_id`/`kind`/`subject`/`attribute`/`value_json`/`chapter_id`/`evidence_quote`/`evidence_offset`/`status`/`updated_at`/`created_at`；三索引含 `UNIQUE(work_id, run_id, entry_id, chapter_id, evidence_quote, value_json, status)`），由 `db.js` 的 `CREATE TABLE IF NOT EXISTS` 检查式迁移建立。只增新表：不改既有 85 张表/上下文层/插件工具面/端点白名单，默认生成路径与既有 CRUD 语义不变）
 
 ## 0. 冻结范围与变更流程
 
@@ -172,7 +173,7 @@
 | 项 | 内容 |
 |---|---|
 | **输入** | 无（宿主内部）；插件**不得**直接打开 `novel.db` |
-| **输出** | 72 张表（见 fixture `db.tables`）。1.0.0 冻结的 25 张（见 fixture `db.frozen_tables`）：works / volumes / plotlines / chapters / categories / terms / characters / character_relations / world_entries / creation_tasks / story_memories / memory_versions / plotline_characters / api_configs / chapter_save_versions / harness_jobs / story_events / writing_redlines / story_event_proposals / story_memory_proposals / chapter_reviews / ai_eval_events / app_settings / app_logs / ai_error_logs；新增 `story_memory_segments` 用于十章窗口长期记忆分段，旧 `story_memories.summary` 继续保留兼容读取；
+| **输出** | 86 张表（见 fixture `db.tables`）。1.0.0 冻结的 25 张（见 fixture `db.frozen_tables`）：works / volumes / plotlines / chapters / categories / terms / characters / character_relations / world_entries / creation_tasks / story_memories / memory_versions / plotline_characters / api_configs / chapter_save_versions / harness_jobs / story_events / writing_redlines / story_event_proposals / story_memory_proposals / chapter_reviews / ai_eval_events / app_settings / app_logs / ai_error_logs；新增 `story_memory_segments` 用于十章窗口长期记忆分段，旧 `story_memories.summary` 继续保留兼容读取；
 1.1.0 附加的 10 张（见 fixture `db.tables_added_in_v1_1`）：story_state_config（作品开关，**既有作品默认 0**）/ story_timeline_entries / story_facts / character_knowledge / story_entities / story_entity_aliases / chapter_contracts / story_state_proposals / story_snapshots / story_validations；
 1.3.0 附加的 2 张（见 fixture `db.tables_added_in_v1_3`）：author_approvals（模型侧写入的一次性审批边界）/ adoption_operations（整次采纳的幂等账本）；1.4.0 附加的 1 张（见 fixture `db.tables_added_in_v1_4`）：projection_outbox（提交后失败的投影可见 / 可重试 / 重启可恢复）；1.5.0 附加的 1 张（见 fixture `db.tables_added_in_v1_5`）：ov_projection_audit（delete / rebuild 的待删除集合与范围证明，可审计）；1.7.0 附加的 3 张（见 fixture `db.tables_added_in_v1_7`）：author_samples / style_profiles / author_intents（作者样文 / 文风档案 / 三级作者意图）；1.9.0 附加的 2 张（见 fixture `db.tables_added_in_v1_9`）：branch_sandboxes（沙盘：章节时点 + 依赖基线 hash + 状态 + 来源）/ branch_candidates（候选：核心行动/冲突/人物选择/节拍/后果/风险/铺垫/意图关系 + 依赖基线 + 来源；采纳记录在 `adopted_json`）；1.10.0 附加的 2 张（见 fixture `db.tables_added_in_v1_10`）：import_rebuild_runs（导入后重建的运行：作品 / 章节源指纹 / 抽取器与 schema 版本 / 模型路由与思考档位 / 状态）/ import_rebuild_batches（批次：章节范围与索引、基线 hash、结果 hash、尝试次数、候选草稿与提案 id、状态）；1.11.0 附加的 1 张（见 fixture `db.tables_added_in_v1_11`）：library_docs（共享资料登记表：uri 唯一；删除默认只标 `marked_missing`，作者确认后才删登记行与记忆库文件）；1.12.0 附加的 13 张（见 fixture `db.tables_added_in_v1_12`）：library_index（D：每篇资料一条轻量索引：doc_id/uri/sha256/title/summary/keywords/category/tags/head_text/updated_at/index_version；词法用 FTS5 虚表 `library_index_fts`，单独 try/catch 建、缺 FTS5 只降级不阻断启动）+ novel_index_characters / novel_index_events / novel_index_foreshadows / novel_index_world / novel_index_relations / novel_index_locations / novel_index_threads（E1/E2：按作品的**派生**索引，信息单向来自既有正典表，可幂等重建、绝不反向写入正典）+ novel_index_items / novel_index_chapters / novel_index_style / novel_index_knowledge（E3：本次只建结构与预留接口，不接入装配）+ novel_index_meta（每作品索引版本/指纹；取版本只读一行） |
 | **状态** | `PRAGMA journal_mode = WAL` / `foreign_keys = ON` / `busy_timeout = 5000` |
@@ -180,7 +181,7 @@
 | **错误码** | 无（DB 层错误由 API 层转成 4xx/5xx） |
 | **retryable** | 写冲突由 `busy_timeout` 吸收；业务层不重试 |
 | **兼容策略** | **只增不减**：`CREATE TABLE IF NOT EXISTS` + `try ALTER TABLE ... ADD COLUMN`（列已存在即忽略）；**绝不** `DROP TABLE` / `DROP COLUMN` / `RENAME` / 删除用户数据 |
-| **版本** | 1.23.0（累计 85 张表；1.0.0 冻结的 25 张旧表零结构改动，新增表全部是新表） |
+| **版本** | 1.25.0（累计 86 张表；1.0.0 冻结的 25 张旧表零结构改动，新增表全部是新表；1.25.0 附加 `ocb_fact_ledger`，一键成书事实账本 P0-1） |
 | **不变条件** | ① 旧作品/旧章节/旧记忆继续可打开；② 对旧库零 schema 写入、零数据删除（验收实测：`sqlite_master` 指纹 `3cb7e5d9ac4f67b9` 前后一致）；③ 新增表全部是**新表**，不改旧表结构；`story_state_config.enabled` 对既有作品默认 `0`（未开启 = 行为与 1.0.0 完全一致） |
 | **可观测字段** | `sqlite_master`（表/索引/视图/触发器）、关键表行数 |
 | **不可绕过** | 插件不得直接读写 `novel.db`（含 `-wal` / `-shm`）；不得要求宿主"顺手"改字段 |

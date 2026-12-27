@@ -12,6 +12,35 @@ export const CANON_TARGETS = [
   'plotline', 'foreshadow', 'story_event', 'story_memory',
 ];
 export const CANON_OPS = ['add', 'update', 'remove', 'resolve'];
+// 模型会把内部/提示词里的英文名写成 relationship/event/memory（2026-12-24 实测：一键成书
+// STATE_PROPOSALS 返回 target=relationship 被 UNKNOWN_TARGET 卡停整章）。这里只做有限的常见别名归一，
+// 其余仍按 UNKNOWN_TARGET 拒绝，不引入模糊匹配。
+export const CANON_TARGET_ALIASES = Object.freeze({
+  relationship: 'character_relation',
+  relationships: 'character_relation',
+  relation: 'character_relation',
+  relations: 'character_relation',
+  characterrelation: 'character_relation',
+  event: 'story_event',
+  events: 'story_event',
+  storyevent: 'story_event',
+  memory: 'story_memory',
+  memories: 'story_memory',
+  storymemory: 'story_memory',
+  world: 'world_entry',
+  worlds: 'world_entry',
+  worldentry: 'world_entry',
+  term: 'term',
+  terms: 'term',
+  glossary: 'term',
+  knowledge: 'character_knowledge',
+  knowledges: 'character_knowledge',
+  characterknowledge: 'character_knowledge',
+  plot: 'plotline',
+  plots: 'plotline',
+  plotlines: 'plotline',
+  foreshadows: 'foreshadow',
+});
 export const KNOWLEDGE_STATES = ['known', 'unknown', 'suspected', 'false_belief'];
 export const TARGET_LABELS = {
   character: '角色',
@@ -58,6 +87,11 @@ const KEY_TEXT_FIELDS = Object.freeze({
   story_memory: ['summary'],
 });
 const FORESHADOW_STATUSES = ['open', 'resolved', 'dropped'];
+/** update 空字段错误里带上可写字段名：模型/作者按提示改同一份数据时不必再猜字段拼写。 */
+const writableFieldHint = (target) => {
+  const fields = WRITABLE_FIELDS[target] || [];
+  return fields.length ? `（可写字段：${fields.join(' / ')}）` : '';
+};
 
 const isPlainObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const hasOwn = (obj, key) => !!obj && typeof obj === 'object' && Object.prototype.hasOwnProperty.call(obj, key);
@@ -190,7 +224,8 @@ function normalizeOneChange(raw, index, errors) {
     pushError(errors, index, 'UNKNOWN_OP', `${at}：op 无法识别「${textOf(raw.op) || '(空)'}」，只允许 ${CANON_OPS.join(' / ')}`);
     return null;
   }
-  const target = textOf(raw.target).toLowerCase();
+  const rawTarget = textOf(raw.target).toLowerCase();
+  const target = CANON_TARGET_ALIASES[rawTarget] || rawTarget;
   if (!CANON_TARGETS.includes(target)) {
     pushError(errors, index, 'UNKNOWN_TARGET', `${at}：target 无法识别「${textOf(raw.target) || '(空)'}」，只允许 ${CANON_TARGETS.join(' / ')}`);
     return null;
@@ -204,8 +239,12 @@ function normalizeOneChange(raw, index, errors) {
     return null;
   }
 
+  // 顶层 id 只是 update/remove/resolve 定位已有实体的行 id。add 是新建：目标实体还不存在，
+  // 模型常写成占位 0（实测一键成书蓝图：op=add, target=foreshadow, id:0 把整章卡死）。
+  // add 忽略 id 不会误改实体：store 的 add 分支按 name/lookup/data 查重或新建，从不读 change.id；
+  // 其它 op 仍严格校验（NR-27），避免畸形 id 被强转成某个已有实体的 id。
   let id = null;
-  if (raw.id !== undefined && raw.id !== null && raw.id !== '') {
+  if (op !== 'add' && raw.id !== undefined && raw.id !== null && raw.id !== '') {
     const n = positiveIntOrNull(raw.id);
     if (n === null) {
       pushError(errors, index, 'INVALID_ID', `${at}：id 必须是正整数（收到 ${JSON.stringify(raw.id)}）`);
@@ -243,6 +282,17 @@ function normalizeOneChange(raw, index, errors) {
       if (v === undefined || v === null || v === '') continue;
       lookup[k] = typeof v === 'string' ? v.trim() : v;
       if (lookup[k] === '') delete lookup[k];
+    }
+  }
+
+  // 模型写 target=relationship 时常把 from/to 放在 data（或顶层 raw）而不是 lookup；别名归一后
+  // 继续按同一套关系校验/入库，不能因为字段位置不同就把已归一的有效关系变更整批拒绝。
+  if (target === 'character_relation' && rawTarget !== target) {
+    for (const k of ['from', 'to', 'from_id', 'to_id']) {
+      if (!hasOwn(lookup, k)) {
+        if (hasOwn(data, k)) lookup[k] = data[k];
+        else if (hasOwn(raw, k)) lookup[k] = raw[k];
+      }
     }
   }
 
@@ -361,7 +411,7 @@ function normalizeOneChange(raw, index, errors) {
       const locName = rawName || textOf(data.name) || textOf(lookup.name);
       if (!id && !locName) pushError(errors, index, 'MISSING_LOCATOR', `${at}（角色 ${op}）：缺少定位信息（id 或 name）`);
       if (op === 'update' && !hasAnyField(data, WRITABLE_FIELDS.character)) {
-        pushError(errors, index, 'EMPTY_UPDATE', `${at}（角色 update）：data 里没有任何可修改字段`);
+        pushError(errors, index, 'EMPTY_UPDATE', `${at}（角色 update）：data 里没有任何可修改字段${writableFieldHint(target)}`);
       }
       name = name || locName;
     } else if (target === 'character_relation') {
@@ -371,7 +421,7 @@ function normalizeOneChange(raw, index, errors) {
         pushError(errors, index, 'MISSING_LOCATOR', `${at}（角色关系 ${op}）：缺少定位信息（id 或 lookup.from + lookup.to）`);
       }
       if (op === 'update' && !hasAnyField(data, WRITABLE_FIELDS.character_relation)) {
-        pushError(errors, index, 'EMPTY_UPDATE', `${at}（角色关系 update）：data 里没有任何可修改字段（relation / description）`);
+        pushError(errors, index, 'EMPTY_UPDATE', `${at}（角色关系 update）：data 里没有任何可修改字段${writableFieldHint(target)}`);
       }
       name = name || textOf(data.relation) || textOf(lookup.relation) || '';
     } else if (target === 'character_knowledge') {
@@ -384,14 +434,14 @@ function normalizeOneChange(raw, index, errors) {
         pushError(errors, index, 'INVALID_STATE', `${at}（角色知识边界 ${op}）：state 必须是 ${KNOWLEDGE_STATES.join(' / ')}（收到 ${JSON.stringify(data.state)}）`);
       }
       if (op === 'update' && !hasAnyField(data, WRITABLE_FIELDS.character_knowledge)) {
-        pushError(errors, index, 'EMPTY_UPDATE', `${at}（角色知识边界 update）：data 里没有任何可修改字段`);
+        pushError(errors, index, 'EMPTY_UPDATE', `${at}（角色知识边界 update）：data 里没有任何可修改字段${writableFieldHint(target)}`);
       }
       name = name || factKey || '';
     } else if (target === 'world_entry' || target === 'term' || target === 'plotline') {
       const locName = rawName || textOf(data.title) || textOf(lookup.name) || textOf(lookup.title);
       if (!id && !locName) pushError(errors, index, 'MISSING_LOCATOR', `${at}（${TARGET_LABELS[target]} ${op}）：缺少定位信息（id 或 name/title）`);
       if (op === 'update' && !hasAnyField(data, WRITABLE_FIELDS[target])) {
-        pushError(errors, index, 'EMPTY_UPDATE', `${at}（${TARGET_LABELS[target]} update）：data 里没有任何可修改字段`);
+        pushError(errors, index, 'EMPTY_UPDATE', `${at}（${TARGET_LABELS[target]} update）：data 里没有任何可修改字段${writableFieldHint(target)}`);
       }
       if (target === 'plotline' && data.kind !== undefined && data.kind !== null && data.kind !== '' && !['main', 'side'].includes(textOf(data.kind))) {
         pushError(errors, index, 'INVALID_PLOTLINE_KIND', `${at}（剧情线 ${op}）：kind 只能是 main / side（收到 ${JSON.stringify(data.kind)}）`);
@@ -401,13 +451,13 @@ function normalizeOneChange(raw, index, errors) {
       const locName = rawName || textOf(data.summary) || textOf(lookup.summary) || textOf(lookup.name);
       if (!id && !locName) pushError(errors, index, 'MISSING_LOCATOR', `${at}（伏笔 ${op}）：缺少定位信息（id 或 name/summary）`);
       if (op === 'update' && !hasAnyField(data, WRITABLE_FIELDS.foreshadow)) {
-        pushError(errors, index, 'EMPTY_UPDATE', `${at}（伏笔 update）：data 里没有任何可修改字段`);
+        pushError(errors, index, 'EMPTY_UPDATE', `${at}（伏笔 update）：data 里没有任何可修改字段${writableFieldHint(target)}`);
       }
       name = name || locName;
     } else if (target === 'story_event') {
       if (!id) pushError(errors, index, 'MISSING_LOCATOR', `${at}（故事事件 ${op}）：缺少定位信息（必须提供 id）`);
       if (op === 'update' && !hasAnyField(data, WRITABLE_FIELDS.story_event)) {
-        pushError(errors, index, 'EMPTY_UPDATE', `${at}（故事事件 update）：data 里没有任何可修改字段`);
+        pushError(errors, index, 'EMPTY_UPDATE', `${at}（故事事件 update）：data 里没有任何可修改字段${writableFieldHint(target)}`);
       }
       name = name || textOf(data.summary) || '';
     } else if (target === 'story_memory') {
@@ -460,6 +510,323 @@ export function normalizeChanges(raw) {
   });
   if (errors.length) return { ok: false, errors, changes: [], summary };
   return { ok: true, errors: [], changes, summary };
+}
+
+// ── P1-1：OCB 自动入典字段规范化（关键词生成 / 角色合并；纯函数，可离线断言） ────────────
+const KEYWORD_STOP_CHARS = new Set('的了是在有和与及之把被从到对于而或等中里上下可会要就都也还又再很更最其该此这那他她它们吗呢吧啊呀哦嗯个一二三四五六七八九十根枚块条种'.split(''));
+const CHARACTER_ANNOTATION_RE = /[（(【\[][^）)】\]]*[）)】\]]/g;
+const QUOTED_ALIAS_RE = /[“"「『《]([^”"」』》]{2,20})[”"」』》]/g;
+
+/**
+ * 为世界观词条生成确定性关键词（标题分段/2–3 字片段/引号词 + 内容高频片段）。
+ * 为什么需要：OCB 自动入典的 world_entry 经常 keywords 为空，pickWorldEntries 只认
+ * pinned 或 keywords 命中 corpus → 写进去的规则/物件永远进不了后续章节 prompt。
+ * 纯函数：同输入同输出，不猜实体、不截断超长（上限之外不加入）。
+ */
+export function suggestWorldEntryKeywords(input = {}, { maxKeywords = 12, maxChars = 160 } = {}) {
+  const title = textOf(input.title);
+  const content = textOf(input.content);
+  const out = [];
+  const seen = new Set();
+  const push = (raw, { loose = false } = {}) => {
+    const k = textOf(raw).replace(/\s+/g, ' ').trim();
+    if (!k || k.length < 2 || k.length > 12) return;
+    const lower = k.toLowerCase();
+    if (seen.has(lower)) return;
+    if (!loose && /^[\u3400-\u9fff]+$/.test(k) && [...k].some((ch) => KEYWORD_STOP_CHARS.has(ch))) return;
+    seen.add(lower);
+    out.push(k);
+  };
+  for (const m of title.matchAll(QUOTED_ALIAS_RE)) push(m[1], { loose: true });
+  const segments = title.split(/[与和及、，,。；;：:（）()【】\[\]「」“”"'·\s/]+/).map((s) => s.trim()).filter(Boolean);
+  const addCjkGrams = (seg, sizes) => {
+    for (const n of sizes) {
+      for (let i = 0; i + n <= seg.length; i += 1) {
+        const g = seg.slice(i, i + n);
+        if (!/[\u3400-\u9fff]/.test(g)) continue;
+        push(g);
+      }
+    }
+  };
+  for (const seg of segments) {
+    if (seg.length >= 2 && seg.length <= 8) push(seg, { loose: true });
+    addCjkGrams(seg, seg.length >= 4 ? [2, 3] : [2]);
+  }
+  if (out.length < maxKeywords) {
+    const body = `${content} ${segments.join(' ')}`.slice(0, 2000);
+    const counts = new Map();
+    for (const run of body.match(/[\u3400-\u9fff]{2,}/g) || []) {
+      for (let n = 2; n <= 3; n += 1) {
+        for (let i = 0; i + n <= run.length; i += 1) {
+          const g = run.slice(i, i + n);
+          if ([...g].some((ch) => KEYWORD_STOP_CHARS.has(ch))) continue;
+          counts.set(g, (counts.get(g) || 0) + 1);
+        }
+      }
+    }
+    const frequent = [...counts.entries()]
+      .filter(([, c]) => c >= 2)
+      .sort((a, b) => b[1] - a[1] || b[0].length - a[0].length || a[0].localeCompare(b[0]))
+      .slice(0, maxKeywords);
+    for (const [g] of frequent) push(g);
+  }
+  const result = [];
+  let chars = 0;
+  for (const k of out) {
+    if (result.length >= maxKeywords) break;
+    const nextLen = chars + (result.length ? 1 : 0) + k.length;
+    if (nextLen > maxChars) continue;
+    result.push(k);
+    chars = nextLen;
+  }
+  return result.join(',');
+}
+
+/** 角色名规范化：NFKC + 折叠空白 + 小写；只用于比较，不写库。 */
+export function normalizeCharacterName(raw) {
+  return textOf(raw).normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+/** 角色名核心（去掉括号注释；「娄七娘（掌灯人，领子时格·噬夜鼠窟）」→「娄七娘」）。 */
+export function characterNameBase(raw) {
+  const full = textOf(raw).normalize('NFKC').replace(/\s+/g, ' ');
+  const stripped = full.replace(CHARACTER_ANNOTATION_RE, ' ').replace(/\s+/g, ' ').trim();
+  return (stripped || full.trim()).toLowerCase();
+}
+
+/** 角色名括号注释里的引号别名（如「子鼠（秘境里叫它“啮夜”，它认这个名字）」→ ['啮夜']）。 */
+export function characterNameQuotedAliases(raw) {
+  const out = [];
+  for (const m of textOf(raw).matchAll(QUOTED_ALIAS_RE)) {
+    const a = characterNameBase(m[1]);
+    if (a) out.push(a);
+  }
+  return out;
+}
+
+function splitAliasList(raw) {
+  if (Array.isArray(raw)) return raw.map(textOf).filter(Boolean);
+  return textOf(raw).split(/[,，、;；\s]+/).map(textOf).filter(Boolean);
+}
+function mergeAliasList(existing, incoming) {
+  const out = [];
+  const seen = new Set();
+  for (const x of [...existing, ...incoming]) {
+    const t = textOf(x);
+    if (!t) continue;
+    const k = normalizeCharacterName(t);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(t);
+  }
+  return out;
+}
+
+/**
+ * 在一批既有角色里找一个 add character 真正指向的实体。
+ * 只认可证明同一个的等价：规范化全名相同 / 既有 aliases 精确命中 / 去掉括号注释后的核心名相同。
+ * 不做外观/描述相似度猜测（「铁楔女人」不会因为描述像「娄七娘」就被合并）。
+ * @returns {{character: object, how: string}|null}
+ */
+export function findExistingCharacterForAdd({ name, existingCharacters = [] } = {}) {
+  const nf = normalizeCharacterName(name);
+  if (!nf) return null;
+  const base = characterNameBase(name);
+  const pool = (Array.isArray(existingCharacters) ? existingCharacters : [])
+    .filter((c) => c && Number(c.id) > 0 && Number(c.archived || 0) !== 1);
+  if (!pool.length) return null;
+  const aliasKeysOf = (c) => [
+    ...splitAliasList(c.aliases).map(characterNameBase),
+    ...characterNameQuotedAliases(c.name),
+  ].filter(Boolean);
+  const hits = [];
+  for (const c of pool) {
+    const full = normalizeCharacterName(c.name);
+    const cbase = characterNameBase(c.name);
+    if (full === nf) {
+      hits.push({ character: c, how: 'normalized_name', score: 120 + (full === nf ? 20 : 0) });
+      continue;
+    }
+    const aliases = aliasKeysOf(c);
+    if (aliases.includes(nf) || (base && aliases.includes(base))) {
+      hits.push({ character: c, how: 'alias', score: 80 });
+      continue;
+    }
+    if (base && (cbase === base || full === base)) {
+      hits.push({ character: c, how: 'base_name', score: 60 });
+    }
+  }
+  if (!hits.length) return null;
+  hits.sort((a, b) => b.score - a.score || Number(b.character.id) - Number(a.character.id));
+  return { character: hits[0].character, how: hits[0].how };
+}
+
+/**
+ * AI 通道（一键成书蓝图/状态抽取）的 canon_changes 宿主侧规范化（纯函数；existsEntity 由宿主注入）。
+ *
+ * 背景：模型只应表达“本章发生了什么设定变化”，数据库主键/章节归属由宿主确定。实测模型反复写出：
+ *   · data.chapter_id: 5/6/8/9（把章序号当数据库章节主键）→ INVALID_CHAPTER_ID；
+ *   · update plotline id:4（上下文只给剧情线标题，模型编主键）→ ENTITY_NOT_FOUND；
+ *   · update character_knowledge（新知识用 update，实际应 add upsert）→ ENTITY_NOT_FOUND。
+ * 这里只做“可证明等价或可忽略”的修正，不猜实体、不丢整条变更：
+ *   ① add 的顶层 id 丢弃；update/remove/resolve 的 id 不是本作品真实主键时，若还有自然定位键
+ *      （name/title/summary/lookup/character+fact_key）则丢 id，改按自然键定位；
+ *   ② foreshadow/story_event 的 data.chapter_id 丢弃：变更集已按宿主传入的当前章登记；
+ *   ③ character_knowledge 的 update 无有效 id 时改为 add（store 的 add 按 character+fact_key upsert）；
+ *   ④ P1-1：add world_entry 的 keywords 为空时从标题/内容自动生成（生成不出时 add 默认置顶进 mandatory）；
+ *   ⑤ P1-1：add character 先按规范化名/别名/核心名合并到既有角色（update，保留 before/after 可回退），
+ *      只合并可证明同一个的（同名不同人如「铁楔女人」vs「娄七娘」不猜、不合并）。
+ * 其它错误原样交给 normalizeChanges / canon store 报错（由引擎带错误反馈重生）。
+ * @returns {{changes:any, repairs:Array<{index:number, code:string, target:string}>}}
+ */
+export function adaptAiCanonChanges(raw, { existsEntity = null, existingCharacters = [] } = {}) {
+  const list = Array.isArray(raw) ? raw : (isPlainObject(raw) && Array.isArray(raw.changes) ? raw.changes : null);
+  if (!Array.isArray(list)) return { changes: raw, repairs: [] };
+  const exists = typeof existsEntity === 'function' ? existsEntity : () => true;
+  const repairs = [];
+  const naturalLocator = (target, c) => {
+    const d = isPlainObject(c.data) ? c.data : {};
+    const lk = isPlainObject(c.lookup) ? c.lookup : {};
+    if (target === 'character') return Boolean(textOf(c.name) || textOf(d.name) || textOf(lk.name));
+    if (target === 'character_relation') return Boolean((textOf(lk.from) || textOf(lk.from_id)) && (textOf(lk.to) || textOf(lk.to_id)));
+    if (target === 'character_knowledge') {
+      const ch = textOf(lk.character) || textOf(d.character) || textOf(lk.character_id) || textOf(d.character_id);
+      const fk = textOf(d.fact_key) || textOf(lk.fact_key);
+      return Boolean(ch && fk);
+    }
+    if (target === 'world_entry' || target === 'term' || target === 'plotline') return Boolean(textOf(c.name) || textOf(d.title) || textOf(lk.name) || textOf(lk.title));
+    if (target === 'foreshadow') return Boolean(textOf(c.name) || textOf(d.summary) || textOf(lk.summary) || textOf(lk.name));
+    // story_event 的 update/remove 只认 id（normalizeOneChange 契约），name/summary 不能替代定位 → 不算自然定位键
+    return false;
+  };
+  const changes = list.map((item, index) => {
+    if (!isPlainObject(item)) return item;
+    const rawTarget = textOf(item.target).toLowerCase();
+    const target = CANON_TARGET_ALIASES[rawTarget] || rawTarget;
+    const op = textOf(item.op).toLowerCase();
+    const c = { ...item };
+    if (hasOwn(item, 'data') && isPlainObject(item.data)) c.data = { ...item.data };
+    if (hasOwn(item, 'lookup') && isPlainObject(item.lookup)) c.lookup = { ...item.lookup };
+    // target 别名归一（可审计）：记录模型原文与宿主归一值，便于事后回溯。
+    if (CANON_TARGETS.includes(target) && target !== rawTarget) {
+      c.target = target;
+      repairs.push({ index, code: 'CANON_TARGET_NORMALIZED', target, detail: `${rawTarget}→${target}` });
+    }
+    // 形状归一：模型常把定位字段/显示字段在 lookup 与 data 之间放错位置。只做「缺了就补」的搬运，
+    // 不删原字段、不猜值；同一批内跨 target 不重排，保持输入顺序。
+    const moved = [];
+    const dataObj = isPlainObject(c.data) ? c.data : null;
+    const lookupObj = () => {
+      if (!isPlainObject(c.lookup)) c.lookup = {};
+      return c.lookup;
+    };
+    const relocate = (keys) => {
+      for (const k of keys) {
+        if (hasOwn(lookupObj(), k)) continue;
+        if (dataObj && hasOwn(dataObj, k) && dataObj[k] !== undefined && dataObj[k] !== null && dataObj[k] !== '') {
+          c.lookup[k] = dataObj[k];
+          moved.push(k);
+        } else if (hasOwn(c, k) && c[k] !== undefined && c[k] !== null && c[k] !== '') {
+          c.lookup[k] = c[k];
+          moved.push(k);
+        }
+      }
+    };
+    if (target === 'character_relation') {
+      relocate(['from', 'to', 'from_id', 'to_id']);
+    } else if (target === 'character_knowledge') {
+      relocate(['character', 'character_id', 'characterId', 'fact_key']);
+      if (dataObj && !textOf(dataObj.fact_key) && textOf(c.lookup?.fact_key)) {
+        c.data = { ...dataObj, fact_key: textOf(c.lookup.fact_key) };
+        moved.push('data.fact_key');
+      }
+    } else if (target === 'world_entry' || target === 'term' || target === 'plotline') {
+      if (!textOf(dataObj?.title)) {
+        const title = textOf(c.name) || textOf(c.lookup?.title) || textOf(c.lookup?.name);
+        if (title) { c.data = { ...(dataObj || {}), title }; moved.push('data.title'); }
+      }
+    } else if (target === 'foreshadow' || target === 'story_event' || target === 'story_memory') {
+      if (!textOf(dataObj?.summary)) {
+        const summary = textOf(c.name) || textOf(c.lookup?.summary) || textOf(c.lookup?.name);
+        if (summary) { c.data = { ...(dataObj || {}), summary }; moved.push('data.summary'); }
+      }
+    }
+    if (moved.length) {
+      repairs.push({ index, code: 'CANON_SHAPE_NORMALIZED', target, detail: `${[...new Set(moved)].join('/')} → 规范位置` });
+    }
+    if (op === 'add' && hasOwn(c, 'id')) {
+      delete c.id;
+      repairs.push({ index, code: 'ADD_ID_IGNORED', target });
+    }
+    if ((target === 'foreshadow' || target === 'story_event') && isPlainObject(c.data) && hasOwn(c.data, 'chapter_id')) {
+      delete c.data.chapter_id;
+      repairs.push({ index, code: 'CHAPTER_ID_IGNORED', target });
+    }
+    let validId = false;
+    if (hasOwn(c, 'id') && c.id !== undefined && c.id !== null && c.id !== '') {
+      const n = positiveIntOrNull(c.id);
+      validId = n !== null && exists(target, n) === true;
+      if (!validId && naturalLocator(target, c)) {
+        delete c.id;
+        repairs.push({ index, code: 'INVALID_ID_DROPPED', target });
+      }
+    }
+    if (target === 'character_knowledge' && op === 'update' && !validId && naturalLocator(target, c)) {
+      c.op = 'add';
+      repairs.push({ index, code: 'KNOWLEDGE_UPDATE_TO_ADD', target });
+    }
+    // ④ world_entry：keywords 为空/缺失 → 从标题/内容生成；生成不出时 add 置顶（进 mandatory）。
+    if (target === 'world_entry' && (op === 'add' || op === 'update') && isPlainObject(c.data)) {
+      const data = c.data;
+      const kwText = Array.isArray(data.keywords) ? data.keywords.map(textOf).filter(Boolean).join(',') : textOf(data.keywords);
+      if (!kwText && (op === 'add' || hasOwn(data, 'keywords'))) {
+        const title = textOf(data.title) || textOf(c.name) || textOf(isPlainObject(c.lookup) ? c.lookup.title : '');
+        const generated = suggestWorldEntryKeywords({ title, content: textOf(data.content) });
+        if (generated) {
+          c.data = { ...data, keywords: generated };
+          repairs.push({ index, code: 'WORLD_ENTRY_KEYWORDS_GENERATED', target, detail: generated.slice(0, 80) });
+        } else if (op === 'add' && !hasOwn(data, 'is_pinned')) {
+          c.data = { ...data, is_pinned: 1 };
+          repairs.push({ index, code: 'WORLD_ENTRY_PINNED_FALLBACK', target, detail: title.slice(0, 40) });
+        }
+      }
+    }
+    // ⑤ add character：先按规范化名/别名/核心名找既有角色；命中则改为 update（可回退的既有语义）。
+    if (target === 'character' && op === 'add') {
+      const data = isPlainObject(c.data) ? c.data : {};
+      const addName = textOf(data.name) || textOf(c.name) || textOf(isPlainObject(c.lookup) ? c.lookup.name : '');
+      if (addName) {
+        const matched = findExistingCharacterForAdd({ name: addName, existingCharacters });
+        if (matched && matched.character) {
+          const targetChar = matched.character;
+          const nextData = { ...data };
+          const oldAliases = splitAliasList(targetChar.aliases);
+          const incomingAliases = splitAliasList(nextData.aliases);
+          const nameAsAlias = normalizeCharacterName(addName) !== normalizeCharacterName(targetChar.name) ? [addName] : [];
+          const mergedAliases = mergeAliasList(oldAliases, [...incomingAliases, ...nameAsAlias]);
+          // 不把 data.name 写进 update：否则 add 里的简称会把既有全名（带注释的正名）改掉。
+          delete nextData.name;
+          if (mergedAliases.length) nextData.aliases = mergedAliases.join(',');
+          if (hasAnyField(nextData, WRITABLE_FIELDS.character)) {
+            c.op = 'update';
+            c.id = Number(targetChar.id);
+            c.data = nextData;
+            if (isPlainObject(c.lookup)) delete c.lookup.name;
+          } else {
+            // 纯名字 add（没有任何字段）：保持 add，但把名字对齐到既有正名 → store 按同名 upsert 到同一行。
+            c.data = { ...nextData, name: textOf(targetChar.name) };
+          }
+          repairs.push({
+            index, code: 'CHARACTER_ADD_MERGED', target,
+            detail: `#${Number(targetChar.id)} ${textOf(targetChar.name)}（${matched.how}）`,
+          });
+        }
+      }
+    }
+    return c;
+  });
+  if (!isPlainObject(raw)) return { changes, repairs };
+  return { changes: { ...raw, changes }, repairs };
 }
 
 /**

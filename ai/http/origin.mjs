@@ -28,6 +28,12 @@ export function isLocalHostname(hostname) {
   return LOCAL_HOSTNAMES.has(`[${h}]`);
 }
 
+function parsePortText(text) {
+  if (!/^[0-9]{1,5}$/.test(text)) return null;
+  const n = Number(text);
+  return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : null;
+}
+
 /**
  * 解析 Host 头为 { hostname, port }；端口缺省按 HTTP 默认 80。
  * 非法返回 null（调用方必须把它当作拒绝，而不是"没有端口就当 80 放行"）。
@@ -35,23 +41,59 @@ export function isLocalHostname(hostname) {
 export function parseHostHeader(host) {
   const raw = String(host || '').trim();
   if (!raw) return null;
+  // Host 只能是 host[:port] / [ipv6][:port]；空白、路径、多值或用户信息都不是合法目标。
+  if (/[\s,\/\\?#@]/.test(raw)) return null;
   if (raw.startsWith('[')) {
     const end = raw.indexOf(']');
     if (end < 0) return null;
     const hostname = raw.slice(0, end + 1).toLowerCase();
+    if (!/^\[[0-9a-f:.]+\]$/i.test(hostname)) return null;
     const rest = raw.slice(end + 1);
     if (!rest) return { hostname, port: 80 };
     if (!rest.startsWith(':')) return null;
-    const port = Number(rest.slice(1));
-    return Number.isInteger(port) && port >= 1 && port <= 65535 ? { hostname, port } : null;
+    const port = parsePortText(rest.slice(1));
+    return port === null ? null : { hostname, port };
   }
   const idx = raw.lastIndexOf(':');
+  let hostname;
+  let port = 80;
   if (idx >= 0) {
-    const port = Number(raw.slice(idx + 1));
-    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
-    return { hostname: raw.slice(0, idx).toLowerCase(), port };
+    if (raw.indexOf(':') !== idx) return null; // 未加方括号的 IPv6 不是合法 Host
+    hostname = raw.slice(0, idx).toLowerCase();
+    port = parsePortText(raw.slice(idx + 1));
+    if (port === null) return null;
+  } else {
+    hostname = raw.toLowerCase();
   }
-  return { hostname: raw.toLowerCase(), port: 80 };
+  if (!/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/.test(hostname)) return null;
+  return { hostname, port };
+}
+
+/**
+ * 统一校验请求的目标 Host 与实际监听端口（NS-041）。
+ * 适用于所有方法（GET/HEAD/写）：最外层在路由分派前调用，非法目标不得进入业务处理器。
+ *
+ * @param {{headers?:object}} req
+ * @param {{port:number}} opts port = 服务实际监听端口
+ * @returns {{ok:boolean, reason?:string, code?:string}}
+ */
+export function checkTargetHost(req, { port } = {}) {
+  const listenPort = Number(port);
+  if (!Number.isInteger(listenPort) || listenPort < 1 || listenPort > 65535) {
+    return { ok: false, code: 'BAD_LISTEN_PORT', reason: '服务监听端口非法，无法校验目标主机' };
+  }
+  const headers = (req && req.headers) || {};
+  const hostHeader = typeof headers.host === 'string' ? headers.host.trim() : '';
+  if (!hostHeader) return { ok: false, code: 'MISSING_HOST', reason: '缺少 Host 头：请求必须能证明目标就是本工作台' };
+  const parsedHost = parseHostHeader(hostHeader);
+  if (!parsedHost) return { ok: false, code: 'BAD_HOST', reason: 'Host 头不合法' };
+  if (!isLocalHostname(parsedHost.hostname)) {
+    return { ok: false, code: 'FOREIGN_HOST', reason: 'Host 不是本机地址（可能是 DNS rebinding）' };
+  }
+  if (parsedHost.port !== listenPort) {
+    return { ok: false, code: 'HOST_PORT_MISMATCH', reason: `Host 端口与工作台端口不一致（Host ${parsedHost.port} ≠ ${listenPort}）` };
+  }
+  return { ok: true };
 }
 
 /**
@@ -64,22 +106,11 @@ export function parseHostHeader(host) {
 export function checkWriteOrigin(req, { port } = {}) {
   const method = String((req && req.method) || '').toUpperCase();
   if (!MUTATING_METHODS.has(method)) return { ok: true };
+  // 写请求必须先通过目标 Host / 实际端口校验（与读路径同一份判据）。
+  const target = checkTargetHost(req, { port });
+  if (!target.ok) return target;
   const listenPort = Number(port);
-  if (!Number.isInteger(listenPort) || listenPort < 1 || listenPort > 65535) {
-    // 端口本身不合法时无法做精确比较：拒绝写请求（fail-closed），而不是回退到"只看主机名"。
-    return { ok: false, code: 'BAD_LISTEN_PORT', reason: '服务监听端口非法，无法校验来源' };
-  }
   const headers = (req && req.headers) || {};
-  const hostHeader = String(headers.host || '').trim();
-  if (!hostHeader) return { ok: false, code: 'MISSING_HOST', reason: '缺少 Host 头：写请求必须能证明目标就是本工作台' };
-  const parsedHost = parseHostHeader(hostHeader);
-  if (!parsedHost) return { ok: false, code: 'BAD_HOST', reason: 'Host 头不合法' };
-  if (!isLocalHostname(parsedHost.hostname)) {
-    return { ok: false, code: 'FOREIGN_HOST', reason: 'Host 不是本机地址（可能是 DNS rebinding）' };
-  }
-  if (parsedHost.port !== listenPort) {
-    return { ok: false, code: 'HOST_PORT_MISMATCH', reason: `Host 端口与工作台端口不一致（Host ${parsedHost.port} ≠ ${listenPort}）` };
-  }
 
   const origin = String(headers.origin || '').trim();
   if (!origin) return { ok: true }; // 非浏览器客户端：Host 已证明目标，身份由能力令牌裁决
@@ -89,6 +120,9 @@ export function checkWriteOrigin(req, { port } = {}) {
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
     return { ok: false, code: 'BAD_ORIGIN_PROTOCOL', reason: `Origin 协议不支持：${url.protocol}` };
+  }
+  if (url.username || url.password || url.pathname !== '/' || url.search || url.hash) {
+    return { ok: false, code: 'BAD_ORIGIN', reason: 'Origin 不合法' };
   }
   if (!isLocalHostname(url.hostname)) {
     return { ok: false, code: 'FOREIGN_ORIGIN', reason: 'Origin 不是本机地址' };

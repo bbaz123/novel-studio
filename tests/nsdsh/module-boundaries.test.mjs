@@ -18,6 +18,7 @@
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -48,6 +49,20 @@ function suite(name, cases) {
 }
 
 const readSvc = () => fs.readFileSync(path.join(REPO, SVC_REL), 'utf8');
+
+/** 只统计导入后**新增**且不属于 stdio 的句柄（NS-047：stderr 句柄在导入前就存在，不得误判成新连接）。 */
+function classifyAddedHandles(before, after, stdio = []) {
+  const baseline = new Set(before || []);
+  const stdioSet = new Set((stdio || []).filter(Boolean));
+  const nameOf = (h) => (h && h.constructor && h.constructor.name) || '';
+  const names = (after || [])
+    .filter((h) => h && !baseline.has(h) && !stdioSet.has(h))
+    .map(nameOf).filter(Boolean);
+  return {
+    servers: names.filter((n) => /Server/.test(n)),
+    sockets: names.filter((n) => /Socket/.test(n)),
+  };
+}
 
 await suiteAsync('nsdsh/module-boundaries', [
   // ── ① 静态：import 图里不得有服务/数据库/网络 ────────────────────────────────
@@ -89,16 +104,22 @@ await suiteAsync('nsdsh/module-boundaries', [
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nsdsh-boundary-'));
     const dataDir = path.join(tmp, 'data');
     fs.mkdirSync(dataDir, { recursive: true });
-    // 子进程脚本：import 服务模块 → 检查活动句柄里有没有 Server → 检查数据目录是否仍为空。
+    // 子进程脚本：import 服务模块 → 比较导入前后的活动句柄差异（排除预先存在的 stdio 句柄）→
+    // 检查有没有新增 Server/Socket → 检查数据目录是否仍为空。
     const probe = `
 import fs from 'node:fs';
+const stdio = new Set([process.stdin, process.stdout, process.stderr]
+  .flatMap((s) => [s, s && s._handle]).filter(Boolean));
+const active = () => (process._getActiveHandles ? process._getActiveHandles() : []).slice();
+const before = active();
 const t0 = Date.now();
 const mod = await import(${JSON.stringify('file:///' + path.join(REPO, SVC_REL).replace(/\\/g, '/'))});
 const ms = Date.now() - t0;
-const handles = (process._getActiveHandles ? process._getActiveHandles() : [])
-  .map((h) => h && h.constructor && h.constructor.name).filter(Boolean);
-const servers = handles.filter((n) => /Server/.test(n));
-const sockets = handles.filter((n) => /Socket/.test(n));
+const nameOf = (h) => (h && h.constructor && h.constructor.name) || '';
+const added = active().filter((h) => h && !before.includes(h) && !stdio.has(h))
+  .map(nameOf).filter(Boolean);
+const servers = added.filter((n) => /Server/.test(n));
+const sockets = added.filter((n) => /Socket/.test(n));
 const files = fs.readdirSync(${JSON.stringify(dataDir)});
 console.log(JSON.stringify({ ms, servers, sockets, files, exports: Object.keys(mod).sort() }));
 process.exit(0);
@@ -204,5 +225,42 @@ await suiteAsync('nsdsh/module-boundaries（异步：动态 import）', [
     const crossWork = resolveChapterScope({ workExists: () => true, getChapter: () => ({ id: 7, work_id: 2 }), prepare: () => ({ get: () => null }) }, { workId: 1, chapterId: 7 });
     assert.equal(crossWork.status, 404);
     assert.equal(kernelCalls, 0, '被裁决为失败的请求一律不得触碰内核');
+  }],
+
+  ['[动态] NS-047 导入前已有的 stderr 句柄不误报；受控回环新增连接仍被识别；清理后无残留', async () => {
+    const server = net.createServer((socket) => socket.on('error', () => { /* 客户端销毁时忽略 RST */ }));
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    const port = server.address().port;
+    const connect = () => new Promise((resolve, reject) => {
+      const s = net.connect(port, '127.0.0.1');
+      s.once('connect', () => { s.on('error', () => { /* 关闭阶段忽略 RST */ }); resolve(s); });
+      s.once('error', reject);
+    });
+    const sockets = [];
+    try {
+      const preExisting = await connect();
+      const addedConn = await connect();
+      sockets.push(preExisting, addedConn);
+      const stdio = [process.stdin, process.stdout, process.stderr];
+      // 预先存在的 stderr（可能是 Socket 句柄）与旧连接都在基线里 → 不算新增。
+      const clean = classifyAddedHandles([process.stderr, preExisting], [process.stderr, preExisting, process.stdout], stdio);
+      assert.deepEqual(clean.sockets, [], '导入前已有的 stderr/stdio 句柄不得判作新增网络连接');
+      assert.deepEqual(clean.servers, []);
+      // 受控回环连接是在基线之后新建的真实 Socket → 必须被识别为新增连接（反例能失败）。
+      const detected = classifyAddedHandles([process.stderr, preExisting], [process.stderr, preExisting, addedConn], stdio);
+      assert.equal(detected.sockets.length, 1, `基线之后新建的真实 Socket 必须被识别：${JSON.stringify(detected)}`);
+      assert.equal(detected.sockets[0], 'Socket');
+      // 清理：关闭受控连接与服务后不留下活动句柄。
+      for (const s of sockets) s.destroy();
+      await new Promise((resolve) => server.close(resolve));
+      sockets.length = 0;
+      assert.equal(server.listening, false, '受控服务已关闭');
+    } finally {
+      for (const s of sockets) { try { s.destroy(); } catch (_) { /* 已关闭 */ } }
+      try { if (server.listening) await new Promise((resolve) => server.close(resolve)); } catch (_) { /* 已关闭 */ }
+    }
   }],
 ]);

@@ -7,8 +7,12 @@ import { randomBytes } from 'node:crypto';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { db, withTransaction, inTransaction, migrationDiagnostics } from './db.js';
-import { isHarnessAvailable, isHarnessBuilt, runHarnessTaskWithProgress, modelSwitchLoad, harnessRuntimeInfo, setHarnessRepoOverride, looksLikeDshRepo, bootstrapHarnessSettings, dshSettingsPath, readDshCredential, writeDshCredential, buildIsolatedRepairPatch, DSH_PROFILE } from './harness.js';
+import { db, withTransaction, inTransaction, migrationDiagnostics, MIGRATIONS, applyPendingMigrations } from './db.js';
+// 附加 schema 的正式入口（与 db.js 启动同一口径）：备份还原的隔离副本与目标库都动态调用，
+// 不在这里硬编码 ocb/canon 的列清单——模块后续补列（如 ocb 的 COLUMN_PATCHES）自动跟上。
+import { ensureAutopilotSchema } from './ai/one-click-book/autopilot/schema.mjs';
+import { ensureCanonSchema } from './ai/canon/schema.mjs';
+import { isHarnessAvailable, isHarnessBuilt, runHarnessTaskWithProgress, modelSwitchLoad, harnessRuntimeInfo, setHarnessRepoOverride, looksLikeDshRepo, bootstrapHarnessSettings, dshSettingsPath, readDshCredential, writeDshCredential, buildIsolatedRepairPatch, probeDshRepairHealth, DSH_PROFILE } from './harness.js';
 import { readZip } from './zip-reader.mjs';
 import * as ImportGuard from './ai/import/guard.mjs';
 import { htmlToPlain, plainText, plainTextHead, plainTextTail } from './text-utils.js';
@@ -90,10 +94,15 @@ import { confirmEvents, confirmProposalGroup, analyzeChapterUseCase, queryStoryS
 import * as ModelBroker from './ai/model-broker/routing.mjs';
 // R05（F12-A）：HTTP 响应与请求体读取抽到单一所有者；调用签名保持不变。
 import { sendJSON, sendError, readBody, readBodyOrError, MAX_BODY_BYTES } from './ai/http/respond.mjs';
+import { drainRequestBody } from './ai/http/respond.mjs';
 // P11：严格的正整数/可空解析；LIKE 转义（P15 的转义口径与它同源）。
 import { parsePositiveInteger as parsePosInt, likeContainsPattern } from './ai/http/validation.mjs';
 // P04：写请求来源校验（Origin 协议+主机+端口 / Host 精确比较），纯函数、可离线单测。
-import { checkWriteOrigin, isLocalHostname } from './ai/http/origin.mjs';
+import { checkWriteOrigin, checkTargetHost, isLocalHostname } from './ai/http/origin.mjs';
+// NS-025/027：AI 传输共享判据（错误分类决定是否回退、响应结构/正文校验）。
+import { classifyProviderError, makeProviderError, extractCompletionContent, hasProviderError } from './ai/http/ai-transport.mjs';
+// NS-012：插件通道三态分类（author / agent / invalid）。
+import { classifyAgentChannel as classifyAgentChannelPure } from './ai/http/agent-channel.mjs';
 // P16：provider 地址的信任边界（纯函数，可离线断言）。
 import { validateProviderBaseUrl, assertModelChannelProvider, checkAgentMessages } from './ai/provider-url.mjs';
 // 一键成书（方案 P8）：Job 生命周期与产物清单由独立模块持有，这里只做协议入口。
@@ -105,7 +114,10 @@ import * as OcbCore from './ai/one-click-book/core.mjs';
 // 它会无条件尝试 PDF（本机没装 Edge 时会卡在进程探测上），而"没选 PDF"时那一步本来就不该发生。
 import { buildDocx as ocbBuildDocx } from './ai/one-click-book/export/docx.mjs';
 import { buildEpub as ocbBuildEpub } from './ai/one-click-book/export/epub.mjs';
-import { buildPrintHtml as ocbBuildPrintHtml, renderPdf as ocbRenderPdf } from './ai/one-click-book/export/pdf.mjs';
+import { buildPrintHtml as ocbBuildPrintHtml, renderPdf as ocbRenderPdf, isPdfUnavailableError as ocbIsPdfUnavailableError } from './ai/one-click-book/export/pdf.mjs';
+// TXT 成书走导出总入口的同一章题规则（F016）：章题独占一行、正文开头重复章题只去一行，
+// 不再无条件拼 `第 N 章 ${title}`（题名本身是“第 N 章”时会叠成“第 N 章 第 N 章”）。
+import { buildTxtBook as ocbBuildTxtBook } from './ai/one-click-book/export/index.mjs';
 import { AutopilotStore as OcbAutopilotStore } from './ai/one-click-book/autopilot/store.mjs';
 import {
   createAutopilotService as createOcbAutopilotService,
@@ -121,6 +133,8 @@ import { buildMandatoryItems, buildMandatoryBlock, mandatoryDeliveryProblems, MA
 // public/quality-strict.js（无构建步骤，不能 ESM import），两边由离线用例对拍防漂移。
 import { assertCommitGate, styleExceptionCovers } from './ai/quality/strict-report.mjs';
 import { commitChapterAtomically } from './ai/one-click-book/autopilot/commit.mjs';
+// Phase 2（P0-1 接线）：事实账本持久化（M3 冻结接口：同步 DB API；commit 事务内 replace，上下文/引擎读取 load）。
+import { loadLedgerEntries, replaceLedgerEntries } from './ai/one-click-book/autopilot/fact-ledger-store.mjs';
 // 状态提案限额常量的单一来源（T2 起由 engine.mjs 导出）：宿主端校验与引擎解析必须用同一个数字，
 // 否则会出现「解析放行、宿主静默裁剪」的漂移（旧宿主 slice 8 / 500 / 300 / 4000 的根因）。
 import {
@@ -141,7 +155,7 @@ import { editDistance } from './ai/edit-distance.mjs';
 // 题材边界只能由作者设置；AI 在题材内的设定修改走 change set 通道（adopt / OCB commit 同事务应用）。
 import { normalizeGenreInput, resolveWorkContract } from './ai/genre/contract.mjs';
 import { createCanonStore } from './ai/canon/store.mjs';
-import { normalizeChanges as normalizeCanonChanges, normalizeDecisions as normalizeCanonDecisions, buildChangesBlock } from './ai/canon/changes.mjs';
+import { normalizeChanges as normalizeCanonChanges, normalizeDecisions as normalizeCanonDecisions, buildChangesBlock, adaptAiCanonChanges, suggestWorldEntryKeywords, normalizeCharacterName, characterNameBase, characterNameQuotedAliases } from './ai/canon/changes.mjs';
 // 2026-09-22 报告 · 第 1 步：审稿前的**零 token 确定性连续性预检**。
 // 检查项与阈值立场写在 ai/continuity-guard.mjs 的文件头；这里只做接线与存储。
 import { findingKey, computePlotlineHealth, resolvePlotlineStallThreshold } from './ai/continuity-guard.mjs';
@@ -157,7 +171,7 @@ import * as ReviewContract from './ai/editing/review-contract.mjs';
 import { handleQualityAuditRoutes } from './ai/quality-auditor/routes.mjs';
 import { recoverInterruptedRuns } from './ai/quality-auditor/store.mjs';
 import { auditPluginStatus, ensureAuditPluginInstalled, missingAuditDependencies, activeProfileName as auditProfileName } from './ai/quality-auditor/provision.mjs';
-import { log, initLogger, timed, timedAsync, queryLogs, clearLogs, flushLogs, readableErrorMessage, SLOW_REQUEST_MS, REMOTE_LAYERS } from './logger.js';
+import { log, initLogger, timed, timedAsync, queryLogs, clearLogs, flushLogs, readableErrorMessage, redactText, sanitizeLogContext, SLOW_REQUEST_MS, REMOTE_LAYERS } from './logger.js';
 import {
   traceRequest, traceFn, traceEvent, traceAI, bumpTool, prepareTraced,
   startTracing, stopTracing, pingTracing, checkStaleTracing, traceState, traceNow, traceClockDomain,
@@ -168,6 +182,11 @@ import {
   // S04：后台分析要接回"登记意图那一刻"的追踪上下文（等价于旧 setTimeout 的 ALS 继承）。
   currentTraceStore, runWithTraceStore,
 } from './debug-trace.js';
+// NS-007 残余：跨整库还原的进程内代次围栏（后台异步/延时任务在还原提交后不得再写库）。
+import {
+  activeTaskGeneration, assertRestoreGenerationCurrent, beginRestoreGeneration, currentRestoreGeneration,
+  fenceDatabase, isRestoreFencedError, isRestoreGenerationCurrent, runInRestoreGeneration,
+} from './ai/story-state/temporal/restore-fence.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.join(__dirname, 'public');
@@ -279,34 +298,269 @@ function validateSqliteFile(file) {
     return String(row?.quick_check || '').toLowerCase() === 'ok' ? { ok: true, size: stat.size, sha256: sha256File(file) } : { ok: false, error: 'quick_check 未通过' };
   } catch (e) { return { ok: false, error: `备份不是可用 SQLite 数据库：${e.message}` }; }
 }
+// 备份结构里在 v1.3.2 之后才「整表追加」的表：旧版备份没有它们是正常的（还原后为空表）；
+// 其余当前表一旦缺席即判结构损坏——版本识别只认迁移账本，不凭「缺了哪列」去猜。
+const RESTORE_ADDITIVE_TABLES = new Set(['setting_change_sets', 'setting_change_items', 'setting_feedback', 'ocb_fact_ledger']);
+
+// 关键同书关系：外键只保证对象存在，不保证归属同一作品。备份校验与还原后复核共用这张表。
+const RESTORE_SAME_WORK_REFS = [
+  ['chapters', 'volume_id', 'volumes'],
+  ['chapters', 'plotline_id', 'plotlines'],
+  ['chapters', 'parent_id', 'chapters'],
+  ['plotline_characters', 'plotline_id', 'plotlines'],
+  ['plotline_characters', 'character_id', 'characters'],
+  ['character_relations', 'from_character_id', 'characters'],
+  ['character_relations', 'to_character_id', 'characters'],
+  ['terms', 'category_id', 'categories'],
+  ['chapter_blueprints', 'chapter_id', 'chapters'],
+  ['world_entry_versions', 'entry_id', 'world_entries'],
+  ['story_events', 'chapter_id', 'chapters'],
+  ['plotline_events', 'plotline_id', 'plotlines'],
+  ['plotline_events', 'event_id', 'story_events'],
+  ['character_arcs', 'character_id', 'characters'],
+  ['character_arcs', 'chapter_id', 'chapters'],
+  ['character_arcs', 'evidence_event_id', 'story_events'],
+  ['story_state_events', 'chapter_id', 'chapters'],
+  ['story_chapter_revisions', 'chapter_id', 'chapters'],
+  ['story_chapter_bindings', 'chapter_id', 'chapters'],
+  ['chapter_contracts', 'chapter_id', 'chapters'],
+  ['story_analysis_tasks', 'chapter_id', 'chapters'],
+  ['story_repair_runs', 'root_chapter_id', 'chapters'],
+  ['story_repair_steps', 'chapter_id', 'chapters'],
+  ['chapter_reviews', 'chapter_id', 'chapters'],
+  ['revision_selections', 'chapter_id', 'chapters'],
+  ['story_timeline_entries', 'chapter_id', 'chapters'],
+  ['story_facts', 'chapter_id', 'chapters'],
+  ['story_state_proposals', 'chapter_id', 'chapters'],
+  ['story_snapshots', 'chapter_id', 'chapters'],
+  ['story_validations', 'chapter_id', 'chapters'],
+  ['chapter_state_snapshots', 'chapter_id', 'chapters'],
+  ['story_prop_states', 'chapter_id', 'chapters'],
+  ['setting_change_sets', 'chapter_id', 'chapters'],
+  ['setting_change_items', 'change_set_id', 'setting_change_sets'],
+];
+
+function tableColumnsOf(conn, table) {
+  return conn.prepare(`PRAGMA table_info("${String(table).replace(/"/g, '""')}")`).all().map((c) => String(c.name));
+}
+
+/** 关键同书关系 + 章节父子环检查（只读；返回问题描述数组，空数组 = 通过）。 */
+function collectCrossWorkProblems(conn) {
+  const problems = [];
+  const tables = new Set(conn.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => String(r.name)));
+  const colCache = new Map();
+  const colsOf = (table) => {
+    if (!colCache.has(table)) colCache.set(table, tables.has(table) ? tableColumnsOf(conn, table) : []);
+    return colCache.get(table);
+  };
+  for (const [child, fkCol, parent] of RESTORE_SAME_WORK_REFS) {
+    if (!colsOf(child).includes(fkCol) || !colsOf(child).includes('work_id')) continue;
+    if (!colsOf(parent).includes('work_id') || !colsOf(parent).includes('id')) continue;
+    try {
+      const qf = `"${fkCol}"`;
+      const rows = conn.prepare(`SELECT c.rowid AS rid, c."work_id" AS cw, c.${qf} AS fk FROM "${child}" c JOIN "${parent}" p ON p.id = c.${qf} WHERE c.${qf} IS NOT NULL AND (c."work_id" IS NULL OR p."work_id" IS NULL OR c."work_id" <> p."work_id") LIMIT 5`).all();
+      for (const r of rows) problems.push(`${child}.${fkCol} 跨作品/归属不一致（rowid ${r.rid}：work_id=${r.cw}，引用 ${parent}#${r.fk}）`);
+    } catch (e) { problems.push(`${child}.${fkCol} 同书校验无法完成：${e.message}`); }
+  }
+  if (colsOf('chapters').includes('parent_id')) {
+    try {
+      const rows = conn.prepare('SELECT id, parent_id FROM chapters').all();
+      const parentOf = new Map(rows.map((r) => [Number(r.id), r.parent_id == null ? null : Number(r.parent_id)]));
+      const state = new Map(); // 1 = 在当前上溯路径里，2 = 已确认无环
+      for (const id of parentOf.keys()) {
+        if (state.get(id) === 2) continue;
+        const path = [];
+        let cur = id;
+        while (cur !== null && parentOf.has(cur)) {
+          if (state.get(cur) === 1) { problems.push(`章节父子关系存在循环（chapter #${cur}）`); break; }
+          if (state.get(cur) === 2) break;
+          state.set(cur, 1); path.push(cur);
+          cur = parentOf.get(cur);
+        }
+        for (const p of path) state.set(p, 2);
+      }
+    } catch (e) { problems.push(`章节父子环检查无法完成：${e.message}`); }
+  }
+  return problems;
+}
+
+/**
+ * 还原前在「隔离副本」上完成版本识别、正式迁移与结构/外键/同书校验。
+ * 原备份只读不动；副本仅在成功时删除，失败时保留供排障（路径挂在错误上）。
+ */
+function prepareRestoreSource(file) {
+  fs.mkdirSync(BACKUP_DIR, { recursive: true });
+  const staging = path.join(BACKUP_DIR, `.restore-staging-${Date.now()}-${randomBytes(6).toString('hex')}.db`);
+  fs.copyFileSync(file, staging);
+  const fail = (msg) => { const e = new Error(msg); e.restore_staging = staging; throw e; };
+  let probe = null;
+  try {
+    probe = new DatabaseSync(staging);
+    // 1) 版本识别只认迁移账本（schema_migrations）：不看「缺了哪列」猜版本。
+    const ledgerExists = !!probe.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'").get();
+    if (!ledgerExists) fail('备份缺少 schema_migrations 迁移账本，无法识别数据库版本（已拒绝还原）');
+    const appliedRows = probe.prepare('SELECT id FROM schema_migrations ORDER BY id').all().map((r) => String(r.id));
+    const knownIds = MIGRATIONS.map((_, i) => `m${String(i + 1).padStart(3, '0')}`);
+    const knownSet = new Set(knownIds);
+    const unknown = appliedRows.filter((id) => !knownSet.has(id));
+    if (unknown.length) fail(`备份来自不受支持的数据库版本（迁移账本含当前版本不认识的记录：${unknown.slice(0, 3).join('、')}），已拒绝还原`);
+    for (let i = 0; i < appliedRows.length; i += 1) {
+      if (appliedRows[i] !== knownIds[i]) fail(`备份迁移账本不连续（缺少 ${knownIds[i] || '?'} 却已有 ${appliedRows[i]}），无法确认备份版本，已拒绝还原`);
+    }
+    if (appliedRows.length > knownIds.length) fail('备份迁移账本超出当前版本支持范围，已拒绝还原');
+    const pending = knownIds.length - appliedRows.length;
+    if (pending > 0) {
+      const failures = applyPendingMigrations(probe);
+      if (failures.length) fail(`备份结构迁移失败（${failures.map((f) => `${f.id}：${f.message}`).join('；')}），已拒绝还原`);
+    }
+    // 1b) 复用模块自身的附加 schema 迁移（ocb 的建表/补列 COLUMN_PATCHES、canon 建表）：
+    // 旧备份缺的是这些「模块后来补的列」时在这里幂等补齐，而不是靠白名单放行缺列。
+    // 非模块补丁列的真正缺失（如 works.description、ocb_runs.status）仍会在下一步结构校验被拒。
+    try {
+      ensureAutopilotSchema(probe);
+      ensureCanonSchema(probe);
+    } catch (e) {
+      fail(`备份附加 schema 迁移失败（${e.message}），已拒绝还原`);
+    }
+    // 2) 迁移后复核物理完整性
+    const qc = probe.prepare('PRAGMA quick_check').get();
+    if (String(qc?.quick_check || '').toLowerCase() !== 'ok') fail('备份 quick_check 未通过');
+    // 3) 结构校验：当前库每张表、每一列都必须能在（迁移后的）备份里找到；
+    //    只有「当前版本新增的整表」（RESTORE_ADDITIVE_TABLES）允许在旧备份中缺席。
+    const tableQuery = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name <> 'library_index_fts' AND name NOT LIKE 'library_index_fts_%'";
+    const targetTables = db.prepare(tableQuery).all().map((r) => String(r.name));
+    const srcTables = new Set(probe.prepare(tableQuery).all().map((r) => String(r.name)));
+    for (const table of targetTables) {
+      if (!srcTables.has(table)) {
+        if (RESTORE_ADDITIVE_TABLES.has(table)) continue;
+        fail(`备份缺少数据表 ${table}（结构损坏或不受支持的版本），已拒绝还原`);
+      }
+      const srcCols = new Set(tableColumnsOf(probe, table));
+      const missing = tableColumnsOf(db, table).filter((c) => !srcCols.has(c));
+      if (missing.length) fail(`备份结构缺少列 ${table}.${missing.slice(0, 3).join('、')}（结构损坏或不受支持的版本），已拒绝还原`);
+    }
+    // 4) 外键 + 关键同书关系（提交前在只读语义的源副本上先验）
+    const fkRows = probe.prepare('PRAGMA foreign_key_check').all();
+    if (fkRows.length) {
+      const sample = fkRows.slice(0, 3).map((r) => `${r.table || ''}#${r.rowid ?? ''}→${r.parent || ''}`).join('、');
+      fail(`备份外键校验失败（${fkRows.length} 条异常：${sample}），已拒绝还原`);
+    }
+    const cross = collectCrossWorkProblems(probe);
+    if (cross.length) fail(`备份跨作品/归属关系异常（${cross.slice(0, 3).join('；')}），已拒绝还原`);
+    return { staging, migrations_applied: pending, from_migrations: appliedRows.length };
+  } catch (e) {
+    if (e && e.restore_staging) throw e;
+    const err = new Error(e?.message || String(e));
+    err.restore_staging = staging;
+    throw err;
+  } finally {
+    try { probe?.close(); } catch (_) {}
+  }
+}
+
 function restoreDatabaseFrom(file) {
+  if (inTransaction()) throw new Error('当前有未结事务，无法还原');
   const checked = validateSqliteFile(file);
   if (!checked.ok) throw new Error(checked.error);
-  const safety = createDatabaseBackup('pre-restore');
-  const escaped = String(file).replace(/'/g, "''");
-  // FTS5 的 shadow tables（*_data、*_idx 等）由虚拟表自己维护，不能直接 DELETE/INSERT；
-  // 只恢复业务表与虚拟表本身，完成后通过 rebuild 重建索引。
-  const tables = db.prepare("SELECT name, sql FROM sqlite_master WHERE type IN ('table','shadow') AND name NOT LIKE 'sqlite_%' AND name <> 'library_index_fts' AND name NOT LIKE 'library_index_fts_%'").all().map((r) => String(r.name));
+  // 目标库补齐模块自增 schema（与启动同一口径、幂等）：保证随后读取的「目标列集合」
+  // 包含 ocb/canon 最新列，新表的空数据也随下面的逐表替换保持 schema 完整。
   try {
-    db.exec(`PRAGMA foreign_keys = OFF; ATTACH DATABASE '${escaped}' AS restore_src;`);
+    ensureAutopilotSchema(db);
+    ensureCanonSchema(db);
+  } catch (e) {
+    throw new Error(`目标库附加 schema 准备失败（当前库未替换）：${e.message}`);
+  }
+  const prepared = prepareRestoreSource(file);
+  const staging = prepared.staging;
+  const escaped = String(staging).replace(/'/g, "''");
+  let fkWasOn = true;
+  try { fkWasOn = Number(db.prepare('PRAGMA foreign_keys').get()?.foreign_keys) === 1; } catch (_) { fkWasOn = true; }
+  // FTS5 的 shadow tables（*_data、*_idx 等）由虚拟表自己维护，不能直接 DELETE/INSERT；
+  // 业务表逐表替换，全文索引的 tokens 从备份的 library_index_fts 还原（不能沿用还原前的旧索引）。
+  const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name <> 'library_index_fts' AND name NOT LIKE 'library_index_fts_%'").all().map((r) => String(r.name));
+  let safety;
+  try {
+    safety = createDatabaseBackup('pre-restore');
+  } catch (e) {
+    try { fs.rmSync(staging, { force: true }); } catch (_) {}
+    throw new Error(`还原前安全副本创建失败（当前库未替换）：${e.message}`);
+  }
+  let attached = false;
+  let stateSynced = false;
+  const resyncMemoryFromDb = () => {
+    try { contextCache.invalidateAll(); } catch (_) {}
+    try { applyOcbBudgetCap(); } catch (_) {}
+  };
+  // NS-007 残余：目标表替换前递增还原代次；旧代次后台任务在写库检查处失效并放弃。
+  // 失败时 rollback() 把代次恢复为旧值，旧任务与当前状态保持一致（还原失败不影响旧代次）。
+  const restoreFence = beginRestoreGeneration();
+  let fenceCommitted = false;
+  try {
+    db.exec('PRAGMA foreign_keys = OFF;');
+    db.exec(`ATTACH DATABASE '${escaped}' AS restore_src;`);
+    attached = true;
     withTx(() => {
+      const srcTables = new Set(db.prepare("SELECT name FROM restore_src.sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name <> 'library_index_fts' AND name NOT LIKE 'library_index_fts_%'").all().map((r) => String(r.name)));
       for (const table of tables) {
-        const q = table.replace(/"/g, '""');
-        db.exec(`DELETE FROM "${q}";`);
-        const cols = db.prepare(`PRAGMA table_info("${q}")`).all().map((r) => r.name).filter(Boolean);
-        if (cols.length) {
-          const list = cols.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(',');
-          db.exec(`INSERT INTO "${q}" (${list}) SELECT ${list} FROM restore_src."${q}";`);
+        const q = `"${String(table).replace(/"/g, '""')}"`;
+        db.exec(`DELETE FROM ${q};`);
+        if (!srcTables.has(table)) continue; // 旧版备份没有的新增表：清空后保留当前 schema
+        const cols = tableColumnsOf(db, table);
+        if (!cols.length) continue;
+        const list = cols.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(',');
+        db.exec(`INSERT INTO ${q} (${list}) SELECT ${list} FROM restore_src.${q};`);
+      }
+      // 全文索引与主索引表同属备份内容：跟随备份一起替换；
+      // 备份没有 FTS 表时用还原后的 library_index 行重建 tokens（口径与 library-index.mjs 相同）。
+      const ftsTarget = !!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'library_index_fts'").get();
+      if (ftsTarget) {
+        db.exec('DELETE FROM library_index_fts');
+        const ftsSource = !!db.prepare("SELECT 1 FROM restore_src.sqlite_master WHERE name = 'library_index_fts'").get();
+        if (ftsSource) {
+          db.exec('INSERT INTO library_index_fts (tokens, doc_id) SELECT tokens, doc_id FROM restore_src.library_index_fts');
+        } else {
+          const ins = db.prepare('INSERT INTO library_index_fts (tokens, doc_id) VALUES (?, ?)');
+          const rows = db.prepare('SELECT doc_id, title, summary, keywords, head_text FROM library_index').all();
+          for (const r of rows) {
+            const tokens = [...new Set(LibraryIndex.tokenizeForIndex([r.title, r.summary, r.keywords, r.head_text].join('\n')))].slice(0, LibraryIndex.LIBRARY_INDEX.ftsMaxTokens);
+            ins.run(tokens.join(' '), Number(r.doc_id));
+          }
         }
       }
+      // PRAGMA foreign_keys 重新开启不会追溯检查既有行：提交前必须主动复查。
+      const fkRows = db.prepare('PRAGMA foreign_key_check').all();
+      if (fkRows.length) throw new Error(`目标库外键校验失败（${fkRows.length} 条异常）`);
+      const cross = collectCrossWorkProblems(db);
+      if (cross.length) throw new Error(`目标库跨作品/归属关系异常（${cross.slice(0, 3).join('；')}）`);
+      // 上下文缓存 / 一键成书预算注入随数据替换一起重建（NS-007）。放在事务里：
+      // 同步失败则回滚数据；提交失败时 catch 按旧库重新同步，不留下半套内存状态。
+      contextCache.invalidateAll();
+      applyOcbBudgetCap();
+      stateSynced = true;
     });
-    db.exec('DETACH DATABASE restore_src; PRAGMA foreign_keys = ON;');
-    try { db.exec("INSERT INTO library_index_fts(library_index_fts) VALUES ('rebuild')"); } catch (_) { /* 没有资料库 FTS 时忽略 */ }
+    restoreFence.commit();
+    fenceCommitted = true;
+    try {
+      db.exec('DETACH DATABASE restore_src;');
+      attached = false;
+    } catch (e) {
+      // 数据事务已经提交，分离校验库失败不能把还原误报成"未替换"（也不得回滚代次）。
+      log({ level: 'warn', layer: 'server', kind: 'restore_detach_failed', message: `还原后分离校验库失败：${e.message}` });
+    }
   } catch (e) {
-    try { db.exec('DETACH DATABASE restore_src; PRAGMA foreign_keys = ON;'); } catch (_) {}
+    if (!fenceCommitted) restoreFence.rollback();
+    if (attached) { try { db.exec('DETACH DATABASE restore_src;'); } catch (_) {} }
+    if (stateSynced) resyncMemoryFromDb();
     throw new Error(`还原失败（当前库未替换）：${e.message}`);
+  } finally {
+    try { db.exec(`PRAGMA foreign_keys = ${fkWasOn ? 'ON' : 'OFF'};`); } catch (_) {}
   }
-  return { ok: true, restored_from: file, safety_backup: safety, integrity: 'ok', size: checked.size, sha256: checked.sha256 };
+  // 还原成功：清掉旧代次的定时器/内存运行态、重置 outbox/队列遗留 running 任务，再放行新代次。
+  try { resetRuntimeAfterRestore(); } catch (e) {
+    log({ level: 'warn', layer: 'server', kind: 'restore_runtime_reset_failed', message: `还原后后台状态清理失败：${e.message}` });
+  }
+  try { fs.rmSync(staging, { force: true }); } catch (_) {}
+  return { ok: true, restored_from: file, safety_backup: safety, integrity: 'ok', size: checked.size, sha256: checked.sha256, migrations_applied: prepared.migrations_applied };
 }
 
 // ── 模型侧写入的审批边界（2026-09-27，R02.2）──────────────────────────────────
@@ -324,15 +578,29 @@ process.env.NOVELSTUDIO_AGENT_TOKEN = AGENT_CAPABILITY_TOKEN;
 // 固定布尔头默认不再构成模型身份；仅为旧版离线 fixture 显式打开兼容开关。
 // 正式宿主/插件路径必须使用随机 capability token。
 const ALLOW_LEGACY_AGENT_HEADER = process.env.NOVELSTUDIO_ALLOW_LEGACY_AGENT_HEADER === '1';
+
+/**
+ * 插件/模型通道的三态身份分类（NS-012）：
+ *   author  —— 未声明任何插件身份头 → 普通作者请求，走既有作者分支；
+ *   agent   —— 能力令牌校验通过（或显式开启的旧夹具开关下 `X-Novel-Agent: 1`）；
+ *   invalid —— 声明了插件身份但令牌缺失/错误/过期 → 必须直接拒绝，绝不落入作者分支。
+ */
+function classifyAgentChannel(req) {
+  return classifyAgentChannelPure(req, {
+    capabilityToken: AGENT_CAPABILITY_TOKEN,
+    allowLegacy: ALLOW_LEGACY_AGENT_HEADER,
+  });
+}
 function isAgentRequest(req) {
-  return String(req.headers[AGENT_CAPABILITY_HEADER] || '').trim() === AGENT_CAPABILITY_TOKEN
-    || (ALLOW_LEGACY_AGENT_HEADER && String(req.headers[AGENT_HEADER] || '').trim() === '1');
+  return classifyAgentChannel(req).channel === 'agent';
 }
 
 // 宿主级配置/进程控制没有“模型提案”语义，必须是作者通道；未知/模型通道一律拒绝。
 // 统一入口供所有宿主副作用路由复用，避免只给少数端点打补丁。
 function requireAuthorChannel(req, label = '该操作') {
-  if (isAgentRequest(req)) return { ok: false, status: 403, message: `${label}只能由作者通道执行` };
+  const channel = classifyAgentChannel(req);
+  if (channel.channel === 'invalid') return { ok: false, status: channel.status || 403, message: channel.message, code: channel.code };
+  if (channel.channel === 'agent') return { ok: false, status: 403, message: `${label}只能由作者通道执行` };
   return { ok: true };
 }
 
@@ -341,7 +609,9 @@ function requireAuthorChannel(req, label = '该操作') {
  * @returns {{ok:true, approval:object}|{ok:false, status:number, message:string}}
  */
 function guardAgentWrite(req, { op, workId, chapterId = null, baselineHash = '', binding = {}, approvalId = '', consume = true }) {
-  if (!isAgentRequest(req)) return { ok: true, approval: null, author: true };
+  const channel = classifyAgentChannel(req);
+  if (channel.channel === 'invalid') return { ok: false, status: channel.status || 403, message: channel.message };
+  if (channel.channel === 'author') return { ok: true, approval: null, author: true };
   const id = String(approvalId || '').trim();
   if (!id) {
     return {
@@ -420,15 +690,20 @@ function listProjections({ workId = 0, status = '', limit = 50 } = {}) {
 // 以便用 in-memory SQLite 离线证明（server.js 里只能靠真外部服务间接观察）。
 const PROJECTION_WORKER_TOKEN = `w_${randomBytes(12).toString('hex')}`;
 const PROJECTION_LEASE_MS = Math.max(5_000, Number(process.env.NOVELSTUDIO_PROJECTION_LEASE_MS) || 60_000);
-const projectionOutbox = createProjectionOutbox({ db, workerToken: PROJECTION_WORKER_TOKEN, leaseMs: PROJECTION_LEASE_MS });
+const projectionOutbox = createProjectionOutbox({ db: fenceDatabase(db, 'projection_outbox.db'), workerToken: PROJECTION_WORKER_TOKEN, leaseMs: PROJECTION_LEASE_MS });
 function projectionSummary(workId = 0) { return projectionOutbox.summary(workId); }
 
 let projectionDrainRunning = false;
+let projectionDrainToken = 0;
 
 /** 执行一条投影（外部副作用）：目前只有 syncWorkFull 一种 kind。 */
 async function runProjection(row) {
+  const taskGeneration = activeTaskGeneration();
+  assertRestoreGenerationCurrent(taskGeneration, 'projection_outbox.run');
   if (row.kind !== 'ov_work_sync') throw new Error(`未知投影类型：${row.kind}`);
   const outcome = await syncWorkFull(Number(row.work_id));
+  // 旧代次投影在还原提交后不得把结果写回（外部同步完成也视为过期结果）。
+  assertRestoreGenerationCurrent(taskGeneration, 'projection_outbox.run');
   // syncWorkFull 用 ok:false 表达"没同步成功"（如集成被禁用 / 服务端不可达），不抛异常——
   // 这里必须把它当失败：把 skipped 记成 done 就是"假成功"，正是本任务书禁止的。
   if (outcome && outcome.ok === false) throw new Error(outcome.reason || '投影未完成');
@@ -438,10 +713,15 @@ async function runProjection(row) {
 async function drainProjectionOutbox({ limit = 5, budgetMs = 0 } = {}) {
   if (projectionDrainRunning) return { skipped: true, drained: 0 };
   projectionDrainRunning = true;
+  const token = ++projectionDrainToken;
+  const taskGeneration = activeTaskGeneration();
   try {
-    return await projectionOutbox.drain({ run: runProjection, limit, budgetMs });
+    return await runInRestoreGeneration(taskGeneration, () => projectionOutbox.drain({ run: runProjection, limit, budgetMs }));
+  } catch (e) {
+    if (isRestoreFencedError(e)) return { skipped: true, fenced: true, drained: 0 };
+    throw e;
   } finally {
-    projectionDrainRunning = false;
+    if (projectionDrainToken === token) projectionDrainRunning = false;
   }
 }
 
@@ -449,10 +729,15 @@ async function drainProjectionOutbox({ limit = 5, budgetMs = 0 } = {}) {
 async function drainProjectionsUntilIdle({ budgetMs = 20_000, batch = 25 } = {}) {
   if (projectionDrainRunning) return { skipped: true, drained: 0 };
   projectionDrainRunning = true;
+  const token = ++projectionDrainToken;
+  const taskGeneration = activeTaskGeneration();
   try {
-    return await drainUntilIdle(projectionOutbox, { run: runProjection, budgetMs, batch });
+    return await runInRestoreGeneration(taskGeneration, () => drainUntilIdle(projectionOutbox, { run: runProjection, budgetMs, batch }));
+  } catch (e) {
+    if (isRestoreFencedError(e)) return { skipped: true, fenced: true, drained: 0 };
+    throw e;
   } finally {
-    projectionDrainRunning = false;
+    if (projectionDrainToken === token) projectionDrainRunning = false;
   }
 }
 
@@ -481,8 +766,23 @@ function retryFailedProjections({ workId = 0, id = 0 } = {}) {
 // 写请求的跨源防护（P04，2026-10-18）：**完整 Origin（协议+主机+端口）** 与 Host 双重校验。
 // 旧实现只比 hostname，于是同机不同端口的页面（5173 开发服务器等）可以直接作为作者写库。
 // 判据本体在 ai/http/origin.mjs（纯函数、可离线单测），这里只把请求与监听端口传进去。
+function checkLocalRequest(req) {
+  return checkWriteOrigin({ method: req.method, headers: req.headers }, { port: PORT });
+}
 function isLocalRequest(req) {
-  return checkWriteOrigin({ method: req.method, headers: req.headers }, { port: PORT }).ok;
+  return checkLocalRequest(req).ok;
+}
+// 拒绝请求前有界丢弃未读请求体：否则客户端还在写 body 时先收到 ECONNRESET，
+// 看不到明确的 403 JSON 响应。超过预算或卡住则放弃，并让响应层关闭连接。
+async function discardUnreadBody(req, { maxBytes = 1_000_000, idleMs = 1000, maxMs = 2000 } = {}) {
+  if (!req || req.complete || req.readableEnded) return true;
+  const len = Number((req.headers && req.headers['content-length']) || 0);
+  if (!(len > 0) && (req.headers && req.headers['transfer-encoding']) === undefined) return true;
+  try {
+    return await drainRequestBody(req, { budget: maxBytes, idleMs, maxMs });
+  } catch (_) {
+    return false;
+  }
 }
 
 
@@ -542,9 +842,11 @@ function getPath(req) {
   };
 }
 
+// NS-003：路径 ID 只认规范十进制正整数（不带前导 0 / 符号 / 科学计数 / 十六进制 / 空白）；
+// 超安全整数范围同样拒绝，避免 Number 精度损失把两个不同 ID 落到同一个值上。
 function parseId(str) {
-  const id = Number(str);
-  return Number.isInteger(id) && id > 0 ? id : null;
+  if (typeof str !== 'string' || !/^[1-9][0-9]*$/.test(str)) return null;
+  return parsePosInt(str);
 }
 
 /**
@@ -1066,8 +1368,26 @@ function coerceValue(resource, field, value) {
   return field in defaults ? defaults[field] : null;
 }
 
-function normalizeValue(resource, field, value) {
-  let v = coerceValue(resource, field, value);
+// 新建与更新的取值语义必须分开：新建可以把缺省/空值落成默认值，更新里出现的
+// chapters.content 只能是字符串——否则 null 会被 coerceValue 换成新建默认的 ''，
+// 绕过空正文护栏与快照/时态判定（NS-001：三条保护路径各自判 typeof === 'string'）。
+function normalizeValue(resource, field, value, { forInsert = true } = {}) {
+  let v;
+  if (forInsert) {
+    v = coerceValue(resource, field, value);
+  } else if (resource === 'chapters' && field === 'content') {
+    if (typeof value !== 'string') {
+      const err = new Error('正文 content 必须是字符串（省略 content 才表示保持原值；不支持 null/数字/对象）');
+      err.code = 'INVALID_CONTENT_TYPE';
+      throw err;
+    }
+    v = value;
+  } else if (value === undefined || value === null) {
+    const defaults = RESOURCE_CONFIG[resource]?.defaults || {};
+    v = field in defaults ? defaults[field] : null;
+  } else {
+    v = value;
+  }
   if (resource === 'api_configs' && field === 'model') {
     v = normalizeModel(v);
   }
@@ -1077,6 +1397,29 @@ function normalizeValue(resource, field, value) {
     return Number.isFinite(n) ? n : null;
   }
   return v;
+}
+
+/**
+ * 章节父子环写侧校验（NS-009）：把 parent_id 指向某章时沿候选父链上溯——
+ * 命中自身/后代（会成环）或撞上一个既有的旧环，一律拒绝。
+ * 调用发生在通用 CRUD 的 withTx 事务内，与随后的 INSERT/UPDATE 同生共死。
+ */
+function assertChapterParentAcyclic(chapterId, parentId) {
+  const selfId = chapterId === null || chapterId === undefined ? null : Number(chapterId);
+  const nid = Number(parentId);
+  if (!Number.isInteger(nid) || nid <= 0) throw new Error('父章节 id 必须是正整数');
+  if (selfId !== null && nid === selfId) throw new Error('章节不能把自己的 id 设为父章节');
+  const visited = new Set();
+  let cursor = nid;
+  while (cursor !== null && cursor !== undefined) {
+    if (visited.has(cursor)) throw new Error('章节父子关系已存在循环，拒绝写入');
+    if (selfId !== null && cursor === selfId) throw new Error('章节父子关系不能形成循环（不能挂到自己的后代下）');
+    visited.add(cursor);
+    if (visited.size > 10000) throw new Error('章节父子链过深，拒绝写入');
+    const row = prepare('SELECT parent_id FROM chapters WHERE id = ?').get(cursor);
+    if (!row) break;
+    cursor = row.parent_id === null || row.parent_id === undefined ? null : Number(row.parent_id);
+  }
 }
 
 // 跨作品引用一致性校验：引用 id 必须存在且与目标 work_id 同作品，防止把 A 作品的数据写进 B 作品。
@@ -1107,13 +1450,14 @@ function validateOwnership(resource, data) {
   }
 }
 
-// API Key 掩码：本地单用户应用虽受 CORS 保护，仍只向界面回显首尾片段，避免明文全量暴露。
+// API Key 掩码（NS-023）：短凭证整体隐藏，不保留任何原始字符；长值只露末尾 4 位用于辨识。
+// 旧实现 9/10 位时前 6 + 后 4 覆盖了全部字符，等于明文回显；且 11 位以上也暴露了前 6 位。
+const MASK_PREFIX = '••••••…';
 function maskApiKey(key) {
-  const k = String(key || '');
+  const k = String(key ?? '');
   if (!k) return '';
-  // 短 Key 也必须掩码：返回原文会让“已掩码”接口直接泄露全部凭证。
-  if (k.length <= 8) return '••••••';
-  return `${k.slice(0, 6)}…${k.slice(-4)}`;
+  if (k.length <= 16) return MASK_PREFIX;
+  return `${MASK_PREFIX}${k.slice(-4)}`;
 }
 
 function insertRow(resource, data) {
@@ -1124,7 +1468,10 @@ function insertRow(resource, data) {
     throw new Error('作品名称不能为空');
   }
   validateOwnership(resource, data);
-  const values = cfg.fields.map((f) => normalizeValue(resource, f, data[f]));
+  if (resource === 'chapters' && data.parent_id !== undefined && data.parent_id !== null && data.parent_id !== '') {
+    assertChapterParentAcyclic(null, data.parent_id);
+  }
+  const values = cfg.fields.map((f) => normalizeValue(resource, f, data[f], { forInsert: true }));
   const sql = `INSERT INTO ${cfg.table} (${cfg.fields.join(',')}) VALUES (${cfg.fields.map(() => '?').join(',')})`;
   const info = prepare(sql).run(...values);
   return Number(info.lastInsertRowid);
@@ -1137,28 +1484,51 @@ function updateRow(resource, id, data) {
   if (resource === 'works' && data.title !== undefined && !String(data.title ?? '').trim()) {
     throw new Error('作品名称不能为空');
   }
+  // NS-001：content 出现时必须为字符串（缺字段才表示保持原值）。
+  if (resource === 'chapters' && data.content !== undefined && typeof data.content !== 'string') {
+    const err = new Error('正文 content 必须是字符串（省略 content 才表示保持原值；不支持 null/数字/对象）');
+    err.code = 'INVALID_CONTENT_TYPE';
+    throw err;
+  }
   const present = cfg.fields.filter((f) => data[f] !== undefined);
   // api_configs 的 api_key 传 null 表示「不修改」（掩码回显场景：用户未改动 key 时前端传 null）。
   if (resource === 'api_configs' && data.api_key === null) {
     const idx = present.indexOf('api_key');
     if (idx >= 0) present.splice(idx, 1);
   }
-  if (present.length === 0) return 0;
   const isWorkless = resource === 'works' || resource === 'api_configs';
-  const existing = isWorkless
-    ? prepare(`SELECT id FROM ${cfg.table} WHERE id = ?`).get(id)
-    : prepare(`SELECT work_id FROM ${cfg.table} WHERE id = ?`).get(id);
+  const existing = prepare(`SELECT * FROM ${cfg.table} WHERE id = ?`).get(id);
   if (!existing) return 0;
-  const baseWorkId = data.work_id !== undefined
-    ? Number(data.work_id) || null
-    : (isWorkless ? null : Number(existing.work_id) || null);
-  validateOwnership(resource, { ...data, work_id: baseWorkId });
+  if (present.length === 0) {
+    const err = new Error('请求体没有可更新的字段（空更新）');
+    err.code = 'EMPTY_UPDATE';
+    throw err;
+  }
+  // NS-002：通用更新禁止隐式换书——只改子章/父章/卷的 work_id 会让旧引用留在另一本书，
+  // 删除原书时经外键/级联波及他人的书。原值（或不传）允许；迁移应走专用事务流程。
+  if (!isWorkless && data.work_id !== undefined) {
+    const nextWid = Number(data.work_id);
+    if (!Number.isInteger(nextWid) || nextWid <= 0) throw new Error('work_id 必须是正整数');
+    if (nextWid !== Number(existing.work_id)) {
+      const err = new Error('不允许通过通用更新改变作品归属（禁止跨书挂接）');
+      err.code = 'CROSS_WORK_REASSIGN';
+      throw err;
+    }
+  }
+  const baseWorkId = isWorkless ? null : Number(existing.work_id) || null;
+  // 引用校验必须基于「旧行 + 本次改动」合并后的最终行：只看显式给出的字段会漏掉
+  // 只改归属 id 而旧引用仍留在另一本书的情况（NS-002）。
+  validateOwnership(resource, { ...existing, ...data, work_id: baseWorkId });
+  // NS-009：只在确实改动父章节时查环；合法同书移动（位置/卷/父章）照常放行。
+  if (resource === 'chapters' && data.parent_id !== undefined && data.parent_id !== null && data.parent_id !== '') {
+    assertChapterParentAcyclic(id, data.parent_id);
+  }
   // P1-01：章节通用 PUT 同时推进 updated_at，使前端 _if_updated_at 乐观锁的锁值随每次保存前进；
   // 否则锁基准值永远相等，双窗口并发保存会静默覆盖（后写覆盖先写）而不是触发 409。
   const touchUpdatedAt = resource === 'chapters';
   const sql = `UPDATE ${cfg.table} SET ${present.map((f) => `${f} = ?`).join(', ')}${touchUpdatedAt ? ', updated_at = ?' : ''} WHERE id = ?`;
   const info = prepare(sql).run(
-    ...present.map((f) => normalizeValue(resource, f, data[f])),
+    ...present.map((f) => normalizeValue(resource, f, data[f], { forInsert: false })),
     ...(touchUpdatedAt ? [now()] : []),
     id
   );
@@ -1375,7 +1745,7 @@ const AI_REQUEST_TIMEOUT_MS = LONG_AI_TIMEOUT_MS;
 // confirm / bootstrap 是作者动作，模型侧 403；确认前不写任何正式状态）。PUT /api/novel/state/temporal 启用
 // 改为迁移门禁（缺表/缺索引 → 503，不吞错误继续跑），启用即登记迁移版本，响应新增 migration 与首次启用的
 // enable_scope（预算 + 待重建范围）；未开启作品不触发额外模型调用、旧上下文不变；插件工具/端点面不变，无新表。
-const HOST_CONTRACT_VERSION = '1.24.0';
+const HOST_CONTRACT_VERSION = '1.25.0';
 
 // 非流式 AI 响应的字节上限（P09，2026-10-18）。
 // 旧实现直接 `await resp.text()`：provider 返回异常大响应（或错误页）时，进程会把整段
@@ -1475,13 +1845,35 @@ async function callAI(config, messages, options = {}) {
         redirect: 'error'
       });
       const text = await readAIResponseText(resp);
-      let data;
-      try { data = JSON.parse(text); } catch { data = { raw: text }; }
+      let data = null;
+      let parsedJson = false;
+      try { data = JSON.parse(text); parsedJson = true; } catch { data = null; }
       if (!resp.ok) {
-        // 错误消息也限长：上游错误页可能整段回显请求（含 prompt 片段）。
-        const detail = String(data?.error?.message || data?.message || `AI request failed (${resp.status})`).slice(0, 600);
-        const err = new Error(`${detail}（接口：${url}）`);
-        err.status = resp.status;
+        // 错误分类统一走共享分类器（NS-027）：Model not found 等业务错误不得触发备用 URL 重发。
+        // 非 JSON 错误页不回显 HTML 原文，只给出类别与 HTTP 状态（NS-025）。
+        const classified = parsedJson
+          ? classifyProviderError({ status: resp.status, data, fallbackEligible: true })
+          : classifyProviderError({ status: resp.status, message: `提供商返回了非 JSON 错误响应（HTTP ${resp.status}）`, fallbackEligible: true });
+        const err = makeProviderError(classified, { status: resp.status || 502, url });
+        err.detail = parsedJson ? data : null;
+        throw err;
+      }
+      if (!parsedJson) {
+        const err = makeProviderError({
+          kind: 'invalid_response', code: 'AI_INVALID_RESPONSE', fallbackAllowed: false,
+          detail: `提供商返回的不是合法 JSON（HTTP ${resp.status}，可能是代理页/登录页/HTML）`,
+        }, { status: 502, url });
+        throw err;
+      }
+      if (hasProviderError(data)) {
+        const classified = classifyProviderError({ status: 200, data, fallbackEligible: false });
+        const err = makeProviderError(classified, { status: 502, url });
+        err.detail = data;
+        throw err;
+      }
+      const completion = extractCompletionContent(data);
+      if (!completion.ok) {
+        const err = makeProviderError(completion, { status: 502, url });
         err.detail = data;
         throw err;
       }
@@ -1521,10 +1913,15 @@ async function callAI(config, messages, options = {}) {
       ? primary.replace(/\/v1\/chat\/completions$/i, '/chat/completions')
       : primary.replace(/\/chat\/completions$/i, '/v1/chat/completions');
     if (alt === primary) throw e;
-    const looksLikeUrlIssue = e.status === 404 || e.status === 405 || /missing required messages|missing.*messages|缺少\s*messages|not found|invalid url/i.test(e.message || '');
-    if (!looksLikeUrlIssue) throw e;
-    traceEvent('note', 'callAI URL 回退重试', { code: { file: 'server.js', line: null, func: 'callAI' } });
-    return doPostTraced(alt);
+    // 只有共享分类器判定为“明确路径不兼容”的错误才允许有界回退一次。
+    if (!e || e.fallbackAllowed !== true) throw e;
+    traceEvent('note', 'callAI URL 回退重试', { code: { file: 'server.js', line: null, func: 'callAI' }, urls: [primary, alt] });
+    try {
+      return await doPostTraced(alt);
+    } catch (e2) {
+      if (e2 && typeof e2 === 'object') { e2.attempts = [primary, alt]; e2.fallback_attempted = true; }
+      throw e2;
+    }
   }
 }
 
@@ -1563,6 +1960,8 @@ async function callAIStream(config, messages, options = {}, onDelta) {
   let finishObserved = false;
   let streamTerminatedNormally = false; // 收到 [DONE] 才算传输正常结束
   const streamModel = body.model;
+  // 未完成帧（单行）上限：避免对端持续发送无换行数据把缓冲撑爆（NS-026）。
+  const MAX_STREAM_LINE_CHARS = Math.min(MAX_AI_RESPONSE_BYTES, 1024 * 1024);
 
   const doStream = async (url) => {
     const controller = new AbortController();
@@ -1581,6 +1980,18 @@ async function callAIStream(config, messages, options = {}, onDelta) {
     const timeout = setTimeout(() => controller.abort(), AI_REQUEST_TIMEOUT_MS);
     const onAbort = () => controller.abort();
     if (options.signal) options.signal.addEventListener('abort', onAbort);
+    let full = '';
+    let fullBytes = 0;
+    let totalBytes = 0;
+    let outputReceived = false;
+    let streamError = null; // 一旦成立（提供商 error/损坏帧/超限/截断）不得被后续 stop 或 [DONE] 洗掉
+    let usageNotified = false;
+    const notifyUsage = () => {
+      if (usageNotified) return;
+      usageNotified = true;
+      if (streamUsage && typeof options.onUsage === 'function') options.onUsage(streamUsage);
+    };
+    const failStream = (spec) => { if (!streamError) streamError = spec; };
     try {
       const resp = await fetch(url, {
         method: 'POST',
@@ -1594,68 +2005,198 @@ async function callAIStream(config, messages, options = {}, onDelta) {
         redirect: 'error'
       });
       if (!resp.ok || !resp.body) {
-        const text = await resp.text().catch(() => '');
-        let data;
-        try { data = JSON.parse(text); } catch { data = { raw: text }; }
-        const detail = data?.error?.message || data?.message || `AI request failed (${resp.status})`;
-        const err = new Error(`${detail}（接口：${url}）`);
-        err.status = resp.status;
-        err.detail = data;
+        if (resp.ok && !resp.body) {
+          throw makeProviderError({
+            kind: 'invalid_response', code: 'AI_INVALID_RESPONSE', fallbackAllowed: false,
+            detail: `提供商返回了空响应体（HTTP ${resp.status}）`,
+          }, { status: 502, url });
+        }
+        // NS-026：错误页也按与非流路径等价的字节上限读取，不再用无界 resp.text()。
+        let text = '';
+        try {
+          text = await readAIResponseText(resp, MAX_AI_RESPONSE_BYTES);
+        } catch (readErr) {
+          if (readErr && readErr.code === 'AI_RESPONSE_TOO_LARGE') {
+            throw makeProviderError({
+              kind: 'response_too_large', code: 'AI_RESPONSE_TOO_LARGE', fallbackAllowed: false,
+              detail: readErr.message || 'AI 错误响应过大，已中止读取',
+            }, { status: 502, url });
+          }
+          const classified = classifyProviderError({
+            status: resp.status,
+            message: `读取提供商错误响应失败：${String(readErr?.message || readErr || '')}`,
+            fallbackEligible: true,
+          });
+          throw makeProviderError(classified, { status: resp.status || 502, url });
+        }
+        let data = null;
+        let parsed = false;
+        try { data = JSON.parse(text); parsed = true; } catch { data = null; }
+        const classified = parsed
+          ? classifyProviderError({ status: resp.status, data, fallbackEligible: true })
+          : classifyProviderError({ status: resp.status, message: `提供商返回了非 JSON 错误响应（HTTP ${resp.status}）`, fallbackEligible: true });
+        const err = makeProviderError(classified, { status: resp.status || 502, url });
+        err.detail = parsed ? data : null;
         throw err;
       }
       const reader = resp.body.getReader();
       const decoder = new TextDecoder('utf-8');
       let buf = '';
-      let full = '';
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        let nl;
-        while ((nl = buf.indexOf('\n')) >= 0) {
-          const line = buf.slice(0, nl).trim();
-          buf = buf.slice(nl + 1);
-          if (!line.startsWith('data:')) continue;
-          const payload = line.slice(5).trim();
-          if (!payload || payload === '[DONE]') { if (payload === '[DONE]') streamTerminatedNormally = true; continue; }
-          try {
-            const evt = JSON.parse(payload);
-            // 终止原因：只记录上游真实给出的值；兼容端点缺字段时保持 null。
-            const fr = evt?.choices?.[0]?.finish_reason;
-            if (typeof fr === 'string' && fr !== '') { finishReason = fr; finishObserved = true; }
-            // Token 采集：流式的 usage 出现在最后一个 chunk（choices 为空），此前被整个丢弃。
-            if (evt?.usage) streamUsage = evt.usage;
-            // 思考相位：这一帧带 reasoning_content 且还没报过就报一次（内容本身不转发）。
-            const reasoning = evt?.choices?.[0]?.delta?.reasoning_content;
-            if (typeof reasoning === 'string' && reasoning) {
-              reasoningChars += reasoning.length;
-              if (!thinkingNotified) {
-                thinkingNotified = true;
-                thinkingStartedAt = Date.now();
-                if (typeof options.onThinking === 'function') options.onThinking({ reasoning_chars: reasoningChars });
-                // 思考期心跳：每 2.5 秒一次，只带"已思考多久 / 思考了多少字"。
-                // unref 保证它绝不会把进程吊住；首个正文 delta 到达时立刻清除（正文期间不再刷这条）。
-                thinkingHeartbeat = setInterval(() => {
-                  if (typeof options.onThinkingTick === 'function') {
-                    options.onThinkingTick({ elapsed_ms: Date.now() - thinkingStartedAt, reasoning_chars: reasoningChars });
-                  }
-                }, 2500);
-                if (typeof thinkingHeartbeat.unref === 'function') thinkingHeartbeat.unref();
-              }
-            }
-            const delta = evt?.choices?.[0]?.delta?.content;
-            if (typeof delta === 'string' && delta) {
-              if (thinkingHeartbeat) { clearInterval(thinkingHeartbeat); thinkingHeartbeat = null; }
-              full += delta;
-              if (typeof onDelta === 'function') onDelta(delta, full);
-            }
-          } catch { /* 忽略心跳/非 JSON 行 */ }
+      let pendingEvent = '';
+      const processLine = (rawLine) => {
+        const line = String(rawLine || '').replace(/\r$/, '');
+        const trimmed = line.trim();
+        if (!trimmed) { pendingEvent = ''; return false; }
+        if (/^event\s*:/i.test(line)) {
+          pendingEvent = line.slice(line.indexOf(':') + 1).trim().toLowerCase();
+          return false;
         }
+        if (!line.startsWith('data:')) return false;
+        const payload = line.slice(5).trim();
+        if (!payload) return false;
+        if (payload === '[DONE]') { streamTerminatedNormally = true; pendingEvent = ''; return false; }
+        const isErrorEvent = pendingEvent === 'error';
+        pendingEvent = '';
+        let evt;
+        try { evt = JSON.parse(payload); } catch (_) {
+          // NS-019：不可解析的数据帧是协议错误，不能静默丢弃后让 stop 把残稿洗成正常完成。
+          if (isErrorEvent) {
+            failStream({ kind: 'provider_error', code: 'AI_STREAM_PROVIDER_ERROR', detail: `提供商流式错误事件：${payload.slice(0, 300)}` });
+          } else {
+            failStream({ kind: 'malformed_frame', code: 'AI_STREAM_MALFORMED_FRAME', detail: '提供商流式数据帧损坏（不是合法 JSON），内容可能缺段' });
+          }
+          return false;
+        }
+        if (!evt || typeof evt !== 'object' || Array.isArray(evt)) {
+          failStream({ kind: 'malformed_frame', code: 'AI_STREAM_MALFORMED_FRAME', detail: '提供商流式数据帧格式不合法，内容可能缺段' });
+          return false;
+        }
+        if (hasProviderError(evt) || isErrorEvent) {
+          if (isErrorEvent && !hasProviderError(evt)) {
+            const detail = String(evt.message || evt.detail || '提供商在流式响应中返回了 error 事件').slice(0, 600);
+            failStream({ kind: 'provider_error', code: 'AI_STREAM_PROVIDER_ERROR', detail });
+          } else {
+            const classified = classifyProviderError({ status: 200, data: evt, fallbackEligible: false });
+            failStream({
+              kind: classified.kind,
+              code: classified.code === 'AI_PROVIDER_ERROR' ? 'AI_STREAM_PROVIDER_ERROR' : classified.code,
+              detail: classified.detail || '提供商在流式响应中返回了错误事件',
+            });
+          }
+        }
+        // 终止原因：只记录上游真实给出的值；兼容端点缺字段时保持 null。
+        const fr = evt?.choices?.[0]?.finish_reason;
+        if (typeof fr === 'string' && fr !== '') { finishReason = fr; finishObserved = true; }
+        // Token 采集：流式的 usage 出现在最后一个 chunk（choices 为空），此前被整个丢弃。
+        if (evt?.usage) streamUsage = evt.usage;
+        // 思考相位：这一帧带 reasoning_content 且还没报过就报一次（内容本身不转发）。
+        const reasoning = evt?.choices?.[0]?.delta?.reasoning_content;
+        if (typeof reasoning === 'string' && reasoning) {
+          reasoningChars += reasoning.length;
+          if (!thinkingNotified) {
+            thinkingNotified = true;
+            thinkingStartedAt = Date.now();
+            if (typeof options.onThinking === 'function') options.onThinking({ reasoning_chars: reasoningChars });
+            // 思考期心跳：每 2.5 秒一次，只带"已思考多久 / 思考了多少字"。
+            // unref 保证它绝不会把进程吊住；首个正文 delta 到达时立刻清除（正文期间不再刷这条）。
+            thinkingHeartbeat = setInterval(() => {
+              if (typeof options.onThinkingTick === 'function') {
+                options.onThinkingTick({ elapsed_ms: Date.now() - thinkingStartedAt, reasoning_chars: reasoningChars });
+              }
+            }, 2500);
+            if (typeof thinkingHeartbeat.unref === 'function') thinkingHeartbeat.unref();
+          }
+        }
+        const delta = evt?.choices?.[0]?.delta?.content;
+        if (typeof delta === 'string' && delta) {
+          if (thinkingHeartbeat) { clearInterval(thinkingHeartbeat); thinkingHeartbeat = null; }
+          const deltaBytes = Buffer.byteLength(delta, 'utf8');
+          if (fullBytes + deltaBytes > MAX_AI_RESPONSE_BYTES) {
+            failStream({
+              kind: 'response_too_large', code: 'AI_RESPONSE_TOO_LARGE',
+              detail: `AI 流式正文过大（超过上限 ${MAX_AI_RESPONSE_BYTES} 字节），已中止读取`,
+            });
+            return true;
+          }
+          fullBytes += deltaBytes;
+          full += delta;
+          outputReceived = true;
+          if (typeof onDelta === 'function') onDelta(delta, full);
+        }
+        return false;
+      };
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          totalBytes += value.byteLength;
+          if (totalBytes > MAX_AI_RESPONSE_BYTES) {
+            failStream({
+              kind: 'response_too_large', code: 'AI_RESPONSE_TOO_LARGE',
+              detail: `AI 流式响应过大（超过上限 ${MAX_AI_RESPONSE_BYTES} 字节），已中止读取`,
+            });
+            try { await reader.cancel(); } catch (_) { /* 已中止 */ }
+            break;
+          }
+          buf += decoder.decode(value, { stream: true });
+          if (buf.length > MAX_STREAM_LINE_CHARS) {
+            failStream({
+              kind: 'malformed_frame', code: 'AI_STREAM_FRAME_TOO_LARGE',
+              detail: `流式未完成帧过长（超过上限 ${MAX_STREAM_LINE_CHARS} 字符），已中止读取`,
+            });
+            try { await reader.cancel(); } catch (_) { /* 已中止 */ }
+            break;
+          }
+          let nl;
+          let shouldAbort = false;
+          while ((nl = buf.indexOf('\n')) >= 0) {
+            const line = buf.slice(0, nl);
+            buf = buf.slice(nl + 1);
+            if (processLine(line)) { shouldAbort = true; break; }
+          }
+          if (shouldAbort) {
+            try { await reader.cancel(); } catch (_) { /* 已中止 */ }
+            break;
+          }
+        }
+      } catch (readErr) {
+        if (options.signal?.aborted) {
+          notifyUsage();
+          throw readErr; // 客户端主动中止：不做 URL 回退
+        }
+        // NS-019：连接异常终止（非正常 EOF）记作流中断，保留已收到的片段与已知用量。
+        failStream({
+          kind: 'stream_interrupted', code: 'AI_STREAM_INTERRUPTED',
+          detail: `流式响应读取中断：${String(readErr?.message || readErr || '连接异常终止')}`,
+        });
+      }
+      try { buf += decoder.decode(); } catch (_) { /* 忽略 */ }
+      if (!streamError && buf.trim()) processLine(buf);
+      if (!streamError && !streamTerminatedNormally) {
+        // 未收到 [DONE] 就结束：即便之前见过 finish_reason=stop，也属于不完整流（NS-019）。
+        failStream({
+          kind: 'stream_truncated', code: 'AI_STREAM_TRUNCATED',
+          detail: finishObserved
+            ? `提供商流在 [DONE] 之前异常结束（finish_reason=${finishReason}，响应不完整）`
+            : '提供商流异常结束（未收到 [DONE]，响应可能被截断）',
+        });
+      }
+      notifyUsage();
+      if (streamError) {
+        const err = makeProviderError({
+          kind: streamError.kind, code: streamError.code, detail: streamError.detail,
+          fallbackAllowed: streamError.fallbackAllowed === true,
+        }, { status: streamError.status || 502, url });
+        err.partialText = full;
+        err.usage = streamUsage;
+        err.outputReceived = outputReceived;
+        err.finishReason = finishReason;
+        err.terminatedNormally = streamTerminatedNormally;
+        throw err;
       }
       // 用量回传：调用方（成文流式端点）要把 usage 随 done 一起下发。
       // 其中 prompt_cache_hit_tokens 是"前缀缓存到底命不命中"的**唯一**实测来源，
       // reasoning_tokens 直接回答"思考吃掉了多少输出预算"——两者都不回传就永远测不了。
-      if (streamUsage && typeof options.onUsage === 'function') options.onUsage(streamUsage);
       if (typeof options.onFinish === 'function') {
         options.onFinish({
           finish_reason: finishReason,
@@ -1666,6 +2207,7 @@ async function callAIStream(config, messages, options = {}, onDelta) {
       }
       return full;
     } finally {
+      try { notifyUsage(); } catch (_) { /* 忽略 */ }
       clearTimeout(timeout);
       // 思考期心跳必须在这里兜底清除：正常路径由首个正文 delta 清掉，
       // 但"全程只思考不给正文"或抛错/中断时不会走到那一行。
@@ -1700,9 +2242,15 @@ async function callAIStream(config, messages, options = {}, onDelta) {
       ? primary.replace(/\/v1\/chat\/completions$/i, '/chat/completions')
       : primary.replace(/\/chat\/completions$/i, '/v1/chat/completions');
     if (alt === primary) throw e;
-    const looksLikeUrlIssue = e.status === 404 || e.status === 405 || /missing required messages|missing.*messages|缺少\s*messages|not found|invalid url/i.test(e.message || '');
-    if (!looksLikeUrlIssue) throw e;
-    return doStreamTraced(alt);
+    // 共享分类器：只有明确路径不兼容、且尚未收到任何输出时才允许回退一次。
+    if (!e || e.fallbackAllowed !== true || e.outputReceived === true) throw e;
+    traceEvent('note', 'callAIStream URL 回退重试', { code: { file: 'server.js', line: null, func: 'callAIStream' }, urls: [primary, alt] });
+    try {
+      return await doStreamTraced(alt);
+    } catch (e2) {
+      if (e2 && typeof e2 === 'object') { e2.attempts = [primary, alt]; e2.fallback_attempted = true; }
+      throw e2;
+    }
   }
 }
 
@@ -1727,12 +2275,12 @@ async function handleAIWriteStream(req, res, body, config) {
     if (res.writableEnded || res.destroyed) return;
     try { res.write(`data: ${JSON.stringify(obj)}\n\n`); } catch { /* 客户端已断开 */ }
   };
+  let full = '';
+  // 用量（含缓存命中与思考 token）：随 done 一起下发，让客户端能把"这一轮把预算花在哪了"
+  // 记进成文耗时账本。**纯附加字段**，老客户端忽略即可。
+  let usage = null;
+  let finish = null;
   try {
-    let full = '';
-    // 用量（含缓存命中与思考 token）：随 done 一起下发，让客户端能把"这一轮把预算花在哪了"
-    // 记进成文耗时账本。**纯附加字段**，老客户端忽略即可。
-    let usage = null;
-    let finish = null;
     const text = await callAIStream(config, messages, {
       temperature: body.temperature,
       max_tokens: body.max_tokens,
@@ -1781,7 +2329,20 @@ async function handleAIWriteStream(req, res, body, config) {
       log({ level: 'warn', layer: 'ai', kind: 'ai_stream_aborted', message: '流式直连已被客户端中止' });
     } else {
       logAIError('write_stream', e, '/api/ai/write_stream');
-      send({ error: readableErrorMessage(e) });
+      // NS-019/026：唯一终态是 error 帧（不再补 done）；保留已收到的可恢复片段与已知用量，
+      // 客户端/自动写作不得把残稿当完整稿采纳。
+      const partial = typeof e?.partialText === 'string' ? e.partialText : full;
+      const knownUsage = usage || e?.usage || null;
+      send({
+        error: readableErrorMessage(e),
+        code: e?.code || 'AI_STREAM_ERROR',
+        ...(e?.kind ? { reason: e.kind } : {}),
+        incomplete: true,
+        partial_text: partial,
+        usage: knownUsage,
+        finish_reason: finish && finish.finish_reason != null ? String(finish.finish_reason) : (e?.finishReason ?? null),
+        generation_status: 'STREAM_ERROR',
+      });
     }
   } finally {
     res.off('close', onClose);
@@ -1852,13 +2413,14 @@ function listAIErrors() {
   `).all().map((row) => {
     let ctx = {};
     try { ctx = JSON.parse(row.context || '{}'); } catch (_) { /* 上下文损坏按空处理 */ }
+    ctx = sanitizeLogContext(ctx, { maxChars: 8000 });
     return {
       id: row.id,
       action: ctx.action || '',
-      message: row.message,
+      message: redactText(row.message).slice(0, 4000),
       error_code: ctx.error_code || '',
-      stack: row.stack,
-      endpoint: ctx.endpoint || '',
+      stack: redactText(row.stack).slice(0, 16000),
+      endpoint: redactText(ctx.endpoint || ''),
       created_at: row.ts
     };
   });
@@ -2491,6 +3053,7 @@ const MEMORY_VERSION_KEEP = 200;
 // 保存作品的长期记忆摘要（git 式：每次变更自动写入 memory_versions 快照，可回滚）。
 // 兼容旧调用 saveStoryMemory(workId, summary)；新调用可传 { source, note }。
 function saveStoryMemory(workId, summary, opts = {}) {
+  assertRestoreGenerationCurrent(undefined, 'memory.saveStoryMemory');
   summary = asString(summary);
   const prev = getStoryMemory(workId);
   if (prev === summary && summary !== '') {
@@ -2537,6 +3100,8 @@ function saveStoryMemory(workId, summary, opts = {}) {
 
 // 自动压缩作品内容为长期记忆摘要。
 async function compressStoryMemory(workId, onChunk, signal) {
+  // 捕获压缩开始时的还原代次：模型等待期间若库被还原，旧摘要不得写入还原后的库。
+  const taskGeneration = activeTaskGeneration();
   const work = prepare('SELECT * FROM works WHERE id = ?').get(workId);
   if (!work) throw new Error('作品不存在');
 
@@ -2593,6 +3158,13 @@ async function compressStoryMemory(workId, onChunk, signal) {
       signal
     },
     typeof onChunk === 'function' ? onChunk : undefined);
+
+  if (!isRestoreGenerationCurrent(taskGeneration)) {
+    const err = new Error('还原代次已失效：旧代次的记忆压缩结果已放弃（未落库）');
+    err.code = 'RESTORE_FENCED';
+    err.status = 409;
+    throw err;
+  }
 
   // D8-#3：零损失护栏（**两侧**）。压缩是**有损**操作，而长期记忆会喂给之后每一章——
   // 丢一个角色或一条世界观，摘要读起来照样通顺，**不会报错**，是最难发现的一类损失。
@@ -2702,12 +3274,55 @@ function namesOfCharacter(c) {
   return [c.name, ...String(c.aliases || '').split(/[,，、\s]+/).map((s) => s.trim()).filter(Boolean)];
 }
 
+// P1-1：同一作品里跨 run 残留的同一角色多张卡（如「 辰舟」/「辰舟」、「娄七娘（掌灯人…）」/「娄七娘」、
+// 「子鼠（…“啮夜”…）」/「啮夜」）会同时被 sceneCast 选中，角色状态互相打架。
+// 只按「规范化核心名 + 名字括号里的引号别名」归并（不做描述/外观相似度猜测，同名不同人不误伤）；
+// 保留更新时间/主键更新的那张卡（本 run 新卡优先），旧卡从本次出场阵容剔除。
+function sceneCastIdentityKeys(c) {
+  const keys = new Set();
+  const core = characterNameBase(c && c.name);
+  if (core) keys.add(core);
+  for (const q of characterNameQuotedAliases(c && c.name)) keys.add(q);
+  return [...keys];
+}
+function dedupeSceneCastCharacters(rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  const ranked = list.map((c, index) => ({
+    c, index,
+    ts: String((c && (c.updated_at || c.created_at)) || ''),
+    id: Number(c && c.id) || 0,
+  })).sort((a, b) => (a.ts < b.ts ? 1 : a.ts > b.ts ? -1 : 0) || b.id - a.id || a.index - b.index);
+  const seen = new Set();
+  const kept = [];
+  const dropped = [];
+  for (const item of ranked) {
+    const keys = sceneCastIdentityKeys(item.c);
+    if (keys.some((k) => seen.has(k))) {
+      dropped.push({
+        id: Number(item.c && item.c.id) || 0,
+        name: String((item.c && item.c.name) || ''),
+        reason: 'duplicate_identity',
+      });
+      continue;
+    }
+    for (const k of keys) seen.add(k);
+    kept.push(item);
+  }
+  // 保持调用方传入的原始顺序（评分顺序/名字序不应被这里的按时间排序改变）。
+  kept.sort((a, b) => a.index - b.index);
+  return { kept: kept.map((x) => x.c), dropped };
+}
+
 // 评分制选择出场角色：返回 { sceneCharacters（按得分降序，含兜底）, scores: Map }。
 // opts：{ plotlineId, corpus, extraTexts, recentSummaries }
 function selectSceneCharacters(workId, opts = {}) {
   // T5：允许调用方传入「已按游标过滤」的角色行（启用时态引擎时默认只带已登记角色）。
   // 默认只取未归档角色（archived=1 = 已归档，可恢复；不参与出场选择）。
-  const all = Array.isArray(opts.characters) ? opts.characters : prepare('SELECT * FROM characters WHERE work_id = ? AND COALESCE(archived, 0) = 0 ORDER BY name ASC').all(workId);
+  const rawCharacters = Array.isArray(opts.characters) ? opts.characters : prepare('SELECT * FROM characters WHERE work_id = ? AND COALESCE(archived, 0) = 0 ORDER BY name ASC').all(workId);
+  // 归档角色不进出场候选（调用方传入的已过滤列表也再挡一次，避免绕过）；同名跨 run 重复卡按规范化身份归并。
+  const activeCharacters = rawCharacters.filter((c) => Number(c && c.archived || 0) !== 1);
+  const characterDedupe = dedupeSceneCastCharacters(activeCharacters);
+  const all = characterDedupe.kept;
   const scores = new Map();
   const add = (id, pts) => scores.set(id, (scores.get(id) || 0) + pts);
   const hitsOf = (c, text) => namesOfCharacter(c).reduce((sum, nm) => sum + countNameHits(nm, text), 0);
@@ -2761,7 +3376,7 @@ function selectSceneCharacters(workId, opts = {}) {
     const rest = ranked.filter((r) => r.s <= 0);
     chosen.push(...rest.slice(0, SCENE_FALLBACK_COUNT - chosen.length));
   }
-  return { sceneCharacters: chosen.slice(0, SCENE_CHAR_CAP).map((r) => r.c), scores };
+  return { sceneCharacters: chosen.slice(0, SCENE_CHAR_CAP).map((r) => r.c), scores, deduped: characterDedupe.dropped };
 }
 
 // 出场角色卡构建：逐卡截断、核心字段保底，避免“整层头部盲截”把靠后的角色整卡切掉。
@@ -2830,14 +3445,23 @@ function buildCharacterCards(chars, cap) {
 // buildAIContext（UI 预览）与 buildNovelContext（创作内核）共用，避免两套规则分叉。
 function pickWorldEntries(workId, corpus) {
   const rows = prepare('SELECT * FROM world_entries WHERE work_id = ? ORDER BY is_pinned DESC, priority DESC, position ASC, id ASC').all(workId);
+  const corpusText = String(corpus || '').toLowerCase();
   const out = [];
   for (const entry of rows) {
     if (out.length >= 30) break;
     const pinned = Number(entry.is_pinned) === 1;
     let matched = pinned;
     if (!matched) {
-      const keywords = String(entry.keywords || '').split(/[,，、\s]+/).map((k) => k.trim().toLowerCase()).filter(Boolean);
-      matched = keywords.some((k) => corpus.includes(k));
+      let keywords = String(entry.keywords || '').split(/[,，、\s]+/).map((k) => k.trim().toLowerCase()).filter(Boolean);
+      // P1-1：历史数据里 OCB 自动入典的 world_entry 可能 keywords 为空（#64–#72 实测一条未命中）。
+      // 读取时按与写入同一份确定性规则从标题/内容补关键词，让已入库的规则/物件也能命中后续 prompt。
+      if (!keywords.length) {
+        const derived = suggestWorldEntryKeywords({ title: entry.title, content: entry.content });
+        keywords = derived ? derived.split(',').map((k) => k.trim().toLowerCase()).filter(Boolean) : [];
+        const titleText = String(entry.title || '').trim().toLowerCase();
+        if (titleText.length >= 2) keywords.push(titleText);
+      }
+      matched = keywords.some((k) => corpusText.includes(k));
     }
     if (matched) out.push(entry);
   }
@@ -3459,20 +4083,137 @@ function addStoryEvent(workId, {
   return result;
 }
 
+/** 统一 story_events.created_at 为 ISO：旧 canon 写入落成 SQLite 的 'YYYY-MM-DD HH:MM:SS'（空格），
+ * 与 JS ISO（'...T...Z'）混排时字符串比较会整批错位（' ' < 'T'）。读到即归一，写时也统一。 */
+function isoEventCreatedAt(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return '';
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(raw)) {
+    const replaced = raw.replace(/^(\d{4}-\d{2}-\d{2}) /, '$1T');
+    return /(Z|[+-]\d\d:?\d\d)$/.test(replaced) ? replaced : `${replaced}Z`;
+  }
+  return raw;
+}
+
+/** 历史空格格式 created_at 一次性归一为 ISO（按作品或全库；幂等，只改格式不改时刻）。 */
+function normalizeStoryEventTimestamps(workId = null) {
+  const glob = "created_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]*'";
+  const isoExpr = `substr(created_at, 1, 10) || 'T' || substr(created_at, 12) || CASE WHEN substr(created_at, 12) LIKE '%Z' THEN '' ELSE 'Z' END`;
+  const w = Number(workId);
+  if (Number.isSafeInteger(w) && w > 0) {
+    const info = prepare(`UPDATE story_events SET created_at = ${isoExpr} WHERE work_id = ? AND ${glob}`).run(w);
+    return Number(info.changes) || 0;
+  }
+  const info = prepare(`UPDATE story_events SET created_at = ${isoExpr} WHERE ${glob}`).run();
+  return Number(info.changes) || 0;
+}
+
+function mapStoryEventRow(e) {
+  let payload = {};
+  try { payload = JSON.parse(e.payload || '{}'); } catch (_) {}
+  return {
+    id: e.id, chapter_id: e.chapter_id, kind: e.kind, summary: e.summary, payload,
+    foreshadow_status: e.foreshadow_status || (e.kind === 'foreshadow' ? 'open' : ''),
+    resolves_event_id: e.resolves_event_id,
+    created_at: isoEventCreatedAt(e.created_at),
+  };
+}
+
 function listStoryEvents(workId, limit = 40) {
   return prepare(`
     SELECT * FROM story_events WHERE work_id = ?
-    ORDER BY created_at DESC, id DESC LIMIT ?
-  `).all(workId, limit).map((e) => {
-    let payload = {};
-    try { payload = JSON.parse(e.payload || '{}'); } catch (_) {}
-    return {
-      id: e.id, chapter_id: e.chapter_id, kind: e.kind, summary: e.summary, payload,
-      foreshadow_status: e.foreshadow_status || (e.kind === 'foreshadow' ? 'open' : ''),
-      resolves_event_id: e.resolves_event_id,
-      created_at: e.created_at
-    };
-  });
+    ORDER BY julianday(created_at) DESC, id DESC LIMIT ?
+  `).all(workId, limit).map(mapStoryEventRow);
+}
+
+/** 全量未闭合伏笔（不截在"最近 N 条事件"里：开篇承诺如 ch1 #2103/#2104 不能被窗口挤掉）。 */
+function listOpenForeshadowEvents(workId, limit = 240) {
+  return prepare(`
+    SELECT * FROM story_events
+    WHERE work_id = ? AND kind = 'foreshadow'
+      AND COALESCE(foreshadow_status, '') NOT IN ('resolved', 'dropped')
+    ORDER BY julianday(created_at) DESC, id DESC LIMIT ?
+  `).all(Number(workId) || 0, Number(limit) || 240).map(mapStoryEventRow);
+}
+
+// ── P1-1：上下文事件/伏笔窗口（按实体/规则保留关键事实账，不再是"最近 N 条"）────────────
+const RULE_FACT_KEYWORDS = [
+  '规则', '规矩', '必须', '不得', '禁止', '不能', '只有', '一旦', '承诺', '约定', '欠', '誓言',
+  '代价', '后果', '退半尺', '合拢', '钉回', '拔出', '楔子', '铁楔', '时辰印', '纸签', '裂缝', '禁忌', '倒序',
+];
+function eventRuleScore(summary) {
+  const text = String(summary || '');
+  let hits = 0;
+  for (const kw of RULE_FACT_KEYWORDS) if (text.includes(kw)) hits += 1;
+  return Math.min(hits, 4) * 8;
+}
+function contextFocusTerms(text, { max = 180 } = {}) {
+  const clean = String(text || '').toLowerCase();
+  const terms = new Set();
+  for (const m of clean.matchAll(/[“"「『《]([^”"」』》]{2,12})[”"」』》]/g)) {
+    const t = m[1].trim();
+    if (t) terms.add(t);
+  }
+  for (const run of clean.match(/[\u3400-\u9fff]{2,}/g) || []) {
+    for (let n = 2; n <= 3; n += 1) {
+      for (let i = 0; i + n <= run.length; i += 1) {
+        const g = run.slice(i, i + n);
+        if (/^[的了是在有和与及之把被从到对于而或等中里上下可会要就都也还又再很更最其该此这那他她它们吗呢吧啊呀哦嗯]+$/.test(g)) continue;
+        terms.add(g);
+        if (terms.size >= max) return [...terms];
+      }
+    }
+  }
+  return [...terms];
+}
+/** 事件层选条（limit 30）：保留最近 12 条 + 剩余名额按「未闭合承诺 / 规则句 / 与本章材料相关」打分补齐；按原时间序输出。 */
+function selectContextEvents({ events = [], limit = 30, focusTerms = [] } = {}) {
+  const list = Array.isArray(events) ? events : [];
+  if (list.length <= limit) return list.slice();
+  const recent = list.slice(0, Math.min(12, limit));
+  const recentIds = new Set(recent.map((e) => e.id));
+  const focus = new Set(focusTerms);
+  const scored = list.slice(recent.length).map((e, order) => {
+    const summary = String(e.summary || '');
+    let score = 0;
+    if (String(e.kind || '') === 'foreshadow' && e.foreshadow_status !== 'resolved' && e.foreshadow_status !== 'dropped') score += 30;
+    score += eventRuleScore(summary);
+    if (focus.size) {
+      let hit = 0;
+      for (const term of focus) { if (summary.includes(term)) { hit += 1; if (hit >= 2) break; } }
+      score += hit * 18;
+    }
+    return { e, order, score };
+  }).filter((x) => x.score > 0)
+    .sort((a, b) => b.score - a.score || a.order - b.order)
+    .slice(0, limit - recent.length)
+    .map((x) => x.e);
+  const chosen = [...recent, ...scored];
+  const chosenIds = new Set(chosen.map((e) => e.id));
+  if (chosen.length < limit) {
+    for (const e of list) {
+      if (chosenIds.has(e.id)) continue;
+      chosen.push(e);
+      chosenIds.add(e.id);
+      if (chosen.length >= limit) break;
+    }
+  }
+  const orderIndex = new Map(list.map((e, i) => [e.id, i]));
+  return chosen.sort((a, b) => (orderIndex.get(a.id) ?? 0) - (orderIndex.get(b.id) ?? 0)).slice(0, limit);
+}
+/** 伏笔层选条（limit 20）：最近一半 + 最早一半（开篇承诺），不足时用未选中的补足；保持传入顺序（最新在前）。 */
+function selectOpenForeshadowEvents({ events = [], limit = 20 } = {}) {
+  const list = Array.isArray(events) ? events : [];
+  if (list.length <= limit) return list.slice();
+  const half = Math.floor(limit / 2);
+  const picked = [];
+  const seen = new Set();
+  const add = (e) => { if (!seen.has(e.id) && picked.length < limit) { seen.add(e.id); picked.push(e); } };
+  for (const e of list.slice(0, half)) add(e);
+  for (const e of list.slice(-(limit - half))) add(e);
+  for (const e of list) { if (picked.length >= limit) break; add(e); }
+  const orderIndex = new Map(list.map((e, i) => [e.id, i]));
+  return picked.sort((a, b) => (orderIndex.get(a.id) ?? 0) - (orderIndex.get(b.id) ?? 0));
 }
 
 // ---------- 入账提案（headless 生成任务先提案、作者确认后入账） ----------
@@ -3930,17 +4671,33 @@ async function buildNovelContext(workId, chapterId, mode = 'full', contextOpts =
   const cursorNote = cursorUsable ? StoryState.Temporal.cursorNoteOf(cursor) : '';
   const withCursorNote = (note) => (cursorUsable ? `${note ? `${note}｜` : ''}${cursorNote}` : note);
 
-  const corpus = [
-    work.title, work.description,
-    chapter?.title || '', chapter?.summary || '', plainTextHead(chapter?.content || '', 3000),
-    prevChapter?.title || '', prevChapter?.summary || ''
-  ].join(' ').toLowerCase();
-
   // 出场角色：评分制选择（剧情线关联 > 正文/摘要命中 > 蓝图/作者注/最近事件 > 最近章节摘要 > 关系网）；
   // 兜底改为“最近出场优先”而非“按名字前 8”；角色卡逐卡构建、核心字段保底（见 buildCharacterCards）。
   let blueprint = null;
   try { blueprint = JSON.parse(chapter?.blueprint_json || '{}'); } catch (_) { blueprint = null; }
-  const allEventsRaw = listStoryEvents(workId, 200);
+  // P1-1：corpus（pickWorldEntries / pickTerms / 角色命中共用）补入本章蓝图与 run.plan 的本章目标。
+  // 旧 corpus 只有作品名/简介 + 章节标题/摘要/已写正文 + 上一章标题/摘要；新章正文与摘要都为空时，
+  // 自动入典的规则/物件关键词几乎永不命中（#64–#72 实测整批未注入）。
+  const planChapterList = Array.isArray(contextOpts.chapterPlan?.chapters) ? contextOpts.chapterPlan.chapters : [];
+  const currentPlanEntry = chapter && planChapterList.length
+    ? (planChapterList.find((p) => Number(p?.chapter_id) === Number(chapter.id))
+       || planChapterList.find((p) => Number(p?.index) === chapterIndex + 1)
+       || null)
+    : null;
+  const planFocusText = currentPlanEntry
+    ? [currentPlanEntry.goal, currentPlanEntry.must_include, currentPlanEntry.hook, currentPlanEntry.title]
+        .filter((v) => v !== undefined && v !== null && String(v).trim())
+        .map((v) => String(v)).join(' ')
+    : '';
+  const corpus = [
+    work.title, work.description,
+    chapter?.title || '', chapter?.summary || '', plainTextHead(chapter?.content || '', 3000),
+    prevChapter?.title || '', prevChapter?.summary || '',
+    blueprint ? JSON.stringify(blueprint) : '',
+    planFocusText
+  ].join(' ').toLowerCase();
+
+  const allEventsRaw = listStoryEvents(workId, 500);
   // T5：事件账本按 cursor 过滤 —— 未来章 / 无章节归属的旧事件不进历史事实层。
   const eventsFiltered = cursorUsable
     ? StoryState.Temporal.filterRowsByCursor(allEventsRaw, cursor, { chapterIdOf: (e) => e.chapter_id, label: 'story_event' })
@@ -3955,7 +4712,8 @@ async function buildNovelContext(workId, chapterId, mode = 'full', contextOpts =
   // 未来才登记的名字与状态默认不注入。
   const castPlanCorpus = [
     chapter?.title || '', chapter?.summary || '', chapter?.author_note || '',
-    JSON.stringify(blueprint || {}), chapter?.content ? plainTextHead(chapter.content, 800) : ''
+    JSON.stringify(blueprint || {}), chapter?.content ? plainTextHead(chapter.content, 800) : '',
+    planFocusText
   ].join(' ').toLowerCase();
   const castSource = cursorUsable
     ? StoryState.Temporal.sceneCastOf(cursor, allCharacters, {
@@ -3963,7 +4721,7 @@ async function buildNovelContext(workId, chapterId, mode = 'full', contextOpts =
         isMentioned: (c) => namesOfCharacter(c).some((nm) => countNameHits(nm, castPlanCorpus) > 0),
       })
     : { kept: allCharacters, dropped: [], hidden: 0 };
-  const { sceneCharacters } = selectSceneCharacters(workId, {
+  const { sceneCharacters, deduped: sceneCharactersDeduped } = selectSceneCharacters(workId, {
     plotlineId: chapter?.plotline_id || null,
     corpus,
     forceIds: forcedIds,
@@ -3975,19 +4733,26 @@ async function buildNovelContext(workId, chapterId, mode = 'full', contextOpts =
     ],
     recentSummaries
   });
-  // 角色当前值：启用游标时由时态状态覆盖（未登记 = 空，不回落旧字段的“最新值”）。
+  // 角色当前值：启用游标时由时态状态覆盖；**未登记 ≠ 角色无状态**——旧实现把未登记角色的 status
+  // 清空，模型只能瞎猜（run 57 全部 10 章角色 status 为空）。现在保留角色卡旧值并标注来源待确认，
+  // 不冒充已确认时态事实，也不静默丢信息。
   const charOverlay = cursorUsable ? StoryState.Temporal.characterOverlayOf(cursor) : null;
   const sceneCharactersShown = charOverlay
     ? sceneCharacters.map((c) => {
         const st = charOverlay.get(String(c.name));
-        if (!st) return { ...c, status: '' };
+        if (!st) {
+          const legacyStatus = String(c.status || '').trim();
+          return legacyStatus
+            ? { ...c, status: `${legacyStatus}（角色卡旧值；时态状态未登记，待确认）`, status_source: 'character_card_unconfirmed' }
+            : { ...c, status_source: 'unregistered' };
+        }
         const parts = [];
         if (st.status) parts.push(st.status);
         else if (st.alive === true) parts.push('存活');
         else if (st.alive === false) parts.push('已故');
         if (st.condition && st.condition !== st.status) parts.push(st.condition);
         if (st.location && st.location !== st.status) parts.push(st.location);
-        return { ...c, status: parts.join(' / ') };
+        return { ...c, status: parts.join(' / '), status_source: 'temporal' };
       })
     : sceneCharacters;
   const charCardsText = buildCharacterCards(sceneCharactersShown, entityCapOfId('characters'));
@@ -4110,12 +4875,25 @@ async function buildNovelContext(workId, chapterId, mode = 'full', contextOpts =
   const memoryRowId = memoryRow ? memoryRow.id : null;
   // T5：没有章节归属的全书摘要不进历史事实层（可在界面只读查看，或经存量重建后使用）。
   const memoryPolicy = StoryState.Temporal.memoryLayerPolicyOf(cursor);
-  const events = allEvents.slice(0, 30);
+  // P1-1：事件窗口不再只是“最近 30 条”——按实体/规则保留关键事实账（未回收承诺、规则句、与本章材料相关的旧事实），
+  // 最近 12 条固定保留；焦点词来自本章标题/摘要/蓝图/run.plan 目标/出场角色/命中世界词条（同一份材料，不另取数）。
+  const eventFocusTerms = contextFocusTerms([
+    chapter?.title || '', chapter?.summary || '', chapter?.author_note || '',
+    blueprint ? JSON.stringify(blueprint) : '', planFocusText,
+    ...sceneCharacters.flatMap((c) => namesOfCharacter(c)),
+    ...worldEntries.slice(0, 16).map((w) => `${w.title || ''} ${w.keywords || ''}`),
+  ].join(' '));
+  const events = selectContextEvents({ events: allEvents, limit: 30, focusTerms: eventFocusTerms });
   const eventsText = events.length
     ? events.map((e, i) => `${events.length - i}. [${e.kind}] ${e.summary.slice(0, 200)}`).join('\n')
     : '（暂无事件账本记录）';
-  // 未闭合伏笔：写作时必须照顾的“欠账”，也是 novel_consistency 的核对依据。
-  const openForeshadows = allEvents.filter((e) => e.kind === 'foreshadow' && e.foreshadow_status !== 'resolved' && e.foreshadow_status !== 'dropped').slice(0, 20);
+  // 未闭合伏笔：从全量未闭合伏笔里优先保留「最早的开篇承诺 + 最近的伏笔」，不再只取 allEvents 最近 20 条。
+  // T5：同样遵守时态游标（未来章节的伏笔不得注入）；同时作为 consistency 的核对依据。
+  const rawOpenForeshadows = listOpenForeshadowEvents(workId, 240);
+  const openForeshadowsFiltered = cursorUsable
+    ? StoryState.Temporal.filterRowsByCursor(rawOpenForeshadows, cursor, { chapterIdOf: (e) => e.chapter_id, label: 'foreshadow' })
+    : { kept: rawOpenForeshadows, dropped: [], hidden: 0 };
+  const openForeshadows = selectOpenForeshadowEvents({ events: openForeshadowsFiltered.kept, limit: 20 });
   const foreshadowText = openForeshadows.length
     ? openForeshadows.map((e) => `#${e.id} ${e.summary.slice(0, 160)}${e.resolves_event_id ? `（已被 #${e.resolves_event_id} 回收）` : ''}`).join('\n')
     : '';
@@ -4866,7 +5644,7 @@ async function buildNovelContext(workId, chapterId, mode = 'full', contextOpts =
     needs_compression: needsCompression,
     events,
     open_foreshadows: openForeshadows.map((e) => ({ id: e.id, summary: e.summary, chapter_id: e.chapter_id, resolves_event_id: e.resolves_event_id })),
-    scene_characters: sceneCharactersShown.map((c) => ({ id: c.id, name: c.name, identity: c.identity, status: c.status, aliases: c.aliases || '', forced: forcedIds.includes(c.id) })),
+    scene_characters: sceneCharactersShown.map((c) => ({ id: c.id, name: c.name, identity: c.identity, status: c.status, aliases: c.aliases || '', forced: forcedIds.includes(c.id), ...(c.status_source ? { status_source: c.status_source } : {}) })),
     scene_character_ids: sceneIdList,
     world_entries: worldEntries.map((w) => ({ id: w.id, title: w.title, pinned: Number(w.is_pinned) === 1, priority: Number(w.priority ?? 50), keywords: w.keywords, content_preview: String(w.content || '').slice(0, 600) })),
     terms: termEntries.map((t) => ({ id: t.id, title: t.title, category_id: t.category_id, tags: t.tags, content_preview: String(t.content || '').slice(0, 300) })),
@@ -4927,6 +5705,7 @@ async function buildNovelContext(workId, chapterId, mode = 'full', contextOpts =
       filtered: {
         events_hidden: eventsFiltered.hidden,
         cast_hidden: castSource.hidden,
+        cast_duplicates_hidden: Array.isArray(sceneCharactersDeduped) ? sceneCharactersDeduped.length : 0,
         relations_from_temporal: temporalRelations ? temporalRelations.length : 0,
         recall_future_hidden: recallCursorDropped,
       },
@@ -5326,31 +6105,245 @@ function setReviewChecklist(reviewId, checklist) {
 
 // ---------- 导入：TXT/Markdown/EPUB → 新建作品自动拆章 ----------
 const CHAPTER_HEAD_RE = /^\s*(?:第\s*[0-9一二三四五六七八九十百千零两]+\s*[章回节卷部集]|(?:Chapter|CHAPTER)\s+\d+|序章|楔子|尾声|终章|番外)(?:[：:、\s]+.*)?$/;
+// 普通 Markdown 的章级标题：不含「卷/部/集」，避免把自产格式的卷头误认成章题。
+const GENERIC_MD_CHAPTER_HEAD_RE = /^\s*(?:第\s*[0-9一二三四五六七八九十百千零两]+\s*[章回节]|(?:Chapter|CHAPTER)\s+\d+|序章|楔子|尾声|终章|番外)(?:[：:、\s]+.*)?$/;
+const MD_HEADING_RE = /^ {0,3}(#{1,6})[ \t]+(.*?)[ \t]*$/;
+const MD_FENCE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const TXT_VOLUME_LINE_RE = /^【卷】.*$/;
+const TXT_CHAPTER_LINE_RE = /^【([^【】]+)】\s*$/;
+const TXT_SUMMARY_LINE_RE = /^（摘要：[\s\S]*）\s*$/;
 
-function splitTextIntoCapters(text) {
-  const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
+function mdHeadingOf(line) {
+  const m = MD_HEADING_RE.exec(line);
+  if (!m) return null;
+  const text = m[2].replace(/[ \t]+#+[ \t]*$/, '').trim();
+  return { level: m[1].length, text };
+}
+
+// 代码块内的 `#`/`##` 是正文，不是标题（普通 Markdown 与自产格式共用）。
+function scanMarkdownFences(lines) {
+  const inFence = new Array(lines.length).fill(false);
+  let fence = null;
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = MD_FENCE_RE.exec(lines[i]);
+    if (!fence) {
+      if (m && !(m[1][0] === '`' && m[2].includes('`'))) {
+        fence = { ch: m[1][0], len: m[1].length };
+        inFence[i] = true;
+      }
+      continue;
+    }
+    inFence[i] = true;
+    if (m && m[1][0] === fence.ch && m[1].length >= fence.len && m[2].trim() === '') fence = null;
+  }
+  return inFence;
+}
+
+// 自产整书 TXT：书名行、可选「简介：」、`【卷】卷名`、`【章题】`、可选「（摘要：…）」。
+function parseOwnTxtDocument(lines) {
+  const first = lines.findIndex((l) => l.trim() !== '');
+  if (first < 0) return null;
+  const title = lines[first].trim();
+  if (TXT_VOLUME_LINE_RE.test(title) || TXT_CHAPTER_LINE_RE.test(title)) return null;
+  let firstBracket = -1;
+  let inDesc = false;
+  let sawChapterBracket = false;
+  for (let i = first + 1; i < lines.length; i += 1) {
+    const t = lines[i].trim();
+    if (!t) continue;
+    if (TXT_VOLUME_LINE_RE.test(t)) { if (firstBracket < 0) firstBracket = i; continue; }
+    const cm = TXT_CHAPTER_LINE_RE.exec(t);
+    if (cm) {
+      if (firstBracket < 0) firstBracket = i;
+      if (cm[1].trim() !== '卷') sawChapterBracket = true;
+      continue;
+    }
+    if (firstBracket >= 0) continue;
+    if (/^简介：/.test(t)) { inDesc = true; continue; }
+    if (inDesc) continue;
+    return null; // 第一个结构行之前出现普通正文/旧式章头 → 不是自产 TXT 格式
+  }
+  if (!sawChapterBracket) return null;
+  const chapters = [];
+  let cur = null;
+  let expectSummary = false;
+  for (let i = first + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    const t = line.trim();
+    if (TXT_VOLUME_LINE_RE.test(t)) continue;
+    const cm = TXT_CHAPTER_LINE_RE.exec(t);
+    if (cm) {
+      if (cm[1].trim() === '卷') continue;
+      cur = { title: cm[1].trim(), lines: [] };
+      chapters.push(cur);
+      expectSummary = true;
+      continue;
+    }
+    if (!cur) continue;
+    if (expectSummary && !t) continue;
+    if (expectSummary) {
+      if (TXT_SUMMARY_LINE_RE.test(t)) { expectSummary = false; continue; }
+      expectSummary = false;
+    }
+    cur.lines.push(line);
+  }
+  if (!chapters.length) return null;
+  return { title, chapters: chapters.map((c) => ({ title: c.title, content: c.lines.join('\n').trim() })) };
+}
+
+// 自产整书 Markdown：`# 书名` + 可选 `## 卷名` + `### 章题` + 可选 `> 摘要`。
+// 与普通 Markdown（## 可能是章题、### 是章内小节）区分：## 下面直接是 ### 而不是正文。
+function looksLikeOwnMarkdown(lines, inFence, headings) {
+  const firstNonEmpty = lines.findIndex((l) => l.trim() !== '');
+  if (firstNonEmpty < 0) return false;
+  const lead = headings.find((h) => h.i === firstNonEmpty);
+  if (!lead || lead.level !== 1) return false;
+  const rest = headings.filter((h) => h.i !== firstNonEmpty);
+  if (rest.some((h) => h.level === 1)) return false;
+  if (!rest.some((h) => h.level === 3)) return false;
+  const h2 = rest.filter((h) => h.level === 2);
+  if (h2.some((h) => GENERIC_MD_CHAPTER_HEAD_RE.test(h.text))) return false;
+  const headingAt = new Map(headings.map((h) => [h.i, h]));
+  for (const vol of h2) {
+    let next = vol.i + 1;
+    while (next < lines.length && !lines[next].trim()) next += 1;
+    const nextHead = headingAt.get(next);
+    if (!nextHead || nextHead.level < 3) return false;
+  }
+  return true;
+}
+
+function parseOwnMarkdownDocument(lines, inFence, headings) {
+  const firstNonEmpty = lines.findIndex((l) => l.trim() !== '');
+  const title = headings.find((h) => h.i === firstNonEmpty)?.text || '';
+  const headingAt = new Map(headings.map((h) => [h.i, h]));
+  const chapters = [];
+  let cur = null;
+  let expectSummary = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (i === firstNonEmpty) continue;
+    if (inFence[i]) { if (cur) cur.lines.push(lines[i]); continue; }
+    const h = headingAt.get(i);
+    if (h) {
+      if (h.level === 1) continue;
+      if (h.level === 2) { cur = null; continue; }
+      if (h.level === 3) {
+        cur = { title: h.text, lines: [] };
+        chapters.push(cur);
+        expectSummary = true;
+        continue;
+      }
+      if (cur) cur.lines.push(lines[i]);
+      continue;
+    }
+    if (!cur) continue;
+    if (expectSummary && !lines[i].trim()) continue;
+    if (expectSummary) {
+      if (/^>\s?/.test(lines[i])) { expectSummary = false; continue; }
+      expectSummary = false;
+    }
+    cur.lines.push(lines[i]);
+  }
+  return { title, chapters: chapters.map((c) => ({ title: c.title, content: c.lines.join('\n').trim() })) };
+}
+
+function parseGenericMarkdownDocument(lines, inFence) {
+  const headingAt = new Map();
+  const heads = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    if (inFence[i]) continue;
+    const h = mdHeadingOf(lines[i]);
+    if (!h) continue;
+    headingAt.set(i, h);
+    if (h.level <= 2) heads.push({ i, ...h });
+  }
+  if (!heads.length) return null;
+  const firstNonEmpty = lines.findIndex((l) => l.trim() !== '');
+  const lvl1 = heads.filter((h) => h.level === 1);
+  const lvl2 = heads.filter((h) => h.level === 2);
+  const leadTitle = heads[0].level === 1 && heads[0].i === firstNonEmpty;
+  let chapterLevels;
+  let title = '';
+  if (leadTitle && lvl1.length === 1 && lvl2.length > 0 && !GENERIC_MD_CHAPTER_HEAD_RE.test(heads[0].text)) {
+    // 单个开头 `#` 是书名（不是章回标记），`##` 是章题（`###` 及更深留在正文）。
+    title = heads[0].text;
+    chapterLevels = new Set([2]);
+  } else if (lvl1.length > 0 && lvl2.length === 0) {
+    chapterLevels = new Set([1]);
+  } else {
+    // 多个 `#` 或 `#` 与 `##` 混用：都按章题处理（代表样本 `# 第一章` / `## 第二章`）。
+    chapterLevels = new Set([1, 2]);
+  }
+  const titleIdx = title ? heads[0].i : -1;
+  const chapters = [];
+  let cur = null;
+  const preamble = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    if (i === titleIdx) continue;
+    const h = headingAt.get(i);
+    if (h && h.level <= 2 && chapterLevels.has(h.level)) {
+      cur = { title: h.text, lines: [] };
+      chapters.push(cur);
+      continue;
+    }
+    if (cur) cur.lines.push(lines[i]);
+    else preamble.push(lines[i]);
+  }
+  if (!chapters.length) return null;
+  const pre = preamble.join('\n').trim();
+  if (pre) chapters[0].lines.unshift(pre);
+  return { title, chapters: chapters.map((c) => ({ title: c.title, content: c.lines.join('\n').trim() })) };
+}
+
+function parseLegacyTextDocument(lines) {
   const chapters = [];
   let current = null;
-  let preamble = [];
-  const flush = () => { if (current) chapters.push(current); };
+  const preamble = [];
   for (const line of lines) {
     const trimmed = line.trim();
     if (trimmed && trimmed.length <= 60 && CHAPTER_HEAD_RE.test(trimmed)) {
-      flush();
-      current = { title: trimmed, content: '' };
+      if (current) chapters.push(current);
+      current = { title: trimmed, lines: [] };
     } else if (current) {
-      current.content += (current.content ? '\n' : '') + line;
+      current.lines.push(line);
     } else {
       preamble.push(line);
     }
   }
-  flush();
+  if (current) chapters.push(current);
   const pre = preamble.join('\n').trim();
   if (pre) {
-    if (chapters.length) chapters[0].content = pre + '\n' + chapters[0].content;
-    else chapters.push({ title: '第一章', content: pre });
+    if (chapters.length) chapters[0].lines.unshift(pre);
+    else return [{ title: '第一章', content: pre }];
   }
-  return chapters.map((c) => ({ title: c.title, content: c.content.trim() })).filter((c) => c.content || c.title);
+  return chapters.map((c) => ({ title: c.title, content: c.lines.join('\n').trim() })).filter((c) => c.content || c.title);
+}
+
+function parseTextDocument(text) {
+  const src = String(text || '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  const lines = src.split('\n');
+  const ownTxt = parseOwnTxtDocument(lines);
+  if (ownTxt) return ownTxt;
+  const inFence = scanMarkdownFences(lines);
+  const headings = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    if (inFence[i]) continue;
+    const h = mdHeadingOf(lines[i]);
+    if (h) headings.push({ i, ...h });
+  }
+  if (headings.length) {
+    if (looksLikeOwnMarkdown(lines, inFence, headings)) {
+      const parsed = parseOwnMarkdownDocument(lines, inFence, headings);
+      if (parsed.chapters.length) return parsed;
+    }
+    const generic = parseGenericMarkdownDocument(lines, inFence);
+    if (generic && generic.chapters.length) return generic;
+  }
+  return { title: '', chapters: parseLegacyTextDocument(lines) };
+}
+
+function splitTextIntoCapters(text) {
+  return parseTextDocument(text).chapters;
 }
 
 // 🐞 运行追踪：导入拆章（大文件、正则密集）单独成节点。
@@ -5367,12 +6360,44 @@ function textToHtml(text) {
 }
 
 // EPUB → { title, chapters: [{title, content}] }（零依赖 zip 读取）。
+// 单遍解码：`&amp;lt;` 只还原成字面 `&lt;`，不会二次解码成 `<`（重复导入导出不增加转义层次）。
 function xmlDecode(s = '') {
-  return String(s)
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, h) => { try { return String.fromCodePoint(parseInt(h, 16)); } catch { return ''; } })
-    .replace(/&#(\d+);/g, (_, d) => { try { return String.fromCodePoint(parseInt(d, 10)); } catch { return ''; } })
-    .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"').replace(/&apos;/g, "'");
+  const named = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+  return String(s).replace(/&(?:#x([0-9a-fA-F]+)|#(\d+)|([a-zA-Z]+));/g, (m, hex, dec, name) => {
+    if (hex) { try { return String.fromCodePoint(parseInt(hex, 16)); } catch { return m; } }
+    if (dec) { try { return String.fromCodePoint(parseInt(dec, 10)); } catch { return m; } }
+    return Object.prototype.hasOwnProperty.call(named, name) ? named[name] : m;
+  });
+}
+
+// 媒体类型为 XHTML/HTML/SVG 的 spine 项才算正文章节；
+// NCX、EPUB3 导航文档（properties="nav"）和图片/样式等非正文资源按 EPUB 规则跳过。
+function isEpubBodyItem(item) {
+  const href = String(item?.href || '').split('#')[0].split('?')[0];
+  const ext = (href.match(/\.([a-zA-Z0-9]+)$/)?.[1] || '').toLowerCase();
+  const mt = String(item?.mediaType || '').split(';')[0].trim().toLowerCase();
+  if (item?.properties?.has('nav')) return false;
+  if (!mt) return ['xhtml', 'html', 'htm', 'svg'].includes(ext);
+  return mt === 'application/xhtml+xml' || mt === 'text/html' || mt === 'image/svg+xml';
+}
+
+function extractEpubChapter(html, index) {
+  const bodyMatch = /<body\b[^>]*>([\s\S]*?)<\/body\s*>/i.exec(html);
+  // 排除 head（其中的 <title> 不是正文）；没有 <body> 时退回去掉 head 的文档其余部分。
+  let bodyHtml = bodyMatch ? bodyMatch[1] : String(html).replace(/<head\b[^>]*>[\s\S]*?<\/head\s*>/i, '');
+  const cleanTitle = (inner) => xmlDecode(String(inner).replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim();
+  // 仅当标题节点位于正文最前面时，才确认它是章题并从正文剥离（避免把章内小标题当章题删掉）。
+  const lead = /^\s*<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1\s*>/i.exec(bodyHtml);
+  let title = '';
+  if (lead) {
+    title = cleanTitle(lead[2]);
+    bodyHtml = bodyHtml.slice(0, lead.index) + bodyHtml.slice(lead.index + lead[0].length);
+  } else {
+    const any = /<h([12])\b[^>]*>([\s\S]*?)<\/h\1\s*>/i.exec(bodyHtml);
+    if (any) title = cleanTitle(any[2]);
+  }
+  const content = htmlToPlain(bodyHtml).trim();
+  return { title: title || `第 ${index} 节`, content };
 }
 
 function parseEpub(buffer) {
@@ -5386,35 +6411,45 @@ function parseEpub(buffer) {
   const rawOpf = entries.get(rootPath);
   if (!rawOpf) throw new Error('EPUB 缺少 opf 文件');
   const opf = ImportGuard.decodeTextStrict(rawOpf, { label: 'EPUB opf', maxChars: ImportGuard.IMPORT_LIMITS.max_document_chars });
-  const title = (opf.match(/<dc:title[^>]*>([\s\S]*?)<\/dc:title>/)?.[1] || '')
-    .replace(/<[^>]*>/g, '').trim() || '导入的 EPUB';
+  const rawTitle = opf.match(/<(?:[\w.-]+:)?dc:title\b[^>]*>([\s\S]*?)<\/(?:[\w.-]+:)?dc:title\s*>/i)?.[1] ?? '';
+  const title = xmlDecode(rawTitle.replace(/<[^>]*>/g, '')).trim() || '导入的 EPUB';
   // 兼容命名空间（<opf:item>）与属性任意顺序：分别捕获 id/href/idref 再组装。
-  const attrOf = (tag, name) => tag.match(new RegExp(`\\b${name}\\s*=\\s*["']([^"']+)["']`, 'i'))?.[1];
-  const manifest = {};
-  for (const m of opf.matchAll(/<[\w:]*item\b[^>]*\/?>/g)) {
+  const attrOf = (tag, name) => tag.match(new RegExp(`(?:^|\\s)${name}\\s*=\\s*["']([^"']*)["']`, 'i'))?.[1];
+  const manifest = new Map();
+  for (const m of opf.matchAll(/<[\w:.-]*\bitem\b[^>]*\/?>/gi)) {
     const id = attrOf(m[0], 'id');
     const href = attrOf(m[0], 'href');
-    if (id && href) manifest[id] = xmlDecode(href);
+    if (!id || !href) continue;
+    manifest.set(id, {
+      href: xmlDecode(href),
+      mediaType: attrOf(m[0], 'media-type') || '',
+      properties: new Set(String(attrOf(m[0], 'properties') || '').split(/\s+/).filter(Boolean)),
+    });
   }
   const spine = [];
-  for (const m of opf.matchAll(/<[\w:]*itemref\b[^>]*\/?>/g)) {
+  for (const m of opf.matchAll(/<[\w:.-]*\bitemref\b[^>]*\/?>/gi)) {
     const idref = attrOf(m[0], 'idref');
-    if (idref && manifest[idref]) spine.push(manifest[idref]);
+    if (!idref) throw new Error('EPUB spine itemref 缺少 idref');
+    const item = manifest.get(idref);
+    if (!item) throw new Error(`EPUB spine 的 idref 无法解析：${idref}`);
+    spine.push({ item, linear: !/^\s*no\s*$/i.test(attrOf(m[0], 'linear') || '') });
   }
   if (!spine.length) throw new Error('EPUB spine 为空');
   const opfDir = rootPath.includes('/') ? rootPath.slice(0, rootPath.lastIndexOf('/') + 1) : '';
   const chapters = [];
-  for (const href of spine) {
-    let rel = href;
+  for (const { item, linear } of spine) {
+    if (!isEpubBodyItem(item)) continue; // 非正文资源（导航/NCX/封面图等）
+    let rel = item.href;
     try { rel = decodeURIComponent(rel); } catch (_) { /* 保留原样 */ }
     const full = ImportGuard.resolveArchivePath(opfDir, rel, { label: 'EPUB 正文路径' });
     const rawHtml = entries.get(full);
-    if (!rawHtml) continue;
+    // 线性阅读顺序里的正文文件缺失 → 必须失败（不能静默漏章后仍报告导入成功）。
+    if (!rawHtml) throw new Error(`EPUB 缺失正文文件：${full}（spine 顺序第 ${chapters.length + 1} 节）`);
+    if (!linear) continue; // linear="no" 是阅读系统可跳过的附加资源，不进入主线章序
     const html = ImportGuard.decodeTextStrict(rawHtml, { label: `EPUB 正文（${full}）`, maxChars: ImportGuard.IMPORT_LIMITS.max_document_chars });
-    const text = htmlToPlain(html);
-    if (!text) continue;
-    const head = (html.match(/<h[12][^>]*>([\s\S]*?)<\/h[12]>/)?.[1] || '').replace(/<[^>]*>/g, '').trim();
-    chapters.push({ title: head || `第 ${chapters.length + 1} 节`, content: text });
+    const ch = extractEpubChapter(html, chapters.length + 1);
+    if (!ch.content) continue;
+    chapters.push(ch);
   }
   if (!chapters.length) throw new Error('EPUB 未解析出任何章节内容');
   return { title, chapters };
@@ -5445,20 +6480,48 @@ function importWorkFromChapters(title, chapters, description = '') {
 }
 
 // ---------- 导出：整书 TXT / 整书 Markdown / 单章 TXT ----------
+// 整书按唯一阅读顺序（listOrder：卷 position,id → 卷内根章 position,id → 未分卷根章 → 场景子树）投影；
+// 卷头按卷 ID 边界输出（同名不同卷各一次）。单章导出仍走 buildChapterExport，不经过这里。
 function buildWorkExport(workId, fmt) {
   const work = prepare('SELECT * FROM works WHERE id = ?').get(workId);
   if (!work) return null;
   const volumes = prepare('SELECT * FROM volumes WHERE work_id = ? ORDER BY position ASC, id ASC').all(workId);
   const chapters = prepare('SELECT * FROM chapters WHERE work_id = ? ORDER BY position ASC, id ASC').all(workId);
-  const volName = (id) => volumes.find((v) => v.id === id)?.title || '';
+  const volumeById = new Map(volumes.map((v) => [Number(v.id), v]));
+  const chapterById = new Map(chapters.map((c) => [Number(c.id), c]));
+  const order = StoryState.Temporal.listOrder(workId);
+  const orderedIds = [];
+  const seenIds = new Set();
+  const pushId = (chapterId) => {
+    const id = Number(chapterId);
+    if (seenIds.has(id) || !chapterById.has(id)) return;
+    seenIds.add(id);
+    orderedIds.push(id);
+  };
+  for (const rootId of order.chapters) {
+    pushId(rootId);
+    for (const sceneId of (order.scenes[String(rootId)] || [])) pushId(sceneId);
+  }
+  for (const c of chapters) pushId(c.id); // 异常残留（不可达根/坏环）兜底：每章仍只出现一次
+  const volumeIdOf = (chapter, depth = 0) => {
+    if (!chapter || depth > 64) return null;
+    const own = chapter.volume_id === null || chapter.volume_id === undefined ? null : Number(chapter.volume_id);
+    if (own !== null && volumeById.has(own)) return own;
+    const pid = chapter.parent_id === null || chapter.parent_id === undefined ? null : Number(chapter.parent_id);
+    if (pid === null) return null;
+    return volumeIdOf(chapterById.get(pid), depth + 1);
+  };
   const lines = [];
   if (fmt === 'md') {
     lines.push(`# ${work.title}`, '');
     if (work.description) lines.push(`> ${work.description}`, '');
-    let lastVol = null;
-    for (const c of chapters) {
-      const v = volName(c.volume_id);
-      if (v && v !== lastVol) { lines.push('', `## ${v}`, ''); lastVol = v; }
+    let lastVolId = null;
+    for (const id of orderedIds) {
+      const c = chapterById.get(id);
+      if (!c) continue;
+      const vid = volumeIdOf(c);
+      const vol = vid !== null ? volumeById.get(vid) : null;
+      if (vol && vid !== lastVolId) { lines.push('', `## ${vol.title}`, ''); lastVolId = vid; }
       lines.push(`### ${c.title}`, '');
       if (c.summary) lines.push(`> ${c.summary}`, '');
       const plain = htmlToPlain(c.content || '');
@@ -5466,10 +6529,13 @@ function buildWorkExport(workId, fmt) {
     }
   } else {
     lines.push(`${work.title}`, work.description ? `简介：${work.description}` : '', '');
-    let lastVol = null;
-    for (const c of chapters) {
-      const v = volName(c.volume_id);
-      if (v && v !== lastVol) { lines.push('', `【卷】${v}`, ''); lastVol = v; }
+    let lastVolId = null;
+    for (const id of orderedIds) {
+      const c = chapterById.get(id);
+      if (!c) continue;
+      const vid = volumeIdOf(c);
+      const vol = vid !== null ? volumeById.get(vid) : null;
+      if (vol && vid !== lastVolId) { lines.push('', `【卷】${vol.title}`, ''); lastVolId = vid; }
       lines.push(`【${c.title}】`, '');
       if (c.summary) lines.push(`（摘要：${c.summary}）`, '');
       const plain = htmlToPlain(c.content || '');
@@ -5935,6 +7001,8 @@ async function withHarnessSlot(fn) {
 // 这里把 id/归属/状态/产出持久化，使「刷新页面」甚至「重启服务」后
 // 仍能看见任务是否在跑、并把已完成的结果取回来应用。
 function persistHarnessJob(job) {
+  // 旧代次（还原前）作业的收尾结果不得写入还原后的库。
+  if (job && job.generation !== undefined && !isRestoreGenerationCurrent(job.generation)) return;
   try {
     prepare(`
       INSERT INTO harness_jobs (id, work_id, chapter_id, kind, stage, status, output, error, created_at, updated_at)
@@ -6135,8 +7203,10 @@ function createHarnessJob(prompt, options) {
     model_waiters: 0,
     created_at: now(),
     abort: new AbortController(),
-    cancelRequested: false
+    cancelRequested: false,
+    generation: currentRestoreGeneration()
   };
+  const jobGeneration = job.generation;
   harnessJobs.set(jobId, job);
   persistHarnessJob(job);
   // 清理：只保留最近 30 个任务，防止长时间运行内存增长。
@@ -6152,7 +7222,7 @@ function createHarnessJob(prompt, options) {
     }
     if (evicted) harnessJobs.delete(evicted.id);
   }
-  (async () => {
+  runInRestoreGeneration(jobGeneration, async () => {
     job.status = 'running';
     job.started_at = Date.now();
     persistHarnessJob(job);
@@ -6196,6 +7266,7 @@ function createHarnessJob(prompt, options) {
           onPhase,
         }, onChunk);
       }
+      if (!isRestoreGenerationCurrent(jobGeneration)) return;
       job.status = 'done';
       job.output = output;
       if (typeof options.runner === 'function') {
@@ -6210,6 +7281,7 @@ function createHarnessJob(prompt, options) {
         if (options.workId) job.proposals = listProposals(Number(options.workId));
       }
     } catch (e) {
+      if (!isRestoreGenerationCurrent(jobGeneration) || isRestoreFencedError(e)) return;
       job.status = e.code === 'HARNESS_TIMEOUT' ? 'timeout'
         : (e.code === 'HARNESS_CANCELLED' || job.cancelRequested) ? 'cancelled'
         : 'failed';
@@ -6217,11 +7289,13 @@ function createHarnessJob(prompt, options) {
       job.tail = (job.tail + (e.stdoutTail || '')).slice(-2000);
       if (job.status !== 'cancelled') logAIError(options.action || 'harness', e, '/api/harness/run');
     } finally {
-      job.finished_at = Date.now();
-      // 终态落库：刷新页面/重启服务后仍能取回产出或得知任务已失败。
-      persistHarnessJob(job);
+      if (isRestoreGenerationCurrent(jobGeneration)) {
+        job.finished_at = Date.now();
+        // 终态落库：刷新页面/重启服务后仍能取回产出或得知任务已失败。
+        persistHarnessJob(job);
+      }
     }
-  })().catch(() => { /* 后台任务异常不影响 HTTP 层 */ });
+  }).catch(() => { /* 后台任务异常不影响 HTTP 层 */ });
   return job;
 }
 
@@ -6386,16 +7460,23 @@ function afterTemporalContentSave(workId, chapterId, contentHtml, originKind, ge
 
 /** 立即执行一次本章分析（后台调度与 POST /api/novel/state/analyze 共用）。 */
 async function runTemporalAnalysis(workId, chapterId, { force = false } = {}) {
-  const generate = temporalAnalysisGenerate(workId);
-  const result = await StoryState.Temporal.analyzeChapter({
-    workId, chapterId,
-    generate,
-    provider: generate ? 'api_config' : 'none',
-    model: generate ? String(generate.model || '') : '',
-    force,
+  const taskGeneration = activeTaskGeneration();
+  return runInRestoreGeneration(taskGeneration, async () => {
+    const generate = temporalAnalysisGenerate(workId);
+    const result = await StoryState.Temporal.analyzeChapter({
+      workId, chapterId,
+      generate,
+      provider: generate ? 'api_config' : 'none',
+      model: generate ? String(generate.model || '') : '',
+      force,
+    });
+    // 还原已提交：旧代次结果被围栏放弃，不再广播变更（避免触发基于旧结果的通知）。
+    if (!isRestoreGenerationCurrent(taskGeneration) || result?.status === 'fenced') {
+      return result?.status === 'fenced' ? result : { ok: false, status: 'fenced', work_id: Number(workId), chapter_id: Number(chapterId), ran: false, reason: '还原代次已失效：旧分析结果已放弃' };
+    }
+    notifyChange('story_state', { workId: Number(workId), id: Number(chapterId) });
+    return result;
   });
-  notifyChange('story_state', { workId: Number(workId), id: Number(chapterId) });
-  return result;
 }
 
 /** S04：启动分析任务调度（持久化队列执行侧）。先 reconciliation，再事务外领取。 */
@@ -6406,7 +7487,7 @@ function startTemporalDispatcher() {
     log({ level: 'warn', layer: 'ai', kind: 'analysis_reconcile_failed', message: `reconciliation 失败：${(e && e.message) || e}` });
   }
   const dispatcher = createDispatcher({
-    db,
+    db: fenceDatabase(db, 'temporal_dispatcher.db'),
     owner: `server-${process.pid}`,
     log: (entry) => log({ level: entry.level || 'info', layer: 'ai', kind: entry.kind || 'job', message: entry.message, context: entry.context }),
     // S04：执行时接回"登记意图那一刻"的追踪上下文（等价于旧 setTimeout 的 ALS 继承），
@@ -6428,7 +7509,12 @@ function startTemporalDispatcher() {
     }),
   });
   temporalDispatchTimer = setInterval(() => {
-    dispatcher.drain({ max: 5, rearmDelayMs: 800 }).catch((e) => log({ level: 'warn', layer: 'ai', kind: 'analysis_dispatch_failed', message: `派发失败：${(e && e.message) || e}` }));
+    // 每次 tick 绑定当时代次：若还原在 tick 中途提交，旧代次的领取/回写都会被围栏拒绝。
+    const taskGeneration = currentRestoreGeneration();
+    runInRestoreGeneration(taskGeneration, () => dispatcher.drain({ max: 5, rearmDelayMs: 800 })).catch((e) => {
+      if (isRestoreFencedError(e)) return;
+      log({ level: 'warn', layer: 'ai', kind: 'analysis_dispatch_failed', message: `派发失败：${(e && e.message) || e}` });
+    });
   }, 500);
   if (typeof temporalDispatchTimer.unref === 'function') temporalDispatchTimer.unref();
   return temporalDispatchTimer;
@@ -6440,15 +7526,21 @@ const temporalImpactQueue = new Map();
 
 /** 立即执行一次全下游复核（确认后自动触发与作者显式入口共用）。 */
 async function runTemporalImpact(workId, chapterId, { refresh = false } = {}) {
-  const generate = temporalAnalysisGenerate();
-  const result = await TemporalRepair.runImpactAnalysis({
-    workId, rootChapterId: chapterId, generate,
-    provider: generate ? 'api_config' : 'none',
-    model: generate ? String(generate.model || '') : '',
-    refresh,
+  const taskGeneration = activeTaskGeneration();
+  return runInRestoreGeneration(taskGeneration, async () => {
+    const generate = temporalAnalysisGenerate();
+    const result = await TemporalRepair.runImpactAnalysis({
+      workId, rootChapterId: chapterId, generate,
+      provider: generate ? 'api_config' : 'none',
+      model: generate ? String(generate.model || '') : '',
+      refresh,
+    });
+    if (!isRestoreGenerationCurrent(taskGeneration)) {
+      return { ok: false, status: 'fenced', work_id: Number(workId), root_chapter_id: Number(chapterId), reason: '还原代次已失效：旧下游复核结果已放弃' };
+    }
+    if (result && result.ok && !result.reused) notifyChange('story_state', { workId: Number(workId), id: Number(chapterId) });
+    return result;
   });
-  if (result && result.ok && !result.reused) notifyChange('story_state', { workId: Number(workId), id: Number(chapterId) });
-  return result;
 }
 
 /** 确认根事实后的下游复核：防抖 + 同章去重；未开启自动分析的作品不自动消耗模型。 */
@@ -6463,9 +7555,13 @@ function scheduleTemporalImpact(workId, chapterId, { delayMs = TEMPORAL_IMPACT_D
   } catch { return null; }
   const key = `${w}:${c}`;
   if (temporalImpactQueue.has(key)) return temporalImpactQueue.get(key);
+  const scheduleGeneration = activeTaskGeneration();
   const timer = setTimeout(() => {
     temporalImpactQueue.delete(key);
-    runTemporalImpact(w, c).catch((e) => {
+    // 定时器归属创建时的代次：等待期间若还原已提交，回调直接失效不启动复核。
+    if (!isRestoreGenerationCurrent(scheduleGeneration)) return;
+    runInRestoreGeneration(scheduleGeneration, () => runTemporalImpact(w, c)).catch((e) => {
+      if (isRestoreFencedError(e)) return;
       log({ level: 'warn', layer: 'ai', kind: 'temporal_impact_failed', message: `确认后的下游复核失败：${(e && e.message) || e}`, context: { work_id: w, chapter_id: c } });
     });
   }, Math.max(0, Number(delayMs) || 0));
@@ -6495,9 +7591,19 @@ function captureOrderState(workId) {
     if (!StoryState.Temporal.isTemporalEnabled(w)) return null;
     const latest = StoryState.Temporal.latestOrderVersion(w);
     const order = StoryState.Temporal.listOrder(w);
+    if (Array.isArray(order.diagnostics) && order.diagnostics.length) {
+      log({
+        level: 'warn', layer: 'ai', kind: 'order_capture_diagnostics',
+        message: `章序快照发现异常（work ${w}）：${order.diagnostics.slice(0, 3).map((d) => d.code).join(',')}`,
+        context: { work_id: w, diagnostics: order.diagnostics.slice(0, 8) },
+      });
+    }
+    const scenes = {};
+    for (const [k, ids] of Object.entries(order.scenes || {})) scenes[k] = Array.isArray(ids) ? ids.slice() : [];
     return {
       workId: w,
       chapters: Array.isArray(order.chapters) ? order.chapters.slice() : [],
+      scenes,
       version_id: latest ? String(latest.id || '') : '',
     };
   } catch (e) {
@@ -6506,18 +7612,66 @@ function captureOrderState(workId) {
   }
 }
 
+/** 两套章序快照的最早差异：根章序列在前，其次才是场景子树重排（场景归到其根章的位次）。 */
+function earliestOrderSnapshotDifference(before, next) {
+  const oldChapters = Array.isArray(before && before.chapters) ? before.chapters : [];
+  const newChapters = Array.isArray(next && next.chapters) ? next.chapters : [];
+  const rootDiff = StoryState.Temporal.earliestOrderDifference(oldChapters, newChapters);
+  const oldScenes = (before && before.scenes) || {};
+  const newScenes = (next && next.scenes) || {};
+  let sceneIndex = -1;
+  for (let i = 0; i < newChapters.length; i += 1) {
+    const key = String(newChapters[i]);
+    const a = Array.isArray(oldScenes[key]) ? oldScenes[key] : [];
+    const b = Array.isArray(newScenes[key]) ? newScenes[key] : [];
+    let differs = a.length !== b.length;
+    if (!differs) for (let j = 0; j < a.length; j += 1) if (Number(a[j]) !== Number(b[j])) { differs = true; break; }
+    if (differs) { sceneIndex = i; break; }
+  }
+  if (rootDiff && (sceneIndex < 0 || rootDiff.index <= sceneIndex)) {
+    return { ...rootDiff, kind: 'chapter' };
+  }
+  if (sceneIndex >= 0) {
+    return {
+      index: sceneIndex,
+      chapter_id: Number(newChapters[sceneIndex]),
+      old_chapter_id: Number(newChapters[sceneIndex]),
+      new_chapter_id: Number(newChapters[sceneIndex]),
+      kind: 'scene',
+    };
+  }
+  return null;
+}
+
 function applyOrderChangeInvalidation(before, { source = 'crud' } = {}) {
   if (!before || !before.workId) return { changed: false, reason: 'not_captured' };
   const w = before.workId;
   try {
-    const created = StoryState.Temporal.ensureOrderVersion(w, { force: true });
     const next = StoryState.Temporal.listOrder(w);
-    const after = Array.isArray(next.chapters) ? next.chapters : [];
-    const diff = StoryState.Temporal.earliestOrderDifference(before.chapters, after);
-    if (!diff) return { changed: false, reason: 'order_same', version_id: String(created && created.id || '') };
-    const marked = StoryState.Temporal.markDownstreamStale({
-      workId: w, fromChapterId: diff.chapter_id, reason: 'order_changed',
+    const after = Array.isArray(next.chapters) ? next.chapters.slice() : [];
+    const diff = earliestOrderSnapshotDifference(before, { chapters: after, scenes: next.scenes || {} });
+    const nextVersion = withTx(() => {
+      // 非 force：顺序未变时复用既有版本（不重复建行、不刷新版本时间）；变了才落新版本。
+      const created = StoryState.Temporal.ensureOrderVersion(w);
+      if (!diff) return { created, marked: null, synced: null };
+      // HEAD 提交也必须指向新章序版本（否则 stateAt/上下文仍按旧章序定位章节，与当前目录分叉）。
+      // ensureMainCommit 在章序版本落后时建立只更新 order_version_id 的同步提交并继承绑定清单。
+      const synced = StoryState.Temporal.ensureMainCommit(w);
+      // 差异点（含）起的章节都可能换了前置集合：例如卷删除后某章移到最前，它原先依赖的后文事实必须失效。
+      // invalidationPlan 的 fromIndex 是「从 fromIndex+1 起失效」，所以把 fromChapterId 定位到差异点的前一位；
+      // 差异在第 0 位时传 0，表示从章序最开头起全部纳入失效。
+      const fromChapterId = diff.index > 0 ? Number(after[diff.index - 1]) : 0;
+      const marked = StoryState.Temporal.markDownstreamStale({
+        workId: w,
+        fromChapterId,
+        reason: 'order_changed',
+        orderChapters: after,
+      });
+      return { created, marked, synced };
     });
+    const created = nextVersion.created;
+    const marked = nextVersion.marked;
+    if (!diff) return { changed: false, reason: 'order_same', version_id: String(created && created.id || '') };
     // 计数口径：`markDownstreamStale` 的实际返回是 `{...plan, applied}`，
     // 变更条数在 `applied.changed`（这里做一次兼容归一，避免日志出现 undefined）。
     const changedCount = Number(
@@ -6527,16 +7681,16 @@ function applyOrderChangeInvalidation(before, { source = 'crud' } = {}) {
     ) || 0;
     log({
       level: 'info', layer: 'ai', kind: 'order_changed_invalidation',
-      message: `章序变化（${source}）：从第 ${diff.index + 1} 位起为 #${diff.chapter_id}，已标记下游失效 ${changedCount} 项`,
+      message: `章序变化（${source}）：从第 ${diff.index + 1} 位起为 #${diff.chapter_id}（${diff.kind === 'scene' ? '场景重排' : '根章顺序'}），已标记下游失效 ${changedCount} 项`,
       context: {
         work_id: w, source, at_index: diff.index, chapter_id: diff.chapter_id,
         old_chapter_id: diff.old_chapter_id, new_chapter_id: diff.new_chapter_id,
-        changed: changedCount, order_version_id: String(created && created.id || ''),
+        kind: diff.kind, changed: changedCount, order_version_id: String(created && created.id || ''),
       },
     });
     return {
       changed: true, reason: 'order_changed', version_id: String(created && created.id || ''),
-      at_index: diff.index, chapter_id: diff.chapter_id, invalidated: changedCount,
+      at_index: diff.index, chapter_id: diff.chapter_id, kind: diff.kind, invalidated: changedCount,
     };
   } catch (e) {
     log({ level: 'warn', layer: 'ai', kind: 'order_invalidation_failed', message: `章序失效标记失败（work ${w}）：${e.message}`, context: { work_id: w, source } });
@@ -6665,6 +7819,26 @@ async function handleAPI(req, res, pathname, query) {
   const segments = pathname.split('/').filter(Boolean);
   const resource = segments[1];
   const id = segments[2] ? parseId(segments[2]) : null;
+
+  // NS-012：声明了插件身份但认证失败的请求必须直接拒绝，绝不能落进作者分支。
+  const agentChannel = classifyAgentChannel(req);
+  if (agentChannel.channel === 'invalid') {
+    const drained = await discardUnreadBody(req);
+    if (!drained) res.setHeader('Connection', 'close');
+    return sendError(res, agentChannel.status || 403, agentChannel.message, { code: agentChannel.code });
+  }
+
+  // NS-032 / NS-041：写请求统一在最外层判定 Origin（协议+主机+实际监听端口）；
+  // 放在所有路由分派之前，质量审计等独立模块的写入口也走同一份判据。
+  // 非写方法在这里不拦（GET/HEAD 的目标 Host 已由 http.createServer 最外层统一校验）。
+  const originCheck = checkLocalRequest(req);
+  if (!originCheck.ok) {
+    const drained = await discardUnreadBody(req);
+    if (!drained) res.setHeader('Connection', 'close');
+    return sendError(res, 403, `跨源写请求被拒绝：${originCheck.reason || '来源校验未通过'}`, {
+      code: originCheck.code || 'FORBIDDEN_WRITE_ORIGIN',
+    });
+  }
 
   // P07：健康（进程活着）/ 就绪（可提供完整服务）分离。这两个端点不参与追踪、不要求就绪。
   if (resource === 'health' && segments.length === 2 && method === 'GET') {
@@ -6987,8 +8161,15 @@ async function handleAPI(req, res, pathname, query) {
     let chapters = [];
     const audit = { guard_version: ImportGuard.IMPORT_GUARD_VERSION };
     try {
+      // NS-024：类型错误不得被 String() 强转成垃圾正文（null/对象/数字 → 400，无写入）。
+      if (body.base64 !== undefined && typeof body.base64 !== 'string') {
+        return sendError(res, 400, 'base64 必须是字符串');
+      }
+      if (body.text !== undefined && typeof body.text !== 'string') {
+        return sendError(res, 400, 'text 必须是字符串');
+      }
       if (body.base64) {
-        const b64 = String(body.base64);
+        const b64 = body.base64;
         if (!/^[A-Za-z0-9+/]*={0,2}$/.test(b64) || b64.length % 4 !== 0) {
           return sendError(res, 400, '文件不是有效的 base64/EPUB');
         }
@@ -7002,8 +8183,10 @@ async function handleAPI(req, res, pathname, query) {
         audit.format = 'epub';
         audit.bytes = bin.length;
       } else if (body.text !== undefined) {
-        const text = ImportGuard.assertImportText(String(body.text));
-        chapters = splitTextIntoCapters(text);
+        const text = ImportGuard.assertImportText(body.text);
+        const parsed = parseTextDocument(text);
+        chapters = parsed.chapters;
+        if (!title && parsed.title) title = parsed.title;
         audit.format = 'text';
         audit.chars = text.length;
       } else {
@@ -7176,7 +8359,7 @@ async function handleAPI(req, res, pathname, query) {
       notifyChange('story_memory', { workId, id: workId });
       return sendJSON(res, 200, { ok: true, summary });
     } catch (e) {
-      const status = e.status === 429 ? 429 : (/作品不存在/.test(e.message) ? 404 : 502);
+      const status = e.status === 429 ? 429 : (e.code === 'RESTORE_FENCED' ? 409 : (/作品不存在/.test(e.message) ? 404 : 502));
       return sendError(res, status, e.message);
     }
   }
@@ -8205,7 +9388,12 @@ async function handleStoryStateRoute({ segments, method, query, req, res }) {
     const workId = workIdOf(query.work_id);
     if (!workId) return sendError(res, 400, '缺少 work_id');
     const chapterId = Number(query.chapter_id) || null;
-    const cursor = StoryState.cursorOf({ chapterIndex: chapterId ? StoryState.chapterIndexOf(chapterId) : 0 });
+    // 查询时点同样按权威章序（卷→根章→场景）解析；查不到该章时显式标记，避免被当作第 0 章放行未来回收。
+    const cursorInfo = chapterId ? StoryState.authoritativeChapterIndex(workId, chapterId) : { found: true, chapter_index: 0, scene_index: null };
+    const cursor = {
+      ...StoryState.cursorOf({ chapterIndex: cursorInfo.found ? cursorInfo.chapter_index : 0, sceneIndex: cursorInfo.scene_index, chapterId }),
+      ...(cursorInfo.found ? {} : { chapter_unresolved: true }),
+    };
     const { items, eventsById } = StoryState.readForeshadows(workId);
     const derived = StoryState.deriveForeshadows(items, { cursor, eventsById });
     return sendJSON(res, 200, {
@@ -8682,7 +9870,7 @@ async function handleStoryStateRoute({ segments, method, query, req, res }) {
           }
           if (action === 'apply') {
             // 应用与决策记录同一事务：withTx 是深度感知事务原语，失败整次回滚。
-            const result = withTx(() => canonStore.applyChangeSetTx(setId, {
+            const result = withTx(() => applyCanonChangeSetTxWithIso(setId, {
               decisions: body.decisions,
               workId: body.work_id !== undefined && body.work_id !== null && body.work_id !== '' ? body.work_id : undefined,
             }));
@@ -9197,7 +10385,7 @@ async function handleStoryStateRoute({ segments, method, query, req, res }) {
         // 已在 applied 的变更集按幂等返回（重放/重复采纳不会二次应用）；rejected 项跳过不应用。
         let canonApplied = null;
         if (canonChangeSetId !== null) {
-          const canonResult = canonStore.applyChangeSetTx(canonChangeSetId, { workId, decisions: canonDecisions, chapterId });
+          const canonResult = applyCanonChangeSetTxWithIso(canonChangeSetId, { workId, decisions: canonDecisions, chapterId });
           canonApplied = {
             change_set_id: Number(canonResult.change_set?.id) || canonChangeSetId,
             revision: Number(canonResult.change_set?.revision) || 0,
@@ -11497,8 +12685,10 @@ if (resource === 'env' && segments[2] === 'dsh_repo' && method === 'PUT') {
   if (resource === 'novel' && segments[2] === 'empty_chapters' && method === 'GET') {
     const workId = Number(query.work_id);
     if (!workId) return sendError(res, 400, '缺少 work_id');
+    // NS-037：每行带 updated_at 作为「选定目标时的正文版本」基线，批量写回时随
+    // expected_updated_at 一起提交，由 chapter_save 在同一写事务里复核。
     const rows = prepare(`
-      SELECT id, title, summary, position FROM chapters
+      SELECT id, title, summary, position, updated_at FROM chapters
       WHERE work_id = ? AND (content IS NULL OR content = '') AND parent_id IS NULL
       ORDER BY position ASC, id ASC
     `).all(workId);
@@ -11532,10 +12722,39 @@ if (resource === 'env' && segments[2] === 'dsh_repo' && method === 'PUT') {
     // 而 `<div><br></div>` 这类"看着有标签、其实一个字都没有"的正文能一路写进库 —— 事故正是这个形状。
     // `confirm_empty` 只在本通道被显式读取（通用 PUT 会把它从写入字段里剔掉）。
     const confirmEmpty = body.confirm_empty === true;
+    // NS-037：批量生成的写回保护（可选字段，其他调用方不传时语义完全不变）——
+    //   expected_updated_at：选定目标时记录的章节正文版本（empty_chapters 返回的 updated_at）
+    //   require_empty：true 时要求写回事务内该章仍为空章（content IS NULL OR content = ''）
+    // 任一不满足即冲突：正文/修订/派生状态都不写，人工稿保持不变（候选另存为 draft）。
+    const expectedUpdatedAt = body.expected_updated_at !== undefined && body.expected_updated_at !== null
+      ? String(body.expected_updated_at) : null;
+    const requireEmpty = body.require_empty === true;
+    const hasWriteGuard = expectedUpdatedAt !== null || requireEmpty;
     // 旧稿先入历史版本（可恢复），再覆盖正文；消费审批与两次写入同一事务、失败整体回滚。
     let version;
     try {
       version = withTx(() => {
+        if (hasWriteGuard) {
+          const current = prepare('SELECT * FROM chapters WHERE id = ?').get(chapterId);
+          if (!current) {
+            const err = new Error('章节不存在');
+            err.status = 404;
+            throw err;
+          }
+          const stampChanged = expectedUpdatedAt !== null && String(current.updated_at || '') !== expectedUpdatedAt;
+          const stillEmpty = current.content === null || current.content === undefined || current.content === '';
+          const filled = requireEmpty && !stillEmpty;
+          if (stampChanged || filled) {
+            const err = new Error(stampChanged
+              ? '章节在排队后已被修改：AI 结果未写回（人工稿保持不变，AI 候选已另存为草稿）'
+              : '章节在排队后已有正文：AI 结果未写回（人工稿保持不变，AI 候选已另存为草稿）');
+            err.status = 409;
+            err.code = 'CHAPTER_WRITE_CONFLICT';
+            err.conflict = true;
+            err.currentRow = current;
+            throw err;
+          }
+        }
         // 护栏放在消费审批**之前**：被拦下的请求不该吃掉一次性审批（作者确认后可以原样重试）。
         const block = checkEmptyOverwrite(chapter.content, content, { confirmEmpty });
         if (block) {
@@ -11564,6 +12783,30 @@ if (resource === 'env' && segments[2] === 'dsh_repo' && method === 'PUT') {
         return v;
       });
     } catch (e) {
+      // NS-037：版本冲突——人工稿、历史版本、时态修订与派生状态保持原样（整个写事务已回滚，
+      // 审批未被消费、蓝图未被清空）；把本次 AI 候选另存为一份 draft 版本，返回冲突上下文，
+      // 让作者可以找回/比较候选，而不是用 AI 结果覆盖排队后人工保存的手稿。
+      if (e && e.code === 'CHAPTER_WRITE_CONFLICT') {
+        let candidateDraftId = null;
+        try {
+          const saved = withTx(() => saveChapterVersion(chapterId, chapter.title, '', content, 'draft'));
+          candidateDraftId = Number(saved && saved.id) || null;
+        } catch (_) { /* 候选草稿保存失败不改变「未写回」的冲突结论 */ }
+        const cur = e.currentRow || {};
+        return sendError(res, 409, e.message, {
+          code: 'CHAPTER_WRITE_CONFLICT',
+          conflict: true,
+          chapter_id: chapterId,
+          current: {
+            updated_at: String(cur.updated_at || ''),
+            content: String(cur.content ?? ''),
+            content_hash: Approvals.chapterBaselineHash(cur.content ?? ''),
+            title: String(cur.title || ''),
+            summary: String(cur.summary || ''),
+          },
+          candidate_draft_id: candidateDraftId,
+        });
+      }
       // 空正文护栏的拒绝要带上 code（客户端据此给"找回原稿 / 显式清空"两条出路），
       // 其余失败仍是"写入已回滚：<原因>"。e.status 存在时以它为准（409 而不是 403）。
       return sendError(res, Number(e.status) || 403, `写入已回滚：${e.message}`, e.code ? { code: e.code } : null);
@@ -11803,33 +13046,32 @@ if (resource === 'env' && segments[2] === 'dsh_repo' && method === 'PUT') {
     return sendJSON(res, 200, result);
   }
   if (resource === 'logs' && method === 'POST') {
-    const body = await readBody(req);
+    const parsed = await readBodyOrError(req, res);
+    if (!parsed.ok) return;
+    const body = parsed.body;
     const layer = String(body.layer || '');
     if (!REMOTE_LAYERS.includes(layer)) {
       return sendError(res, 400, '远端上报仅允许 frontend / plugin 层级');
     }
     const message = String(body.message || '').trim();
     if (!message) return sendError(res, 400, '缺少 message');
-    log({
-      remote: true,
-      level: ['error', 'warn', 'slow', 'info'].includes(body.level) ? body.level : 'error',
-      layer,
-      kind: String(body.kind || 'remote_error').slice(0, 40),
-      message: message.slice(0, 4000),
-      code_file: String(body.code_file || '').slice(0, 2000),
-      code_line: Number.isInteger(Number(body.code_line)) ? Number(body.code_line) : undefined,
-      code_func: String(body.code_func || '').slice(0, 200),
-      stack: String(body.stack || '').slice(0, 16000),
-      context: (() => {
-        let ctx = (body.context && typeof body.context === 'object') ? body.context : {};
-        try {
-          const s = JSON.stringify(ctx);
-          if (s.length > 8000) ctx = { truncated: true, preview: s.slice(0, 4000) };
-        } catch (_) { ctx = {}; }
-        return ctx;
-      })()
-    });
-    flushLogs(); // 上报后立即落盘，保证冒烟测试/崩溃排查能立刻读到
+    try {
+      // NS-013：原始结构化 context 交给 logger 先脱敏再限长；这里不再提前 JSON.stringify 成
+      // preview（那会丢失字段名，导致超长 context 里的敏感字段绕过按名脱敏）。
+      log({
+        remote: true,
+        level: ['error', 'warn', 'slow', 'info'].includes(body.level) ? body.level : 'error',
+        layer,
+        kind: String(body.kind || 'remote_error').slice(0, 40),
+        message,
+        code_file: String(body.code_file || ''),
+        code_line: Number.isInteger(Number(body.code_line)) ? Number(body.code_line) : undefined,
+        code_func: String(body.code_func || ''),
+        stack: String(body.stack || ''),
+        context: (body.context && typeof body.context === 'object') ? body.context : {}
+      });
+      flushLogs(); // 上报后立即落盘，保证冒烟测试/崩溃排查能立刻读到
+    } catch (_) { /* 日志处理失败不阻断主请求 */ }
     return sendJSON(res, 201, { ok: true });
   }
   if (resource === 'logs' && method === 'DELETE') {
@@ -11913,13 +13155,21 @@ if (resource === 'env' && segments[2] === 'dsh_repo' && method === 'PUT') {
     try { return sendJSON(res, 201, { ok: true, backup: createDatabaseBackup(parsed.body.label || 'manual') }); }
     catch (e) { return sendError(res, 500, `备份失败：${e.message}`); }
   }
-  if (resource === 'backup' && method === 'POST' && segments[2] === 'restore') {
+  if (resource === 'backup' && method === 'POST' && segments.length === 3 && segments[2] === 'restore') {
     const author = requireAuthorChannel(req, '整库还原');
     if (!author.ok) return sendError(res, author.status, author.message);
     const body = await readBody(req);
     const file = String(body.path || '').trim();
     if (!file || !path.isAbsolute(file)) return sendError(res, 400, '还原必须提供绝对备份路径');
-    try { return sendJSON(res, 200, restoreDatabaseFrom(file)); }
+    try {
+      // OpenViking 防抖/在途同步先在旧库上落定（有上限），避免旧快照在库被替换后继续向外落盘。
+      const cap = new Promise((resolve) => {
+        const timer = setTimeout(() => resolve(false), 15000);
+        if (typeof timer.unref === 'function') timer.unref();
+      });
+      await Promise.race([flushDebouncedSync().then(() => true).catch(() => false), cap]);
+      return sendJSON(res, 200, restoreDatabaseFrom(file));
+    }
     catch (e) { return sendError(res, 400, `还原拒绝：${e.message}`); }
   }
 
@@ -11954,7 +13204,16 @@ if (resource === 'env' && segments[2] === 'dsh_repo' && method === 'PUT') {
     const action = segments[2];
     if (method !== 'POST') return sendError(res, 405, 'Method not allowed');
     let body;
-    try { body = await readBody(req); } catch (e) { return sendError(res, 400, e.message); }
+    try { body = await readBody(req); } catch (e) {
+      const code = e && e.code;
+      const status = code === 'PAYLOAD_TOO_LARGE' ? 413 : 400;
+      if (status === 413 && e?.body_fully_drained !== true) res.setHeader('Connection', 'close');
+      return sendError(res, status,
+        code === 'INVALID_JSON' ? '请求体不是合法 JSON'
+          : code === 'INVALID_BODY_TYPE' ? '请求体必须是 JSON 对象'
+            : ((e && e.message) || '请求体读取失败'),
+        code ? { code } : null);
+    }
     // P16：模型通道不得自带 provider 地址/凭证——只能复用作者保存的 config_id；
     // 消息条数与总字节也设上限，避免一次请求把整部作品与费用一起放大。
     if (isAgentRequest(req)) {
@@ -11980,7 +13239,14 @@ if (resource === 'env' && segments[2] === 'dsh_repo' && method === 'PUT') {
           temperature: 0.1,
           max_tokens: 16
         });
-        return sendJSON(res, 200, { ok: true, reply: data?.choices?.[0]?.message?.content || '连接成功', raw: data });
+        // NS-025：没有有效正文不得伪造"连接成功"；callAI 已做结构/正文校验，这里再兜底一次。
+        const checked = extractCompletionContent(data);
+        if (!checked.ok) throw makeProviderError(checked, { status: 502 });
+        return sendJSON(res, 200, {
+          ok: true, reply: checked.content,
+          finish_reason: checked.finishReason,
+          raw: data,
+        });
       }
       // 流式直连成文：SSE 边生成边下发，结束后带确定性红线扫描报告（质量优先模式）。
       if (action === 'write_stream') {
@@ -11990,13 +13256,74 @@ if (resource === 'env' && segments[2] === 'dsh_repo' && method === 'PUT') {
       if (!Array.isArray(messages) || messages.length === 0) return sendError(res, 400, '缺少 messages');
       if (action === 'write' || action === 'personality' || action === 'outline' || action === 'chat' || action === 'polish' || action === 'expand' || action === 'pipeline') {
         const data = await callAI(config, messages, { temperature: body.temperature, max_tokens: body.max_tokens, reasoning_effort: body.reasoning_effort });
-        return sendJSON(res, 200, { ok: true, reply: data?.choices?.[0]?.message?.content || '', raw: data });
+        const checked = extractCompletionContent(data);
+        if (!checked.ok) throw makeProviderError(checked, { status: 502 });
+        return sendJSON(res, 200, { ok: true, reply: checked.content, raw: data });
       }
       return sendError(res, 404, 'Unknown AI action');
     } catch (e) {
       logAIError(action, e, `/api/ai/${action}`);
-      return sendError(res, e.status || 502, e.message || 'AI request failed');
+      const extra = e && e.code ? { code: e.code, ...(e.kind ? { reason: e.kind } : {}) } : null;
+      return sendError(res, e.status || 502, e.message || 'AI request failed', extra);
     }
+  }
+
+  // NS-030：书架轻量统计投影（只读）。按请求的作品一次聚合「章节数 / 字数 / 最近章 / 不透明 revision」，
+  // 响应绝不包含正文 content；revision 由章节数、最大 updated_at、字数与逐章内容哈希聚合而成，
+  // 任何章节增删改都会让它变化，前端可据此刷新书架缓存。
+  // 必须放在通用 CRUD 之前：`/api/works/meta` 的第三段不是数字 id，不能落进 `/api/works/:id`。
+  if (resource === 'works' && segments.length === 3 && segments[2] === 'meta') {
+    if (method !== 'GET') return sendError(res, 405, 'Method not allowed');
+    let workIds;
+    if (query.ids === undefined) {
+      workIds = prepare('SELECT id FROM works ORDER BY id DESC').all().map((r) => Number(r.id));
+    } else {
+      const raw = String(query.ids);
+      const parts = raw === '' ? [] : raw.split(',');
+      workIds = [];
+      for (const part of parts) {
+        const wid = parsePosInt(part);
+        if (wid === null) return sendError(res, 400, 'ids 必须是严格正整数列表（逗号分隔）；省略 ids 才表示全部作品', { code: 'INVALID_IDS' });
+        if (!workIds.includes(wid)) workIds.push(wid);
+      }
+      if (!workIds.length) return sendError(res, 400, 'ids 不能为空；省略 ids 才表示全部作品', { code: 'INVALID_IDS' });
+    }
+    const existsStmt = prepare('SELECT 1 AS ok FROM works WHERE id = ?');
+    const chaptersStmt = prepare('SELECT id, title, content, updated_at, created_at FROM chapters WHERE work_id = ? ORDER BY position ASC, id ASC');
+    const items = [];
+    for (const wid of workIds) {
+      if (!existsStmt.get(wid)) continue;
+      const rows = chaptersStmt.all(wid);
+      let words = 0;
+      let maxUpdated = '';
+      let recent = null;
+      const contentHash = createHash('sha256');
+      for (const c of rows) {
+        const content = String(c.content ?? '');
+        // 与前端 wordCount 同口径：剥标签后的纯文本，去掉全部空白字符后按字符计数（只读，绝不外传 content）。
+        words += plainText(content).replace(/\s/g, '').length;
+        const upd = String(c.updated_at || '');
+        const cre = String(c.created_at || '');
+        if (!maxUpdated || upd > maxUpdated) maxUpdated = upd;
+        if (!recent) recent = c;
+        else {
+          const ru = String(recent.updated_at || ''), rc = String(recent.created_at || '');
+          if (upd > ru || (upd === ru && (cre > rc || (cre === rc && Number(c.id) > Number(recent.id))))) recent = c;
+        }
+        contentHash.update(`${Number(c.id)}\x1f${upd}\x1f${String(c.title || '')}\x1f${content}\x1e`);
+      }
+      const revision = `r1-${createHash('sha256').update(`${rows.length}|${maxUpdated}|${words}|${contentHash.digest('hex')}`).digest('hex').slice(0, 20)}`;
+      items.push({
+        work_id: wid,
+        chapters: rows.length,
+        words,
+        recent_id: recent ? Number(recent.id) : null,
+        recent_title: recent ? String(recent.title || '') : '',
+        recent_updated_at: recent ? String(recent.updated_at || '') : '',
+        revision,
+      });
+    }
+    return sendJSON(res, 200, { ok: true, items });
   }
 
   // Generic CRUD for listed resources
@@ -12005,11 +13332,19 @@ if (resource === 'env' && segments[2] === 'dsh_repo' && method === 'PUT') {
     'characters', 'relations', 'plotline_characters', 'world_entries', 'creation_tasks', 'api_configs'
   ]);
   if (crudResources.has(resource)) {
-    // 存在 id 段但解析失败（如 /api/works/12abc）→ 404，而不是落入列表分支返回全量数据。
-    if (segments[2] !== undefined && id === null) return sendError(res, 404, 'Not found');
+    // NS-003：通用路由必须精确消费完整路径，其他形状默认拒绝（404/405，且无任何写/清理副作用）：
+    //   /api/<resource>      → 只允许 GET(列表) / POST(创建)
+    //   /api/<resource>/<id> → 只允许 GET(详情) / PUT(更新) / DELETE(删除)
+    // 多余尾段（如 /api/works/3/unrelated）、非规范或超范围 id（02 / 2e0 / 0x1 / 12abc）一律 404。
+    if (segments.length > 3) return sendError(res, 404, 'Not found');
+    const isItemPath = segments.length === 3;
+    const isCollectionPath = segments.length === 2;
+    if (isItemPath && id === null) return sendError(res, 404, 'Not found');
+    if (isItemPath && !['GET', 'PUT', 'DELETE'].includes(method)) return sendError(res, 405, 'Method not allowed');
+    if (isCollectionPath && !['GET', 'POST'].includes(method)) return sendError(res, 405, 'Method not allowed');
     const maskRow = (row) => (resource === 'api_configs' && row ? { ...row, api_key: maskApiKey(row.api_key) } : row);
     try {
-      if (method === 'GET' && !id) {
+      if (method === 'GET' && isCollectionPath) {
         const where = {};
         const unsupported = [];
         for (const key of ['work_id', 'volume_id', 'plotline_id', 'parent_id', 'category_id', 'character_id', 'from_character_id', 'to_character_id']) {
@@ -12017,13 +13352,17 @@ if (resource === 'env' && segments[2] === 'dsh_repo' && method === 'PUT') {
           // 不是这一张表的列就不能当过滤条件（第五步联合回归实测：/api/works?work_id=5
           // 曾把 `no such column: work_id` 原样回给客户端）。
           if (!tableHasColumn(resource, key)) { unsupported.push(key); continue; }
-          where[key] = Number(query[key]);
+          // NS-003：过滤 id 只认严格正整数——旧 Number() 会把 '1e0'/'0x1' 当 1、把非法文本当
+          // NaN 静默返回 200 空集；现在非法过滤明确 400。
+          const filterId = parsePosInt(query[key]);
+          if (filterId === null) return sendError(res, 400, `非法的过滤参数：${key} 必须是正整数`, { code: 'INVALID_FILTER' });
+          where[key] = filterId;
         }
         if (unsupported.length) return sendError(res, 400, `不支持的过滤参数：${unsupported.join(', ')}`);
         const rows = getList(resource, where) || [];
         return sendJSON(res, 200, resource === 'api_configs' ? rows.map(maskRow) : rows);
       }
-      if (method === 'GET' && id) {
+      if (method === 'GET' && isItemPath) {
         const row = prepare(`SELECT * FROM ${resource === 'relations' ? 'character_relations' : resource} WHERE id = ?`).get(id);
         if (!row) return sendError(res, 404, 'Not found');
         // 单章读取附带**权威内容基线**（2026-10-02）：采纳（/novel/adopt）的并发判据需要
@@ -12033,7 +13372,7 @@ if (resource === 'env' && segments[2] === 'dsh_repo' && method === 'PUT') {
         if (resource === 'chapters') return sendJSON(res, 200, { ...maskRow(row), content_hash: Approvals.chapterBaselineHash(row.content) });
         return sendJSON(res, 200, maskRow(row));
       }
-      if (method === 'POST') {
+      if (method === 'POST' && isCollectionPath) {
         if (isAgentRequest(req)) return sendError(res, 403, '通用资源写入只能由作者通道执行；模型请使用受审批保护的专用工具');
         const body = await readBody(req);
         // ── P1-11：通用 CRUD 的写入必须与它触发的派生写入同事务 ────────────────────
@@ -12045,8 +13384,9 @@ if (resource === 'env' && segments[2] === 'dsh_repo' && method === 'PUT') {
         // 默认查询不会在这一章停住（history.mjs 的 pending 停止逻辑），旧的 valid 状态
         // 会继续充当"最新" —— 之后所有基于该章的推断都是错位的，而界面毫无提示。
         // 因此：写入 + 派生记录放进同一个事务；通知/同步/埋点留在事务**提交之后**。
-        // P1-12：章序变化检测的"写前快照"（非 chapters 资源、未开启时态的作品都会拿到 null）。
-        const orderBefore = resource === 'chapters' ? captureOrderState(Number(body.work_id) || 0) : null;
+        // P1-12：章序变化检测的"写前快照"（非 chapters/volumes 资源、未开启时态的作品都会拿到 null）。
+        const orderBefore = (resource === 'chapters' || resource === 'volumes')
+          ? captureOrderState(Number(body.work_id) || 0) : null;
         const wrote = withTx(() => {
           const newId = insertRow(resource, body);
           // v1.2.2 P1-1：词条新建即 v1（历史与当前同一事务；失败一起回滚）。
@@ -12069,7 +13409,7 @@ if (resource === 'env' && segments[2] === 'dsh_repo' && method === 'PUT') {
         const newId = wrote.newId;
         const row = wrote.row;
         // P1-12：新建章节可能改变章序（新章排在末尾/父章下），写后比较并标记下游失效。
-        if (orderBefore) applyOrderChangeInvalidation(orderBefore, { source: 'chapter_create' });
+        if (orderBefore) applyOrderChangeInvalidation(orderBefore, { source: resource === 'volumes' ? 'volume_create' : 'chapter_create' });
         // OpenViking 增量同步：新建作品触发全量建索引，其余资源防抖后重写对应文件。
         if (resource === 'works') {
           syncWorkFull(newId).then(() => {}).catch((e) => log({ level: 'warn', layer: 'sync', kind: 'sync_error', message: `新作品同步失败（work ${newId}）：${e.message}` }));
@@ -12082,10 +13422,16 @@ if (resource === 'env' && segments[2] === 'dsh_repo' && method === 'PUT') {
         }
         return sendJSON(res, 201, maskRow(row));
       }
-      if (method === 'PUT' && id) {
+      if (method === 'PUT' && isItemPath) {
         if (isAgentRequest(req)) return sendError(res, 403, '通用资源写入只能由作者通道执行；模型请使用受审批保护的专用工具');
         const body = await readBody(req);
         const old = prepare(`SELECT * FROM ${resource === 'relations' ? 'character_relations' : resource} WHERE id = ?`).get(id);
+        // NS-001：更新里出现 content 必须是字符串。null/数字/对象直接 400，且在任何写入、快照或
+        // 护栏判断之前拒绝——旧实现把它交给 coerceValue 换成新建默认的 ''，护栏/快照/时态三条
+        // 「typeof === 'string'」保护同时失效，正文与历史一起被清掉。
+        if (resource === 'chapters' && body.content !== undefined && typeof body.content !== 'string') {
+          return sendError(res, 400, '正文 content 必须是字符串（省略 content 才表示保持原值；不支持 null/数字/对象）', { code: 'INVALID_CONTENT_TYPE' });
+        }
         // 乐观锁：编辑保存携带读取时的 updated_at，冲突返回 409（前端提示刷新）。
         if (resource === 'chapters' && body._if_updated_at !== undefined) {
           if (old && String(old.updated_at) !== String(body._if_updated_at)) {
@@ -12109,19 +13455,28 @@ if (resource === 'env' && segments[2] === 'dsh_repo' && method === 'PUT') {
         // 让"作者自己的手改"和 AI 改动一样可回滚（旧实现只有显式保存通道才建版本）。
         const contentChanged = resource === 'chapters'
           && old && typeof body.content === 'string' && body.content !== old.content;
-        // P1-12：只对可能改变章序的 chapters 写入取写前快照（position / volume_id / parent_id 任一存在即可）。
-        const orderRelevant = resource === 'chapters' && old?.work_id
-          && (body.position !== undefined || body.volume_id !== undefined || body.parent_id !== undefined || body.work_id !== undefined);
+        // P1-12：只对可能改变章序的 chapters / volumes 写入取写前快照。
+        // 卷的改名/简介不改章序（不取快照、不重算）；只有 position / work_id 变化才可能移动卷。
+        const orderRelevant = Boolean(old?.work_id) && (
+          (resource === 'chapters'
+            && (body.position !== undefined || body.volume_id !== undefined || body.parent_id !== undefined || body.work_id !== undefined))
+          || (resource === 'volumes' && (body.position !== undefined || body.work_id !== undefined))
+        );
         const orderBefore = orderRelevant ? captureOrderState(old.work_id) : null;
         const putResult = withTx(() => {
           const changes = updateRow(resource, id, body);
           if (changes === 0) return { notFound: true };
           // v1.2.2 P1-1：词条每次保存 = 新版本（追加式，不覆盖历史；同一事务内完成）。
           if (resource === 'world_entries') EntryVersioning.bumpAndSnapshot(id, { note: 'update', source: 'update' });
-          if (contentChanged && autoSnapshotAllowed(id)) {
+          // NS-001 / 前序补证 B：作者显式确认清空时，清空前的旧正文是最新一版、也是唯一能从历史
+          // 找回的一版——不受 90 秒自动快照节流限制（节流窗口内先存第二版再确认清空，旧实现
+          // 只保留了第一版）。写入的内容、护栏判定、快照来源与 updateRow 使用的都是同一份
+          // 已校验 body.content。
+          const forceSnapshot = contentChanged && body.confirm_empty === true;
+          if (contentChanged && (forceSnapshot || autoSnapshotAllowed(id))) {
             saveChapterVersion(id, old.title, old.summary, old.content, 'auto');
             pruneChapterVersions(id);
-            // 记账放在**真的插进去之后**：事务回滚（时态锁/唯一约束…）不该吃掉这 90 秒的兜底窗口。
+            // 记账放在**真的插进去之后**：事务回滚（时态锁/唯一约束…）不该吃掉这个 90 秒的兜底窗口。
             markAutoSnapshotTaken(id);
           }
           // T2（W1/W2）：编辑器自动保存 / 手动保存都经过这里；正文变化才记录修订并排队分析。
@@ -12137,7 +13492,7 @@ if (resource === 'env' && segments[2] === 'dsh_repo' && method === 'PUT') {
         if (putResult.notFound) return sendError(res, 404, 'Not found');
         const row = putResult.row;
         // P1-12：写后比较章序；只有真的变了才标下游失效（普通正文保存不受影响）。
-        if (orderBefore) applyOrderChangeInvalidation(orderBefore, { source: 'chapter_update' });
+        if (orderBefore) applyOrderChangeInvalidation(orderBefore, { source: resource === 'volumes' ? 'volume_update' : 'chapter_update' });
         // P5 埋点：章节正文落盘是「AI 草稿 → 作者最终正文」的测量点（见函数注释）。
         // 只在正文真的被写时尝试；没有待测量的采纳行时它是空操作。
         // 放在事务提交之后：埋点本身不是正文的一部分，不该因为它失败把正文一起回滚。
@@ -12157,7 +13512,7 @@ if (resource === 'env' && segments[2] === 'dsh_repo' && method === 'PUT') {
         }
         return sendJSON(res, 200, maskRow(row));
       }
-      if (method === 'DELETE' && id) {
+      if (method === 'DELETE' && isItemPath) {
         if (isAgentRequest(req)) return sendError(res, 403, '通用资源写入只能由作者通道执行；模型请使用受审批保护的专用工具');
         const old = prepare(`SELECT * FROM ${resource === 'relations' ? 'character_relations' : resource} WHERE id = ?`).get(id);
         // P5 埋点的连带清理（决策 D6·C-①）：`ai_eval_events` 的 work_id/chapter_id 是**裸列**，
@@ -12165,11 +13520,12 @@ if (resource === 'env' && segments[2] === 'dsh_repo' && method === 'PUT') {
         // 谁也够不到它们，而 `GET /api/ai/eval`（不带 work_id）会把它们算进全局聚合，把指标带偏。
         // ⚠️ 必须在 deleteRow **之前**删：章节随作品级联消失后，就再也解析不出 chapter_id 了。
         if (resource === 'works') purgeEvalEventsOfWork(Number(id));
-        // P1-12：删章同样改变章序（其后的章节位次整体前移），要检测并标记下游失效。
-        const orderBefore = resource === 'chapters' && old?.work_id ? captureOrderState(old.work_id) : null;
+        // P1-12：删章同样改变章序（其后的章节位次整体前移）；删卷会把卷内章改为未分卷并排到卷后，也要检测。
+        const orderBefore = (resource === 'chapters' || resource === 'volumes') && old?.work_id
+          ? captureOrderState(old.work_id) : null;
         const removed = deleteRow(resource, id);
         if (!removed) return sendError(res, 404, 'Not found');
-        if (orderBefore) applyOrderChangeInvalidation(orderBefore, { source: 'chapter_delete' });
+        if (orderBefore) applyOrderChangeInvalidation(orderBefore, { source: resource === 'volumes' ? 'volume_delete' : 'chapter_delete' });
         if (old?.work_id) touchWork(old.work_id);
         if (resource === 'works') touchWork(Number(id));
         // OpenViking 增量同步：删除作品 → 整目录移除；其余资源 → 删除对应文件。
@@ -12193,7 +13549,10 @@ if (resource === 'env' && segments[2] === 'dsh_repo' && method === 'PUT') {
       // 请求体没读完才必须关闭连接（残留字节会让 413 发不回去）；已经 drain 到 end 的越限
       // 请求是干净的，保持连接可用，否则客户端可能在上传收尾瞬间只看到连接重置（B14b/B14c）。
       if (status === 413 && e?.body_fully_drained !== true) res.setHeader('Connection', 'close');
-      return sendError(res, status, e && e.code === 'INVALID_JSON' ? '请求体不是合法 JSON' : (e && e.message) || '请求体读取失败');
+      // 机器可判错误码原样透传（NS-024 空更新 / NS-001 非字符串正文 / NS-002 跨书改归属）。
+      const knownCodes = ['EMPTY_UPDATE', 'INVALID_CONTENT_TYPE', 'CROSS_WORK_REASSIGN'];
+      const extra = e && knownCodes.includes(e.code) ? { code: e.code } : null;
+      return sendError(res, status, e && e.code === 'INVALID_JSON' ? '请求体不是合法 JSON' : (e && e.message) || '请求体读取失败', extra);
     }
   }
 
@@ -12249,6 +13608,16 @@ function serveStatic(req, res, pathname) {
       // 前端没有构建步骤：不改缓存策略，改完 public/*.js 在 Electron 里可能一直吃旧副本
       //（2026-11-24 实测：面板一直显示早已结束的运行，因为浏览器仍跑旧 JS）。
       // 静态资源一律 no-cache（仍允许 304 复用），保证下一次刷新就能拿到新代码。
+      if (req.method === 'HEAD') {
+        // HEAD 只回头，不能 pipe 文件体（否则 chunked 终止字节会被 HTTP 客户端判为响应后垃圾数据）。
+        res.writeHead(200, {
+          'Content-Type': MIME[ext] || 'application/octet-stream',
+          'Cache-Control': 'no-cache, must-revalidate',
+          'Content-Length': String(stat.size),
+        });
+        res.end();
+        return;
+      }
       res.writeHead(200, {
         'Content-Type': MIME[ext] || 'application/octet-stream',
         'Cache-Control': 'no-cache, must-revalidate',
@@ -12264,8 +13633,12 @@ function serveStatic(req, res, pathname) {
           res.writeHead(404);
           res.end('Not found');
         } else {
-          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache, must-revalidate' });
-          res.end(html);
+          res.writeHead(200, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-cache, must-revalidate',
+            'Content-Length': String(Buffer.byteLength(html)),
+          });
+          res.end(req.method === 'HEAD' ? undefined : html);
         }
       });
     }
@@ -12435,8 +13808,15 @@ const ocbAutopilotStore = new OcbAutopilotStore(db);
 /** 解析本次运行该用哪个 api_config（不把 key 返回给任何事件/响应）。 */
 function ocbAutopilotResolveConfig(run) {
   if (run?.config_id) {
+    // NS-004：显式选中的配置必须直达所选服务。配置被删除/失效时报错，绝不回落到默认写作路由——
+    // 否则请求会发给作者没有选中的服务，而账本仍记着所选配置。
     const row = prepare('SELECT * FROM api_configs WHERE id = ?').get(Number(run.config_id));
-    if (row) return row;
+    if (!row) {
+      const err = new Error(`选中的 API 配置 #${Number(run.config_id)} 不存在（可能已被删除）：拒绝回落到默认路由`);
+      err.code = 'CONFIG_NOT_FOUND';
+      throw err;
+    }
+    return row;
   }
   try {
     const route = ModelBroker.resolveRoute(db, { workId: Number(run?.work_id) || 0, purpose: 'writing' });
@@ -12450,12 +13830,22 @@ async function ocbAutopilotCallModel(args) {
   return ocbAutopilotCallDirect(args);
 }
 
-async function ocbAutopilotCallDirect({ run, chapterId, prompt, system, maxTokens, signal, onDelta, reasoningEffort }) {
+async function ocbAutopilotCallDirect({ run, chapterId, prompt, system, maxTokens, signal, onDelta, reasoningEffort, temperature }) {
   const config = ocbAutopilotResolveConfig(run);
   if (!config) {
     const err = new Error('没有可用的 AI 配置：请先在 AI 设置里配置模型，或为写作用途设置路由');
     err.code = 'CONFIG_MISSING';
     throw err;
+  }
+  if (run?.config_id !== null && run?.config_id !== undefined && run?.config_id !== '') {
+    // 显式配置必须在出站前证明可用（有 key 或本地回环）；否则零出站直接报错。
+    const usable = String(config.api_key || '').trim() !== ''
+      || /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/|$)/i.test(String(config.base_url || ''));
+    if (!usable) {
+      const err = new Error(`选中的配置「${config.name || config.id}」没有 API Key（且不是本地回环地址）：拒绝发起请求`);
+      err.code = 'CONFIG_NO_KEY';
+      throw err;
+    }
   }
   const messages = [];
   if (system) messages.push({ role: 'system', content: String(system) });
@@ -12466,7 +13856,7 @@ async function ocbAutopilotCallDirect({ run, chapterId, prompt, system, maxToken
   const t0 = Date.now();
   const text = await callAIStream({ ...config, model }, messages, {
     max_tokens: Number(maxTokens) || 4096,
-    temperature: 0.85,
+    temperature: temperature !== null && temperature !== undefined && Number.isFinite(Number(temperature)) ? Number(temperature) : 0.85,
     // 结构类阶段（蓝图/状态提案）由引擎显式降为 off，避免思考 token 吃掉输出预算；
     // prose/repair 不传，沿用本次运行质量档（high）。
     reasoning_effort: reasoningEffort || run.reasoning_effort || undefined,
@@ -12605,6 +13995,62 @@ async function ocbAutopilotCallDshRepair({ run, chapterId, prompt, system, signa
   });
 }
 
+/** OCB 状态层告警落账（同 run+章节只记一次，避免重试刷屏）：决策账本 + warning 事件。 */
+function recordOcbStoryStateWarning(run, chapterId, diag) {
+  const runId = String(run?.run_id || '');
+  if (!runId || !diag || diag.status === 'ok' || diag.status === 'disabled') return;
+  const chId = Number(chapterId) || null;
+  try {
+    const decisions = ocbAutopilotStore.listDecisions(runId) || [];
+    const exists = decisions.some((d) => d.decision === 'STORY_STATE_UNAVAILABLE' && Number(d.chapter_id) === Number(chId));
+    if (exists) return;
+    const summary = String(diag.summary || `story_state: ${diag.status}`);
+    ocbAutopilotStore.addDecision({
+      runId, chapterId: chId, decision: 'STORY_STATE_UNAVAILABLE',
+      reason: `上下文装配发现状态层不可用：${summary}`,
+      automationScope: 'one_run', evidenceRefs: [`chapter:${Number(chId) || 0}`, `story_state:${diag.status}`],
+    });
+    ocbAutopilotStore.appendEvent(runId, {
+      type: 'warning', status: String(run?.status || ''), stage: 'CHAPTER_CONTEXT',
+      payload: {
+        chapter_id: chId, code: 'STORY_STATE_UNAVAILABLE', story_state: diag.status,
+        message: summary,
+        analysis_failed: Number(diag.analysis_failed) || 0,
+        pending_bindings: Number(diag.facts?.pending_bindings) || 0,
+        valid_bindings: Number(diag.facts?.valid_bindings) || 0,
+        trusted: diag.trusted === true,
+      },
+    });
+  } catch (_) { /* 告警留痕失败不阻断装配 */ }
+}
+
+/** OCB 状态层诊断（空/待确认/失败时给出可展示的 story_state 状态与告警；不影响既有返回字段）。 */
+function ocbStoryStateDiagnosisOf({ run, workId, chapterId }) {
+  const out = { story_state_status: null, warnings: [] };
+  try {
+    const diag = StoryState.Temporal.storyStateDiagnosis({ workId, chapterId: Number(chapterId) });
+    out.story_state_status = diag;
+    if (diag && diag.enabled && diag.status !== 'ok' && diag.status !== 'disabled') {
+      out.warnings = Array.isArray(diag.warnings) && diag.warnings.length ? diag.warnings.slice() : [`story_state: ${diag.status}`];
+      log({
+        level: 'warn', layer: 'ai', kind: 'ocb_story_state_unavailable',
+        message: `一键成书上下文：${out.warnings[0]}（run ${run?.run_id || ''} chapter ${chapterId}）`,
+        context: {
+          run_id: run?.run_id || '', work_id: workId, chapter_id: Number(chapterId),
+          story_state_status: diag.status, summary: diag.summary, facts: diag.facts,
+        },
+      });
+      recordOcbStoryStateWarning(run, chapterId, diag);
+    }
+  } catch (e) {
+    const text = `story_state: unknown（诊断失败：${String((e && e.message) || e)}）`;
+    out.warnings = [text];
+    out.story_state_status = { enabled: true, status: 'unknown', summary: text, warnings: [text] };
+    log({ level: 'warn', layer: 'ai', kind: 'ocb_story_state_diagnosis_failed', message: `一键成书状态层诊断失败（run ${run?.run_id || ''} chapter ${chapterId}）：${e.message}` });
+  }
+  return out;
+}
+
 /** 复用服务端唯一装配器：一次装配 → assembled / manifest / context_id / integrity。 */
 async function ocbAutopilotBuildContext({ run, chapterId }) {
   const workId = Number(run.work_id) || 0;
@@ -12619,13 +14065,12 @@ async function ocbAutopilotBuildContext({ run, chapterId }) {
     err.code = 'CROSS_WORK_CHAPTER';
     throw err;
   }
-  // P3.4（T5b）：run.plan 里这一章有「本章目标」时，把章计划交给装配器做大纲层收窄。
-  // 为什么判"有没有 goal"而不是"有没有 plan"：旧 run 的 plan 章条没有 goal，
-  // 它们必须继续走旧大纲层（输出逐字节不变）；而且没有目标时收窄没有意义（P4 也 skipped）。
+  // P0-2/P1-1：run.plan 能定位到本章时就把章计划交给装配器做大纲层收窄——**不再要求本章有 goal**。
+  // 旧逻辑无 goal 章退回 240 章全量 outline（实测 ch3–10 goal 全空 → 大纲层被从尾部截断、模型看不到本章边界）；
+  // 收窄后只给本章所属剧情线 + ±1 章，没有 goal 时 renderPlanScopedOutline 回落到章摘要。
   const planChapters = Array.isArray(run.plan?.chapters) ? run.plan.chapters : [];
   const planEntry = planChapters.find((c) => Number(c?.chapter_id) === Number(chapterId)) || null;
-  const planGoal = String(planEntry?.goal || '').trim();
-  const chapterPlan = planGoal
+  const chapterPlan = planEntry
     ? {
       chapters: planChapters,
       // currentIndex 由 buildNovelContext 按 chapterId 反查（这里只传章号口径的 plan 条目）。
@@ -12652,10 +14097,25 @@ async function ocbAutopilotBuildContext({ run, chapterId }) {
   const manifest = Array.isArray(built.context_manifest) ? built.context_manifest : [];
   const sources = [];
   for (const layer of manifest) {
-    for (const id of (layer.sourceIds || [])) {
+    // assembler 输出的是 sourceId（单数，数组）；旧代码读 layer.sourceIds → CONTEXT 明细的 sources 恒空。
+    const layerSources = Array.isArray(layer.sourceId) ? layer.sourceId
+      : (Array.isArray(layer.sourceIds) ? layer.sourceIds : []);
+    for (const id of layerSources) {
       if (id !== null && id !== undefined && sources.length < 200) sources.push(String(id));
     }
   }
+  // 逐层来源/截断审计（与 manifest 同源）：回答"哪层哪条进了上下文、哪层被截"。
+  const layerSourcesAudit = manifest.map((m) => {
+    const ids = Array.isArray(m.sourceId) ? m.sourceId : (Array.isArray(m.sourceIds) ? m.sourceIds : []);
+    return {
+      id: m.id,
+      sourceIds: ids.map((x) => (x === null || x === undefined ? null : String(x))),
+      bodyLength: Number.isFinite(Number(m.bodyLength)) ? Number(m.bodyLength) : null,
+      emitted: Number.isFinite(Number(m.emitted)) ? Number(m.emitted) : null,
+      dropped: Number.isFinite(Number(m.dropped)) ? Number(m.dropped) : null,
+      truncated: m.truncated === true || m.shrunk === true,
+    };
+  });
   // ── 必达约束（anti-drift P1）──
   // 来源只取**权威状态**：本章生效契约 + 置顶世界观条目。它们是"作者定了就必须遵守"的东西，
   // 而不是召回/摘要出来的候选内容。装配到此为止；是否真的送达由引擎在最终 prompt 上逐条校验。
@@ -12727,18 +14187,44 @@ async function ocbAutopilotBuildContext({ run, chapterId }) {
     log({ level: 'error', layer: 'ai', kind: 'mandatory_build_failed', message: `必达条目构建失败（work ${workId} chapter ${chapterId}）：${e.message}` });
     mandatoryInfo = { items: [], oversized: [], empty_items: [], overflow: false, error: String(e.message || e), contract_status: 'error' };
   }
+  const storyStateDiag = ocbStoryStateDiagnosisOf({ run, workId, chapterId });
   return {
     text: String(built.assembled || ''),
     context_id: String(built.context_id || ''),
-    manifest: manifest.map((m) => ({
-      id: m.id, original_chars: m.original_chars ?? m.originalChars ?? null,
-      adopted_chars: m.adopted_chars ?? m.adoptedChars ?? null,
-      trimmed_chars: m.trimmed_chars ?? m.trimmedChars ?? 0,
-      retrieval: m.retrieval || null,
-    })),
+    manifest: manifest.map((m) => {
+      const bodyLength = Number.isFinite(Number(m.bodyLength))
+        ? Number(m.bodyLength)
+        : (m.original_chars ?? m.originalChars ?? null);
+      const emitted = Number.isFinite(Number(m.emitted))
+        ? Number(m.emitted)
+        : (m.adopted_chars ?? m.adoptedChars ?? null);
+      const dropped = Number.isFinite(Number(m.dropped))
+        ? Number(m.dropped)
+        : (Number.isFinite(Number(m.trimmed_chars)) ? Number(m.trimmed_chars)
+          : (Number.isFinite(Number(bodyLength)) && Number.isFinite(Number(emitted)) ? Math.max(0, Number(bodyLength) - Number(emitted)) : 0));
+      const truncated = m.truncated === true || m.shrunk === true || Number(dropped) > 0;
+      const sourceId = Array.isArray(m.sourceId) ? m.sourceId : (Array.isArray(m.sourceIds) ? m.sourceIds : []);
+      return {
+        id: m.id,
+        // 兼容旧字段名（既有消费方按 original_chars/adopted_chars/trimmed_chars 读）
+        original_chars: bodyLength,
+        adopted_chars: emitted,
+        trimmed_chars: dropped,
+        // assembler 真实字段名：让 ocb_steps.CONTEXT 能回答"哪层哪条进了上下文、哪层被截"
+        bodyLength, emitted, dropped, truncated,
+        trimmed: truncated,
+        shrunk: m.shrunk === true,
+        sourceId,
+        sourceIds: sourceId,
+        retrieval: m.retrieval || null,
+      };
+    }),
     integrity: built.context_integrity || null,
     envelope: built.context_envelope || null,
     sources,
+    layer_sources: layerSourcesAudit,
+    warnings: storyStateDiag.warnings,
+    story_state_status: storyStateDiag.story_state_status,
     mandatory: mandatoryInfo,
     target_words: targetWords,
     volume_id: chapter.volume_id === null ? null : Number(chapter.volume_id),
@@ -12831,7 +14317,11 @@ function ocbAutopilotSaveDraft({ run, chapterId, text }) {
     throw err;
   }
   const version = saveChapterVersion(Number(chapterId), chapter.title, '', String(text || ''), 'draft');
-  return { draft_id: Number(version.id) || null };
+  // NS-038：随草稿返回生成时的源正文指纹，供引擎把基线与草稿一起持久化（恢复时 CAS 用原基线）。
+  return {
+    draft_id: Number(version.id) || null,
+    source_content_sha256: OcbCore.sha256(String(chapter.content || '')),
+  };
 }
 
 function ocbAutopilotReadDraft({ draftId }) {
@@ -12866,6 +14356,7 @@ function ocbAutopilotCommitChapter({
   run, chapterId, chapterNumber, text, gates,
   expected_content_sha256, consent_hash, context_id, context_sha256, contract_revision,
   proposals, draft_id, expected_cursor, canon_change_set_id, canonChangeSetId,
+  fact_ledger,
 }) {
   const chapter = prepare('SELECT * FROM chapters WHERE id = ?').get(Number(chapterId));
   if (!chapter || Number(chapter.work_id) !== Number(run.work_id)) {
@@ -12916,6 +14407,8 @@ function ocbAutopilotCommitChapter({
     draft_id: Number(draft_id) || 0,
     // 只有非空才写入命令：旧命令（没有设定变更集）的 canonical/digest 逐字节不变。
     ...(canonId > 0 ? { canon_change_set_id: canonId } : {}),
+    // Phase 2（P0-1）：事实账本随正文提交命令传入（仅存在时；缺省=旧命令，digest/回执不变）。
+    ...(fact_ledger ? { fact_ledger } : {}),
   };
   // 授权以**已持久化的本次运行 consent** 为准，不采信调用方传进来的布尔值。
   const persistedRun = ocbAutopilotStore.getRun(run.run_id) || run;
@@ -13023,7 +14516,7 @@ function ocbAutopilotCommitChapter({
         err.code = 'CANON_CHANGE_SET_ID_MISSING';
         throw err;
       }
-      const applied = canonStore.applyChangeSetTx(id, {
+      const applied = applyCanonChangeSetTxWithIso(id, {
         workId: Number(c.work_id), chapterId: Number(c.chapter_id),
       });
       return {
@@ -13036,6 +14529,14 @@ function ocbAutopilotCommitChapter({
         revision: Number(applied.change_set?.revision) || 0,
         status: applied.change_set?.status || 'applied',
       };
+    },
+    // Phase 2（P0-1）：事实账本随正文同事务落库（M3 的 replaceLedgerEntries 在 db.isTransaction===true 时直接执行）。
+    // 失败抛错（FactLedgerError / SQLite）→ commit.mjs 的 withTx 回滚整章提交（正文/提案/canon/游标都不落）。
+    // 只写 ocb_fact_ledger：不碰 story_prop_states / story_facts / 时态 binding（绝不自动确认）。
+    applyFactLedger: (c) => {
+      const entries = Array.isArray(c.fact_ledger && c.fact_ledger.entries) ? c.fact_ledger.entries : [];
+      const r = replaceLedgerEntries(db, { workId: Number(c.work_id), runId: String(c.run_id), entries });
+      return { ok: true, count: Number.isFinite(Number(r && r.inserted)) ? Number(r.inserted) : entries.length };
     },
     advanceCursor: (c) => {
       // 章节游标 = `ocb_runs.chapters_done`（**已提交章数**，不是计划章序：跳过的章不增加它）。
@@ -13057,6 +14558,24 @@ function ocbAutopilotCommitChapter({
       `).run(Number(c.chapter_id), now(), String(c.run_id), expected);
       return Number(info.changes) || 0;
     },
+    // P1-1：状态层告警快照随回执留痕（commit.mjs 的可选同步适配器；未开启/正常时不写该字段）。
+    storyStateNotice: () => {
+      try {
+        const diag = StoryState.Temporal.storyStateDiagnosis({ workId: Number(run.work_id) || 0, chapterId: Number(chapterId) || null });
+        if (!diag || !diag.enabled || diag.status === 'ok' || diag.status === 'disabled') return null;
+        return {
+          status: diag.status,
+          summary: diag.summary || '',
+          warnings: Array.isArray(diag.warnings) ? diag.warnings.slice(0, 4) : [],
+          analysis_failed: Number(diag.analysis_failed) || 0,
+          pending_bindings: Number(diag.facts?.pending_bindings) || 0,
+          valid_bindings: Number(diag.facts?.valid_bindings) || 0,
+          trusted: diag.trusted === true,
+        };
+      } catch (e) {
+        return { status: 'unknown', summary: `状态层诊断失败：${String((e && e.message) || e)}`, warnings: [] };
+      }
+    },
     afterCommit: () => {
       notifyChange('chapters', { workId: Number(run.work_id), id: Number(chapterId) });
     },
@@ -13070,6 +14589,24 @@ function ocbAutopilotCommitChapter({
       if (committedSet) notifyCanonTargets(Number(run.work_id), committedSet);
     } catch (_) { /* 同步是旁路 */ }
   }
+  // Phase 2（P0-1）：事实账本摘要（回执 detail.fact_ledger；缺省/未传时为 null）。
+  const factLedgerSummary = result.fact_ledger || result.receipt?.detail?.fact_ledger || null;
+  // 账本有 pending_author 条目时在运行账本留可见告警（不阻断、不自动确认；同章只记一次）：
+  // 运行页/完成页/导出清单由 M4 在 service.mjs 透传（见 handoff 请求）。
+  if (factLedgerSummary && Number(factLedgerSummary.pending) > 0) {
+    try {
+      const decisions = ocbAutopilotStore.listDecisions(String(run.run_id)) || [];
+      const exists = decisions.some((d) => d.decision === 'FACT_LEDGER_PENDING_AUTHOR' && Number(d.chapter_id) === Number(chapterId));
+      if (!exists) {
+        ocbAutopilotStore.addDecision({
+          runId: String(run.run_id), chapterId: Number(chapterId) || null,
+          decision: 'FACT_LEDGER_PENDING_AUTHOR',
+          reason: `事实账本有 ${Number(factLedgerSummary.pending)} 条待作者确认（pending_author；不阻断、不自动确认）`,
+          automationScope: 'one_run', evidenceRefs: [`chapter:${Number(chapterId) || 0}`],
+        });
+      }
+    } catch (_) { /* 告警留痕失败不阻断提交 */ }
+  }
   return {
     sha256: textSha,
     stored_sha256: storedSha,
@@ -13078,6 +14615,10 @@ function ocbAutopilotCommitChapter({
     notification: result.notification,
     receipt: result.receipt,
     gates: { quality_ok: gates?.quality?.ok === true, continuity_status: gates?.continuity?.status || '' },
+    // P1-1：状态层告警快照（回执 detail.story_state；未开启/正常时为 null）。
+    story_state: result.story_state || result.receipt?.detail?.story_state || null,
+    // Phase 2（P0-1）：事实账本摘要（entries/effective/pending/conflicts/applied；未传账本时为 null）。
+    fact_ledger: factLedgerSummary,
     // 契约 §8：返回本次随正文应用的设定变更集 id（没有则为 null）。
     canon_change_set_id: canonId > 0 ? canonId : null,
     ...(canonId > 0 ? { canon: result.canon || null } : {}),
@@ -13317,6 +14858,88 @@ function canonItemCoversChange(item, change) {
   return true;
 }
 
+// ── 一键成书 · AI canon_changes 宿主侧规范化（根因修复：模型不提供可信数据库主键）──────────
+const OCB_CANON_TARGET_TABLE = {
+  character: 'characters', character_relation: 'character_relations', character_knowledge: 'character_knowledge',
+  world_entry: 'world_entries', term: 'terms', plotline: 'plotlines',
+  foreshadow: 'story_events', story_event: 'story_events', story_memory: 'story_memories',
+};
+
+/** 该主键是否真实存在于本作品（foreshadow 还必须 kind=foreshadow）；查询失败按不存在处理。 */
+function canonEntityExistsInWork(workId, target, id) {
+  const t = String(target || '');
+  const table = OCB_CANON_TARGET_TABLE[t];
+  const n = Number(id);
+  if (!table || !Number.isSafeInteger(n) || n <= 0) return false;
+  try {
+    if (t === 'foreshadow') {
+      return !!prepare("SELECT id FROM story_events WHERE id = ? AND work_id = ? AND kind = 'foreshadow'").get(n, Number(workId));
+    }
+    return !!prepare(`SELECT id FROM ${table} WHERE id = ? AND work_id = ?`).get(n, Number(workId));
+  } catch (_) { return false; }
+}
+
+/** 把宿主修正过的 AI 设定变更记入日志与决策账本（非静默）。 */
+function recordOcbCanonRepairs(run, chapterId, phase, repairs) {
+  if (!Array.isArray(repairs) || !repairs.length) return;
+  const codes = Array.from(new Set(repairs.map((r) => r.code)));
+  const detail = repairs.map((r) => `#${r.index + 1} ${r.code}${r.detail ? `(${r.detail})` : ''}`).join('；');
+  try {
+    log({ level: 'info', layer: 'ai', kind: 'ocb_canon_normalized', message: `一键成书设定变更宿主规范化 ${repairs.length} 处（${codes.join('、')}）`, context: { run_id: run?.run_id || '', chapter_id: Number(chapterId) || 0, phase, repairs } });
+  } catch (_) { /* 日志失败不阻断 */ }
+  try {
+    if (run?.run_id && ocbAutopilotStore && typeof ocbAutopilotStore.addDecision === 'function') {
+      ocbAutopilotStore.addDecision({
+        runId: String(run.run_id), chapterId: Number(chapterId) || null, decision: 'CANON_CHANGES_NORMALIZED',
+        reason: `宿主规范化 AI 设定变更 ${repairs.length} 处（${codes.join('、')}）：${detail}`,
+        automationScope: 'one_run', evidenceRefs: [`chapter:${Number(chapterId) || 0}`],
+      });
+    }
+  } catch (_) { /* 决策留痕失败不阻断主流程 */ }
+  // target/形状归一的专项审计记录：可回溯「模型写了什么、宿主归一成什么」。
+  const normalized = repairs.filter((r) => r && (r.code === 'CANON_TARGET_NORMALIZED' || r.code === 'CANON_SHAPE_NORMALIZED'))
+  if (!normalized.length) return
+  try {
+    if (run?.run_id && ocbAutopilotStore && typeof ocbAutopilotStore.addDecision === 'function') {
+      const detail = normalized.map((r) => `#${Number(r.index) + 1} ${r.code}${r.detail ? `(${r.detail})` : ''}`).join('；')
+      ocbAutopilotStore.addDecision({
+        runId: String(run.run_id), chapterId: Number(chapterId) || null, decision: 'CANON_TARGET_NORMALIZED',
+        reason: `宿主归一 AI 设定变更 target/形状 ${normalized.length} 处：${detail}`,
+        automationScope: 'one_run',
+        evidenceRefs: [`chapter:${Number(chapterId) || 0}`, ...normalized.map((r) => `normalize:${Number(r.index) + 1}:${r.code}`)],
+      })
+    }
+  } catch (_) { /* 审计留痕失败不阻断主流程 */ }
+}
+
+/** 本作品既有角色（含归档）：供 AI add character 合并到可证明同一的既有角色（只读）。 */
+function existingCharactersForCanon(workId) {
+  try {
+    return prepare('SELECT id, name, aliases, archived FROM characters WHERE work_id = ? ORDER BY id ASC').all(Number(workId) || 0);
+  } catch (_) { return []; }
+}
+
+function prepareOcbAiCanonChanges(run, chapterId, phase, changes) {
+  const workId = Number(run?.work_id) || 0;
+  const adapted = adaptAiCanonChanges(changes, {
+    existsEntity: (target, id) => canonEntityExistsInWork(workId, target, id),
+    existingCharacters: existingCharactersForCanon(workId),
+  });
+  if (adapted.repairs.length) recordOcbCanonRepairs(run, chapterId, phase, adapted.repairs);
+  return adapted.changes;
+}
+
+/**
+ * canon 应用 + story_events.created_at 归一（幂等）：canon store 插入事件时走表默认 datetime('now')（空格格式），
+ * 与 server 写入的 JS ISO（'T'/'Z'）混排会让字符串排序错位；应用成功后把该作品的旧格式行改成 ISO。
+ * 不改变已应用结果；格式修复失败只记日志，不回滚 canon 变更。
+ */
+function applyCanonChangeSetTxWithIso(setId, ctx) {
+  const result = canonStore.applyChangeSetTx(setId, ctx);
+  try { normalizeStoryEventTimestamps(Number(ctx && ctx.workId) || null); } catch (_) { /* 时间格式修复失败不影响已应用结果 */ }
+  return result;
+}
+
 /**
  * 一键成书 · 蓝图阶段草稿设定变更（契约 §8）：changes 归一化 → 创建 one_click_book 模式的 draft
  * change set（run_id + chapter_id），返回 `{change_set_id, items, block}`。
@@ -13330,7 +14953,9 @@ function ocbAutopilotStageCanonChanges({ run, chapterId, changes, phase = 'pre',
     err.code = 'CANON_WORK_REQUIRED';
     throw err;
   }
-  const norm = normalizeCanonChanges(changes);
+  // 模型给的是“语义意图”：章节归属/数据库主键由宿主按当前章与自然键确定（不再因模型猜 chapter_id/主键而整章阻塞）
+  const preparedChanges = prepareOcbAiCanonChanges(run, chapterId, phase, changes);
+  const norm = normalizeCanonChanges(preparedChanges);
   if (!norm.ok) {
     const err = new Error(`设定变更校验失败：${norm.errors.map((e) => e.message).join('；')}`);
     err.code = 'CANON_CHANGES_INVALID';
@@ -13391,7 +15016,8 @@ function ocbAutopilotAppendCanonChanges({ run, chapterId, changeSetId, change_se
     err.code = 'CANON_WORK_REQUIRED';
     throw err;
   }
-  const norm = normalizeCanonChanges(changes === undefined ? [] : changes);
+  const preparedChanges = prepareOcbAiCanonChanges(run, chapterId, phase, changes === undefined ? [] : changes);
+  const norm = normalizeCanonChanges(preparedChanges);
   if (!norm.ok) {
     const err = new Error(`设定变更校验失败：${norm.errors.map((e) => e.message).join('；')}`);
     err.code = 'CANON_CHANGES_INVALID';
@@ -13506,7 +15132,9 @@ async function ocbAutopilotExportBook({ run, title, chapters, formats, gates = n
   };
   if (formats.includes('md')) writeOne('md', 'export/book.md', Buffer.from(markdown, 'utf8'), 'novel-studio-core', 'ocb-markdown-v1');
   if (formats.includes('txt')) {
-    const txt = [`${title}`, '', ...mdChapters.map((c, i) => `第 ${i + 1} 章 ${c.title}\n\n${c.text}`)].join('\n\n');
+    // 唯一章题规则由 export/chapter-headings.mjs 负责（与 MD/DOCX/EPUB/PDF 同题）：
+    // 已有章回标记原样用、普通题名补 `第 N 章`、正文开头重复章题只去一行；TXT 章题独占一行不叠加。
+    const txt = ocbBuildTxtBook({ title, chapters: mdChapters });
     writeOne('txt', 'export/book.txt', Buffer.from(txt, 'utf8'), 'novel-studio-core', 'ocb-txt-v1');
   }
   if (formats.includes('docx')) {
@@ -13525,16 +15153,59 @@ async function ocbAutopilotExportBook({ run, title, chapters, formats, gates = n
       });
       writeOne('pdf', 'export/book.pdf', pdf.buffer, 'edge-headless-print', pdf.tool_version);
     } catch (error) {
-      if (error?.code !== 'UNSUPPORTED_EXPORT') throw error;
+      // PDF 是“视 Edge 能力”的可选格式：缺失/被关闭/启动失败/超时/输出非法都记 unsupported 并如实写原因，
+      // 不连累 md/txt/docx/epub，也绝不创建空 PDF 或把这次导出说成全部成功。
+      if (!ocbIsPdfUnavailableError(error)) throw error;
       // 明确记"不支持 + 缺什么 + 为什么"：不创建空文件、不把这次导出标成成功。
       unsupported.push({
         kind: 'pdf', reason: 'PDF_UNAVAILABLE',
-        missing: '本机 Microsoft Edge 无头打印（或已被 NOVELSTUDIO_DISABLE_PDF=1 关闭）',
-        why: `${error.message}：没有创建空文件，请安装/修复 Edge，或改用其它格式`,
+        code: String(error?.code || 'UNSUPPORTED_EXPORT'),
+        missing: '本机 Microsoft Edge 无头打印（或已被 NOVELSTUDIO_DISABLE_PDF=1 关闭，或启动失败/超时/输出非法）',
+        why: `${error.message}：没有创建空文件，已跳过 PDF（其它格式不受影响），请安装/修复 Edge，或改用其它格式`,
       });
     }
   }
-  const deliverableHash = OcbCore.sha256(records.map((r) => `${r.format}:${r.sha256}`).sort().join('\n'));
+  // 部分重导出（如只重导 PDF）：同正文（candidate_sha256 一致）且磁盘文件仍在、哈希仍匹配的
+  // 既有格式记录并入本次清单；本次请求的格式以新结果为准（失败则移除旧记录，不虚报）。
+  // 正文已变（candidate_sha256 不同）时旧产物对不上当前正文 → 不合并，只记本次批量。
+  const manifestPath = path.join(bookDir, 'manifest/export-manifest.json');
+  let previous = null;
+  try {
+    if (fs.existsSync(manifestPath)) {
+      const raw = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      if (raw && typeof raw === 'object' && raw.run_id === run.run_id && raw.candidate_sha256 === candidateSha && Array.isArray(raw.formats)) {
+        previous = raw;
+      }
+    }
+  } catch (_) { previous = null; }
+  const requestedSet = new Set(formats);
+  const mergedFormats = records.map((r) => ({
+    format: r.format, path: r.path, sha256: r.sha256, producer: r.producer,
+    tool_version: r.tool_version, format_ok: r.format_ok, bytes: r.bytes,
+  }));
+  const keptPreviousFormats = [];
+  const droppedPreviousFormats = [];
+  for (const old of (previous ? previous.formats : [])) {
+    const fmt = String(old?.format || '');
+    if (!fmt || requestedSet.has(fmt)) continue;
+    if (mergedFormats.some((r) => r.format === fmt)) continue;
+    const abs = path.isAbsolute(String(old.path || '')) ? String(old.path) : path.join(bookDir, String(old.path || ''));
+    try {
+      if (!fs.existsSync(abs)) { droppedPreviousFormats.push(`${fmt}:file_missing`); continue; }
+      const buf = fs.readFileSync(abs);
+      if (OcbCore.sha256(buf) !== String(old.sha256 || '')) { droppedPreviousFormats.push(`${fmt}:sha_mismatch`); continue; }
+      mergedFormats.push({ ...old, format: fmt, path: abs, bytes: Buffer.byteLength(buf) });
+      keptPreviousFormats.push(fmt);
+    } catch (_) { droppedPreviousFormats.push(`${fmt}:unreadable`); }
+  }
+  mergedFormats.sort((a, b) => String(a.format).localeCompare(String(b.format)));
+  const deliverableHash = OcbCore.sha256(mergedFormats.map((r) => `${r.format}:${r.sha256}`).sort().join('\n'));
+  // 旧清单里未被本次请求覆盖、且本次仍没有产物的 unsupported 记录保留（如之前 PDF 不支持、这次只重导 MD）。
+  const mergedUnsupported = [
+    ...unsupported,
+    ...((previous && Array.isArray(previous.unsupported) ? previous.unsupported : [])
+      .filter((u) => u && !requestedSet.has(String(u.kind || '')) && !mergedFormats.some((r) => r.format === String(u.kind || '')))),
+  ];
   const manifest = {
     schema_version: '1.0.0',
     run_id: run.run_id,
@@ -13546,18 +15217,20 @@ async function ocbAutopilotExportBook({ run, title, chapters, formats, gates = n
     candidate_sha256: candidateSha,
     deliverable_hash: deliverableHash,
     gates: gates || null,
-    formats: records.map((r) => ({
-      format: r.format, path: r.path, sha256: r.sha256, producer: r.producer,
-      tool_version: r.tool_version, format_ok: r.format_ok, bytes: r.bytes,
-    })),
-    unsupported,
+    formats: mergedFormats,
+    unsupported: mergedUnsupported,
+    // 本次导出请求的格式（批量口径）与从旧清单合并保留的格式：清单与实际文件始终一致、来源可辨。
+    batch_formats: formats.slice(),
+    merged_previous_formats: keptPreviousFormats,
+    ...(droppedPreviousFormats.length ? { dropped_previous_formats: droppedPreviousFormats } : {}),
   };
-  const manifestPath = path.join(bookDir, 'manifest/export-manifest.json');
   fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
   return {
-    formats: records, unsupported, manifest_path: manifestPath,
+    formats: mergedFormats, unsupported: mergedUnsupported, manifest_path: manifestPath,
     deliverable_hash: deliverableHash, candidate_sha256: candidateSha,
+    batch_formats: formats.slice(), produced_formats: records.map((r) => r.format),
+    merged_previous_formats: keptPreviousFormats,
   };
 }
 
@@ -13591,6 +15264,9 @@ const autopilot = createOcbAutopilotService({
     // 开关=0 时不注入：引擎据此完全跳过 DSH 尝试（不写失败 usage、不预占预算、不记 DSH_REPAIR_FAILED），
     // 而不是先按“DSH 可用”发起尝试再抛 DSH_REPAIR_DISABLED（CR-18）。
     ...(process.env.NOVELSTUDIO_OCB_DSH_REPAIR === '0' ? {} : { callDshRepair: ocbAutopilotCallDshRepair }),
+    // 付费运行开始前做一次 DSH profile 可写性/可启动性探测：不可用则整轮禁用 DSH 修复（走模型回退），
+    // 不再每章尝试失败。探测零计费、不启动 dsh、不产生 usage。
+    probeDshRepair: () => probeDshRepairHealth(),
     buildContext: ocbAutopilotBuildContext,
     scanRedlines: ocbAutopilotScanRedlines,
     continuityCheck: ocbAutopilotContinuityCheck,
@@ -13600,6 +15276,38 @@ const autopilot = createOcbAutopilotService({
     getChapterMeta: ocbAutopilotChapterMeta,
     workTitle: (workId) => prepare('SELECT title FROM works WHERE id = ?').get(Number(workId))?.title || '',
     commitChapter: ocbAutopilotCommitChapter,
+    /**
+     * Phase 3（P1-2 BOOK_AUDIT_REPAIR）：service.mjs 在局部修订事务内改写 chapters.content 并写回执后
+     * 回调本钩子（content 为已存库的 storedHtml）。按 server 既有写正文路径补齐旁路：
+     *   ① 时态修订 + pending 绑定 + 分析意图（afterTemporalContentSave；同事务内加入当前事务）；
+     *   ② 上下文缓存失效 + works.updated_at 推进（touchWork 内 contextCache.invalidateAll）；
+     *   ③ 界面章节变更通知（notifyChange('chapters', { workId, id })）；
+     *   ④ 历史版本裁剪回既有上限（pruneChapterVersions）。
+     * 钩子由 service 在写库之后调用且服务端已 try/catch：任一步失败只记日志、绝不抛回
+     * （不能因为旁路失败把已完成的局部修订回滚；时态/裁剪失败下次保存自愈）。
+     */
+    afterChapterContentSave: ({ workId, chapterId, content, source } = {}) => {
+      const w = Number(workId) || 0;
+      const c = Number(chapterId) || 0;
+      if (!w || !c) return;
+      const origin = String(source || 'book_audit_repair');
+      try {
+        afterTemporalContentSave(w, c, String(content || ''), 'book_audit_repair');
+      } catch (e) {
+        log({ level: 'warn', layer: 'ai', kind: 'after_chapter_content_save_temporal_failed', message: `局部修订后时态旁路失败（work ${w} chapter ${c} source ${origin}）：${e.message}`, context: { work_id: w, chapter_id: c, source: origin } });
+      }
+      try { touchWork(w); } catch (e) {
+        log({ level: 'warn', layer: 'ai', kind: 'after_chapter_content_save_touch_failed', message: `局部修订后上下文缓存失效失败（work ${w} chapter ${c}）：${e.message}`, context: { work_id: w, chapter_id: c } });
+      }
+      try { notifyChange('chapters', { workId: w, id: c }); } catch (e) {
+        log({ level: 'warn', layer: 'ai', kind: 'after_chapter_content_save_notify_failed', message: `局部修订后章节变更通知失败（work ${w} chapter ${c}）：${e.message}`, context: { work_id: w, chapter_id: c } });
+      }
+      try { pruneChapterVersions(c); } catch (e) {
+        log({ level: 'warn', layer: 'ai', kind: 'after_chapter_content_save_prune_failed', message: `局部修订后历史版本裁剪失败（chapter ${c}）：${e.message}`, context: { work_id: w, chapter_id: c } });
+      }
+    },
+    // Phase 2（P0-1）：引擎每章开始读取本 run 既有事实账本（按 work_id + run_id 隔离；缺省=空账本旧行为）。
+    loadFactLedger: ({ workId, runId }) => loadLedgerEntries(db, { workId: Number(workId), runId: String(runId || '') }),
     // 题材内 AI 全权改设定（契约 §8）：蓝图阶段 stage（draft 变更集）+ 成文后 append（追加同一组）。
     stageCanonChanges: ocbAutopilotStageCanonChanges,
     appendCanonChanges: ocbAutopilotAppendCanonChanges,
@@ -13628,6 +15336,9 @@ const autopilot = createOcbAutopilotService({
           quote: String(f.quote || ''),
           issue: String(f.issue || ''),
           impact: String(f.impact || ''),
+          ruleId: String(f.rule_id || ''),
+          span: f.span && Number.isFinite(Number(f.span.start)) && Number.isFinite(Number(f.span.end))
+            ? { start: Number(f.span.start), end: Number(f.span.end) } : null,
           suggestion: '',
           evidence: { source: 'one_click_book', run_id: run.run_id, chapter_index: idx },
         })),
@@ -13642,7 +15353,63 @@ const autopilot = createOcbAutopilotService({
   },
 });
 
+/** NS-007：还原成功后的旧代次运行态清理（只清理内存/重置遗留租约，不改写备份数据内容）。 */
+function resetRuntimeAfterRestore() {
+  // 1) 时态防抖复核定时器 / 调试追踪映射：旧代次待执行回调一律作废
+  try {
+    for (const timer of temporalImpactQueue.values()) clearTimeout(timer);
+    temporalImpactQueue.clear();
+    temporalTraceStores.clear();
+  } catch (_) {}
+  // 2) 持久化分析队列：恢复库中 running 的租约属于旧进程/旧代次，强制过期后按既有保守策略回收
+  //    （not_sent → queued；sent → unknown 不自动重发，避免重复计费）。
+  try {
+    const expired = prepare("UPDATE story_analysis_tasks SET lease_expires_at_ms = 1 WHERE status = 'running' AND lease_expires_at_ms > 0").run();
+    if (Number(expired.changes) > 0) reconcileOnStart(db, { now: Date.now });
+  } catch (e) {
+    log({ level: 'warn', layer: 'server', kind: 'restore_analysis_reconcile_failed', message: `还原后分析队列回收失败：${e.message}` });
+  }
+  // 3) 一键成书：中止旧代次引擎任务（含重新审读）并清空内存运行态
+  try { autopilot?.engine?.abortAll?.('restore'); } catch (e) {
+    log({ level: 'warn', layer: 'server', kind: 'restore_autopilot_abort_failed', message: `还原后中止一键成书任务失败：${e.message}` });
+  }
+  // 4) harness 后台作业：中止旧代次并清空内存映射（旧作业收尾由 job.generation 围栏拒绝持久化）
+  try {
+    for (const job of harnessJobs.values()) {
+      try { job.abort?.abort?.('restore'); } catch (_) {}
+    }
+    harnessJobs.clear();
+  } catch (_) {}
+  // 5) 投影 outbox：复位 drain 锁；恢复库中 running 行是旧进程认领的，统一收回 pending 以便新代次重新排空
+  try {
+    projectionDrainToken += 1;
+    projectionDrainRunning = false;
+    prepare("UPDATE projection_outbox SET status = 'pending', worker_token = '', lease_expires_at = '', updated_at = ? WHERE status = 'running'").run(now());
+  } catch (e) {
+    log({ level: 'warn', layer: 'server', kind: 'restore_projection_reset_failed', message: `还原后投影队列复位失败：${e.message}` });
+  }
+  // 6) 缓存/预算再对齐恢复库
+  try { contextCache.invalidateAll(); } catch (_) {}
+  try { applyOcbBudgetCap(); } catch (_) {}
+}
+
 const server = http.createServer(async (req, res) => {
+  // NS-041：最外层统一校验目标 Host 与实际监听端口（覆盖 API/静态、GET/HEAD/所有写方法）。
+  // 必须在 URL 解析与任何业务处理器之前拒绝非法目标，响应不含任何作品/配置数据。
+  const targetHost = checkTargetHost({ method: req.method, headers: req.headers }, { port: PORT });
+  if (!targetHost.ok) {
+    const drained = await discardUnreadBody(req);
+    if (!res.destroyed && !res.headersSent) {
+      res.writeHead(403, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        ...(drained ? {} : { 'Connection': 'close' }),
+      });
+      res.end(JSON.stringify({ error: `目标 Host 不被允许：${targetHost.reason || '校验未通过'}`, code: targetHost.code }));
+    }
+    return;
+  }
   const startedAt = performance.now();
   let pathname = '';
   let query = {};
@@ -13722,6 +15489,14 @@ server.listen(PORT, '127.0.0.1', () => {
   // 任何一步失败都不进入 ready；ready 之前写请求是 503（见 handleAPI 顶部）。
   try {
     bootstrapHarnessSettings();
+    // P1-1：历史 story_events.created_at 空格格式（canon 写入走 SQLite datetime('now')）统一为 ISO，
+    // 避免与 JS ISO 混排导致字符串排序整批错位。幂等、只改格式不改时刻；失败只记日志，不阻止启动。
+    try {
+      const fixed = normalizeStoryEventTimestamps(null);
+      if (fixed > 0) log({ level: 'info', layer: 'db', kind: 'story_events_timestamp_normalized', message: `story_events.created_at 历史空格格式归一为 ISO：${fixed} 行` });
+    } catch (e) {
+      log({ level: 'warn', layer: 'db', kind: 'story_events_timestamp_normalize_failed', message: `story_events.created_at 归一失败：${e.message}` });
+    }
     // 启动后异步把尚未索引的作品导入 OpenViking 共享记忆库（语义召回开启时）。
     autoIndexExistingWorks();
     startTemporalDispatcher(); // [S04-WIRING] 先 reconciliation，再事务外领取

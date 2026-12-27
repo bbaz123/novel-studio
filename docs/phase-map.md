@@ -78,6 +78,7 @@
 | **AF** | 2026-12-16 AI 味检测与改写复核（novel_ai_flavor 工具 + 只读端点 + 契约 1.24.0） | ⚠️ 与其它阶段共享文件或被生产代码 import，只能整体回滚 |
 | **OCB2** | 2026-12-17 一键成书自动修复与运行时 DSH 修复（提案额度/纠正 + 门禁建议修复 + 只读隔离 DSH 通道） | ⚠️ 与其它阶段共享文件或被生产代码 import，只能整体回滚 |
 | **CANON** | 2026-12-19 题材内自由发挥 + 设定/伏笔自动入典 + 网文手感 + 来源红线 | ⚠️ 与其它阶段共享文件或被生产代码 import，只能整体回滚 |
+| **REVIEW-1225** | 2026-12-25 审查报告最终版整改（NS-001～NS-047）的新增文件与回归脚本认领 | ⚠️ 与其它阶段共享文件或被生产代码 import，只能整体回滚 |
 
 **可独立回滚的阶段：U、V、Z4、V1、SE7、SE8、V20、V21、P0M、P0Q2、QA3。**其余阶段要么与别的阶段改在同一批代码里，要么被生产代码 import——**要回滚就一起回滚**，或用 `.p6-cutover/snapshot.mjs` 的整体快照。
 
@@ -191,6 +192,7 @@
 
 - **回滚方式**：只能整体回滚
 - **阻断原因（推导得出）**：
+  - .p1-baseline/verify-retrieval.mjs 被**生产代码** scripts/test-review-format-gates.mjs（REVIEW-1225）import——撤掉会打断线上路径
   - 文件 public/app.js 同时属于 P3/P4/P5/Z5/PI/Z6/TT/SE/SE4/SE5/SE6/V13/V14/V15/V16/V17/V18/V19/UI2——改动改在同一批代码里，撤不干净
   - 文件 server.js 同时属于 P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19/AF/OCB2——改动改在同一批代码里，撤不干净
 - **说明**：检索桶加在 server.js 的 search()、查回路径在 layers.mjs 的 RETRIEVAL；分别与 P2/P5 共享文件。
@@ -396,6 +398,9 @@
 - **回滚方式**：只能整体回滚
 - **阻断原因（推导得出）**：
   - zip-reader.mjs 被 .p1-baseline/test-import-guard.mjs（验收工具，R）import——撤掉会让该工具失效
+  - zip-reader.mjs 被**生产代码** scripts/test-one-click-book-ai-http.mjs（OCB/OCB2）import——撤掉会打断线上路径
+  - zip-reader.mjs 被**生产代码** scripts/test-one-click-book-export-headings.mjs（OCB）import——撤掉会打断线上路径
+  - zip-reader.mjs 被**生产代码** scripts/test-review-format-import-export.mjs（REVIEW-1225）import——撤掉会打断线上路径
   - zip-reader.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19/AF/OCB2）import——撤掉会打断线上路径
 - **说明**：本轮改动的主体落在**已被 P2–P5 认领的共享文件**里（server.js 的 compressStoryMemory / agentMemoryGuardOf / getPath，public/app.js 的 directAIWrite / streamAIDirectWrite / loadAIContext / aiContextBlock）与**已被 S 认领的** frontend-test.mjs，所以主体**不能单独回滚**：撤掉 Q1/Q2 会退回"出场判定只读章节头部"，压缩摘要可以静默丢实体、并喂给之后每一章；撤掉 Q4 会让前端重新拿无预算的旧拼装喂进约 7.4 万字。本阶段唯一可单独撤的是 zip-reader.mjs 的两个上限常量（撤掉=回到无上限解压，不影响其它阶段）。完整回滚用改动前的快照 `data/backup-review-v096-*`（12 个受影响文件，逐文件同构还原；该目录在 .gitignore 内，不进仓库）。
 - **验收证据**：（原验收文档已随 2026-12 文档收口删除；明细见 git 历史）
@@ -571,7 +576,7 @@
   - ai/context/assembler.mjs 被 .p1-baseline/test-assembler.mjs（验收工具，P2）import——撤掉会让该工具失效
 - **说明**：**不能单独回滚**：内核被 server.js、层规格与插件工具面同时引用，而那三处又是 P1–P6 / Z2 改过的同一批函数。 本轮的**设计前提**是「机制生效 ≠ 强制接入」：作品开关 story_state_config.enabled 默认 0，未开启时该层不进 manifest、不进 excluded、不计入可执行下限（floor(settings) 仍 = 18173）。 质量红线：本轮**没有**改模型、prompt 语义、reasoning effort、token 预算、层顺序与默认 AI route；逐字节上下文基线 **50/50 相同**；活实例断言「开启后只多一层且其余各层 emitted 逐层相同」。 详见 docs/story-state-kernel-2026-09-26.md。 第五步 Golden Novel 联合回归（19 类难 case）另抓到并修掉两处真实缺陷：① character_knowledge 的 upsert 少了部分唯一索引的 WHERE 谓词 → 角色知识边界整条路不可用（S14 回归 + 变异对照）；② knowledgeOf 的 unknown/suspected/false_belief 可见窗口方向反了 → 最需要提醒的章节反而看不见（S15 回归 + 变异对照）。 另补 GET /api/novel/state/facts（契约 1.1.0 → 1.2.0，附加式）。详见 docs/golden-novel-regression-2026-09-26.md。
 - **验收证据**：`.p1-baseline/test-story-state-api.mjs`、`.p1-baseline/golden-novel.mjs`、`.p1-baseline/golden-out.json`、`docs/host-contract.v1.json`
-- **本阶段认领的文件**（62 个）：
+- **本阶段认领的文件**（63 个）：
   - `.p1-baseline/golden-novel.mjs`
   - `.p1-baseline/golden-out.json`
   - `.p1-baseline/test-context-manifest.mjs`
@@ -616,6 +621,7 @@
   - `ai/story-state/temporal/order.mjs`
   - `ai/story-state/temporal/projection.mjs`
   - `ai/story-state/temporal/reducer.mjs`
+  - `ai/story-state/temporal/restore-fence.mjs`
   - `ai/story-state/temporal/revision-store.mjs`
   - `ai/story-state/temporal/schema.mjs`
   - `ai/story-state/temporal/service.mjs`
@@ -857,7 +863,7 @@
   - 文件 ai/story-state/approval.mjs 同时属于 Z3/TT——改动改在同一批代码里，撤不干净
 - **说明**：T0–T8 的时态状态重构：新增 11 张表与三个作品级开关（默认 0，未启用作品零影响），唯一权威来源 = 不可变正文修订 + 已认可事件 + 提交清单 + 章序版本；旧字段降级为兼容投影。db.js / server.js / public/app.js 与 P2–P5、R、Z 系列共享同一文件，且新模块被生产代码 import，按文件粒度只能整体回滚；回滚前必须先关闭 temporal_enabled（关闭即回到旧路径，不删历史）。
 - **验收证据**：`scripts/test-temporal-refactor.mjs`、`tests/temporal/01-pure.test.mjs`
-- **本阶段认领的文件**（62 个）：
+- **本阶段认领的文件**（63 个）：
   - `.p1-baseline/test-host-contract.mjs`
   - `.p1-baseline/verify-all.mjs`
   - `.p1-baseline/verify-phase-map.mjs`
@@ -881,6 +887,7 @@
   - `ai/story-state/temporal/order.mjs`
   - `ai/story-state/temporal/projection.mjs`
   - `ai/story-state/temporal/reducer.mjs`
+  - `ai/story-state/temporal/restore-fence.mjs`
   - `ai/story-state/temporal/revision-store.mjs`
   - `ai/story-state/temporal/schema.mjs`
   - `ai/story-state/temporal/service.mjs`
@@ -1037,7 +1044,7 @@
   - 文件 .p1-baseline/verify-phase-map.mjs 同时属于 X/Z3/TT/G2/SE/SE4/SE5/SE6/NS0/V12/V13/V14/V15/V16/V17/V18/V19/OCB2——改动改在同一批代码里，撤不干净
   - ai/editing/narrative-review.mjs 被**生产代码** .narrative-repair-116/paid-eval-consistency.mjs（SE7）import——撤掉会打断线上路径
   - ai/editing/narrative-review.mjs 被**生产代码** .narrative-repair-116/probe-review-records.mjs（SE7）import——撤掉会打断线上路径
-  - ai/editing/narrative-review.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/V12/V13/V14/V16/V19/AF/OCB2）import——撤掉会打断线上路径
+  - ai/editing/narrative-review.mjs 被**生产代码** ai/quality-auditor/routes.mjs（QA2）import——撤掉会打断线上路径
 - **说明**：**只加机制与字段、不改既有模型契约**：修稿补丁 JSON 升到**可选** v2（`schema_version:2` + `span_id` + 逐字 `original`； 旧 `{patches:[{issue,anchor,revised}]}` 仍被接受，走 `salvageLegacyRevisionPatches`）， `PUT /api/novel/review` 追加 additive 返回字段 `structure`/`findings_accepted`/`findings_rejected`/`rejected`， 新增只读端点 `GET /api/novel/revision/selection` 与 `GET /api/novel/revision/comparison`， 新增表 `revision_selections`（契约升 1.22.0），`/api/ai_context` 追加 additive `edit_rules`。 本批做的事：① **E01 补丁执行正确性**（显式 delete、精确跨度、段落级门禁输入、组合核验、失败不扩大为整章重写）； ② **E02 阶段化规则编译**（`rules.mjs` v1.5.0 的 `stage_rules` + `stageRuleFor` + 审计；直连与 Harness 同阶段等价， Harness 侧由 `novel_write_pipeline` 带 `stage=draft` 实现）； ③ **E03 审稿与选择保真**（`structureReviewReport` 引用核验 + 独立选择记录 + 取回按记录收窄）； ④ **E04 叙事诊断**（确定性候选层消费 `scan.mjs`，不复制词表；只给 condense/check，语义层标记 `not_run`）； ⑤ **E05 局部编辑计划**（片段级授权跨度 + 不变量 + 依赖组 + 预算举手）； ⑥ **E06 可解释报告**（逐条改动/校验状态/单处撤销/相对结论守卫/对照视图 + 样本量守卫）； ⑦ **E07 验收运行器**（`scripts/run-narrative-acceptance.mjs`：按退出码判定，产出 e07-run-manifest.json）。 `public/app.js`、`public/index.html`、`server.js`、`ai/editing/rules.mjs`、`harness-plugins/novel-writing/novel-tools.mjs`、 `frontend-test.mjs`、`scripts/ci-offline-checks.mjs`、`.p1-baseline/test-editing-rules.mjs`、`docs/host-contract.*` 与其它阶段共用，故 `rollback = shared`；新增模块、专项套件、冻结样本与交付文档**可单独撤回**（撤回后：`index.html` 去掉两个 `<script>` → 修稿按"协议模块未加载"如实拒绝，不静默降级； 关掉 `edit_rules_enabled` → 生成行为与接入前逐字节一致）。 ⚠️ 已知边界：真实模型语义审稿与文学效果评测未执行（`SKIPPED: paid_evaluation_not_authorized`）， 故交付文档只写"机制已实现、文学效果待评测"。
 - **验收证据**：`docs/narrative-repair/implementation-report.md`、`docs/narrative-repair/test-report.md`、`docs/narrative-repair/e07-run-manifest.json`、`docs/narrative-repair/coverage-report.json`、`docs/narrative-repair/rollback.md`、`scripts/run-narrative-acceptance.mjs`
 - **本阶段认领的文件**（75 个）：
@@ -1418,10 +1425,10 @@
 - **阻断原因（推导得出）**：
   - 文件 .p1-baseline/verify-phase-map.mjs 同时属于 X/Z3/TT/G2/SE/SE4/SE5/SE6/NS0/V12/V13/V14/V15/V16/V17/V18/V19/OCB2——改动改在同一批代码里，撤不干净
   - ai/db-migration-failfast.mjs 被**生产代码** db.js（P5/Z3/L/Z6/TT/SE6/V13/V14）import——撤掉会打断线上路径
+  - ai/http/origin.mjs 被**生产代码** ai/quality-auditor/security.mjs（QA2）import——撤掉会打断线上路径
   - ai/http/origin.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V13/V14/V16/V19/AF/OCB2）import——撤掉会打断线上路径
   - ai/http/validation.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V13/V14/V16/V19/AF/OCB2）import——撤掉会打断线上路径
   - ai/provider-url.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V13/V14/V16/V19/AF/OCB2）import——撤掉会打断线上路径
-  - 文件 ai/story-state/temporal/analysis.mjs 同时属于 Z3/TT/V12——改动改在同一批代码里，撤不干净
 - **说明**：**目的**：按方案 §8 的顺序消除 P01–P16 的授权、原子性、启动与异步缺陷，并为每项修复建立可离线复现的断言（不依赖真实 LLM / 作者私有数据）。P14 只测量不改（结论见 docs/v1.2.0-p16-p14-decisions.md）；P17 按方案为 P3 非阻塞，本轮不做。**费用**：全部检查零计费。
 - **验收证据**：`.p1-baseline/test-1018-hardening.mjs`
 - **本阶段认领的文件**（24 个）：
@@ -1737,6 +1744,7 @@
 - **阻断原因（推导得出）**：
   - ai/editing/review-contract.mjs 被**生产代码** ai/quality-auditor/review-integrity.mjs（QA2）import——撤掉会打断线上路径
   - ai/editing/review-contract.mjs 被**生产代码** ai/quality-auditor/routes.mjs（QA2）import——撤掉会打断线上路径
+  - ai/editing/review-contract.mjs 被**生产代码** scripts/test-one-click-book-ai.mjs（OCB/OCB2）import——撤掉会打断线上路径
   - ai/editing/review-contract.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19/AF/OCB2）import——撤掉会打断线上路径
 - **说明**：**目的**：修复审稿 issue ID 与 structured finding ID 的断链。旧链路里 issues 被拍平成字符串，勾选只有数组下标身份（1/2/3），finding 是 R-0001；查不到就静默退回 legacy 空证据，多位置授权/逐字引用/验收条件全部丢失。修法：唯一实现 public/review-contract.js（浏览器经典脚本直接加载），ai/editing/review-contract.mjs 按 ESM 转出同一份；解析/展示/勾选/修稿计划全部按稳定 id；结构化报告映射不完整时 fail-closed（不发起付费修稿）；存量报告惰性迁移为 LEGACY 身份且 evidence_status=legacy_missing。**边界**：不改生成/修稿提示词、不动 confirmation-resolution 账本、不写正文、不新增计费调用。**费用**：全部离线断言零计费。
 - **验收证据**：`scripts/quality-auditor/verify-id-chain.mjs`、`docs/quality-auditor-id-chain.md`、`frontend-test.mjs`
@@ -1830,15 +1838,15 @@
 
 - **回滚方式**：只能整体回滚
 - **阻断原因（推导得出）**：
-  - 文件 ai/one-click-book/autopilot/commit.mjs 同时属于 OCB/AD——改动改在同一批代码里，撤不干净
-  - ai/one-click-book/autopilot/commit.mjs 被**生产代码** scripts/test-canon-boundary.mjs（CANON）import——撤掉会打断线上路径
-  - ai/one-click-book/autopilot/commit.mjs 被**生产代码** scripts/test-one-click-book-ai.mjs（OCB2）import——撤掉会打断线上路径
-  - ai/one-click-book/autopilot/commit.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19/AF/OCB2）import——撤掉会打断线上路径
-  - 文件 ai/one-click-book/autopilot/engine.mjs 同时属于 OCB/OCB2——改动改在同一批代码里，撤不干净
-  - ai/one-click-book/autopilot/engine.mjs 被**生产代码** ai/one-click-book/autopilot/service.mjs（OCB2）import——撤掉会打断线上路径
-- **说明**：**目的**：一次触发、可恢复、带门禁的成书流水线；增强层增加来源回指、章节契约、一致性账本、独立复审与证据链。**生成方式**：抽取式确定性组装（零模型调用、零计费），所以可离线复现；不新增事实。**AI 模式（autopilot）**：新增 `ai/one-click-book/autopilot/`、`public/one-click-book-view.js|css` 与两条离线套件；复用既有 `buildNovelContext` / `callAIStream` / 提案与章节版本原语，正文写入正式 SQLite 作品库；旧离线状态机、端点与审批 hash 不变。**回滚**：删 `ai/one-click-book/`、`book-project/`、`fixtures/ocb/`、`docs/one-click-book/` 与本组报告，再撤 `server.js` 的路由块与 `index.html` 的一行 script。**边界**：docx/epub 必出；pdf 视 Edge 能力（缺则 UNSUPPORTED，不伪造成功）；不自动发布。
+  - ai/editing/ocb-text-lint.mjs 被 .p1-baseline/test-ai-flavor.mjs（验收工具，AF）import——撤掉会让该工具失效
+  - ai/editing/ocb-text-lint.mjs 被**生产代码** ai/one-click-book/autopilot/engine.mjs（OCB2）import——撤掉会打断线上路径
+  - ai/editing/ocb-text-lint.mjs 被**生产代码** ai/one-click-book/autopilot/runtime-fix.mjs（OCB2）import——撤掉会打断线上路径
+  - ai/editing/ocb-text-lint.mjs 被**生产代码** scripts/test-one-click-book-ai.mjs（OCB2）import——撤掉会打断线上路径
+  - ai/one-click-book/autopilot/book-audit-repair.mjs 被**生产代码** ai/one-click-book/autopilot/service.mjs（OCB2）import——撤掉会打断线上路径
+  - ai/one-click-book/autopilot/book-audit.mjs 被**生产代码** ai/one-click-book/autopilot/engine.mjs（OCB2）import——撤掉会打断线上路径
+- **说明**：**目的**：一次触发、可恢复、带门禁的成书流水线；增强层增加来源回指、章节契约、一致性账本、独立复审与证据链。**生成方式**：抽取式确定性组装（零模型调用、零计费），所以可离线复现；不新增事实。**AI 模式（autopilot）**：新增 `ai/one-click-book/autopilot/`、`public/one-click-book-view.js|css` 与两条离线套件；复用既有 `buildNovelContext` / `callAIStream` / 提案与章节版本原语，正文写入正式 SQLite 作品库；旧离线状态机、端点与审批 hash 不变。**整书审读与章题规则（2026-12-21）**：新增 `export/chapter-headings.mjs`（F016 章题唯一化，MD/TXT/DOCX/EPUB/PDF 共用）与 `autopilot/book-audit.mjs`（可选整书一致性审读纯模块；默认关闭，关闭时 consent 形状/hash/估算不变），配 `scripts/test-one-click-book-export-headings.mjs`、`scripts/test-one-click-book-book-audit.mjs`；由 `engine/service/wizard/server` 接线。**时光秘境一键成书优化（2026-12-22，P0–P2）**：新增 `autopilot/gate-policy.mjs`（导出门禁纯函数：legacy≥3 阻断 + 逐章汇总 + 显式可审计 redline override）、`autopilot/fact-ledger.mjs` + `fact-ledger-store.mjs`（P0-1 结构化事实账本与 `ocb_fact_ledger` 表）、`autopilot/book-audit-repair.mjs`（作者确认后的局部修订闭环）、`ai/editing/ocb-text-lint.mjs`（OCB 共享正文 lint），配 `scripts/test-one-click-book-fact-ledger.mjs`、`scripts/test-one-click-book-book-audit-repair.mjs` 等；由 `engine/service/wizard/server/commit` 接线；host-contract 1.25.0 只增 `ocb_fact_ledger` 表。**回滚**：删 `ai/one-click-book/`、`book-project/`、`fixtures/ocb/`、`docs/one-click-book/` 与本组报告，再撤 `server.js` 的路由块与 `index.html` 的一行 script。**边界**：docx/epub 必出；pdf 视 Edge 能力（缺则 UNSUPPORTED，不伪造成功）；不自动发布。
 - **验收证据**：`docs/one-click-book/task-contract.json`、`docs/one-click-book/book-requirements.json`、`reports/quality-gates.json`、`reports/recovery-test.json`、`book-project/.job/evidence.json`、`book-project/manifest/deliverable-manifest.json`
-- **本阶段认领的文件**（199 个）：
+- **本阶段认领的文件**（212 个）：
   - `.dsh/baseline.json`
   - `.dsh/capability-smoke.json`
   - `.dsh/checkpoints/T-P2/baseline.json`
@@ -1924,9 +1932,16 @@
   - `.dsh/input-snapshot.json`
   - `.dsh/one-click-book-capability-report.md`
   - `.dsh/plugin-inventory.json`
+  - `ai/editing/ocb-text-lint.mjs`
   - `ai/one-click-book/attest.mjs`
+  - `ai/one-click-book/autopilot/book-audit-repair.mjs`
+  - `ai/one-click-book/autopilot/book-audit.mjs`
+  - `ai/one-click-book/autopilot/chapter-order.mjs`
   - `ai/one-click-book/autopilot/commit.mjs`
   - `ai/one-click-book/autopilot/engine.mjs`
+  - `ai/one-click-book/autopilot/fact-ledger-store.mjs`
+  - `ai/one-click-book/autopilot/fact-ledger.mjs`
+  - `ai/one-click-book/autopilot/gate-policy.mjs`
   - `ai/one-click-book/autopilot/preflight.mjs`
   - `ai/one-click-book/autopilot/pricing.mjs`
   - `ai/one-click-book/autopilot/provision.mjs`
@@ -1938,6 +1953,7 @@
   - `ai/one-click-book/books.mjs`
   - `ai/one-click-book/core.mjs`
   - `ai/one-click-book/egress.mjs`
+  - `ai/one-click-book/export/chapter-headings.mjs`
   - `ai/one-click-book/export/docx.mjs`
   - `ai/one-click-book/export/epub.mjs`
   - `ai/one-click-book/export/index.mjs`
@@ -2037,6 +2053,11 @@
   - `scripts/test-ocb-egress.mjs`
   - `scripts/test-one-click-book-ai-http.mjs`
   - `scripts/test-one-click-book-ai.mjs`
+  - `scripts/test-one-click-book-book-audit-repair.mjs`
+  - `scripts/test-one-click-book-book-audit.mjs`
+  - `scripts/test-one-click-book-export-headings.mjs`
+  - `scripts/test-one-click-book-fact-ledger.mjs`
+  - `scripts/test-one-click-book-wiring.mjs`
   - `scripts/test-one-click-book.mjs`
 
 ### AD · 2026-11-26 anti-drift：必达约束送达 + unknown 不通行 + 原子提交 + 严格质检
@@ -2104,12 +2125,12 @@
 
 - **回滚方式**：只能整体回滚
 - **阻断原因（推导得出）**：
+  - ai/editing/ai-flavor.mjs 被**生产代码** ai/one-click-book/autopilot/book-audit-repair.mjs（OCB）import——撤掉会打断线上路径
+  - ai/editing/ai-flavor.mjs 被**生产代码** ai/one-click-book/autopilot/engine.mjs（OCB/OCB2）import——撤掉会打断线上路径
+  - ai/editing/ai-flavor.mjs 被**生产代码** ai/one-click-book/autopilot/fact-ledger.mjs（OCB）import——撤掉会打断线上路径
+  - ai/editing/ai-flavor.mjs 被**生产代码** scripts/test-one-click-book-ai.mjs（OCB/OCB2）import——撤掉会打断线上路径
+  - ai/editing/ai-flavor.mjs 被**生产代码** scripts/test-one-click-book-fact-ledger.mjs（OCB）import——撤掉会打断线上路径
   - ai/editing/ai-flavor.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19/OCB2）import——撤掉会打断线上路径
-  - 文件 docs/CHANGELOG.md 同时属于 S/SE4/SE5/V14/V15/V16/V17/AF/OCB2——改动改在同一批代码里，撤不干净
-  - 文件 docs/host-contract.md 同时属于 Z2/Z3/L/Z6/TT/SE6/V16/AF——改动改在同一批代码里，撤不干净
-  - 文件 docs/host-contract.v1.json 同时属于 Z2/Z3/L/Z6/TT/SE6/V16/AF——改动改在同一批代码里，撤不干净
-  - 文件 harness-plugins/novel-writing/ENGINE.md 同时属于 P0/Z1/Z3/L/Z6/AF——改动改在同一批代码里，撤不干净
-  - 文件 harness-plugins/novel-writing/NATIVE_PLUGIN_GUIDE.md 同时属于 P0/L/Z6/AF——改动改在同一批代码里，撤不干净
 - **说明**：**目的**：给小说工坊内置 DSH 插件加一条「检测 → 只改确认的问题 → 复核」的 AI 味闭环。**新模块**：`ai/editing/ai-flavor.mjs`（纯函数：语义复核清单挂回 `ai/writing/policy.mjs` 的 WRITING_RULES.id；红线/诊断前后对照；数字/编号锁；结构测量差值）。**只读边界**：`POST /api/novel/ai_flavor` 确定性、零模型调用、不写库、不建审批；abilities 只读作者现有 selection；正文写回仍走作者审批 + `novel_chapter_save`。**兼容**：默认生成路径、既有端点/工具语义、上下文层/预算/表结构均不变；插件版本 0.17.0→0.18.0（三处同步），工具 27→28、端点声明 76→77，契约 1.23.0→1.24.0 附加式。**回滚**：删 `ai/editing/ai-flavor.mjs` 与 `.p1-baseline/test-ai-flavor.mjs`，撤 `server.js` 的 import 与 ai_flavor 路由块、`harness-plugins/novel-writing/` 的 novel_ai_flavor 注册/能力表/清单/人设改动、契约与 CHANGELOG/测试计数改动，再跑 `node .p1-baseline/verify-phase-map.mjs --write` 重生成阶段映射。
 - **验收证据**：`ai/editing/ai-flavor.mjs`、`.p1-baseline/test-ai-flavor.mjs`
 - **本阶段认领的文件**（25 个）：
@@ -2148,10 +2169,10 @@
   - ai/one-click-book/autopilot/engine.mjs 被**生产代码** ai/one-click-book/autopilot/service.mjs（OCB）import——撤掉会打断线上路径
   - ai/one-click-book/autopilot/engine.mjs 被**生产代码** scripts/test-canon-boundary.mjs（CANON）import——撤掉会打断线上路径
   - ai/one-click-book/autopilot/engine.mjs 被**生产代码** scripts/test-one-click-book-ai.mjs（OCB）import——撤掉会打断线上路径
-  - ai/one-click-book/autopilot/engine.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19/AF）import——撤掉会打断线上路径
+  - ai/one-click-book/autopilot/engine.mjs 被**生产代码** scripts/test-review-ns007-restore-fence.mjs（REVIEW-1225）import——撤掉会打断线上路径
 - **说明**：**目的**：修掉两处静默/摆烂——状态提案额度按目标字数算导致事故章 15 条被 14 条上限卡死，以及门禁 minor 只展示不修/状态提案超限直接 BLOCKED。**新增模块**：`ai/one-click-book/autopilot/runtime-fix.mjs`（零依赖纯函数：DSH 正文修复/提案纠正提示词、`parseDshRepairResult` 信封与字段白名单严格解析、`parseProposalCorrectionOutput` covers 不重不漏校验、sha256 幂等指纹）。**引擎**：提案额度按 max(目标字数, 实际正文) 计算（10–20 条；memory 4000/summary 500/note 300 同源，宿主体去掉 slice(0,8)/(500)/(300)/(4000) 改抛错）；`STATE_PROPOSAL_TOO_LARGE` 一轮有界纠正（DSH 优先、模型回退、仍超限保持阻塞不裁剪）；门禁问题三分（阻断/建议/不可改写），阻断修复 DSH 优先、模型回退共享一轮 `repairs_used`，建议修复每章一次且变差回滚原稿与旧 `draft_id`，COMMIT detail 落 `auto_fix`/`quality_exception`/`style_exception_codes`。**运行时 DSH 通道**：`server.js` 新增 `ocbAutopilotCallDshRepair`（隔离只读 patch 禁用 tool-fs/tool-fs-search/tool-bash/openviking-memory-runtime/novel-quality-auditor + 只读 persona，临时空 cwd，并发槽满 `HARNESS_BUSY` 同轮回退模型，不设 `PROPOSE_MODE`，不写库，usage 未知按 `run.model||deepseek-flash` 估算记 `usage_available=0`，`NOVELSTUDIO_OCB_DSH_REPAIR=0` 关闭）；`harness.js` 增加 `profile`/`cwd`/`taskPatch` 校验与单一 `--patch` 合并。**服务/预估/前端**：`retryRun` 重置当前章修复与纠正计数；`estimateRun` propose 开启时 max 调用数每章 +1、max 费用加一次提案形态并提示 DSH 费用未知；preview 章节项带 `auto_fix/quality_exception/style_exception_codes`；`runDetail.auto_fix_log` 白名单摘要（不含 prompt/正文/密钥）；界面补质量门禁四态与阻塞、状态提案行、失败提示、自动修复记录、完成页状态与旧运行兼容。**文档/CI**：`docs/one-click-book/ai-mode.md`、`docs/one-click-book/anti-drift.md` 同步行为与已知限制；`scripts/ci-offline-checks.mjs` 登记 `scripts/test-one-click-book-runtime-fix.mjs`。**回滚**：删除 `runtime-fix.mjs` 与 `scripts/test-one-click-book-runtime-fix.mjs`，撤销 engine/harness/server/service/wizard/前端/测试/文档的本轮改动（本轮无 schema 变更；本轮之前已有的未提交改动不要一起清掉，按 `.dsh/evidence/ocb-autofix-20261217-143229/` 的 T1 备份逐文件恢复），再跑 `node .p1-baseline/verify-phase-map.mjs --write` 重生成阶段映射。
 - **验收证据**：`ai/one-click-book/autopilot/runtime-fix.mjs`、`scripts/test-one-click-book-runtime-fix.mjs`、`docs/one-click-book/ai-mode.md`、`docs/one-click-book/anti-drift.md`
-- **本阶段认领的文件**（17 个）：
+- **本阶段认领的文件**（19 个）：
   - `.p1-baseline/verify-phase-map.mjs`
   - `ai/one-click-book/autopilot/engine.mjs`
   - `ai/one-click-book/autopilot/runtime-fix.mjs`
@@ -2169,6 +2190,8 @@
   - `scripts/test-one-click-book-ai.mjs`
   - `scripts/test-one-click-book-runtime-fix.mjs`
   - `server.js`
+  - `一键成书修复闭环改造方案.md`
+  - `优化方案.md`
 
 ### CANON · 2026-12-19 题材内自由发挥 + 设定/伏笔自动入典 + 网文手感 + 来源红线
 
@@ -2176,10 +2199,10 @@
 - **阻断原因（推导得出）**：
   - ai/canon/changes.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19/AF/OCB2）import——撤掉会打断线上路径
   - ai/canon/schema.mjs 被**生产代码** db.js（P5/Z3/L/Z6/TT/SE6/V12/V13/V14）import——撤掉会打断线上路径
+  - ai/canon/schema.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19/AF/OCB2）import——撤掉会打断线上路径
   - ai/canon/store.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19/AF/OCB2）import——撤掉会打断线上路径
+  - ai/editing/ai-flavor-formats.mjs 被**生产代码** scripts/test-one-click-book-export-headings.mjs（OCB）import——撤掉会打断线上路径
   - ai/editing/ai-flavor-formats.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19/AF/OCB2）import——撤掉会打断线上路径
-  - ai/editing/redline-catalog.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19/AF/OCB2）import——撤掉会打断线上路径
-  - ai/editing/regex-safety.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19/AF/OCB2）import——撤掉会打断线上路径
 - **说明**：**目的**：① 题材契约（唯一内容硬门禁）与统一设定变更集（角色/关系/知识/世界观/词条/剧情线/伏笔/事件/记忆的增删改、归档、回滚）；② 手动 AI 写作：成文前设定判断 → 成文 → 成文后提取 → 设定修改审阅面板（接受/编辑/拒绝并记录反馈）→ 按作者修改重生成 → 采纳时与正文同事务入账；③ 一键成书：题材内全权修改设定并自动入账，蓝图/提案携带 `canon_changes`，随章节原子提交，下一章可见；④ 网文手感/多线织入/自埋伏笔纯模块（有功能的闲笔、玩梗、腹黑、支线触点，不设配额）；⑤ 全网检索取证的红线目录（36 来源 / 130 条 sourced 规则，来源台账可回查）+ `format` 扫描 + 旧库只追加迁移 + sourced 只做建议级（legacy 命中门槛不变）。**回滚**：删新增目录/文件与 5 个新测试脚本；撤 `db.js` 末尾新增迁移与新表、`server.js` 的 genre/canon/redline 接线段、`public/app.js` 的设定判断/审阅/红线 UI 段、`ai/one-click-book/autopilot/` 的 canon 接线段、策略与提示词改动；用户原有未提交改动按基线快照（仓库外 `C:\Users\a1941\Desktop\DeepSeek\novel-studio-baseline-20261219\`）逐文件核对恢复；再跑 `node .p1-baseline/verify-phase-map.mjs --write` 重生成阶段映射。
 - **验收证据**：`ai/genre/contract.mjs`、`ai/canon/store.mjs`、`ai/narrative/index.mjs`、`ai/editing/redline-catalog.mjs`、`docs/ai-flavor-redline-sources.md`、`scripts/test-canon-boundary.mjs`
 - **本阶段认领的文件**（20 个）：
@@ -2204,9 +2227,40 @@
   - `scripts/test-narrative-core.mjs`
   - `scripts/test-redline-scan.mjs`
 
+### REVIEW-1225 · 2026-12-25 审查报告最终版整改（NS-001～NS-047）的新增文件与回归脚本认领
+
+- **回滚方式**：只能整体回滚
+- **阻断原因（推导得出）**：
+  - ai/http/agent-channel.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19/AF/OCB2）import——撤掉会打断线上路径
+  - ai/http/ai-transport.mjs 被**生产代码** server.js（P2/P3/P4/P5/Z2/Z3/PI/L/Z6/TT/SE5/SE6/V12/V13/V14/V16/V19/AF/OCB2）import——撤掉会打断线上路径
+- **说明**：**目的**：认领 2026-12-25 按《Novel Studio 代码审查与真实测试报告 · 最终版》完成的整改新增文件、此前两份审查报告与全部离线回归脚本。业务代码改动落在各既有阶段共同认领的文件（server.js / db.js / public/app.js / ai/** 等），本阶段只补齐新增文件归属，不改变这些文件的回滚边界。**回滚**：删除本阶段新增的测试脚本/新模块/报告并撤销对应代码改动；因新模块被生产代码 import，按依赖推导不能单独回滚，需与相关共享文件一起整体回滚。
+- **验收证据**：`scripts/test-review-p0-independent.mjs`、`scripts/test-review-api-independent.mjs`、`scripts/test-review-api-hardening.mjs`、`scripts/test-review-api-stream.mjs`、`scripts/test-review-core-data.mjs`、`scripts/test-review-story-quality.mjs`、`scripts/test-review-format-import-export.mjs`、`scripts/test-review-format-pdf.mjs`、`scripts/test-review-format-gates.mjs`、`scripts/test-review-ocb-core.mjs`、`scripts/test-review-ocb-http.mjs`、`scripts/test-review-ocb-harness.mjs`、`scripts/test-review-ocb-review-batch.mjs`、`scripts/test-review-ns007-restore-fence.mjs`、`public/theme-boot.js`
+- **本阶段认领的文件**（20 个）：
+  - `ai/http/agent-channel.mjs`
+  - `ai/http/ai-transport.mjs`
+  - `public/theme-boot.js`
+  - `reports/code-review-2026-12-22.md`
+  - `reports/code-review-2026-12-23-round2.md`
+  - `reports/review-remediation-2026-12-25.md`
+  - `scripts/test-review-api-hardening.mjs`
+  - `scripts/test-review-api-independent.mjs`
+  - `scripts/test-review-api-stream.mjs`
+  - `scripts/test-review-core-data.mjs`
+  - `scripts/test-review-format-gates.mjs`
+  - `scripts/test-review-format-import-export.mjs`
+  - `scripts/test-review-format-pdf.mjs`
+  - `scripts/test-review-ns007-restore-fence.mjs`
+  - `scripts/test-review-ocb-core.mjs`
+  - `scripts/test-review-ocb-harness.mjs`
+  - `scripts/test-review-ocb-http.mjs`
+  - `scripts/test-review-ocb-review-batch.mjs`
+  - `scripts/test-review-p0-independent.mjs`
+  - `scripts/test-review-story-quality.mjs`
+
 ## 三、归属核对
 
-- 真实改动集：**1045** 个文件
-- 未被任何阶段认领：**0** 个
+- 真实改动集：**1082** 个文件
+- 未被任何阶段认领：**1** 个
 
-✓ 全部改动都有归属。
+⚠️ 以下改动没有归属——没人能说清怎么回滚它们：
+  - `OpenViking长期记忆改造方案.md`

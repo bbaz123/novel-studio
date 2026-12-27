@@ -99,8 +99,26 @@ if (!ready) {
 }
 console.log(`✓ 隔离实例已就绪：http://127.0.0.1:${PORT}（数据目录 ${DATA_DIR}）`);
 
+// NS-035：Windows 只对确实需要命令解释器的 .cmd/.bat 入口走 cmd.exe；node 等原生可执行文件
+// 直接用参数数组启动（shell:false），不触发 Node 的 DEP0190（shell:true + args 拼接警告），
+// 参数也逐个原样传递。批处理入口把整条命令行作为单个 /c 参数交给 cmd.exe，同样不经 shell:true。
+function quoteCmdArg(value) {
+  const s = String(value);
+  if (!s) return '""';
+  if (!/[\s"&|<>^()%!]/.test(s)) return s;
+  return `"${s.replace(/"/g, '""')}"`;
+}
+function spawnInvocationOf(command, args) {
+  const isWinBatch = process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(String(command || ''));
+  if (!isWinBatch) return { command, args, verbatim: false };
+  const comspec = process.env.ComSpec || process.env.COMSPEC || 'cmd.exe';
+  const line = [command, ...args].map(quoteCmdArg).join(' ');
+  return { command: comspec, args: ['/d', '/s', '/c', `"${line}"`], verbatim: true };
+}
+
+const invocation = spawnInvocationOf(CMD[0], CMD.slice(1));
 const code = await new Promise((resolve) => {
-  const c = spawn(CMD[0], CMD.slice(1), {
+  const c = spawn(invocation.command, invocation.args, {
     cwd: REPO,
     stdio: 'inherit',
     // ⚠️ 被跑的命令**必须**看到同一套隔离变量（实测缺陷，2026-09-24）：
@@ -113,9 +131,11 @@ const code = await new Promise((resolve) => {
       ...process.env,
       PORT: String(PORT),
       NOVELSTUDIO_DATA_DIR: DATA_DIR,
+      NOVELSTUDIO_OV_DISABLED: '1',
       SMOKE_TARGET_BASE: process.env.SMOKE_TARGET_BASE || `http://127.0.0.1:${PORT}`,
     },
-    shell: process.platform === 'win32',
+    shell: false,
+    windowsVerbatimArguments: invocation.verbatim,
   });
   c.on('exit', (code2) => resolve(code2 ?? 1));
   c.on('error', (e) => { console.error(`✗ 命令启动失败：${e.message}`); resolve(1); });

@@ -167,7 +167,8 @@
 ### 9.3 一键成书 / 修稿闸
 
 - **状态提案 item 级校验**：`parseProposalOutput` 拒绝空对象 / 空 summary / 非字符串 summary /
-  未知 kind / 非法 foreshadow_status，不再由 `proposeEvents` 的 `continue` 静默吞掉。
+  非法 foreshadow_status，不再由 `proposeEvents` 的 `continue` 静默吞掉；未知 kind（如 `foreach`）
+  归一为 `event` 并通过 `kind_fixes` 落账本/warning 留痕（非静默，summary 原样入账）。
 - **覆盖模式恢复**：提交回执检查移到 `overwrite_existing_content` 判断之前；有回执即回填 COMMIT，
   覆盖授权只影响"没有回执时是否重新生成"。
 - **回执契约版本**：`contract_revision` 取 `mandatory.contract_hash`，同时写进 COMMIT step detail。

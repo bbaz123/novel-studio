@@ -832,6 +832,11 @@ const fetchStub = async (url, opts = {}) => {
   else if (u.includes('/api/debug/ops')) json = { ok: true, ops: [], tools: [], summary: {} };
   else if (u.includes('/api/debug/sessions')) json = { ok: true, sessions: [{ file: 'trace-a.jsonl', size: 1024, mtime: '2026-09-14T10:00:00.000Z', current: true }] };
   // 作品数据（编辑规则卡用例需要最小作品状态；其余用例不受影响：返回空集合）
+  // NS-030：书架统计轻量投影（不含任何章节正文）
+  else if (u.includes('/api/works/meta')) {
+    const ids = ((u.match(/[?&]ids=([\d,]+)/) || [])[1] || '').split(',').map((x) => Number(x)).filter((n) => Number.isInteger(n) && n > 0);
+    json = { ok: true, items: ids.map((id) => ({ work_id: id, chapters: 2, words: 120, recent_id: id * 10 + 2, recent_title: '第二章', recent_updated_at: '2026-01-01T00:00:00Z', revision: 'rev-' + id })) };
+  }
   else if (/\/api\/works\/\d+/.test(u)) json = { id: Number(u.match(/\/api\/works\/(\d+)/)[1]), title: '编辑规则测试书', description: '', author_note: '' };
   else if (/\/(volumes|plotlines|chapters|categories|terms|characters|relations|plotline_characters|world_entries)\?work_id=/.test(u)) json = [];
   else if (u.includes('/api/works')) json = [];
@@ -927,6 +932,10 @@ globalThis.__probe = {
   state, openLastReview, htmlNodeToText, editorPlainText, diffParagraphs,
   saveChapterSnapshot, resolveEditorConflict, flushSave, flushEditorSaves, scheduleSave,
   writeChapterBody, editorSnapIsBlank, readableCharCount, recoveryBarHtml, knownChapterBodyChars, clearChapterBodyExplicit, restoreLastSavedVersion, refreshChapterRecovery,
+  renderEditorSaveStatus, captureActiveEditorSnapshot, pendingEditorSnapshotFor, retryUnsavedEditorSaves, autoResolveEditorConflictSnapshot,
+  exportSavedDownload, pendingExportChapters, loadWorksMeta, loadWorkMeta, renderWorks, editorDraftHtmlFor, hasUnsavedEditorWork,
+  unsavedEditorWorkLabel, unsavedEditorWorkChapterId, localDraftForChapter, restoreLocalDraftForChapter, discardLocalDraftForChapter,
+  discardPendingEditorWorkFor, applyEditorSaveSuccess, shouldWarnBeforeUnload,
   adoptEditorContentImpl,
   settleOldContentBeforeOverwrite, reportLegacyGuardFailures, pendingEditorSnapshotFor, discardPendingEditorWorkFor, discardSupersededEditorWorkFor,
   proposalRefOf, collectCheckedProposalRefs, proposalIdsOfRefs,
@@ -8371,7 +8380,7 @@ P.traceStopStream();
     progress: { percent: 30, chapters_done: 3, chapters_total: 10, current_step: '第 4 章：生成正文', cost: {} },
     usage: {}, can: { pause: true, resume: false, cancel: true, retry: false },
     latest_seq: 500,
-    events: [{ seq: 500, type: 'stage', status: 'RUNNING', stage: 'PROSE_GENERATION', chapter_id: 203, chapters_done: 3, percent: 30, step: '第 4 章：生成正文', created_at: '' }],
+    events: [{ seq: 500, type: 'stage', status: 'RUNNING', stage: 'CONTINUITY_CHECK', chapter_id: 203, chapters_done: 3, percent: 30, step: '第 4 章：生成正文', created_at: '2026-12-20T16:30:06.045Z', payload: { message: '第 4 章：连续性通过' } }],
   };
   const viewCtx = vm.createContext({
     window: null,
@@ -8397,6 +8406,9 @@ P.traceStopStream();
   check('AD-P28 恢复/重试的 SSE 用服务端 latest_seq 续传（不从第 1 章的历史事件重放）',
     sse.length === 1 && /last_event_id=500/.test(sse[0].url),
     sse[0] && sse[0].url);
+  check('AD-P28b GET 详情事件（message 在 payload 里）在事件日志显示消息文本，不只显示 stage 名',
+    String(rootStub.innerHTML).includes('第 4 章：连续性通过'),
+    '事件日志未渲染 payload.message');
   // 旧事件（seq 小于游标，且是第 1 章的）绝不能把进度拨回去
   sse[0].onmessage({ data: JSON.stringify({ seq: 300, type: 'delta', status: 'RUNNING', stage: 'PROSE_GENERATION', chapter_id: 201, chapters_done: 1, chapters_total: 10, percent: 10, step: '第 1 章：生成正文' }) });
   check('AD-P29 重放里的旧事件被忽略：当前章/已完成章数/进度不倒退到第 1 章',
@@ -8406,6 +8418,10 @@ P.traceStopStream();
   check('AD-P30 新事件正常推进（seq 501 当前章 204 / 40%）',
     view._state.run.current_chapter_id === 204 && view._state.detail.progress.percent === 40,
     JSON.stringify({ ch: view._state.run.current_chapter_id, pct: view._state.detail.progress.percent }));
+  sse[0].onmessage({ data: JSON.stringify({ seq: 502, type: 'stage', status: 'RUNNING', stage: 'CONTINUITY_CHECK', chapter_id: 204, chapters_done: 4, percent: 40, message: '第 4 章：连续性通过', created_at: '2026-12-20T16:30:06.045Z' }) });
+  check('AD-P30b SSE 事件保留服务端 created_at（不用浏览器接收时刻冒充事件时间）',
+    view._state.events[0].created_at === '2026-12-20T16:30:06.045Z' && view._state.events[0].message === '第 4 章：连续性通过',
+    JSON.stringify({ at: view._state.events[0].created_at, msg: view._state.events[0].message }));
   try { view.destroy(); } catch { /* 桩里没有可清理的定时器 */ }
 }
 
@@ -9083,6 +9099,1740 @@ P.traceStopStream();
         && String((view._state.notice && view._state.notice.text) || '').includes('已取消该运行'),
       JSON.stringify({ calls: calls.slice(-4), screen: view._state.screen, removedKeys, notice: view._state.notice }))
     try { view.destroy() } catch { /* 桩里没有可清理的定时器 */ }
+  }
+}
+
+// ==================== T4：整书一致性审读完成页 + 向导开关（任务书 §C / §五.4） ====================
+/**
+ * 真实渲染 public/one-click-book-view.js（vm + 最小 DOM 桩 + fetch 桩；零付费、零真实服务），
+ * 断言写进 DOM 的文案与真实请求：
+ * - 五态（not_requested / done / failed / skipped / stale）如实显示，绝不出现「通过」误导；
+ * - 阻断项显示两侧章节引文与 why、理由输入（去空白 2–500 字）与「作者已知并保留」；
+ * - 理由门槛：空 / <2 字 / >500 字不提交、不发 ack 请求；≥2 字提交并刷新 UI；重复确认不重复 POST；
+ * - 非阻断提示级（minor / hypothesis）集中显示、不挡导出；
+ * - 导出 409 两种 code（EXPORT_AUTHOR_DECISION_REQUIRED / EXPORT_BOOK_AUDIT_STALE）带 detail 的可读展示；
+ * - 导出区说明包含审读阻断确认；向导开关默认关、提交显式布尔 book_audit_enabled（勾选 true / 取消 false）。
+ */
+{
+  const viewSrcT4 = fs.readFileSync(path.join(repoRoot, 'public', 'one-click-book-view.js'), 'utf8');
+  const jsonOkT4 = (data) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
+  const jsonErrT4 = (status, data) => ({ ok: false, status, text: async () => JSON.stringify(data) });
+  const makeCtxT4 = () => {
+    const ctx = vm.createContext({
+      window: null,
+      document: {
+        querySelector: () => null, querySelectorAll: () => [],
+        addEventListener() {}, createElement: () => ({ style: {}, appendChild() {}, setAttribute() {} }),
+      },
+      localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      fetch: async () => jsonOkT4({}),
+      AbortSignal: { timeout: () => undefined },
+      console, setTimeout, clearTimeout, setInterval, clearInterval,
+    });
+    ctx.window = ctx;
+    new vm.Script(viewSrcT4, { filename: 'one-click-book-view.js' }).runInContext(ctx, { timeout: 10000 });
+    return ctx;
+  };
+  const auditCardT4 = (html) => {
+    const s = String(html);
+    const at = s.indexOf('id="ocbv-book-audit"');
+    if (at < 0) return '';
+    const start = s.lastIndexOf('<section', at);
+    const end = s.indexOf('</section>', at);
+    const from = start < 0 ? at : start;
+    return end > at ? s.slice(from, end) : s.slice(from, from + 5000);
+  };
+  const exportCardT4 = (html) => {
+    const s = String(html);
+    const at = s.indexOf('id="ocbv-export-card"');
+    if (at < 0) return '';
+    const start = s.lastIndexOf('<section', at);
+    const end = s.indexOf('</section>', at);
+    const from = start < 0 ? at : start;
+    return end > at ? s.slice(from, end) : s.slice(from, from + 5000);
+  };
+  const topNoticeT4 = (html) => {
+    const m = /<div class="ocbv-notice [a-z]+">([\s\S]*?)<\/div>/.exec(String(html));
+    return m ? m[1] : '';
+  };
+  // 冻结 DTO 的 book_audit 视图样本（requested/status/summary/audit_hash/content_hash/findings/
+  // dropped_count/truncated/counts）。counts 默认按 findings 计算，可被 over.counts 覆盖。
+  const baseAuditT4 = (over = {}) => {
+    const findings = over.findings || [];
+    // v2 阻断公式：(confirmed || action==='author_decide') && (blocker|major)
+    const blocking = findings.filter((f) => f.blocking === true || ((f.confirmed === true || f.action === 'author_decide') && (f.severity === 'blocker' || f.severity === 'major')));
+    const counts = {
+      blocker: findings.filter((f) => f.severity === 'blocker').length,
+      major: findings.filter((f) => f.severity === 'major').length,
+      minor: findings.filter((f) => f.severity === 'minor').length,
+      total: findings.length,
+      blocking: blocking.length,
+      acknowledged: blocking.filter((f) => f.acknowledged === true).length,
+      unacknowledged_blockers: blocking.filter((f) => f.acknowledged !== true).length,
+      ...(over.counts || {}),
+    };
+    return {
+      requested: over.requested === undefined ? true : over.requested,
+      status: over.status || 'done',
+      summary: over.summary === undefined ? '整书审读摘要：三楔账、拓扑、名字字数等跨章冲突' : over.summary,
+      audit_hash: over.audit_hash || 'audit-hash-1',
+      content_hash: over.content_hash || 'content-hash-1',
+      ...(over.model_verdict !== undefined ? { model_verdict: over.model_verdict } : {}),
+      ...(over.issue_without_findings === true ? { issue_without_findings: true } : {}),
+      findings,
+      dropped_count: over.dropped_count || 0,
+      truncated: over.truncated === true,
+      counts,
+    };
+  };
+  const blockingFindingT4 = (over = {}) => ({
+    id: 'BA-1', severity: 'blocker', confidence: 'confirmed', topic: '三楔账错位',
+    summary: '第五章拔出的顶梁楔在第七、八章又被写成未动的第三根',
+    why: '同一根楔子不可能既被带走又仍嵌在顶梁上',
+    evidence: [
+      { chapter_id: 501, chapter_index: 4, chapter_title: '第四章 粮道', quote: '底下、侧面、顶梁各一根' },
+      { chapter_id: 505, chapter_index: 5, chapter_title: '第五章 三楔', quote: '顶梁楔整根脱出' },
+    ],
+    blocking: true, confirmed: true, acknowledged: false, ack_note: '', acknowledged_at: '',
+    ...over,
+  });
+  // 完成页 harness：localStorage 记着 run_id → boot 拉 /runs/:id（含 book_audit）与 /preview → 进完成页。
+  const makeCompleteHarnessT4 = async (opts = {}) => {
+    const runId = opts.runId || 'run-t4-audit';
+    const calls = [];
+    const els = {};
+    const listeners = { click: new Set(), input: new Set() };
+    const state = {
+      detail: {
+        ok: true,
+        run: {
+          run_id: runId, status: opts.runStatus || 'EXPORT_READY', stage: 'EXPORT_READY', work_id: 57,
+          chapters_total: 1, chapters_done: 1, updated_at: new Date().toISOString(), ...(opts.run || {}),
+        },
+        progress: { percent: 100, chapters_done: 1, chapters_total: 1, current_step: '', cost: {} },
+        usage: {}, can: { pause: false, resume: false, cancel: true, retry: false, export: true },
+        latest_seq: 0, events: [], steps: [], decisions: [],
+        ...(opts.storyStateSummary !== undefined ? { story_state_summary: opts.storyStateSummary } : {}),
+        ...(opts.factLedgerSummary !== undefined ? { fact_ledger_summary: opts.factLedgerSummary } : {}),
+        ...(opts.detailExtra || {}),
+        ...(opts.bookAudit !== undefined ? { book_audit: opts.bookAudit } : {}),
+      },
+      preview: {
+        ok: true, run_id: runId, work_id: 57, title: '测试作品', status: opts.runStatus || 'EXPORT_READY',
+        chapters: opts.chapters || [{
+          chapter_id: 521, index: 1, title: '第 1 章', status: 'COMMITTED', is_formal: true, chars: 1900, content: '正文', issues: [],
+          auto_fix: null, quality_exception: '', style_exception_codes: [],
+        }],
+        volumes: [{ volume_id: 1, title: '卷一', chapters: [521] }],
+        summary: { chapters_total: 1, committed: 1, draft_only: 0, skipped: 0, pending: 0, chars: 1900 },
+        formal_notice: '只有 status=COMMITTED 的章节是正式交付内容。',
+      },
+    };
+    const ctx = makeCtxT4();
+    ctx.localStorage.getItem = (key) => (key === 'ns_ocb_run_id' ? runId : null);
+    ctx.fetch = async (url, init = {}) => {
+      const u = String(url);
+      const method = String((init && init.method) || 'GET').toUpperCase();
+      let body = null;
+      try { body = init && init.body ? JSON.parse(init.body) : null; } catch (_) { body = null; }
+      calls.push({ method, url: u, body });
+      if (u.endsWith('/work-options')) return jsonOkT4({ works: [], configs: [] });
+      if (u.endsWith(`/runs/${runId}/preview`)) return jsonOkT4(state.preview);
+      if (u.endsWith(`/runs/${runId}/book-audit/ack`) && method === 'POST') {
+        if (opts.ackError) {
+          if (opts.ackError.refreshedDetail) state.detail = opts.ackError.refreshedDetail;
+          const ae = opts.ackError;
+          return jsonErrT4(ae.status || 400, { error: ae.error || '确认被拒', code: ae.code, ...(ae.detail ? { detail: ae.detail } : {}) });
+        }
+        if (opts.ackResponse) return jsonOkT4(opts.ackResponse(body, state));
+        const ba = state.detail.book_audit ? JSON.parse(JSON.stringify(state.detail.book_audit)) : null;
+        const f = ba && Array.isArray(ba.findings) ? ba.findings.find((x) => String(x.id) === String(body && body.finding_id)) : null;
+        if (f) {
+          f.acknowledged = true;
+          f.ack_note = String((body && body.note) || '').trim();
+          f.acknowledged_at = '2026-12-21T07:00:00.000Z';
+        }
+        if (ba) {
+          const bl = (ba.findings || []).filter((x) => x.blocking === true || ((x.confirmed === true || x.action === 'author_decide') && (x.severity === 'blocker' || x.severity === 'major')));
+          ba.counts = {
+            ...(ba.counts || {}),
+            acknowledged: bl.filter((x) => x.acknowledged === true).length,
+            unacknowledged_blockers: bl.filter((x) => x.acknowledged !== true).length,
+          };
+        }
+        state.detail = { ...state.detail, book_audit: ba };
+        return jsonOkT4({
+          ok: true, finding_id: body && body.finding_id,
+          ack_note: String((body && body.note) || '').trim(),
+          acknowledged_at: '2026-12-21T07:00:00.000Z', book_audit: ba,
+        });
+      }
+      if (u.endsWith(`/runs/${runId}/book-audit/decision`) && method === 'POST') {
+        if (opts.decisionError) {
+          const de = typeof opts.decisionError === 'function' ? opts.decisionError(body, state) : opts.decisionError;
+          if (de) {
+            if (de.refreshedDetail) state.detail = de.refreshedDetail;
+            return jsonErrT4(de.status || 400, { error: de.error || '作者决定被拒', code: de.code, ...(de.detail ? { detail: de.detail } : {}) });
+          }
+        }
+        if (opts.decisionResponse) return jsonOkT4(opts.decisionResponse(body, state));
+        const ba = state.detail.book_audit ? JSON.parse(JSON.stringify(state.detail.book_audit)) : baseAuditT4({ findings: [] });
+        const f = Array.isArray(ba.findings) ? ba.findings.find((x) => String(x.id) === String(body && body.finding_id)) : null;
+        if (!f) return jsonErrT4(404, { error: '审读发现不存在', code: 'BOOK_AUDIT_FINDING_NOT_FOUND' });
+        f.decision = {
+          decision: String(body && body.decision || ''),
+          ...(body && body.option_id ? { option_id: String(body.option_id) } : {}),
+          note: String((body && body.note) || '').trim(),
+          at: '2026-12-21T08:00:00.000Z',
+        };
+        state.detail = { ...state.detail, book_audit: ba };
+        return jsonOkT4({ ok: true, finding_id: body && body.finding_id, decision: f.decision, book_audit: ba });
+      }
+      if (u.endsWith(`/runs/${runId}/book-audit/repair`) && method === 'POST') {
+        if (opts.repairError) {
+          const re = typeof opts.repairError === 'function' ? opts.repairError(body, state) : opts.repairError;
+          if (re) {
+            if (re.refreshedDetail) state.detail = re.refreshedDetail;
+            if (re.refreshedPreview) state.preview = re.refreshedPreview;
+            return jsonErrT4(re.status || 422, { error: re.error || '局部修订被拒', code: re.code, ...(re.detail ? { detail: re.detail } : {}) });
+          }
+        }
+        if (body && body.plan === true) {
+          if (opts.repairPlanResponse) return jsonOkT4(opts.repairPlanResponse(body, state));
+          const f = state.detail.book_audit && Array.isArray(state.detail.book_audit.findings)
+            ? state.detail.book_audit.findings.find((x) => String(x.id) === String(body.finding_id)) : null;
+          const ev = f && Array.isArray(f.evidence) ? f.evidence.find((e) => Number(e.chapter_id) === Number(body.chapter_id)) : null;
+          const spec = Array.isArray(body.patches) ? body.patches[0] : {};
+          const payload = {
+            schema_version: 2,
+            snapshot_id: `${Number(body.chapter_id)}@sha256:preview`,
+            base_hash: 'sha256:preview-base',
+            patches: [{
+              patch_id: `p-${body.finding_id}-1`, group_id: `g-${body.finding_id}-1`, issue_ids: [String(body.finding_id)],
+              span_id: `ba-${body.finding_id}-t1`, op: spec.op === 'delete' ? 'delete' : 'replace',
+              original: String(spec.original || (ev && ev.quote) || ''),
+              replacement: spec.op === 'delete' ? '' : String(spec.replacement || ''),
+              reason: '作者确认局部修订',
+            }],
+          };
+          return jsonOkT4({
+            ok: true, plan: true, finding_id: body.finding_id, chapter_id: body.chapter_id, payload,
+            updated_text: '修订后的正文预览（尚未写库）',
+            gates: { numbers: { ok: true, preserved: true }, must_keep: { ok: true }, do_not_add: { ok: true }, safety: { ok: true, verified: true } },
+            before_sha256: 'before-sha-1', after_sha256: 'after-sha-1',
+            receipt: { protocol_version: 2, kind: 'BOOK_AUDIT_REPAIR', stored_sha256: 'stored-sha-1' },
+          });
+        }
+        if (opts.repairApplyResponse) return jsonOkT4(opts.repairApplyResponse(body, state));
+        const ba = state.detail.book_audit ? JSON.parse(JSON.stringify(state.detail.book_audit)) : {};
+        ba.status = 'stale';
+        ba.summary = '局部修订后正文已变化（审读过期）';
+        state.detail = { ...state.detail, book_audit: ba };
+        if (opts.previewAfterRepair) state.preview = opts.previewAfterRepair;
+        return jsonOkT4({
+          ok: true, applied: true, finding_id: body.finding_id, chapter_id: body.chapter_id,
+          updated_text: '修订后的正文', receipt: { protocol_version: 2, kind: 'BOOK_AUDIT_REPAIR', stored_sha256: 'stored-sha-1' }, book_audit: ba,
+        });
+      }
+      if (u.endsWith(`/runs/${runId}/book-audit/reaudit`) && method === 'POST') {
+        if (opts.reauditNetworkError) throw new Error(opts.reauditNetworkError);
+        if (opts.reauditError) {
+          const rerr = typeof opts.reauditError === 'function' ? opts.reauditError(body, state) : opts.reauditError;
+          return jsonErrT4(rerr.status || 409, { error: rerr.error || '重新审读被拒', code: rerr.code, ...(rerr.detail ? { detail: rerr.detail } : {}) });
+        }
+        if (opts.reauditResponse) return jsonOkT4(opts.reauditResponse(body, state));
+        // 异步授权：POST 立即返回（run 状态保持 EXPORT_READY，不切到 RUNNING）；完成/失败由
+        // GET /runs/:id 的 events 里 book_audit_reaudit_finished 事件承载。
+        const acceptedDetail = {
+          ...state.detail,
+          book_audit: baseAuditT4({ requested: true, status: 'stale', findings: [], summary: '重新审读已授权，等待完成' }),
+        };
+        state.detail = acceptedDetail;
+        if (opts.reauditDoneDetail) {
+          const done = JSON.parse(JSON.stringify(opts.reauditDoneDetail));
+          done.events = Array.isArray(done.events) && done.events.length
+            ? done.events
+            : [{ seq: 9001, type: 'book_audit_reaudit_finished', payload: { outcome: 'done', code: '', authorization_decision_id: 1 } }];
+          done.latest_seq = Math.max(Number(done.latest_seq) || 0, ...done.events.map((e) => Number(e.seq) || 0));
+          state.reauditPending = done;
+        }
+        return jsonOkT4({ ok: true, reaudit_authorized: true, reaudit_started: true, engine_reaudit: true, async: true, run: acceptedDetail.run, book_audit: acceptedDetail.book_audit });
+      }
+      if (u.endsWith(`/runs/${runId}/fact-ledger/decide`) && method === 'POST') {
+        const list = Array.isArray(state.detail.fact_ledger_pending) ? state.detail.fact_ledger_pending : [];
+        const idx = list.findIndex((e) => e && e.id === body.entry_id && Number(e.chapter_id) === Number(body.chapter_id) && String((e.evidence && e.evidence.quote) || '') === String(body.evidence_quote || ''));
+        if (idx < 0) return jsonErrT4(404, { error: '事实账本条目不存在', code: 'FACT_LEDGER_ENTRY_NOT_FOUND' });
+        if (body.action !== 'confirm' && body.action !== 'reject') return jsonErrT4(404, { error: '未知动作', code: 'FACT_LEDGER_ACTION_INVALID' });
+        const pending = list.filter((_, i) => i !== idx);
+        state.detail = {
+          ...state.detail,
+          fact_ledger_pending: pending,
+          fact_ledger_live: { ...(state.detail.fact_ledger_live || {}), pending_author: pending.length },
+        };
+        return jsonOkT4({ ok: true, action: body.action, status: body.action === 'confirm' ? 'effective' : 'superseded', counts: state.detail.fact_ledger_live });
+      }
+      if (u.endsWith(`/runs/${runId}/export`) && method === 'POST') {
+        if (opts.exportError) {
+          const ee = typeof opts.exportError === 'function' ? opts.exportError(body, state) : opts.exportError;
+          if (ee) {
+            if (ee.refreshedAudit) state.detail = { ...state.detail, book_audit: ee.refreshedAudit };
+            if (ee.refreshedDetail) state.detail = ee.refreshedDetail;
+            return jsonErrT4(ee.status || 409, { error: ee.error || '导出被拒', code: ee.code, ...(ee.detail ? { detail: ee.detail } : {}) });
+          }
+        }
+        if (opts.exportSuccess && typeof opts.exportSuccess === 'function') return jsonOkT4(opts.exportSuccess(body, state));
+        return jsonOkT4(opts.exportSuccess || { ok: true, formats: [{ format: 'md', path: 'C:/tmp/book.md', sha256: 'abc', bytes: 10 }] });
+      }
+      if (u.endsWith(`/runs/${runId}`) && method === 'GET') {
+        if (state.reauditPending) {
+          state.detail = state.reauditPending;
+          state.reauditPending = null;
+          return jsonOkT4(state.detail);
+        }
+        return jsonOkT4(state.detail);
+      }
+      return jsonOkT4({});
+    };
+    const root = {
+      dataset: {}, classList: { contains: () => true, add() {} }, innerHTML: '',
+      addEventListener: (type, fn) => { if (listeners[type]) listeners[type].add(fn); },
+      removeEventListener: (type, fn) => { if (listeners[type]) listeners[type].delete(fn); },
+      querySelector: (sel) => els[sel] || null,
+      querySelectorAll: (sel) => (sel === '.ocbv-format' ? [{ value: 'md', checked: true }, { value: 'txt', checked: true }] : []),
+    };
+    const view = ctx.OneClickBookView;
+    view.render(root, {});
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const clickAction = async (action, data = {}) => {
+      for (const fn of listeners.click) {
+        await fn({ target: { closest: () => ({ getAttribute: (a) => (a === 'data-ocbv' ? action : null), dataset: data }) } });
+      }
+    };
+    const fireInput = (el) => { for (const fn of listeners.input) fn({ target: el }); };
+    const destroy = () => { try { view.destroy(); } catch { /* 桩里没有可清理的定时器 */ } };
+    return { ctx, root, view, state, els, calls, clickAction, fireInput, destroy, runId };
+  };
+  const automationWizardT4 = (automation = {}) => ({
+    wizard_id: 'wiz-t4-audit', mode: 'new', current_step: 'automation',
+    budget_cap_cny: 2, hard_cap_cny: 100,
+    data: { style: { auto_repair: true }, automation: { budget_cny: 2, max_repairs_per_chapter: 2, api_call_limit: 120, ...automation } },
+  });
+  const makeWizardHarnessT4 = async (wizard) => {
+    const calls = [];
+    const els = {};
+    const listeners = { click: new Set(), input: new Set() };
+    const state = { wizard };
+    const ctx = makeCtxT4();
+    ctx.localStorage.getItem = (key) => (key === 'ns_ocb_wizard_id' ? wizard.wizard_id : null);
+    ctx.fetch = async (url, init = {}) => {
+      const u = String(url);
+      const method = String((init && init.method) || 'GET').toUpperCase();
+      let body = null;
+      try { body = init && init.body ? JSON.parse(init.body) : null; } catch (_) { body = null; }
+      calls.push({ method, url: u, body });
+      if (u.endsWith('/work-options')) return jsonOkT4({ works: [], configs: [] });
+      if (u.endsWith(`/wizard/${wizard.wizard_id}/step`) && method === 'POST') {
+        return jsonOkT4({ ok: true, wizard: { ...state.wizard, data: { ...(state.wizard.data || {}), [body.step]: body.data } }, warnings: [] });
+      }
+      if (u.endsWith(`/wizard/${wizard.wizard_id}/estimate`) && method === 'POST') {
+        return jsonOkT4({
+          ok: true,
+          estimate: {
+            consent_hash: 'h', status: 'known', chapters: 1,
+            calls: { p50: 2, p90: 2, max: 2 },
+            tokens: { input: 100, output: 100, reasoning: 0, cache_hit_effect: '无' },
+            cost_micros: {}, cost_cny: {},
+            price_table_version: 'v', price_table_effective_at: '', model: 'm', channel: 'direct',
+            warnings: [], uncertainty: [],
+          },
+          consent: { hash: 'h' }, warnings: [], placeholder_chapters: null, pre_run_usage: null,
+        });
+      }
+      if (u.endsWith(`/wizard/${wizard.wizard_id}`) && method === 'GET') return jsonOkT4({ ok: true, wizard: state.wizard });
+      return jsonOkT4({});
+    };
+    const root = {
+      dataset: {}, classList: { contains: () => true, add() {} }, innerHTML: '',
+      addEventListener: (type, fn) => { if (listeners[type]) listeners[type].add(fn); },
+      removeEventListener: (type, fn) => { if (listeners[type]) listeners[type].delete(fn); },
+      querySelector: (sel) => els[sel] || null,
+      querySelectorAll: () => [],
+    };
+    const view = ctx.OneClickBookView;
+    view.render(root, {});
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const clickAction = async (action, data = {}) => {
+      for (const fn of listeners.click) {
+        await fn({ target: { closest: () => ({ getAttribute: (a) => (a === 'data-ocbv' ? action : null), dataset: data }) } });
+      }
+    };
+    const destroy = () => { try { view.destroy(); } catch { /* 桩里没有可清理的定时器 */ } };
+    return { ctx, root, view, state, els, calls, clickAction, destroy };
+  };
+
+  // ① not_requested（含旧运行没有 book_audit 字段）：未启用，不出现「通过」误导
+  {
+    const h = await makeCompleteHarnessT4({ bookAudit: baseAuditT4({ requested: false, status: 'not_requested', findings: [], summary: '' }) });
+    const card = auditCardT4(h.root.innerHTML);
+    const legacy = await makeCompleteHarnessT4({});
+    const legacyCard = auditCardT4(legacy.root.innerHTML);
+    check('T4-UI-01 未启用态（not_requested 及旧运行无 book_audit）：显示「未启用」与未检查说明，不出现「通过」误导',
+      card.includes('id="ocbv-book-audit"')
+        && /id="ocbv-book-audit-status">未启用</.test(card)
+        && card.includes('未启用整书一致性审读')
+        && card.includes('未启用不阻断导出')
+        && card.includes('未启用不等于已检查')
+        && !card.includes('通过')
+        && legacyCard.includes('未启用整书一致性审读')
+        && !legacyCard.includes('通过')
+        && legacy.root.innerHTML.includes('成书完成摘要'),
+      card.slice(0, 360));
+    h.destroy(); legacy.destroy();
+  }
+
+  // ② done 且 0 条阻断：只说「未发现需阻断的跨章冲突」，不夸大成全文没问题
+  {
+    const tipOnly = {
+      id: 'BA-9', severity: 'minor', confidence: 'hypothesis', topic: '称谓混用', summary: '纸签与时辰印口径混用', why: '可能有意，只作提示',
+      evidence: [
+        { chapter_id: 501, chapter_index: 4, chapter_title: '第四章 粮道', quote: '三枚时辰印' },
+        { chapter_id: 506, chapter_index: 6, chapter_title: '第六章 欠几枚', quote: '子时纸签当印' },
+      ],
+      blocking: false, confirmed: false, acknowledged: false, ack_note: '', acknowledged_at: '',
+    };
+    const h = await makeCompleteHarnessT4({ bookAudit: baseAuditT4({ findings: [tipOnly] }) });
+    const card = auditCardT4(h.root.innerHTML);
+    check('T4-UI-02 完成态（done）无阻断：显示「未发现需阻断的跨章冲突」+ 不保证召回，绝不写「通过」',
+      /id="ocbv-book-audit-status">完成</.test(card)
+        && card.includes('未发现需阻断的跨章冲突')
+        && card.includes('不保证召回全部问题')
+        && card.includes('不能当作对全文的全面检查')
+        && !card.includes('通过')
+        && !card.includes('审读通过')
+        && !card.includes('全部通过'),
+      card.slice(0, 420));
+    h.destroy();
+  }
+
+  // ③ failed：如实告警、不显示通过、无可确认按钮
+  {
+    const h = await makeCompleteHarnessT4({ bookAudit: baseAuditT4({ status: 'failed', findings: [], summary: 'MODEL_CALL_FAILED', requested: true }) });
+    const card = auditCardT4(h.root.innerHTML);
+    check('T4-UI-03 失败态（failed）：如实显示「失败」与不阻断但记录说明，不出现「通过」误导，无可确认按钮',
+      /class="ocbv-status bad" id="ocbv-book-audit-status">失败</.test(card)
+        && card.includes('审读失败')
+        && card.includes('不要把失败当作已检查')
+        && card.includes('不阻断导出')
+        && card.includes('会如实记录在导出清单里')
+        && !card.includes('通过')
+        && !card.includes('data-ocbv="ack-finding"'),
+      card.slice(0, 380));
+    h.destroy();
+  }
+
+  // ④ skipped：含 60000 字符 TOO_LARGE 语义
+  {
+    const h = await makeCompleteHarnessT4({ bookAudit: baseAuditT4({ status: 'skipped', findings: [], summary: 'TOO_LARGE：正文 61234 字符超过 60000 上限，未调用模型', requested: true }) });
+    const card = auditCardT4(h.root.innerHTML);
+    check('T4-UI-04 跳过态（skipped）：如实显示「跳过」、60000 字符上限 TOO_LARGE 与不截断不调用，不出现「通过」误导',
+      /class="ocbv-status warn" id="ocbv-book-audit-status">跳过</.test(card)
+        && card.includes('审读被跳过')
+        && card.includes('60000')
+        && card.includes('TOO_LARGE')
+        && card.includes('超限不截断')
+        && card.includes('不要把跳过当作已检查')
+        && !card.includes('data-ocbv="ack-finding"')
+        && !card.includes('通过'),
+      card.slice(0, 380));
+    h.destroy();
+  }
+
+  // ⑤ stale：过期 + 导出会被拒 EXPORT_BOOK_AUDIT_STALE；旧发现只读、不可确认
+  {
+    const h = await makeCompleteHarnessT4({ bookAudit: baseAuditT4({ status: 'stale', findings: [blockingFindingT4()], summary: '审读完成后正文又被改动' }) });
+    const card = auditCardT4(h.root.innerHTML);
+    check('T4-UI-05 过期态（stale）：如实显示「过期」、导出会被拒（正文被改先 EXPORT_HASH_MISMATCH / 章节集合变化 EXPORT_BOOK_AUDIT_STALE）；旧发现只读不可确认，不出现「通过」',
+      /class="ocbv-status bad" id="ocbv-book-audit-status">过期</.test(card)
+        && card.includes('审读已过期')
+        && card.includes('导出会被拒')
+        && card.includes('EXPORT_HASH_MISMATCH')
+        && card.includes('EXPORT_BOOK_AUDIT_STALE')
+        && card.includes('正文被改动时先触发 EXPORT_HASH_MISMATCH')
+        && card.includes('已提交章节集合变化时触发 EXPORT_BOOK_AUDIT_STALE')
+        && card.includes('旧发现仅供回看，不能用于确认')
+        && card.includes('已失效')
+        && !card.includes('data-ocbv="ack-finding"')
+        && !card.includes('通过'),
+      card.slice(0, 480));
+    h.destroy();
+  }
+
+  // ⑥ 阻断项：两侧章节引文 + why + 理由输入 + 按钮；动态文本全部 esc 转义
+  {
+    const b1 = blockingFindingT4({
+      topic: '三楔<strong>账错位</strong>',
+      why: '同一根楔子不可能既被带走<又>仍嵌在顶梁上',
+    });
+    const tip = {
+      id: 'BA-2', severity: 'minor', confidence: 'confirmed', topic: '称谓混用', summary: '纸签与时辰印口径混用', why: '可能有意，只作提示',
+      evidence: [
+        { chapter_id: 506, chapter_index: 6, chapter_title: '第六章 欠几枚', quote: '子时纸签当印' },
+        { chapter_id: 509, chapter_index: 9, chapter_title: '第九章 清点', quote: '欠两枚' },
+      ],
+      blocking: false, confirmed: true, acknowledged: false, ack_note: '', acknowledged_at: '',
+    };
+    const hyp = {
+      id: 'BA-3', severity: 'major', confidence: 'hypothesis', topic: '六至八章叠压', summary: '六至八章像两版叠压', why: '若是两稿应合并',
+      evidence: [
+        { chapter_id: 506, chapter_index: 6, chapter_title: '第六章 欠几枚', quote: '你欠几枚' },
+        { chapter_id: 508, chapter_index: 8, chapter_title: '第八章 再入粮道', quote: '你欠几枚' },
+      ],
+      blocking: false, confirmed: false, acknowledged: false, ack_note: '', acknowledged_at: '',
+    };
+    const h = await makeCompleteHarnessT4({ bookAudit: baseAuditT4({ findings: [b1, tip, hyp] }) });
+    const card = auditCardT4(h.root.innerHTML);
+    check('T4-UI-06 阻断项逐条显示：id/严重度/why/两侧章节题名与引文 + 理由输入与「作者已知并保留」按钮；动态文本全部转义',
+      card.includes('id="ocbv-audit-finding-BA-1"')
+        && card.includes('<code>BA-1</code>')
+        && card.includes('三楔&lt;strong&gt;账错位&lt;/strong&gt;')
+        && !card.includes('<strong>账错位</strong>')
+        && card.includes('同一根楔子不可能既被带走&lt;又&gt;仍嵌在顶梁上')
+        && card.includes('第 4 章 · 第四章 粮道')
+        && card.includes('底下、侧面、顶梁各一根')
+        && card.includes('第 5 章 · 第五章 三楔')
+        && card.includes('顶梁楔整根脱出')
+        && card.includes('id="ocbv-audit-note-BA-1"')
+        && card.includes('data-audit-note="BA-1"')
+        && card.includes('data-ocbv="ack-finding"')
+        && card.includes('data-finding-id="BA-1"')
+        && card.includes('作者已知并保留')
+        && card.includes('2–500 字')
+        && card.includes('有 1 条阻断项尚未由作者确认')
+        && card.includes('EXPORT_AUTHOR_DECISION_REQUIRED'),
+      card.slice(card.indexOf('id="ocbv-audit-finding-BA-1"'), card.indexOf('id="ocbv-audit-finding-BA-1"') + 900));
+    const hint = /<div class="ocbv-notice bad" id="ocbv-export-audit-hint">([\s\S]*?)<\/div>/.exec(h.root.innerHTML);
+    check('T4-UI-07 非阻断提示级（minor / hypothesis）集中在「提示级发现」下、不逐个给确认按钮；导出区提示的是真正未确认的阻断项',
+      card.includes('id="ocbv-audit-advisory"')
+        && card.includes('提示级发现（2 条，不阻断导出）')
+        && card.includes('不阻断导出，无需逐条确认')
+        && card.includes('<code>BA-2</code>') && card.includes('<code>BA-3</code>')
+        && card.includes('六至八章像两版叠压')
+        && !card.includes('data-finding-id="BA-2"')
+        && !card.includes('data-finding-id="BA-3"')
+        && !!hint && hint[1].includes('还有 1 条整书审读阻断项'),
+      card.slice(card.indexOf('id="ocbv-audit-advisory"'), card.indexOf('id="ocbv-audit-advisory"') + 360));
+    h.destroy();
+    // 只有非阻断提示（0 条阻断）时：导出区没有任何「将被拒」提示，导出按钮保持可用（不挡导出）
+    const h2 = await makeCompleteHarnessT4({ bookAudit: baseAuditT4({ findings: [tip, hyp] }) });
+    const card2 = auditCardT4(h2.root.innerHTML);
+    const exp2 = exportCardT4(h2.root.innerHTML);
+    check('T4-UI-08 只有提示级发现（0 条阻断）时：不出现阻断提示，导出按钮保持可用（不挡导出）',
+      card2.includes('提示级发现（2 条，不阻断导出）')
+        && card2.includes('未发现需阻断的跨章冲突')
+        && !h2.root.innerHTML.includes('id="ocbv-export-audit-hint"')
+        && !h2.root.innerHTML.includes('EXPORT_AUTHOR_DECISION_REQUIRED')
+        && /data-ocbv="export"(?![^>]*disabled)/.test(exp2)
+        && !/disabled[^>]*data-ocbv="export"/.test(exp2),
+      exp2.slice(0, 520));
+    h2.destroy();
+  }
+
+  // ⑦ dropped_count / truncated 如实提示
+  {
+    const h = await makeCompleteHarnessT4({ bookAudit: baseAuditT4({ findings: [blockingFindingT4()], dropped_count: 3, truncated: true }) });
+    const card = auditCardT4(h.root.innerHTML);
+    check('T4-UI-09 剔除与截断如实提示：剔除 N 条不合格候选发现（证据不足/引文未逐字命中/跨范围章节） / 发现超上限被截断',
+      card.includes('已剔除 3 条不合格候选发现')
+        && card.includes('证据不足、引文未逐字命中或跨范围章节')
+        && !card.includes('不合格证据')
+        && card.includes('发现超上限被截断')
+        && card.includes('只列出前 1 条'),
+      card.slice(0, 520));
+    h.destroy();
+  }
+
+  // ⑧ 理由门槛：空理由 / 1 字 / 501 字都不发请求、不标记已确认
+  {
+    const h = await makeCompleteHarnessT4({ bookAudit: baseAuditT4({ findings: [blockingFindingT4()] }) });
+    const ackPosts = () => h.calls.filter((c) => c.method === 'POST' && c.url.endsWith(`/runs/${h.runId}/book-audit/ack`));
+    h.els['#ocbv-audit-note-BA-1'] = { id: 'ocbv-audit-note-BA-1', value: '   ' };
+    await h.clickAction('ack-finding', { findingId: 'BA-1' });
+    const noticeEmpty = topNoticeT4(h.root.innerHTML);
+    check('T4-UI-10 空理由拒绝：不发 ack 请求、不标记已确认、给出 2–500 字提示',
+      ackPosts().length === 0
+        && h.view._state.detail.book_audit.findings[0].acknowledged === false
+        && h.view._state.detail.book_audit.counts.acknowledged === 0
+        && noticeEmpty.includes('2–500 字')
+        && noticeEmpty.includes('不会提交确认'),
+      JSON.stringify({ posts: ackPosts().length, notice: noticeEmpty.slice(0, 160), acked: h.view._state.detail.book_audit.findings[0].acknowledged }));
+    h.els['#ocbv-audit-note-BA-1'].value = '好';
+    await h.clickAction('ack-finding', { findingId: 'BA-1' });
+    check('T4-UI-11 理由不足 2 字（去首尾空白后 1 字）不提交：不发请求并提示门槛',
+      ackPosts().length === 0
+        && h.view._state.detail.book_audit.findings[0].acknowledged === false
+        && topNoticeT4(h.root.innerHTML).includes('不足 2 字'),
+      JSON.stringify({ posts: ackPosts().length, notice: topNoticeT4(h.root.innerHTML).slice(0, 160) }));
+    h.els['#ocbv-audit-note-BA-1'].value = '字'.repeat(501);
+    await h.clickAction('ack-finding', { findingId: 'BA-1' });
+    check('T4-UI-12 理由超过 500 字不提交：不发请求并提示过长（当前 501 字）',
+      ackPosts().length === 0
+        && h.view._state.detail.book_audit.findings[0].acknowledged === false
+        && topNoticeT4(h.root.innerHTML).includes('过长')
+        && topNoticeT4(h.root.innerHTML).includes('501 字'),
+      JSON.stringify({ posts: ackPosts().length, notice: topNoticeT4(h.root.innerHTML).slice(0, 160) }));
+    h.destroy();
+  }
+
+  // ⑨ 理由 ≥2 字：提交 ack（trim 后 note）、用返回的 book_audit 刷新 UI、已确认禁重复提交
+  {
+    const h = await makeCompleteHarnessT4({ bookAudit: baseAuditT4({ findings: [blockingFindingT4()] }) });
+    h.els['#ocbv-audit-note-BA-1'] = { id: 'ocbv-audit-note-BA-1', value: '  作者决定保留原有三楔设定  ' };
+    await h.clickAction('ack-finding', { findingId: 'BA-1' });
+    const ackPosts = h.calls.filter((c) => c.method === 'POST' && c.url.endsWith(`/runs/${h.runId}/book-audit/ack`));
+    const card = auditCardT4(h.root.innerHTML);
+    const notice = topNoticeT4(h.root.innerHTML);
+    const after = h.view._state.detail.book_audit;
+    check('T4-UI-13 理由 ≥2 字：POST /runs/:id/book-audit/ack（finding_id + trim 后 note），用返回 book_audit 刷新并显示已确认理由/时间',
+      ackPosts.length === 1
+        && ackPosts[0].body.finding_id === 'BA-1'
+        && ackPosts[0].body.note === '作者决定保留原有三楔设定'
+        && after.findings[0].acknowledged === true
+        && after.findings[0].ack_note === '作者决定保留原有三楔设定'
+        && after.counts.acknowledged === 1
+        && after.counts.unacknowledged_blockers === 0
+        && card.includes('已确认（作者已知并保留）')
+        && card.includes('作者决定保留原有三楔设定')
+        && card.includes('确认时间 2026-12-21T07:00:00.000Z')
+        && card.includes('1 条阻断项已全部由作者确认')
+        && card.includes('class="ocbv-check-row ok"')
+        && notice.includes('已记录「作者已知并保留」'),
+      JSON.stringify({ posts: ackPosts.map((c) => c.body), notice: notice.slice(0, 140), acked: after.findings[0].acknowledged }));
+    check('T4-UI-14 已确认项显示已确认理由/时间并禁用重复提交（按钮 disabled、输入框移除、导出区不再提示将被拒）',
+      !card.includes('id="ocbv-audit-note-BA-1"')
+        && /<button[^>]*data-ocbv="ack-finding"[^>]*data-finding-id="BA-1"[^>]*disabled/.test(card)
+        && !/<button[^>]*data-ocbv="ack-finding"[^>]*data-finding-id="BA-1"(?![^>]*disabled)/.test(card)
+        && !h.root.innerHTML.includes('id="ocbv-export-audit-hint"'),
+      card.slice(card.indexOf('id="ocbv-audit-finding-BA-1"'), card.indexOf('id="ocbv-audit-finding-BA-1"') + 700));
+    await h.clickAction('ack-finding', { findingId: 'BA-1' });
+    check('T4-UI-15 已确认的发现再次触发确认：不重复 POST，提示已确认过',
+      ackPosts.length === 1
+        && h.calls.filter((c) => c.method === 'POST' && c.url.endsWith('/book-audit/ack')).length === 1
+        && topNoticeT4(h.root.innerHTML).includes('已确认过'),
+      JSON.stringify({ posts: h.calls.filter((c) => c.method === 'POST').map((c) => c.url), notice: topNoticeT4(h.root.innerHTML).slice(0, 140) }));
+    h.destroy();
+  }
+
+  // ⑩ ack 失败：400 保留草稿并展示 code；409 BOOK_AUDIT_STALE 刷新为「过期」
+  {
+    const h = await makeCompleteHarnessT4({
+      bookAudit: baseAuditT4({ findings: [blockingFindingT4()] }),
+      ackError: { status: 400, code: 'BOOK_AUDIT_NOTE_INVALID', error: '理由去首尾空白后需 2–500 字' },
+    });
+    h.els['#ocbv-audit-note-BA-1'] = { id: 'ocbv-audit-note-BA-1', value: '作者坚持保留三楔账设定' };
+    await h.clickAction('ack-finding', { findingId: 'BA-1' });
+    const notice = topNoticeT4(h.root.innerHTML);
+    const card = auditCardT4(h.root.innerHTML);
+    check('T4-UI-16 ack 被拒（BOOK_AUDIT_NOTE_INVALID）：展示服务端错误与 code，不标记已确认，理由草稿保留在重渲染后的输入框',
+      notice.includes('BOOK_AUDIT_NOTE_INVALID')
+        && notice.includes('理由草稿已保留')
+        && h.view._state.detail.book_audit.findings[0].acknowledged === false
+        && card.includes('id="ocbv-audit-note-BA-1"')
+        && card.includes('>作者坚持保留三楔账设定</textarea>'),
+      JSON.stringify({ notice: notice.slice(0, 200), hasDraft: card.includes('作者坚持保留三楔账设定') }));
+    h.destroy();
+  }
+  {
+    const runId = 'run-t4-ack-stale';
+    const staleAudit = baseAuditT4({ status: 'stale', findings: [blockingFindingT4()], summary: '审读完成后正文又被改动' });
+    const staleDetail = {
+      ok: true,
+      run: { run_id: runId, status: 'EXPORT_READY', stage: 'EXPORT_READY', work_id: 57, chapters_total: 1, chapters_done: 1, updated_at: new Date().toISOString() },
+      progress: { percent: 100, chapters_done: 1, chapters_total: 1, current_step: '', cost: {} },
+      usage: {}, can: { pause: false, resume: false, cancel: true, retry: false, export: true },
+      latest_seq: 0, events: [], steps: [], decisions: [], book_audit: staleAudit,
+    };
+    const h = await makeCompleteHarnessT4({
+      runId,
+      bookAudit: baseAuditT4({ findings: [blockingFindingT4()] }),
+      ackError: { status: 409, code: 'BOOK_AUDIT_STALE', error: '整书审读已过期：正文在审读后被改动', refreshedDetail: staleDetail },
+    });
+    h.els['#ocbv-audit-note-BA-1'] = { id: 'ocbv-audit-note-BA-1', value: '作者坚持保留三楔账设定' };
+    await h.clickAction('ack-finding', { findingId: 'BA-1' });
+    const notice = topNoticeT4(h.root.innerHTML);
+    const card = auditCardT4(h.root.innerHTML);
+    const getDetailCalls = h.calls.filter((c) => c.method === 'GET' && c.url.endsWith(`/runs/${runId}`)).length;
+    check('T4-UI-17 ack 遇到 BOOK_AUDIT_STALE：展示 code、重新拉取详情并如实显示「过期」，不标记已确认',
+      notice.includes('BOOK_AUDIT_STALE')
+        && !!h.view._state.error && h.view._state.error.code === 'BOOK_AUDIT_STALE'
+        && getDetailCalls >= 2
+        && h.view._state.detail.book_audit.status === 'stale'
+        && /id="ocbv-book-audit-status">过期</.test(card)
+        && h.view._state.detail.book_audit.findings[0].acknowledged === false
+        && !card.includes('data-ocbv="ack-finding"'),
+      JSON.stringify({ notice: notice.slice(0, 180), getDetailCalls, status: h.view._state.detail.book_audit.status }));
+    h.destroy();
+  }
+
+  // ⑪ 导出 409 EXPORT_AUTHOR_DECISION_REQUIRED：剩余阻断数 + detail.findings 摘要 + 指向审读区
+  {
+    const h = await makeCompleteHarnessT4({
+      bookAudit: baseAuditT4({ findings: [blockingFindingT4()] }),
+      exportError: {
+        status: 409,
+        code: 'EXPORT_AUTHOR_DECISION_REQUIRED',
+        error: '导出前门禁未通过：还有阻断项待作者确认',
+        detail: {
+          findings: [
+            { id: 'BA-1', severity: 'blocker', summary: '第五章拔出的顶梁楔在第七、八章又被写成未动的第三根', why: '同一根楔子不可能既被带走又仍嵌在顶梁上', evidence: [{ chapter_id: 505, chapter_index: 5, chapter_title: '第五章 三楔', quote: '顶梁楔整根脱出' }] },
+            { id: 'BA-4', severity: 'major', summary: '第三间办公室与粮道拓扑相冲', why: '同一扇门不可能同时通向两处', evidence: [{ chapter_id: 506, chapter_index: 6, chapter_title: '第六章 欠几枚', quote: '侧身挤出来' }] },
+          ],
+          counts: { blocker: 1, major: 1, minor: 0, total: 2, blocking: 2, acknowledged: 0, unacknowledged_blockers: 2 },
+        },
+      },
+    });
+    await h.clickAction('export');
+    const notice = topNoticeT4(h.root.innerHTML);
+    check('T4-UI-18 导出 409 EXPORT_AUTHOR_DECISION_REQUIRED：提示剩余阻断数 + detail.findings 摘要 + 指向审读区（不吞成通用错误）',
+      h.calls.filter((c) => c.method === 'POST' && c.url.endsWith(`/runs/${h.runId}/export`)).length === 1
+        && notice.includes('EXPORT_AUTHOR_DECISION_REQUIRED')
+        && notice.includes('还有 2 条整书审读阻断项待作者确认')
+        && notice.includes('BA-1（blocker）：第五章拔出的顶梁楔在第七、八章又被写成未动的第三根')
+        && notice.includes('BA-4（major）：第三间办公室与粮道拓扑相冲')
+        && h.root.innerHTML.includes('查看整书一致性审读区')
+        && /data-ocbv="goto-audit"/.test(h.root.innerHTML)
+        && !!h.view._state.error && h.view._state.error.code === 'EXPORT_AUTHOR_DECISION_REQUIRED'
+        && h.view._state.screen === 'complete',
+      JSON.stringify({ notice: notice.slice(0, 280), screen: h.view._state.screen, err: h.view._state.error }));
+    await h.clickAction('goto-audit');
+    check('T4-UI-19 导出 409 提示的「查看审读区」按钮可点（goto-audit 不抛错、停留在完成页）',
+      h.view._state.screen === 'complete' && h.view._state.error.code === 'EXPORT_AUTHOR_DECISION_REQUIRED',
+      h.view._state.screen);
+    h.destroy();
+  }
+
+  // ⑫ 导出 409 EXPORT_BOOK_AUDIT_STALE：提示过期，刷新后审读区如实显示「过期」
+  {
+    const runId = 'run-t4-export-stale';
+    const staleAudit = baseAuditT4({ status: 'stale', findings: [blockingFindingT4()], summary: '审读完成后正文又被改动' });
+    const h = await makeCompleteHarnessT4({
+      runId,
+      bookAudit: baseAuditT4({ findings: [blockingFindingT4()] }),
+      exportError: {
+        status: 409,
+        code: 'EXPORT_BOOK_AUDIT_STALE',
+        error: '整书审读已过期：正文在审读后被改动，哈希不符',
+        refreshedAudit: staleAudit,
+      },
+    });
+    await h.clickAction('export');
+    const notice = topNoticeT4(h.root.innerHTML);
+    const card = auditCardT4(h.root.innerHTML);
+    check('T4-UI-20 导出 409 EXPORT_BOOK_AUDIT_STALE：提示审读已过期（内容哈希不符）与 code、区分先命中 EXPORT_HASH_MISMATCH，刷新后审读区如实显示「过期」，不出现「通过」',
+      h.calls.filter((c) => c.method === 'POST' && c.url.endsWith(`/runs/${runId}/export`)).length === 1
+        && notice.includes('EXPORT_BOOK_AUDIT_STALE')
+        && notice.includes('整书审读已过期')
+        && notice.includes('内容哈希不符')
+        && notice.includes('EXPORT_HASH_MISMATCH')
+        && !!h.view._state.error && h.view._state.error.code === 'EXPORT_BOOK_AUDIT_STALE'
+        && /id="ocbv-book-audit-status">过期</.test(card)
+        && card.includes('导出会被拒')
+        && card.includes('EXPORT_HASH_MISMATCH')
+        && card.includes('EXPORT_BOOK_AUDIT_STALE')
+        && !card.includes('通过'),
+      JSON.stringify({ notice: notice.slice(0, 220), status: h.view._state.detail.book_audit.status }));
+    h.destroy();
+  }
+
+  // ⑬ 导出区说明：含整书审读阻断确认 + 失败/跳过/未启用不阻断但如实记录
+  {
+    const h = await makeCompleteHarnessT4({ bookAudit: baseAuditT4({ findings: [blockingFindingT4()] }) });
+    const exp = exportCardT4(h.root.innerHTML);
+    check('T4-UI-21 导出区说明更新：导出前检查含「整书审读阻断项是否已由作者逐条确认（作者已知并保留）」，并说明失败/跳过/未启用不阻断但如实记录在清单',
+      exp.includes('导出前会检查：只含已提交章节、逐章 hash、密钥扫描、连续性硬冲突、整书审读阻断项是否已由作者逐条确认（作者已知并保留）')
+        && exp.includes('整书审读失败 / 跳过 / 未启用不阻断导出，但会如实记录在导出清单里')
+        && exp.includes('id="ocbv-export-audit-hint"')
+        && exp.includes('还有 1 条整书审读阻断项未由作者确认')
+        && /data-ocbv="export"/.test(exp),
+      exp.slice(0, 520));
+    h.destroy();
+  }
+
+  // ⑭ 向导开关：默认关、说明含固定短语、显式布尔提交（勾选 true / 取消 false，取消能清掉已存的 true）
+  {
+    const h = await makeWizardHarnessT4(automationWizardT4());
+    const html = h.root.innerHTML;
+    check('T4-UI-22 向导开关默认关：automation 步骤有「整书一致性审读（完成后多一次调用，只报告不自动改文）」复选框且未勾选',
+      html.includes('id="ocbv-auto-book-audit"')
+        && !/id="ocbv-auto-book-audit"[^>]*checked/.test(html)
+        && html.includes('整书一致性审读（完成后多一次调用，只报告不自动改文）')
+        && html.includes('完成后多一次调用，只报告不自动改文，也不替作者选正典'),
+      html.slice(Math.max(0, html.indexOf('ocbv-auto-book-audit') - 160), html.indexOf('ocbv-auto-book-audit') + 240));
+    h.destroy();
+  }
+  {
+    const h = await makeWizardHarnessT4(automationWizardT4({ book_audit_enabled: true }));
+    const html = h.root.innerHTML;
+    check('T4-UI-23 向导回显：已保存 book_audit_enabled:true 时复选框为勾选状态',
+      /id="ocbv-auto-book-audit"[^>]*checked/.test(html),
+      html.slice(Math.max(0, html.indexOf('ocbv-auto-book-audit') - 120), html.indexOf('ocbv-auto-book-audit') + 140));
+    h.destroy();
+  }
+  {
+    const h = await makeWizardHarnessT4(automationWizardT4());
+    h.els['#ocbv-auto-book-audit'] = { id: 'ocbv-auto-book-audit', checked: false };
+    await h.clickAction('next-step');
+    const stepPost = h.calls.find((c) => c.method === 'POST' && c.url.endsWith('/step'));
+    const automation = stepPost && stepPost.body && stepPost.body.data ? stepPost.body.data : null;
+    check('T4-UI-24 向导不勾选：保存 automation 显式提交 book_audit_enabled:false（不提交 true），可覆盖清掉已存的 true',
+      !!stepPost
+        && stepPost.body.step === 'automation'
+        && automation !== null
+        && Object.prototype.hasOwnProperty.call(automation, 'book_audit_enabled')
+        && automation.book_audit_enabled === false
+        && JSON.stringify(automation).includes('"book_audit_enabled":false')
+        && !JSON.stringify(automation).includes('"book_audit_enabled":true')
+        && Object.prototype.hasOwnProperty.call(automation, 'generate_empty_chapters')
+        && automation.budget_cny === 2,
+      JSON.stringify(stepPost && stepPost.body && { step: stepPost.body.step, ba: stepPost.body.data && stepPost.body.data.book_audit_enabled, keys: Object.keys((stepPost.body.data) || {}) }));
+    h.destroy();
+  }
+  {
+    const h = await makeWizardHarnessT4(automationWizardT4());
+    h.els['#ocbv-auto-book-audit'] = { id: 'ocbv-auto-book-audit', checked: true };
+    await h.clickAction('next-step');
+    const stepPost = h.calls.find((c) => c.method === 'POST' && c.url.endsWith('/step'));
+    const automation = stepPost && stepPost.body && stepPost.body.data ? stepPost.body.data : null;
+    check('T4-UI-25 向导勾选：保存 automation 时提交 book_audit_enabled:true（布尔 true，不是 false/字符串）',
+      !!stepPost
+        && automation !== null
+        && automation.book_audit_enabled === true
+        && JSON.stringify(automation).includes('"book_audit_enabled":true'),
+      JSON.stringify(stepPost && stepPost.body && { step: stepPost.body.step, ba: stepPost.body.data && stepPost.body.data.book_audit_enabled }));
+    h.destroy();
+  }
+  {
+    const wiz = {
+      wizard_id: 'wiz-t4-confirm', mode: 'new', current_step: 'confirm',
+      data: { automation: { budget_cny: 2, book_audit_enabled: true } },
+      estimate: {
+        consent_hash: 'h', status: 'known', chapters: 1,
+        calls: { p50: 2, p90: 2, max: 2 },
+        tokens: { input: 100, output: 100, reasoning: 0, cache_hit_effect: '无' },
+        cost_micros: {}, cost_cny: {},
+        price_table_version: 'v', price_table_effective_at: '', model: 'm', channel: 'direct',
+        warnings: [], uncertainty: [],
+      },
+    };
+    const h = await makeWizardHarnessT4(wiz);
+    const html = h.root.innerHTML;
+    check('T4-UI-26 确认页提示：开启整书审读时说明估算已含完成后额外 1 次调用（只报告不自动改文）',
+      html.includes('已开启整书一致性审读：本次估算已含完成后额外 1 次调用')
+        && html.includes('只报告不自动改文')
+        && html.includes('作者已知并保留'),
+      html.slice(Math.max(0, html.indexOf('已开启整书一致性审读') - 40), html.indexOf('已开启整书一致性审读') + 160));
+    h.destroy();
+  }
+
+  // ⑮ D1（reviewer T6 major）：运行实时完成（SSE export_ready）必须刷新 run 详情再进完成页。
+  // book_audit 只在 GET /runs/:id 里，/preview 不含它；旧实现直接 loadPreview 会让完成页审读区
+  // 停在 RUNNING 时的 skipped/failed/not_requested，阻断项引文、理由输入、确认按钮与导出提示全不出现。
+  const makeLiveHarnessT4 = async (opts = {}) => {
+    const runId = opts.runId || 'run-t4-live';
+    const calls = [];
+    const sse = [];
+    const els = {};
+    const listeners = { click: new Set(), input: new Set() };
+    let detailGets = 0;
+    const runningAudit = opts.runningAudit !== undefined
+      ? opts.runningAudit
+      : baseAuditT4({ status: 'skipped', findings: [], summary: '运行中尚未执行审读', requested: true });
+    const doneAudit = opts.doneAudit || baseAuditT4({ findings: [blockingFindingT4()] });
+    const state = {
+      running: true,
+      detail: () => (state.running
+        ? {
+          ok: true,
+          run: { run_id: runId, status: 'RUNNING', stage: 'BOOK_AUDIT', work_id: 57, chapters_total: 1, chapters_done: 1, current_chapter_id: 501, updated_at: new Date().toISOString() },
+          progress: { percent: 97, chapters_done: 1, chapters_total: 1, current_step: '整书审读', cost: {} },
+          usage: {}, can: { pause: true, resume: false, cancel: true, retry: false },
+          latest_seq: 500, events: [], steps: [], decisions: [],
+          ...(opts.detailExtra || {}),
+          ...(runningAudit ? { book_audit: runningAudit } : {}),
+        }
+        : {
+          ok: true,
+          run: { run_id: runId, status: 'EXPORT_READY', stage: 'EXPORT_READY', work_id: 57, chapters_total: 1, chapters_done: 1, current_chapter_id: 501, updated_at: new Date().toISOString() },
+          progress: { percent: 100, chapters_done: 1, chapters_total: 1, current_step: '', cost: {} },
+          usage: {}, can: { pause: false, resume: false, cancel: true, retry: false, export: true },
+          latest_seq: 501, events: [], steps: [], decisions: [],
+          ...(opts.detailExtra || {}),
+          book_audit: doneAudit,
+        }),
+      preview: {
+        ok: true, run_id: runId, work_id: 57, title: '测试作品', status: 'EXPORT_READY',
+        chapters: [{
+          chapter_id: 521, index: 1, title: '第 1 章', status: 'COMMITTED', is_formal: true, chars: 1900, content: '正文', issues: [],
+          auto_fix: null, quality_exception: '', style_exception_codes: [],
+        }],
+        volumes: [{ volume_id: 1, title: '卷一', chapters: [521] }],
+        summary: { chapters_total: 1, committed: 1, draft_only: 0, skipped: 0, pending: 0, chars: 1900 },
+        formal_notice: '只有 status=COMMITTED 的章节是正式交付内容。',
+      },
+    };
+    const ctx = makeCtxT4();
+    class FakeEventSourceT4 {
+      constructor(url) { this.url = url; this.closed = false; sse.push(this); }
+      close() { this.closed = true; }
+    }
+    ctx.EventSource = FakeEventSourceT4;
+    ctx.localStorage.getItem = (key) => (key === 'ns_ocb_run_id' ? runId : null);
+    ctx.fetch = async (url, init = {}) => {
+      const u = String(url);
+      const method = String((init && init.method) || 'GET').toUpperCase();
+      calls.push({ method, url: u });
+      if (u.endsWith('/work-options')) return jsonOkT4({ works: [], configs: [] });
+      if (u.endsWith(`/runs/${runId}/preview`)) return jsonOkT4(state.preview);
+      if (u.endsWith(`/runs/${runId}`) && method === 'GET') {
+        detailGets += 1;
+        if (opts.failDetailAfterBoot && detailGets >= 2) return jsonErrT4(503, { error: '服务暂时不可用（详情刷新失败）' });
+        return jsonOkT4(state.detail());
+      }
+      return jsonOkT4({});
+    };
+    const root = {
+      dataset: {}, classList: { contains: () => true, add() {} }, innerHTML: '',
+      addEventListener: (type, fn) => { if (listeners[type]) listeners[type].add(fn); },
+      removeEventListener: (type, fn) => { if (listeners[type]) listeners[type].delete(fn); },
+      querySelector: (sel) => els[sel] || null,
+      querySelectorAll: () => [],
+    };
+    const view = ctx.OneClickBookView;
+    view.render(root, {});
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const clickAction = async (action, data = {}) => {
+      for (const fn of listeners.click) {
+        await fn({ target: { closest: () => ({ getAttribute: (a) => (a === 'data-ocbv' ? action : null), dataset: data }) } });
+      }
+    };
+    const destroy = () => { try { view.destroy(); } catch { /* 桩里没有可清理的定时器 */ } };
+    return { ctx, root, view, state, calls, sse, clickAction, destroy, runId };
+  };
+
+  // ⑮-1 RUNNING（book_audit=skipped）→ 注入 SSE export_ready 帧 → 必须重新 GET /runs/:id 再进完成页
+  {
+    const h = await makeLiveHarnessT4();
+    const bootDetail = h.calls.filter((c) => c.method === 'GET' && c.url.endsWith(`/runs/${h.runId}`)).length;
+    check('T4-UI-27 D1 前置：RUNNING 启动进入运行页并建立 SSE，此时 S.detail.book_audit 还是运行中的 skipped',
+      h.view._state.screen === 'run'
+        && h.sse.length === 1
+        && bootDetail === 1
+        && !!h.view._state.detail.book_audit
+        && h.view._state.detail.book_audit.status === 'skipped'
+        && auditCardT4(h.root.innerHTML) === '',
+      JSON.stringify({ screen: h.view._state.screen, sse: h.sse.length, detail: bootDetail, status: h.view._state.detail.book_audit && h.view._state.detail.book_audit.status }));
+    // 服务端刚完成（RUNNING → EXPORT_READY），前端 S.detail 仍停在上一次 RUNNING 轮询的旧值
+    h.state.running = false;
+    const beforeIdx = h.calls.length;
+    h.sse[0].onmessage({ data: JSON.stringify({ seq: 501, type: 'export_ready', status: 'EXPORT_READY', stage: 'EXPORT_READY', message: '运行完成：可预览并按格式导出' }) });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const after = h.calls.slice(beforeIdx);
+    const detailIdx = after.findIndex((c) => c.method === 'GET' && c.url.endsWith(`/runs/${h.runId}`));
+    const previewIdx = after.findIndex((c) => c.url.endsWith(`/runs/${h.runId}/preview`));
+    check('T4-UI-28 D1 SSE export_ready：先重新 GET /runs/:id 再 GET /preview 后进入完成页，S.detail.book_audit 由 skipped 更新为 done',
+      h.view._state.screen === 'complete'
+        && detailIdx >= 0
+        && previewIdx > detailIdx
+        && h.view._state.detail.book_audit.status === 'done'
+        && h.view._state.run.status === 'EXPORT_READY',
+      JSON.stringify({ screen: h.view._state.screen, detailIdx, previewIdx, calls: after.map((c) => c.url), status: h.view._state.detail.book_audit && h.view._state.detail.book_audit.status }));
+    const html = h.root.innerHTML;
+    const card = auditCardT4(html);
+    check('T4-UI-29 D1 SSE 实时完成后完成页审读区直接显示「完成」+ BA-1 两侧引文 + 理由输入框 + ack 按钮 + 导出区未确认提示（不停留旧 skipped）',
+      /id="ocbv-book-audit-status">完成</.test(card)
+        && card.includes('id="ocbv-audit-finding-BA-1"')
+        && card.includes('第 4 章 · 第四章 粮道')
+        && card.includes('底下、侧面、顶梁各一根')
+        && card.includes('顶梁楔整根脱出')
+        && card.includes('id="ocbv-audit-note-BA-1"')
+        && card.includes('data-ocbv="ack-finding"')
+        && card.includes('data-finding-id="BA-1"')
+        && card.includes('作者已知并保留')
+        && html.includes('id="ocbv-export-audit-hint"')
+        && html.includes('还有 1 条整书审读阻断项未由作者确认')
+        && !card.includes('审读被跳过')
+        && !card.includes('未启用整书一致性审读')
+        && !card.includes('审读失败'),
+      card.slice(0, 480));
+    h.destroy();
+  }
+
+  // ⑮-2 RUNNING 时详情完全没有 book_audit（轮询尚未拿到）→ SSE 完成后同样刷新为 done
+  {
+    const h = await makeLiveHarnessT4({ runningAudit: null });
+    h.state.running = false;
+    const beforeIdx = h.calls.length;
+    h.sse[0].onmessage({ data: JSON.stringify({ seq: 501, type: 'export_ready', status: 'EXPORT_READY', stage: 'EXPORT_READY' }) });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const after = h.calls.slice(beforeIdx);
+    const detailIdx = after.findIndex((c) => c.method === 'GET' && c.url.endsWith(`/runs/${h.runId}`));
+    const card = auditCardT4(h.root.innerHTML);
+    check('T4-UI-30 D1 SSE export_ready（RUNNING 时 book_audit 缺失）：同样先刷新详情，完成页显示 done 而不是默认「未启用」',
+      h.view._state.screen === 'complete'
+        && detailIdx >= 0
+        && h.view._state.detail.book_audit.status === 'done'
+        && /id="ocbv-book-audit-status">完成</.test(card)
+        && card.includes('id="ocbv-audit-note-BA-1"')
+        && !card.includes('未启用整书一致性审读'),
+      JSON.stringify({ screen: h.view._state.screen, detailIdx, status: h.view._state.detail.book_audit && h.view._state.detail.book_audit.status }));
+    h.destroy();
+  }
+
+  // ⑮-3 to-complete 点击路径同样刷新详情
+  {
+    const h = await makeLiveHarnessT4();
+    h.state.running = false; // 服务端已完成，但 S.detail 还是 RUNNING 旧值
+    const detailBefore = h.calls.filter((c) => c.method === 'GET' && c.url.endsWith(`/runs/${h.runId}`)).length;
+    const previewBefore = h.calls.filter((c) => c.url.endsWith(`/runs/${h.runId}/preview`)).length;
+    await h.clickAction('to-complete');
+    const detailAfter = h.calls.filter((c) => c.method === 'GET' && c.url.endsWith(`/runs/${h.runId}`)).length;
+    const previewAfter = h.calls.filter((c) => c.url.endsWith(`/runs/${h.runId}/preview`)).length;
+    const html = h.root.innerHTML;
+    const card = auditCardT4(html);
+    check('T4-UI-31 to-complete 点击路径：同样先重新 GET /runs/:id 再拉 preview，完成页审读区显示最新 done 与阻断项确认控件',
+      h.view._state.screen === 'complete'
+        && detailAfter === detailBefore + 1
+        && previewAfter === previewBefore + 1
+        && h.view._state.detail.book_audit.status === 'done'
+        && /id="ocbv-book-audit-status">完成</.test(card)
+        && card.includes('id="ocbv-audit-note-BA-1"')
+        && card.includes('data-ocbv="ack-finding"')
+        && card.includes('顶梁楔整根脱出')
+        && html.includes('id="ocbv-export-audit-hint"'),
+      JSON.stringify({ screen: h.view._state.screen, detailBefore, detailAfter, previewBefore, previewAfter, status: h.view._state.detail.book_audit && h.view._state.detail.book_audit.status }));
+    h.destroy();
+  }
+
+  // ⑮-4 详情刷新失败兜底：不阻断进入完成页（仍拉 preview 并渲染完成页，保留旧 book_audit）
+  {
+    const h = await makeLiveHarnessT4({ failDetailAfterBoot: true });
+    h.state.running = false;
+    const beforeIdx = h.calls.length;
+    h.sse[0].onmessage({ data: JSON.stringify({ seq: 501, type: 'export_ready', status: 'EXPORT_READY', stage: 'EXPORT_READY' }) });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const after = h.calls.slice(beforeIdx);
+    const detailIdx = after.findIndex((c) => c.method === 'GET' && c.url.endsWith(`/runs/${h.runId}`));
+    const previewIdx = after.findIndex((c) => c.url.endsWith(`/runs/${h.runId}/preview`));
+    const card = auditCardT4(h.root.innerHTML);
+    check('T4-UI-32 D1 详情刷新失败兜底：不阻断进入完成页（仍拉 preview 并渲染完成页，保留旧 book_audit 并如实显示「跳过」）',
+      h.view._state.screen === 'complete'
+        && detailIdx >= 0
+        && previewIdx > detailIdx
+        && h.view._state.detail.book_audit.status === 'skipped'
+        && /id="ocbv-book-audit-status">跳过</.test(card)
+        && h.root.innerHTML.includes('成书完成摘要'),
+      JSON.stringify({ screen: h.view._state.screen, detailIdx, previewIdx, status: h.view._state.detail.book_audit && h.view._state.detail.book_audit.status, calls: after.map((c) => c.url) }));
+    h.destroy();
+  }
+
+  // ⑯ P0-4 v2：未启用 ≠ 已检查 / author_decide 决策字段展示 / v2 阻断公式 / weak / issue_without_findings
+  {
+    const h = await makeCompleteHarnessT4({ bookAudit: baseAuditT4({ requested: false, status: 'not_requested', findings: [], summary: '' }) });
+    const card = auditCardT4(h.root.innerHTML);
+    const exp = exportCardT4(h.root.innerHTML);
+    check('T4-UI-33 未启用态明确写出「未启用 ≠ 已检查」（保留既有“未启用不等于已检查”），不出现「通过」误导、导出区无阻断提示',
+      /id="ocbv-book-audit-status">未启用</.test(card)
+        && card.includes('未启用 ≠ 已检查')
+        && card.includes('未启用不等于已检查')
+        && !card.includes('通过')
+        && !h.root.innerHTML.includes('id="ocbv-export-audit-hint"')
+        && /data-ocbv="export"(?![^>]*disabled)/.test(exp),
+      card.slice(0, 360));
+    h.destroy();
+  }
+  {
+    const b = blockingFindingT4({
+      action: 'author_decide', scope: 'cross_chapter',
+      suggested_action: '先由作者选定三楔口径',
+      author_question: '三根原楔<究竟>在哪三个位置？',
+      options: ['以前五章为准', '以后段为准<script>alert(1)</script>', '新增第四根规则'],
+      acceptance: '每根楔子的位置与持有人无歧义',
+      must_keep: ['三根原始配置'],
+      do_not_add: ['未经确认的第四根楔子'],
+    });
+    const h = await makeCompleteHarnessT4({ bookAudit: baseAuditT4({ findings: [b] }) });
+    const card = auditCardT4(h.root.innerHTML);
+    check('T4-UI-34 author_decide 发现展示：问题+选项+验收/保留/禁增项+建议方向（全部转义）；理由输入与 ack 仍可用；P1 决策/选方案/局部修订入口已呈现',
+      card.includes('id="ocbv-audit-finding-BA-1"')
+        && card.includes('需作者选口径')
+        && card.includes('data-audit-question="BA-1"')
+        && card.includes('需作者定口径：三根原楔&lt;究竟&gt;在哪三个位置？')
+        && !card.includes('三根原楔<究竟>在哪三个位置')
+        && card.includes('data-audit-option="1"')
+        && card.includes('data-audit-option="3"')
+        && card.includes('以前五章为准')
+        && card.includes('以后段为准&lt;script&gt;alert(1)&lt;/script&gt;')
+        && !card.includes('<script>alert(1)</script>')
+        && card.includes('验收判据：每根楔子的位置与持有人无歧义')
+        && card.includes('必须保留：三根原始配置')
+        && card.includes('不得新增：未经确认的第四根楔子')
+        && card.includes('建议处理方向（不是改文文本）：先由作者选定三楔口径')
+        && card.includes('不会自动按方案改文或替作者选正典')
+        && card.includes('id="ocbv-audit-decision-BA-1"')
+        && card.includes('id="ocbv-audit-option-select-BA-1"')
+        && card.includes('data-ocbv="audit-decide-option"')
+        && card.includes('data-ocbv="audit-decide-keep"')
+        && card.includes('id="ocbv-audit-repair-BA-1"')
+        && card.includes('data-ocbv="audit-repair-preview"')
+        && card.includes('id="ocbv-audit-note-BA-1"')
+        && card.includes('data-ocbv="ack-finding"')
+        && card.includes('作者已知并保留'),
+      card.slice(card.indexOf('id="ocbv-audit-finding-BA-1"'), card.indexOf('id="ocbv-audit-finding-BA-1"') + 1600));
+    h.destroy();
+  }
+  {
+    const hypBlock = {
+      id: 'BA-2', severity: 'major', confidence: 'hypothesis', action: 'author_decide', scope: 'intra_chapter',
+      topic: '称谓口径未定义', summary: '同一件东西一会儿叫纸签一会儿叫印', why: '称谓与规则口径未定义，需作者选定',
+      evidence: [
+        { chapter_id: 503, chapter_index: 3, chapter_title: '第三章 时辰印', quote: '三枚时辰印，他手里只有子时这一枚' },
+        { chapter_id: 503, chapter_index: 3, chapter_title: '第三章 时辰印', quote: '子时纸签上写着时辰' },
+      ],
+      confirmed: false, weak: true, acknowledged: false, ack_note: '', acknowledged_at: '',
+    };
+    const minorDecide = {
+      id: 'BA-3', severity: 'minor', confidence: 'confirmed', action: 'author_decide', scope: 'cross_chapter',
+      topic: '称谓混用（提示级）', summary: '称法轻微混用', why: '仅作提示',
+      evidence: [
+        { chapter_id: 503, chapter_index: 3, chapter_title: '第三章 时辰印', quote: '三枚时辰印，他手里只有子时这一枚' },
+        { chapter_id: 506, chapter_index: 6, chapter_title: '第六章 欠几枚', quote: '子时纸签当印清点' },
+      ],
+      confirmed: true, blocking: false, weak: false, acknowledged: false, ack_note: '', acknowledged_at: '',
+    };
+    const h = await makeCompleteHarnessT4({ bookAudit: baseAuditT4({ findings: [hypBlock, minorDecide] }) });
+    const card = auditCardT4(h.root.innerHTML);
+    const hint = /<div class="ocbv-notice bad" id="ocbv-export-audit-hint">([\s\S]*?)<\/div>/.exec(h.root.innerHTML);
+    check('T4-UI-35 v2 阻断公式前端一致：author_decide 的 major+hypothesis（无 blocking 标记）按阻断项展示；minor+author_decide 仍只算提示；weak/intra 标签可见',
+      card.includes('id="ocbv-audit-finding-BA-2"')
+        && card.includes('单章内矛盾')
+        && card.includes('需作者选口径')
+        && card.includes('证据较弱')
+        && card.includes('不能仅凭它认定为已验证冲突')
+        && card.includes('有 1 条阻断项尚未由作者确认')
+        && !!hint && hint[1].includes('还有 1 条整书审读阻断项')
+        && card.includes('提示级发现（1 条，不阻断导出）')
+        && !card.includes('data-finding-id="BA-3"'),
+      card.slice(card.indexOf('id="ocbv-audit-finding-BA-2"'), card.indexOf('id="ocbv-audit-finding-BA-2"') + 1000));
+    h.destroy();
+  }
+  {
+    const h = await makeCompleteHarnessT4({
+      bookAudit: baseAuditT4({ findings: [], dropped_count: 2, issue_without_findings: true, model_verdict: 'issues', summary: '疑似存在跨章冲突' }),
+    });
+    const card = auditCardT4(h.root.innerHTML);
+    check('T4-UI-36 模型说 issues 但候选全剔除（issue_without_findings）：显示审读告警、明示“这不等于未发现问题”，不得静默说“未发现”/“通过”',
+      /id="ocbv-book-audit-status">完成</.test(card)
+        && card.includes('审读告警')
+        && card.includes('这不等于未发现问题')
+        && card.includes('已剔除 2 条')
+        && card.includes('模型摘要：疑似存在跨章冲突')
+        && !card.includes('未发现需阻断的跨章冲突')
+        && !card.includes('通过'),
+      card.slice(0, 620));
+    h.destroy();
+  }
+  {
+    const confirmWiz = (chapters, words, bookAuditEnabled) => ({
+      wizard_id: `wiz-t4-large-${chapters}-${bookAuditEnabled ? 'on' : 'off'}`, mode: 'new', current_step: 'confirm',
+      data: { automation: { budget_cny: 2, ...(bookAuditEnabled ? { book_audit_enabled: true } : {}) } },
+      estimate: {
+        consent_hash: 'h', status: 'known', chapters, words_per_chapter: words,
+        calls: { p50: 2, p90: 2, max: 2 },
+        tokens: { input: 100, output: 100, reasoning: 0, cache_hit_effect: '无' },
+        cost_micros: {}, cost_cny: {},
+        price_table_version: 'v', price_table_effective_at: '', model: 'm', channel: 'direct',
+        warnings: [], uncertainty: [],
+      },
+    });
+    const hLarge = await makeWizardHarnessT4(confirmWiz(31, 2000, true));
+    const htmlLarge = hLarge.root.innerHTML;
+    check('T4-UI-37 预估阶段 60k 上限提示：31 章 × 2000 字 → 提示达到/超过 60000 与 TOO_LARGE 跳过、不自动分窗；10 章或未开启审读不提示',
+      htmlLarge.includes('id="ocbv-audit-too-large-hint"')
+        && htmlLarge.includes('62000')
+        && htmlLarge.includes('60000')
+        && htmlLarge.includes('TOO_LARGE')
+        && htmlLarge.includes('不会自动分窗')
+        && htmlLarge.includes('分窗审读需作者显式授权')
+        && htmlLarge.includes('不产生审读费用'),
+      htmlLarge.slice(Math.max(0, htmlLarge.indexOf('ocbv-audit-too-large-hint') - 60), htmlLarge.indexOf('ocbv-audit-too-large-hint') + 260));
+    hLarge.destroy();
+    const hSmall = await makeWizardHarnessT4(confirmWiz(10, 2000, true));
+    const hOff = await makeWizardHarnessT4(confirmWiz(31, 2000, false));
+    check('T4-UI-38 60k 提示边界：10 章 × 2000 字不提示；未开启审读的 31 章也不提示（关闭态无新文案/提示）',
+      !hSmall.root.innerHTML.includes('id="ocbv-audit-too-large-hint"')
+        && !hOff.root.innerHTML.includes('id="ocbv-audit-too-large-hint"')
+        && !hOff.root.innerHTML.includes('TOO_LARGE'),
+      JSON.stringify({ small: hSmall.root.innerHTML.includes('ocbv-audit-too-large-hint'), off: hOff.root.innerHTML.includes('ocbv-audit-too-large-hint') }));
+    hSmall.destroy(); hOff.destroy();
+    const hAuto = await makeWizardHarnessT4(automationWizardT4());
+    const htmlAuto = hAuto.root.innerHTML;
+    check('T4-UI-39 向导自动化步骤说明写明 60000 字符上限会被跳过（TOO_LARGE）且不自动分窗；默认仍关闭',
+      htmlAuto.includes('id="ocbv-auto-book-audit"')
+        && !/id="ocbv-auto-book-audit"[^>]*checked/.test(htmlAuto)
+        && htmlAuto.includes('60000 字符')
+        && htmlAuto.includes('TOO_LARGE')
+        && htmlAuto.includes('不会自动分窗')
+        && htmlAuto.includes('分窗审读需作者显式授权'),
+      htmlAuto.slice(Math.max(0, htmlAuto.indexOf('整书一致性审读（可选，默认关闭）') - 20), htmlAuto.indexOf('整书一致性审读（可选，默认关闭）') + 300));
+    hAuto.destroy();
+  }
+
+  // ⑰ P1-2：作者决定/选方案/局部修订预览与应用/重新审读/红线 override/story_state+fact_ledger 展示
+  {
+    const hw = await makeWizardHarnessT4(automationWizardT4());
+    const html = hw.root.innerHTML;
+    check('T4-UI-40 向导「每章 AI 审稿」文案如实更新（提交前语义复核；major 硬伤会阻断修复），不再写「提交后复审，不阻断」',
+      html.includes('每章 AI 审稿（提交前语义复核；major 硬伤会阻断修复）')
+        && !html.includes('提交后复审，不阻断'),
+      html.slice(Math.max(0, html.indexOf('ocbv-auto-review') - 40), html.indexOf('ocbv-auto-review') + 120));
+    hw.destroy();
+  }
+  {
+    const b = blockingFindingT4({ action: 'author_decide', options: ['以第五章为准', '以后段为准'] });
+    const h = await makeCompleteHarnessT4({ bookAudit: baseAuditT4({ findings: [b] }) });
+    const decisionPosts = () => h.calls.filter((c) => c.method === 'POST' && c.url.endsWith('/book-audit/decision'));
+    // 空理由：不发请求
+    h.els['#ocbv-audit-note-BA-1'] = { id: 'ocbv-audit-note-BA-1', value: '   ' };
+    await h.clickAction('audit-decide-keep', { findingId: 'BA-1' });
+    check('T4-UI-41 记录保留决定（keep）门槛：空理由不发请求、提示 2–500 字',
+      decisionPosts().length === 0 && topNoticeT4(h.root.innerHTML).includes('2–500 字') && topNoticeT4(h.root.innerHTML).includes('不会提交'),
+      JSON.stringify({ posts: decisionPosts().length, notice: topNoticeT4(h.root.innerHTML) }));
+    // 合法理由 → POST decision keep
+    h.els['#ocbv-audit-note-BA-1'] = { id: 'ocbv-audit-note-BA-1', value: '  作者确认保留现有三楔口径  ' };
+    await h.clickAction('audit-decide-keep', { findingId: 'BA-1' });
+    const posts = decisionPosts();
+    const card = auditCardT4(h.root.innerHTML);
+    check('T4-UI-42 keep 决定：POST /book-audit/decision（finding_id/audit_hash/content_hash/decision=keep/trim 后 note），刷新后显示已决定且导出区不再提示未确认',
+      posts.length === 1
+        && posts[0].body.finding_id === 'BA-1'
+        && posts[0].body.audit_hash === 'audit-hash-1'
+        && posts[0].body.content_hash === 'content-hash-1'
+        && posts[0].body.decision === 'keep'
+        && posts[0].body.note === '作者确认保留现有三楔口径'
+        && !('option_id' in posts[0].body)
+        && card.includes('已记录作者决定：保留（keep）')
+        && card.includes('作者确认保留现有三楔口径')
+        && !h.root.innerHTML.includes('id="ocbv-export-audit-hint"')
+        && !card.includes('有 1 条阻断项尚未由作者确认'),
+      JSON.stringify({ posts: posts.length, body: posts[0] && posts[0].body, notice: topNoticeT4(h.root.innerHTML).slice(0, 160) }));
+    h.destroy();
+  }
+  {
+    const b = blockingFindingT4({ action: 'author_decide', options: ['以第五章为准', '以后段为准'] });
+    const h = await makeCompleteHarnessT4({ bookAudit: baseAuditT4({ findings: [b] }) });
+    const decisionPosts = () => h.calls.filter((c) => c.method === 'POST' && c.url.endsWith('/book-audit/decision'));
+    h.els['#ocbv-audit-note-BA-1'] = { id: 'ocbv-audit-note-BA-1', value: '按后段口径统一' };
+    h.els['#ocbv-audit-option-select-BA-1'] = { id: 'ocbv-audit-option-select-BA-1', value: '' };
+    await h.clickAction('audit-decide-option', { findingId: 'BA-1' });
+    check('T4-UI-43 选定方案并记录：未选方案不发请求并提示先选定方案',
+      decisionPosts().length === 0 && topNoticeT4(h.root.innerHTML).includes('请先在下拉框选定一个方案'),
+      JSON.stringify({ posts: decisionPosts().length, notice: topNoticeT4(h.root.innerHTML).slice(0, 160) }));
+    h.els['#ocbv-audit-option-select-BA-1'].value = 'opt-2';
+    await h.clickAction('audit-decide-option', { findingId: 'BA-1' });
+    const posts = decisionPosts();
+    const card = auditCardT4(h.root.innerHTML);
+    check('T4-UI-44 选定方案并记录：POST decision=author_decision 带 option_id=opt-2 与理由，视图显示已选方案（opt-2）」',
+      posts.length === 1
+        && posts[0].body.decision === 'author_decision'
+        && posts[0].body.option_id === 'opt-2'
+        && posts[0].body.note === '按后段口径统一'
+        && card.includes('已记录作者决定：选定口径（author_decision）')
+        && card.includes('方案 opt-2（以后段为准）')
+        && !h.root.innerHTML.includes('id="ocbv-export-audit-hint"'),
+      JSON.stringify({ body: posts[0] && posts[0].body, notice: topNoticeT4(h.root.innerHTML).slice(0, 160) }));
+    h.destroy();
+  }
+  {
+    const b = blockingFindingT4({
+      action: 'auto_fix', options: [],
+      evidence: [
+        { chapter_id: 501, chapter_index: 4, chapter_title: '第四章 粮道', quote: '间隔比上一章听到的短。' },
+        { chapter_id: 505, chapter_index: 5, chapter_title: '第五章 三楔', quote: '顶梁楔整根脱出。' },
+      ],
+    });
+    const h = await makeCompleteHarnessT4({ bookAudit: baseAuditT4({ findings: [b] }) });
+    const repairPosts = () => h.calls.filter((c) => c.method === 'POST' && c.url.endsWith('/book-audit/repair'));
+    h.els['#ocbv-audit-note-BA-1'] = { id: 'ocbv-audit-note-BA-1', value: '删去元叙述并保持原意' };
+    h.els['#ocbv-audit-repair-target-BA-1'] = { id: 'ocbv-audit-repair-target-BA-1', value: '501:0' };
+    h.els['#ocbv-audit-repair-replacement-BA-1'] = { id: 'ocbv-audit-repair-replacement-BA-1', value: '   ' };
+    h.els['#ocbv-audit-repair-delete-BA-1'] = { id: 'ocbv-audit-repair-delete-BA-1', checked: false };
+    await h.clickAction('audit-repair-preview', { findingId: 'BA-1' });
+    check('T4-UI-45 局部修订预览门槛：未填替换文本且未勾删除 → 不发请求并提示',
+      repairPosts().length === 0 && topNoticeT4(h.root.innerHTML).includes('替换文本'),
+      JSON.stringify({ posts: repairPosts().length, notice: topNoticeT4(h.root.innerHTML).slice(0, 160) }));
+    h.els['#ocbv-audit-repair-replacement-BA-1'].value = '间隔比上一章听到的短。';
+    await h.clickAction('audit-repair-preview', { findingId: 'BA-1' });
+    check('T4-UI-46 局部修订预览门槛：替换文本与原文相同 → 不发请求并提示无需修订',
+      repairPosts().length === 0 && topNoticeT4(h.root.innerHTML).includes('替换文本与原文相同'),
+      JSON.stringify({ posts: repairPosts().length, notice: topNoticeT4(h.root.innerHTML).slice(0, 160) }));
+    h.els['#ocbv-audit-repair-replacement-BA-1'].value = '间隔比先前听到的短。';
+    await h.clickAction('audit-repair-preview', { findingId: 'BA-1' });
+    const posts = repairPosts();
+    const card = auditCardT4(h.root.innerHTML);
+    check('T4-UI-47 局部修订预览：POST repair plan:true（只带 finding/chapter/hashes + 目标原句与替换），不写库；显示原句→新句+复核摘要+确认/取消按钮',
+      posts.length === 1
+        && posts[0].body.plan === true
+        && posts[0].body.finding_id === 'BA-1'
+        && posts[0].body.chapter_id === 501
+        && posts[0].body.audit_hash === 'audit-hash-1'
+        && posts[0].body.content_hash === 'content-hash-1'
+        && Array.isArray(posts[0].body.patches)
+        && posts[0].body.patches[0].original === '间隔比上一章听到的短。'
+        && posts[0].body.patches[0].op === 'replace'
+        && posts[0].body.patches[0].replacement === '间隔比先前听到的短。'
+        && card.includes('修订预览（尚未写库）')
+        && card.includes('原句「间隔比上一章听到的短。」')
+        && card.includes('「间隔比先前听到的短。」')
+        && card.includes('数字保持')
+        && card.includes('安全门禁 已核验')
+        && card.includes('data-ocbv="audit-repair-apply"')
+        && card.includes('data-ocbv="audit-repair-cancel"'),
+      JSON.stringify({ posts: posts.length, body: posts[0] && posts[0].body, notice: topNoticeT4(h.root.innerHTML).slice(0, 160) }));
+    await h.clickAction('audit-repair-cancel', { findingId: 'BA-1' });
+    const cardAfterCancel = auditCardT4(h.root.innerHTML);
+    check('T4-UI-48 取消预览：清除预览区块（保留目标/替换草稿）、不写库、不发应用请求',
+      !cardAfterCancel.includes('修订预览（尚未写库）')
+        && !cardAfterCancel.includes('data-ocbv="audit-repair-apply"')
+        && repairPosts().length === 1
+        && topNoticeT4(h.root.innerHTML).includes('已取消修订预览')
+        && cardAfterCancel.includes('data-ocbv="audit-repair-preview"'),
+      JSON.stringify({ posts: repairPosts().length, notice: topNoticeT4(h.root.innerHTML).slice(0, 160) }));
+    h.destroy();
+  }
+  {
+    const b = blockingFindingT4({
+      action: 'auto_fix', options: [],
+      evidence: [{ chapter_id: 501, chapter_index: 4, chapter_title: '第四章 粮道', quote: '间隔比上一章听到的短。' }],
+    });
+    const h = await makeCompleteHarnessT4({ bookAudit: baseAuditT4({ findings: [b] }) });
+    h.els['#ocbv-audit-note-BA-1'] = { id: 'ocbv-audit-note-BA-1', value: '删去元叙述并保持原意' };
+    h.els['#ocbv-audit-repair-target-BA-1'] = { id: 'ocbv-audit-repair-target-BA-1', value: '501:0' };
+    h.els['#ocbv-audit-repair-replacement-BA-1'] = { id: 'ocbv-audit-repair-replacement-BA-1', value: '间隔比先前听到的短。' };
+    h.els['#ocbv-audit-repair-delete-BA-1'] = { id: 'ocbv-audit-repair-delete-BA-1', checked: false };
+    await h.clickAction('audit-repair-preview', { findingId: 'BA-1' });
+    await h.clickAction('audit-repair-apply', { findingId: 'BA-1' });
+    const posts = h.calls.filter((c) => c.method === 'POST');
+    const decIdx = posts.findIndex((c) => c.url.endsWith('/book-audit/decision'));
+    const repIdx = posts.findIndex((c) => c.url.endsWith('/book-audit/repair') && c.body && c.body.plan === false);
+    const dec = posts[decIdx];
+    const rep = posts[repIdx];
+    const card = auditCardT4(h.root.innerHTML);
+    check('T4-UI-49 确认应用修订：先 POST decision=fix（带理由）再 POST repair plan:false 带预览 payload；成功后刷新详情为过期并显示「过期」+ 重新审读入口',
+      decIdx >= 0 && repIdx > decIdx
+        && dec.body.decision === 'fix'
+        && dec.body.note === '删去元叙述并保持原意'
+        && !('option_id' in dec.body)
+        && rep.body.plan === false
+        && rep.body.chapter_id === 501
+        && rep.body.patches && rep.body.patches.schema_version === 2
+        && rep.body.patches.base_hash === 'sha256:preview-base'
+        && h.view._state.detail.book_audit.status === 'stale'
+        && /id="ocbv-book-audit-status">过期</.test(card)
+        && h.root.innerHTML.includes('id="ocbv-audit-reaudit"')
+        && topNoticeT4(h.root.innerHTML).includes('局部修订已应用')
+        && !h.root.innerHTML.includes('id="ocbv-audit-repair-BA-1"'),
+      JSON.stringify({ decIdx, repIdx, status: h.view._state.detail.book_audit.status, notice: topNoticeT4(h.root.innerHTML).slice(0, 200) }));
+    h.destroy();
+  }
+  {
+    const b = blockingFindingT4({
+      action: 'auto_fix', options: [],
+      evidence: [{ chapter_id: 501, chapter_index: 4, chapter_title: '第四章 粮道', quote: '间隔比上一章听到的短。' }],
+    });
+    const h = await makeCompleteHarnessT4({
+      bookAudit: baseAuditT4({ findings: [b] }),
+      repairError: (body) => (body && body.plan === false
+        ? { status: 409, code: 'BOOK_AUDIT_REPAIR_CAS_MISMATCH', error: '写库前重读当前章内容 sha256 与 base 不一致（并发修改）：拒绝写库，未改动任何内容' }
+        : null),
+    });
+    h.els['#ocbv-audit-note-BA-1'] = { id: 'ocbv-audit-note-BA-1', value: '删去元叙述并保持原意' };
+    h.els['#ocbv-audit-repair-target-BA-1'] = { id: 'ocbv-audit-repair-target-BA-1', value: '501:0' };
+    h.els['#ocbv-audit-repair-replacement-BA-1'] = { id: 'ocbv-audit-repair-replacement-BA-1', value: '间隔比先前听到的短。' };
+    h.els['#ocbv-audit-repair-delete-BA-1'] = { id: 'ocbv-audit-repair-delete-BA-1', checked: false };
+    await h.clickAction('audit-repair-preview', { findingId: 'BA-1' });
+    await h.clickAction('audit-repair-apply', { findingId: 'BA-1' });
+    const card = auditCardT4(h.root.innerHTML);
+    check('T4-UI-50 修订应用遇 CAS 冲突（409）：提示 code 与「未改动正文」、清空失效预览并要求重新预览；不显示已应用；已记录的 fix 决定不算已处理',
+      topNoticeT4(h.root.innerHTML).includes('BOOK_AUDIT_REPAIR_CAS_MISMATCH')
+        && topNoticeT4(h.root.innerHTML).includes('未改动正文')
+        && !card.includes('修订预览（尚未写库）')
+        && !topNoticeT4(h.root.innerHTML).includes('局部修订已应用')
+        && card.includes('data-ocbv="audit-repair-preview"')
+        && card.includes('已记录局部修订决定，但修订尚未应用：不解除导出阻断')
+        && !card.includes('阻断项已全部由作者确认'),
+      JSON.stringify({ notice: topNoticeT4(h.root.innerHTML).slice(0, 240), hasPending: card.includes('修订尚未应用') }));
+    h.destroy();
+  }
+  {
+    const b = blockingFindingT4({ action: 'auto_fix', options: [] });
+    const staleDetail = {
+      ok: true,
+      run: { run_id: 'run-t4-stale-dec', status: 'EXPORT_READY', stage: 'EXPORT_READY', work_id: 57, chapters_total: 1, chapters_done: 1, updated_at: new Date().toISOString() },
+      progress: { percent: 100, chapters_done: 1, chapters_total: 1, current_step: '', cost: {} },
+      usage: {}, can: { pause: false, resume: false, cancel: true, retry: false, export: true },
+      latest_seq: 0, events: [], steps: [], decisions: [],
+      book_audit: baseAuditT4({ status: 'stale', findings: [blockingFindingT4()], summary: '审读完成后正文又被改动' }),
+    };
+    const h = await makeCompleteHarnessT4({
+      bookAudit: baseAuditT4({ findings: [b] }),
+      decisionError: { status: 409, code: 'BOOK_AUDIT_STALE', error: '整书审读已过期：正文在审读后被改动', refreshedDetail: staleDetail },
+    });
+    h.els['#ocbv-audit-note-BA-1'] = { id: 'ocbv-audit-note-BA-1', value: '作者确认保留口径' };
+    await h.clickAction('audit-decide-keep', { findingId: 'BA-1' });
+    const card = auditCardT4(h.root.innerHTML);
+    check('T4-UI-51 作者决定遇 stale（409 BOOK_AUDIT_STALE）：提示 code、刷新详情为「过期」且不把决定标记为已记录',
+      topNoticeT4(h.root.innerHTML).includes('BOOK_AUDIT_STALE')
+        && h.view._state.detail.book_audit.status === 'stale'
+        && /id="ocbv-book-audit-status">过期</.test(card)
+        && !card.includes('data-ocbv="ack-finding"')
+        && !card.includes('id="ocbv-audit-decision-BA-1"'),
+      JSON.stringify({ status: h.view._state.detail.book_audit.status, notice: topNoticeT4(h.root.innerHTML).slice(0, 200) }));
+    h.destroy();
+  }
+  {
+    const staleAudit = baseAuditT4({ status: 'stale', findings: [], summary: '局部修订后正文已变化（审读过期）' });
+    const doneAudit = baseAuditT4({ status: 'done', findings: [], summary: '重新审读完成：未发现需阻断的跨章冲突' });
+    const doneDetail = {
+      ok: true,
+      run: { run_id: 'run-t4-reaudit', status: 'EXPORT_READY', stage: 'EXPORT_READY', work_id: 57, chapters_total: 1, chapters_done: 1, updated_at: new Date().toISOString() },
+      progress: { percent: 100, chapters_done: 1, chapters_total: 1, current_step: '', cost: {} },
+      usage: {}, can: { pause: false, resume: false, cancel: true, retry: false, export: true },
+      latest_seq: 0, events: [], steps: [], decisions: [],
+      book_audit: doneAudit,
+    };
+    const h = await makeCompleteHarnessT4({ runId: 'run-t4-reaudit', runStatus: 'EXPORT_READY', bookAudit: staleAudit, reauditDoneDetail: doneDetail });
+    const card = auditCardT4(h.root.innerHTML);
+    check('T4-UI-52 stale 审读：显示重新审读入口 + 费用提示（额外 1 次模型调用、计入预算上限与调用次数上限、不静默计费）且默认不勾选确认',
+      card.includes('id="ocbv-audit-reaudit"')
+        && card.includes('额外发起 1 次模型调用')
+        && card.includes('计入本次运行的预算上限与调用次数上限')
+        && card.includes('不会静默计费')
+        && card.includes('id="ocbv-audit-reaudit-confirm"')
+        && !/id="ocbv-audit-reaudit-confirm"[^>]*checked/.test(card)
+        && card.includes('data-ocbv="audit-reaudit"'),
+      card.slice(card.indexOf('id="ocbv-audit-reaudit"'), card.indexOf('id="ocbv-audit-reaudit"') + 520));
+    const reauditPosts = () => h.calls.filter((c) => c.method === 'POST' && c.url.endsWith('/book-audit/reaudit'));
+    h.els['#ocbv-audit-reaudit-confirm'] = { id: 'ocbv-audit-reaudit-confirm', checked: false };
+    await h.clickAction('audit-reaudit');
+    check('T4-UI-53 重新审读未勾选确认：不发 POST 并提示需先确认',
+      reauditPosts().length === 0 && topNoticeT4(h.root.innerHTML).includes('勾选确认') && topNoticeT4(h.root.innerHTML).includes('可能产生费用'),
+      JSON.stringify({ posts: reauditPosts().length, notice: topNoticeT4(h.root.innerHTML).slice(0, 180) }));
+    h.els['#ocbv-audit-reaudit-confirm'].checked = true;
+    await h.clickAction('audit-reaudit');
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const posts = reauditPosts();
+    check('T4-UI-54 重新审读已确认：POST /book-audit/reaudit {confirmed:true}，轮询到完成后完成页显示新审读「完成」并提示需重新表态',
+      posts.length === 1
+        && posts[0].body.confirmed === true
+        && h.view._state.detail.book_audit.status === 'done'
+        && /id="ocbv-book-audit-status">完成</.test(auditCardT4(h.root.innerHTML))
+        && topNoticeT4(h.root.innerHTML).includes('重新审读完成'),
+      JSON.stringify({ posts: posts.length, status: h.view._state.detail.book_audit.status, notice: topNoticeT4(h.root.innerHTML).slice(0, 200) }));
+    h.destroy();
+  }
+  {
+    const h = await makeCompleteHarnessT4({
+      runId: 'run-t4-reaudit-err',
+      runStatus: 'EXPORT_READY',
+      bookAudit: baseAuditT4({ status: 'stale', findings: [], summary: '审读过期' }),
+      reauditError: { status: 409, code: 'BUDGET_REACHED', error: '预算不足：已占用 ¥2.00 / 上限 ¥2.00，下一次调用预计 ¥0.08（已暂停）' },
+    });
+    h.els['#ocbv-audit-reaudit-confirm'] = { id: 'ocbv-audit-reaudit-confirm', checked: true };
+    await h.clickAction('audit-reaudit');
+    check('T4-UI-55 重新审读超预算（409 BUDGET_REACHED）：如实提示 code 与「未发起授权、未产生新费用」，不当作已审读',
+      topNoticeT4(h.root.innerHTML).includes('BUDGET_REACHED')
+        && topNoticeT4(h.root.innerHTML).includes('未发起重新审读授权')
+        && !topNoticeT4(h.root.innerHTML).includes('重新审读完成')
+        && h.view._state.detail.book_audit.status === 'stale',
+      JSON.stringify({ notice: topNoticeT4(h.root.innerHTML).slice(0, 220), status: h.view._state.detail.book_audit.status }));
+    h.destroy();
+  }
+  {
+    const h = await makeCompleteHarnessT4({
+      runId: 'run-t4-reaudit-timeout',
+      runStatus: 'EXPORT_READY',
+      bookAudit: baseAuditT4({ status: 'stale', findings: [], summary: '审读过期' }),
+      reauditNetworkError: 'The operation was aborted due to timeout',
+    });
+    h.els['#ocbv-audit-reaudit-confirm'] = { id: 'ocbv-audit-reaudit-confirm', checked: true };
+    await h.clickAction('audit-reaudit');
+    const notice = topNoticeT4(h.root.innerHTML);
+    check('T4-UI-55b 重新审读请求超时/断网（无 HTTP 响应）：不得声称未授权/未计费；提示无法确认并刷新状态',
+      notice.includes('超时或网络中断')
+        && notice.includes('无法确认服务端是否已发起重新审读或产生费用')
+        && !notice.includes('未发起重新审读授权、未产生新费用')
+        && h.view._state.error && h.view._state.error.code === 'REAUDIT_REQUEST_FAILED'
+        && h.calls.filter((c) => c.method === 'GET' && c.url.endsWith('/runs/run-t4-reaudit-timeout')).length >= 2,
+      JSON.stringify({ notice: notice.slice(0, 240), err: h.view._state.error }));
+    h.destroy();
+  }
+  {
+    const redlineDetail = {
+      total: 5, legacy_total: 3, sourced_total: 2, threshold: 3,
+      hits: [{ pattern: '嘴角', kind: 'word', count: 3, sourced: false }, { pattern: 'em-dash', kind: 'format', count: 2, sourced: true }],
+    };
+    const h = await makeCompleteHarnessT4({
+      bookAudit: baseAuditT4({ requested: false, status: 'not_requested', findings: [], summary: '' }),
+      exportError: (body) => {
+        if (body && body.redline_override) {
+          if (body.redline_override.confirmed === true && String(body.redline_override.reason || '').trim().length >= 2) return null;
+        }
+        return { status: 409, code: 'EXPORT_REDLINE_BLOCKED', error: '导出被拒绝：legacy 红线命中 3 处（阈值 ≥3）；sourced 红线 2 处仅提示', detail: redlineDetail };
+      },
+      exportSuccess: (body) => ({
+        ok: true,
+        formats: [{ format: 'md', path: 'C:/tmp/book.md', sha256: 'abc', bytes: 10 }],
+        ...(body && body.redline_override ? { redline_override: { confirmed: true, reason: String(body.redline_override.reason || '').trim(), legacy_total: 3, sourced_total: 2, total: 5 } } : {}),
+      }),
+    });
+    await h.clickAction('export');
+    const exp = exportCardT4(h.root.innerHTML);
+    const firstExport = h.calls.find((c) => c.method === 'POST' && c.url.endsWith('/export'));
+    check('T4-UI-56 导出 409 EXPORT_REDLINE_BLOCKED：显示分项计数/hits + 显式覆盖入口（二次确认+理由），不默认勾选；普通导出请求不带任何 override/force 字段',
+      exp.includes('id="ocbv-redline-override"')
+        && exp.includes('legacy 红线 3 处')
+        && exp.includes('sourced 红线 2 处')
+        && exp.includes('嘴角')
+        && exp.includes('id="ocbv-redline-override-confirm"')
+        && !/id="ocbv-redline-override-confirm"[^>]*checked/.test(exp)
+        && exp.includes('id="ocbv-redline-override-reason"')
+        && exp.includes('data-ocbv="export-redline-override"')
+        && topNoticeT4(h.root.innerHTML).includes('EXPORT_REDLINE_BLOCKED')
+        && firstExport && !('redline_override' in firstExport.body) && !('force' in firstExport.body) && !('override' in firstExport.body) && !('skip_redline' in firstExport.body),
+      JSON.stringify({ body: firstExport && firstExport.body, notice: topNoticeT4(h.root.innerHTML).slice(0, 200) }));
+    const exportPosts = () => h.calls.filter((c) => c.method === 'POST' && c.url.endsWith('/export'));
+    h.els['#ocbv-redline-override-confirm'] = { id: 'ocbv-redline-override-confirm', checked: false };
+    h.els['#ocbv-redline-override-reason'] = { id: 'ocbv-redline-override-reason', value: '作者确认保留这些红线命中（风格需要）' };
+    await h.clickAction('export-redline-override');
+    check('T4-UI-57 红线覆盖未二次确认：不发请求并提示勾选确认',
+      exportPosts().length === 1 && topNoticeT4(h.root.innerHTML).includes('勾选确认'),
+      JSON.stringify({ posts: exportPosts().length, notice: topNoticeT4(h.root.innerHTML).slice(0, 180) }));
+    h.els['#ocbv-redline-override-confirm'].checked = true;
+    h.els['#ocbv-redline-override-reason'].value = '   ';
+    await h.clickAction('export-redline-override');
+    check('T4-UI-58 红线覆盖理由不足 2 字：不发请求并提示 2–500 字',
+      exportPosts().length === 1 && topNoticeT4(h.root.innerHTML).includes('2–500 字'),
+      JSON.stringify({ posts: exportPosts().length, notice: topNoticeT4(h.root.innerHTML).slice(0, 180) }));
+    h.els['#ocbv-redline-override-reason'].value = '字'.repeat(501);
+    await h.clickAction('export-redline-override');
+    check('T4-UI-59 红线覆盖理由超 500 字：不发请求并提示当前 501 字',
+      exportPosts().length === 1 && topNoticeT4(h.root.innerHTML).includes('501 字'),
+      JSON.stringify({ posts: exportPosts().length, notice: topNoticeT4(h.root.innerHTML).slice(0, 180) }));
+    h.els['#ocbv-redline-override-reason'].value = '  作者确认保留 legacy 红线命中（风格需要）  ';
+    await h.clickAction('export-redline-override');
+    const posts = exportPosts();
+    const lastBody = posts[posts.length - 1] && posts[posts.length - 1].body;
+    check('T4-UI-60 红线显式覆盖提交：只追加 redline_override{confirmed:true, reason(trim)}（不发送 force/override/skip_redline）；成功提示已留痕且覆盖入口收起',
+      posts.length === 2
+        && lastBody.confirmed === true
+        && Array.isArray(lastBody.formats) && lastBody.formats.includes('md')
+        && lastBody.redline_override && lastBody.redline_override.confirmed === true
+        && lastBody.redline_override.reason === '作者确认保留 legacy 红线命中（风格需要）'
+        && !('force' in lastBody) && !('override' in lastBody) && !('skip_redline' in lastBody)
+        && topNoticeT4(h.root.innerHTML).includes('已记录显式红线覆盖')
+        && !exportCardT4(h.root.innerHTML).includes('id="ocbv-redline-override"'),
+      JSON.stringify({ body: lastBody, notice: topNoticeT4(h.root.innerHTML).slice(0, 200) }));
+    h.destroy();
+  }
+  {
+    const h = await makeCompleteHarnessT4({
+      bookAudit: baseAuditT4({ requested: false, status: 'not_requested', findings: [], summary: '' }),
+      exportError: (body) => (body && body.redline_override
+        ? { status: 400, code: 'EXPORT_OVERRIDE_INVALID', error: '强制导出请求无效：覆盖理由过短', detail: { reason_code: 'OVERRIDE_REASON_TOO_SHORT' } }
+        : { status: 409, code: 'EXPORT_REDLINE_BLOCKED', error: '导出被拒绝：legacy 红线命中 3 处', detail: { total: 3, legacy_total: 3, sourced_total: 0, threshold: 3, hits: [] } }),
+    });
+    await h.clickAction('export');
+    h.els['#ocbv-redline-override-confirm'] = { id: 'ocbv-redline-override-confirm', checked: true };
+    h.els['#ocbv-redline-override-reason'] = { id: 'ocbv-redline-override-reason', value: '理由太短' };
+    await h.clickAction('export-redline-override');
+    const exp = exportCardT4(h.root.innerHTML);
+    check('T4-UI-61 覆盖请求被 400 EXPORT_OVERRIDE_INVALID 拒绝：显示 code+reason_code，不把覆盖记为成功，覆盖入口与理由草稿保留',
+      topNoticeT4(h.root.innerHTML).includes('EXPORT_OVERRIDE_INVALID')
+        && topNoticeT4(h.root.innerHTML).includes('OVERRIDE_REASON_TOO_SHORT')
+        && !topNoticeT4(h.root.innerHTML).includes('已记录显式红线覆盖')
+        && exp.includes('id="ocbv-redline-override"')
+        && exp.includes('理由太短'),
+      JSON.stringify({ notice: topNoticeT4(h.root.innerHTML).slice(0, 220), hasBlock: exp.includes('id="ocbv-redline-override"') }));
+    h.destroy();
+  }
+  {
+    const h = await makeCompleteHarnessT4({
+      bookAudit: baseAuditT4({ requested: false, status: 'not_requested', findings: [], summary: '' }),
+      exportError: (body) => (body && body.redline_override
+        ? { status: 409, code: 'EXPORT_CONTINUITY_BLOCKED', error: '导出被拒绝：存在未解决的连续性硬冲突', detail: { chapters: [521] } }
+        : { status: 409, code: 'EXPORT_REDLINE_BLOCKED', error: '导出被拒绝：legacy 红线命中 3 处', detail: { total: 3, legacy_total: 3, sourced_total: 0, threshold: 3, hits: [] } }),
+    });
+    await h.clickAction('export');
+    h.els['#ocbv-redline-override-confirm'] = { id: 'ocbv-redline-override-confirm', checked: true };
+    h.els['#ocbv-redline-override-reason'] = { id: 'ocbv-redline-override-reason', value: '作者确认保留 legacy 红线命中' };
+    await h.clickAction('export-redline-override');
+    check('T4-UI-62 覆盖不会跳过其它门禁：覆盖导出仍撞连续性硬冲突（409 EXPORT_CONTINUITY_BLOCKED）时如实提示、不显示覆盖成功、收起覆盖入口',
+      topNoticeT4(h.root.innerHTML).includes('EXPORT_CONTINUITY_BLOCKED')
+        && topNoticeT4(h.root.innerHTML).includes('不会跳过')
+        && !topNoticeT4(h.root.innerHTML).includes('已记录显式红线覆盖')
+        && !exportCardT4(h.root.innerHTML).includes('id="ocbv-redline-override"'),
+      JSON.stringify({ notice: topNoticeT4(h.root.innerHTML).slice(0, 240) }));
+    h.destroy();
+  }
+  {
+    const h = await makeCompleteHarnessT4({
+      bookAudit: baseAuditT4({ requested: false, status: 'not_requested', findings: [], summary: '' }),
+      storyStateSummary: { status: 'pending', warnings: ['story_state: pending（10 个绑定待作者确认）'] },
+      factLedgerSummary: { pending_author: 3, entries: 12 },
+    });
+    const html = h.root.innerHTML;
+    check('T4-UI-63 完成页明示 story_state: pending 与 fact_ledger pending_author 计数（不阻断导出、不替作者确认 state/binding）',
+      html.includes('id="ocbv-story-state-notice"')
+        && html.includes('story_state）：pending')
+        && html.includes('不阻断导出')
+        && html.includes('不会替作者确认任何时态/状态绑定')
+        && html.includes('story_state: pending')
+        && html.includes('id="ocbv-fact-ledger-notice"')
+        && html.includes('有 3 条 pending_author 待作者确认')
+        && html.includes('不会自动替作者确认'),
+      html.slice(Math.max(0, html.indexOf('id="ocbv-story-state-notice"') - 40), html.indexOf('id="ocbv-story-state-notice"') + 420));
+    h.destroy();
+    const live = await makeLiveHarnessT4({
+      detailExtra: {
+        story_state_summary: { status: 'failed', warnings: ['章前状态不可用'] },
+        fact_ledger_summary: { pending_author: 2, entries: 5 },
+      },
+    });
+    const runHtml = live.root.innerHTML;
+    check('T4-UI-64 运行页同样明示 story_state: failed 与 fact_ledger pending_author（只展示、不阻断）',
+      live.view._state.screen === 'run'
+        && runHtml.includes('id="ocbv-story-state-notice"')
+        && runHtml.includes('story_state）：failed')
+        && runHtml.includes('章前状态不可用')
+        && runHtml.includes('id="ocbv-fact-ledger-notice"')
+        && runHtml.includes('有 2 条 pending_author 待作者确认'),
+      JSON.stringify({ screen: live.view._state.screen, hasStory: runHtml.includes('ocbv-story-state-notice'), hasLedger: runHtml.includes('ocbv-fact-ledger-notice') }));
+    live.destroy();
+    const plain = await makeCompleteHarnessT4({ bookAudit: baseAuditT4({ requested: false, status: 'not_requested', findings: [], summary: '' }) });
+    check('T4-UI-65 旧运行缺 story_state_summary/fact_ledger_summary 时不渲染一致性摘要（不凭空误报）',
+      !plain.root.innerHTML.includes('id="ocbv-story-state-notice"')
+        && !plain.root.innerHTML.includes('id="ocbv-fact-ledger-notice"'),
+      'legacy detail');
+    plain.destroy();
+  }
+  {
+    const pending = [
+      {
+        id: 'fl:item:铁楔:count', kind: 'item', subject: '铁楔', attribute: 'count', value: 2,
+        chapter_id: 501, evidence: { quote: '三根铁楔。', offset: 0 }, status: 'pending_author',
+        current_effective: [{ value: 3, chapter_id: 501 }],
+      },
+      {
+        id: 'fl:item:铁楔:holder', kind: 'item', subject: '铁楔', attribute: 'holder', value: '林川',
+        chapter_id: 501, evidence: { quote: '三根铁楔。', offset: 0 }, status: 'pending_author',
+        current_effective: [],
+      },
+    ];
+    const h = await makeCompleteHarnessT4({
+      bookAudit: baseAuditT4({ requested: false, status: 'not_requested', findings: [], summary: '' }),
+      factLedgerSummary: { pending_author: 2, entries: 3 },
+      detailExtra: {
+        fact_ledger_live: { entries: 3, effective: 1, pending_author: 2, superseded: 0 },
+        fact_ledger_pending: pending,
+        fact_ledger_pending_truncated: false,
+      },
+    });
+    const before = h.root.innerHTML;
+    check('T4-UI-66 事实账本 pending_author：完成页展示可展开明细（主体/属性/值/证据/当前生效对照）与确认/拒绝按钮',
+      before.includes('id="ocbv-fact-ledger-pending"')
+        && before.includes('fl:item:铁楔:count')
+        && before.includes('铁楔·count = 2')
+        && before.includes('三根铁楔。')
+        && before.includes('当前生效对照：3（第 501 章）')
+        && before.includes('data-ocbv="fact-ledger-confirm"')
+        && before.includes('data-ocbv="fact-ledger-reject"')
+        && before.includes('有 2 条 pending_author 待作者确认'),
+      before.slice(Math.max(0, before.indexOf('id="ocbv-fact-ledger-pending"') - 80), before.indexOf('id="ocbv-fact-ledger-pending"') + 300));
+    await h.clickAction('fact-ledger-confirm', { entryIndex: '0' });
+    const confirmCalls = h.calls.filter((c) => c.method === 'POST' && c.url.endsWith('/fact-ledger/decide'));
+    check('T4-UI-67 确认采用：POST /fact-ledger/decide（entry_id/chapter_id/evidence_quote/value/action=confirm），刷新后待确认明细减少',
+      confirmCalls.length === 1
+        && confirmCalls[0].body.entry_id === 'fl:item:铁楔:count'
+        && confirmCalls[0].body.chapter_id === 501
+        && confirmCalls[0].body.evidence_quote === '三根铁楔。'
+        && confirmCalls[0].body.value === 2
+        && confirmCalls[0].body.action === 'confirm'
+        && topNoticeT4(h.root.innerHTML).includes('已确认采用事实')
+        && h.view._state.detail.fact_ledger_pending.length === 1
+        && h.root.innerHTML.includes('有 1 条 pending_author 待作者确认')
+        && !h.root.innerHTML.includes('fl:item:铁楔:count'),
+      JSON.stringify({ body: confirmCalls[0] && confirmCalls[0].body, notice: topNoticeT4(h.root.innerHTML).slice(0, 160) }));
+    await h.clickAction('fact-ledger-reject', { entryIndex: '0' });
+    const allCalls = h.calls.filter((c) => c.method === 'POST' && c.url.endsWith('/fact-ledger/decide'));
+    check('T4-UI-68 拒绝待确认事实：POST action=reject，刷新后无 pending_author 明细且提示保留历史',
+      allCalls.length === 2
+        && allCalls[1].body.entry_id === 'fl:item:铁楔:holder'
+        && allCalls[1].body.action === 'reject'
+        && topNoticeT4(h.root.innerHTML).includes('已拒绝待确认事实')
+        && h.view._state.detail.fact_ledger_pending.length === 0
+        && h.root.innerHTML.includes('无 pending_author 待作者确认')
+        && !h.root.innerHTML.includes('id="ocbv-fact-ledger-pending"'),
+      JSON.stringify({ all: allCalls.length, notice: topNoticeT4(h.root.innerHTML).slice(0, 160) }));
+    h.destroy();
+  }
+  {
+    const h = await makeCompleteHarnessT4({
+      bookAudit: baseAuditT4({
+        status: 'reaudit_in_progress', summary: '重新审读进行中：结果尚未产生', findings: [],
+      }),
+    });
+    const html = h.root.innerHTML;
+    const card = auditCardT4(html);
+    check('T4-UI-71 reaudit_in_progress：显示「重新审读中」与导出暂停提示，不显示失败/通过或旧发现操作',
+      /id="ocbv-book-audit-status">重新审读中</.test(card)
+        && card.includes('尚未形成新的审读结论')
+        && card.includes('EXPORT_BOOK_AUDIT_REAUDIT_IN_PROGRESS')
+        && !card.includes('审读失败')
+        && !card.includes('作者已知并保留')
+        && html.includes('id="ocbv-export-audit-hint"')
+        && html.includes('整书重新审读正在进行中'),
+      JSON.stringify({ status: card.slice(0, 220), hint: html.includes('ocbv-export-audit-hint') }));
+    h.destroy();
+  }
+  {
+    const pending = [{
+      id: 'fl:item:铁楔:count', kind: 'item', subject: '铁楔', attribute: 'count', value: 2,
+      chapter_id: 501, evidence: { quote: '三根铁楔。', offset: 0 }, status: 'pending_author',
+      current_effective: [{ value: 3, chapter_id: 501 }],
+    }];
+    const live = await makeLiveHarnessT4({
+      detailExtra: {
+        fact_ledger_summary: { pending_author: 1, entries: 3 },
+        fact_ledger_live: { entries: 3, effective: 1, pending_author: 1, conflicts: 1, superseded: 1 },
+        fact_ledger_pending: pending,
+        fact_ledger_pending_truncated: false,
+      },
+    });
+    const runHtml = live.root.innerHTML;
+    check('T4-UI-69 运行中事实账本只展示 pending 明细：确认/拒绝按钮禁用并提示结束后处理，不显示可操作假象',
+      live.view._state.screen === 'run'
+        && runHtml.includes('id="ocbv-fact-ledger-pending"')
+        && runHtml.includes('fl:item:铁楔:count')
+        && /data-ocbv="fact-ledger-confirm"[^>]*disabled/.test(runHtml)
+        && /data-ocbv="fact-ledger-reject"[^>]*disabled/.test(runHtml)
+        && runHtml.includes('运行尚未结束：这里只展示待确认事实')
+        && runHtml.includes('导出准备/已完成'),
+      JSON.stringify({ screen: live.view._state.screen, hasPending: runHtml.includes('id="ocbv-fact-ledger-pending"') }));
+    await live.clickAction('fact-ledger-confirm', { entryIndex: '0' });
+    check('T4-UI-70 运行中强行触发事实账本确认：前端守卫直接拒绝，不发 POST /fact-ledger/decide',
+      live.calls.filter((c) => c.method === 'POST' && c.url.endsWith('/fact-ledger/decide')).length === 0
+        && topNoticeT4(live.root.innerHTML).includes('需等待运行进入「导出准备/已完成」'),
+      JSON.stringify({ calls: live.calls.filter((c) => c.method === 'POST').map((c) => c.url), notice: topNoticeT4(live.root.innerHTML).slice(0, 160) }));
+    live.destroy();
   }
 }
 
@@ -11080,6 +12830,757 @@ P.traceStopStream();
   if (prevEditor === undefined) delete containers['#editor-content']; else containers['#editor-content'] = prevEditor;
   containers['#modal-root'].innerHTML = '';
   stopBar.hidden = true;
+}
+
+// ============================================================================
+// NS-005 / NS-030 / NS-031 / NS-034 / NS-037 / NS-044 整改回归
+// 全部离线：本地假服务端（内存行）、延迟触发慢响应、静态文件检查；不连任何真实实例。
+// ============================================================================
+{
+  const savedFe = {
+    api: sandbox.api, fetch: sandbox.fetch, toast: sandbox.toast, confirm: sandbox.confirm,
+    downloadExport: sandbox.downloadExport, sanitize: sandbox.sanitizeEditorHtml,
+    runHarness: sandbox.runHarnessJob, loadWorkData: sandbox.loadWorkData, render: sandbox.render,
+    refreshProposalBadge: sandbox.refreshProposalBadge, reportClientLog: sandbox.reportClientLog,
+    directAIWrite: sandbox.directAIWrite, aiContextTruncated: sandbox.aiContextTruncated,
+    workId: P.state.workId, loadedWorkId: P.state.loadedWorkId, work: P.state.work, view: P.state.view,
+    chapters: P.state.chapters, currentChapterId: P.state.currentChapterId, works: P.state.works,
+    workMeta: new Map(P.state.workMeta), editorLayout: P.state.editorLayout,
+    worksQuery: P.state.worksQuery, demoStatusLoaded: P.state.demoStatusLoaded, demoStatus: P.state.demoStatus,
+    content: containers['#content'], editorContent: containers['#editor-content'],
+    editorTitle: containers['#editor-title'], editorStatus: containers['#editor-status'],
+    recovery: containers['#chapter-recovery'], draft: P.state.chapterDraft, review: P.state.chapterReview,
+    jobs: P.state.chapterJobs, bps: P.state.chapterBlueprints
+  };
+  const waitTick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
+  // 测试桩的 DOMParser 解析不出节点 → 真实 sanitizeEditorHtml 会返回空串；与 F3 同一处理：用身份消毒
+  sandbox.sanitizeEditorHtml = (h) => String(h == null ? '' : h);
+
+  const resetSaveState = () => {
+    clearTimeout(P.state.editorSaveTimer); P.state.editorSaveTimer = null;
+    clearTimeout(P.state.editorSaveRetryTimer); P.state.editorSaveRetryTimer = null;
+    P.state.editorSaveRetryStep = 0;
+    P.state.editorComposing = false;
+    P.state.editorSaveSnapshot = null;
+    P.state.editorPendingByChapter = new Map();
+    P.state.editorSaveInFlight = new Map();
+    P.state.editorInFlightMeta = new Map();
+    P.state.editorConflictByChapter = new Map();
+    P.state.editorFailedByChapter = new Map();
+    P.state.editorEmptyBlockedByChapter = new Map();
+    P.state.editorConflictSnapshot = null;
+    P.state.editorSaveFailedSnapshot = null;
+    P.state.editorEmptyBlocked = null;
+    P.state.editorMirrorConflict = null;
+    P.state.editorMirrorFailed = null;
+    P.state.editorMirrorEmpty = null;
+    P.state.editorLastSavedChapter = 0;
+    P.state.editorLastSavedGen = 0;
+    P.state.editorLocalDrafts = new Map();
+    P.state.editorLocalDraftsLoaded = true;
+    P.state.editorUnsavedNoticeKey = '';
+    try { sandbox.localStorage.removeItem('ns_editor_drafts_v1'); } catch (_) {}
+  };
+  const mkEnv = (rows, activeId = rows[0].id) => {
+    P.state.workId = 77;
+    P.state.chapters = rows.map((r) => ({ ...r }));
+    P.state.currentChapterId = activeId;
+    const editor = mkEl('editor-content', 'div');
+    editor.dataset.chapterId = String(activeId);
+    const activeRow = rows.find((r) => r.id === activeId);
+    editor.innerHTML = activeRow ? activeRow.content : '';
+    const titleEl = mkEl('editor-title', 'input'); titleEl.value = activeRow ? activeRow.title : '';
+    const status = mkEl('editor-status', 'div');
+    const rec = mkEl('chapter-recovery', 'div');
+    containers['#editor-content'] = editor; containers['#editor-title'] = titleEl;
+    containers['#editor-status'] = status; containers['#chapter-recovery'] = rec;
+    return { editor, titleEl, status, rec };
+  };
+  const mkServer = (initialRows = []) => {
+    const rows = new Map(initialRows.map((r) => [r.id, { ...r }]));
+    const calls = [];
+    const srv = { rows, calls, failMode: { put: null } };
+    let ver = 0;
+    srv.api = async (p, o = {}) => {
+      const url = String(p);
+      const method = (o.method || 'GET').toUpperCase();
+      const body = o.body ? (typeof o.body === 'string' ? JSON.parse(o.body) : o.body) : undefined;
+      calls.push({ url, method, body });
+      if (url === '/chapter_versions' && method === 'POST') return { id: ++ver, created_at: 'T' };
+      if (url.startsWith('/chapter_versions?')) return [];
+      if (url.startsWith('/novel/draft')) return { draft: null };
+      if (url.startsWith('/novel/review')) return { review: null };
+      if (url.startsWith('/harness/recoverable')) return { jobs: [] };
+      if (url.startsWith('/novel/chapter_blueprints')) return { blueprints: [], limit: 2 };
+      const m = url.match(/^\/chapters\/(\d+)$/);
+      if (m) {
+        const id = Number(m[1]);
+        const row = rows.get(id);
+        if (method === 'PUT') {
+          if (srv.failMode.put) {
+            const outcome = await srv.failMode.put({ id, body, row, rows, calls });
+            if (outcome && outcome.error) throw outcome.error;
+          }
+          if (!row) { const e = new Error('Not found'); e.status = 404; throw e; }
+          row.content = String(body.content);
+          row.title = body.title || row.title;
+          row.summary = body.summary !== undefined ? body.summary : row.summary;
+          row.updated_at = 'srv-' + (++ver);
+          return { ...row };
+        }
+        return { ...(row || {}), content_hash: 'h-' + ((rows.get(id) && rows.get(id).updated_at) || '') };
+      }
+      return { ok: true };
+    };
+    return srv;
+  };
+  const putCalls = (srv) => srv.calls.filter((c) => c.method === 'PUT' && /^\/chapters\/\d+$/.test(c.url));
+
+  // ---------- NS-005-A：409 后继续输入 → 自动恢复写最新稿；刷新读回第二笔 ----------
+  {
+    resetSaveState();
+    const srv = mkServer([
+      { id: 101, work_id: 77, title: '甲章', content: '<p>旧稿</p>', summary: '', updated_at: 'v0' },
+      { id: 102, work_id: 77, title: '乙章', content: '<p>乙旧</p>', summary: '', updated_at: 'b0' }
+    ]);
+    sandbox.api = srv.api; sandbox.toast = () => {};
+    const { editor, status } = mkEnv([...srv.rows.values()], 101);
+    srv.failMode.put = async ({ id, row }) => {
+      if (id === 101 && !srv.bumped) {
+        srv.bumped = true;
+        row.updated_at = 'v-remote'; row.content = '<p>远端新稿</p>';
+        return { error: Object.assign(new Error('内容已在其他窗口被修改'), { status: 409 }) };
+      }
+      return null;
+    };
+    editor.innerHTML = '<p>第一笔</p>';
+    P.scheduleSave();
+    await waitTick(880);
+    check('NS5-1a 409 进入冲突态并显示“以本地为准/以服务端为准”（本地稿保留）',
+      P.state.editorConflictByChapter.has(101) && String(P.state.editorConflictSnapshot?.content || '').includes('第一笔')
+        && String(status.innerHTML).includes('以本地为准') && String(status.innerHTML).includes('以服务端为准'));
+    // 409 后继续输入第二笔
+    editor.innerHTML = '<p>第一笔第二笔</p>';
+    P.scheduleSave();
+    const pendingAfterType = P.pendingEditorSnapshotFor(101);
+    check('NS5-1b 409 后继续输入：冲突操作栏不被输入冲掉，最新代次快照包含第二笔，状态不显示“已自动保存”',
+      String(status.innerHTML).includes('以本地为准') && String(status.innerHTML).includes('字')
+        && String(pendingAfterType?.content || '').includes('第二笔')
+        && !String(status.innerHTML).includes('已自动保存'));
+    await P.retryUnsavedEditorSaves();
+    const hist = srv.calls.find((c) => c.url === '/chapter_versions' && c.method === 'POST');
+    const puts = putCalls(srv);
+    check('NS5-1c 自动恢复：先把服务端版本存进历史，再用最新基线写入最新稿（第二笔）',
+      String(hist?.body?.content || '').includes('远端新稿')
+        && String(srv.rows.get(101).content).includes('第二笔')
+        && String(puts[puts.length - 1].body._if_updated_at) === 'v-remote'
+        && !P.state.editorConflictByChapter.has(101) && !P.hasUnsavedEditorWork()
+        && String(status.innerHTML).includes('已自动保存'));
+    // 刷新后从服务端读回第二笔
+    P.state.chapters = [{ ...srv.rows.get(101) }, { ...srv.rows.get(102) }];
+    editor.innerHTML = P.editorDraftHtmlFor(P.state.chapters[0]);
+    check('NS5-1d 刷新后服务端已保存最新稿（能读回第二笔）', String(editor.innerHTML).includes('第二笔'));
+    resetSaveState();
+  }
+
+  // ---------- NS-005-B：503 / 断网，无新输入也会自动重试并真正发出请求 ----------
+  {
+    resetSaveState();
+    const srv = mkServer([{ id: 111, work_id: 77, title: '断网章', content: '<p>旧</p>', summary: '', updated_at: 'v0' }]);
+    sandbox.api = srv.api; sandbox.toast = () => {};
+    const { editor, status } = mkEnv([...srv.rows.values()], 111);
+    let attempts = 0;
+    srv.failMode.put = async () => {
+      attempts += 1;
+      if (attempts === 1) { const e = new Error('Failed to fetch'); e.status = 0; return { error: e }; }
+      if (attempts === 2) { const e = new Error('服务暂不可用'); e.status = 503; return { error: e }; }
+      return null;
+    };
+    editor.innerHTML = '<p>断网期间写的稿</p>';
+    const snap = P.captureActiveEditorSnapshot();
+    P.state.editorSaveSnapshot = null;
+    const first = await P.saveChapterSnapshot(snap);
+    check('NS5-2a 断网保存失败：失败按章记录、稿子保留、离开提醒存在、状态非已保存',
+      first === false && P.state.editorFailedByChapter.has(111)
+        && String(P.state.editorSaveFailedSnapshot?.content || '').includes('断网期间写的稿')
+        && P.hasUnsavedEditorWork() && P.shouldWarnBeforeUnload()
+        && !String(status.innerHTML).includes('已自动保存'));
+    await P.retryUnsavedEditorSaves();
+    check('NS5-2b 无新输入也会重试（503 仍失败时继续留稿，不误报已保存）',
+      attempts === 2 && P.state.editorFailedByChapter.has(111) && P.hasUnsavedEditorWork()
+        && String(srv.rows.get(111).content) === '<p>旧</p>');
+    await P.retryUnsavedEditorSaves();
+    check('NS5-2c 恢复后重试成功落库并清除失败态',
+      attempts === 3 && String(srv.rows.get(111).content).includes('断网期间写的稿')
+        && !P.state.editorFailedByChapter.has(111) && !P.hasUnsavedEditorWork()
+        && !P.shouldWarnBeforeUnload() && String(status.innerHTML).includes('已自动保存'));
+    resetSaveState();
+  }
+
+  // ---------- NS-005-C：慢响应倒序（旧响应不清除新稿） ----------
+  {
+    resetSaveState();
+    const srv = mkServer([{ id: 121, work_id: 77, title: '慢章', content: '<p>旧</p>', summary: '', updated_at: 'v0' }]);
+    sandbox.api = srv.api; sandbox.toast = () => {};
+    const { editor, status } = mkEnv([...srv.rows.values()], 121);
+    let release = null;
+    const gate = new Promise((r) => { release = r; });
+    let n = 0;
+    srv.failMode.put = async () => { n += 1; if (n === 1) await gate; return null; };
+    editor.innerHTML = '<p>慢稿A</p>';
+    const snapA = P.captureActiveEditorSnapshot();
+    P.state.editorSaveSnapshot = null;
+    const pA = P.saveChapterSnapshot(snapA);
+    await waitTick(15);
+    editor.innerHTML = '<p>新稿B</p>';
+    P.scheduleSave();
+    check('NS5-3a 响应未回时继续输入：状态保持“保存中/编辑中”，不显示已自动保存',
+      !String(status.innerHTML).includes('已自动保存'));
+    release();
+    const okA = await pA;
+    const pendingB = P.pendingEditorSnapshotFor(121);
+    check('NS5-3b 旧请求成功后不得清掉更新代次的新稿：B 仍在待存，状态仍不显示已保存',
+      okA === true && String(srv.rows.get(121).content).includes('慢稿A')
+        && P.state.editorSaveSnapshot && String(P.state.editorSaveSnapshot.content).includes('新稿B')
+        && P.hasUnsavedEditorWork() && !String(status.innerHTML).includes('已自动保存')
+        && String(pendingB?.content || '').includes('新稿B'));
+    await P.flushEditorSaves();
+    const puts = putCalls(srv);
+    check('NS5-3c 随后把最新稿 B 续写落库（用 A 成功后的新基线，不再 409）并显示已保存',
+      n >= 2 && String(srv.rows.get(121).content).includes('新稿B')
+        && String(puts[puts.length - 1].body._if_updated_at) !== 'v0'
+        && !P.hasUnsavedEditorWork() && String(status.innerHTML).includes('已自动保存'),
+      JSON.stringify({ n, db: srv.rows.get(121).content, puts: puts.map((p) => p.body._if_updated_at), unsaved: P.hasUnsavedEditorWork(), status: status.innerHTML, failed: [...P.state.editorFailedByChapter.keys()], conflict: [...P.state.editorConflictByChapter.keys()], inflight: [...P.state.editorSaveInFlight.keys()], snap: !!P.state.editorSaveSnapshot, pending: [...P.state.editorPendingByChapter.keys()] }));
+    resetSaveState();
+  }
+
+  // ---------- NS-005-D：切章隔离（乙章成功不丢甲章失败稿） ----------
+  {
+    resetSaveState();
+    const srv = mkServer([
+      { id: 131, work_id: 77, title: '甲章', content: '<p>甲旧</p>', summary: '', updated_at: 'v0' },
+      { id: 132, work_id: 77, title: '乙章', content: '<p>乙旧</p>', summary: '', updated_at: 'b0' }
+    ]);
+    sandbox.api = srv.api; sandbox.toast = () => {};
+    const { editor, titleEl, status } = mkEnv([...srv.rows.values()], 131);
+    srv.failMode.put = async ({ id }) => {
+      if (id === 131 && !srv.failedOnce) { srv.failedOnce = true; const e = new Error('服务暂不可用'); e.status = 503; return { error: e }; }
+      return null;
+    };
+    editor.innerHTML = '<p>甲失败稿</p>';
+    const snapA = P.captureActiveEditorSnapshot();
+    P.state.editorSaveSnapshot = null;
+    const okA = await P.saveChapterSnapshot(snapA);
+    // 切到乙章并成功保存
+    editor.dataset.chapterId = '132'; titleEl.value = '乙章'; editor.innerHTML = '<p>乙成功稿</p>';
+    P.state.currentChapterId = 132;
+    const snapB = P.captureActiveEditorSnapshot();
+    P.state.editorSaveSnapshot = null;
+    const okB = await P.saveChapterSnapshot(snapB);
+    check('NS5-4a 切章后乙章保存成功：甲章的失败态仍在（跨章隔离，不被乙章成功清空）',
+      okA === false && okB === true && P.state.editorFailedByChapter.has(131)
+        && Number(P.state.editorSaveFailedSnapshot?.id) === 131
+        && P.hasUnsavedEditorWork() && P.shouldWarnBeforeUnload()
+        && String(status.innerHTML).includes('已自动保存'));
+    const rowA = P.state.chapters.find((c) => c.id === 131);
+    check('NS5-4b 切回甲章仍显示未落盘的最新稿（不是数据库旧稿）',
+      String(P.editorDraftHtmlFor(rowA)).includes('甲失败稿'));
+    await P.retryUnsavedEditorSaves();
+    check('NS5-4c 重试恢复甲章并全部落盘', String(srv.rows.get(131).content).includes('甲失败稿')
+      && !P.state.editorFailedByChapter.has(131) && !P.hasUnsavedEditorWork());
+    resetSaveState();
+  }
+
+  // ---------- NS-005-E：两章同时失败都能恢复 ----------
+  {
+    resetSaveState();
+    const srv = mkServer([
+      { id: 141, work_id: 77, title: '一', content: '<p>旧一</p>', summary: '', updated_at: 'v0' },
+      { id: 142, work_id: 77, title: '二', content: '<p>旧二</p>', summary: '', updated_at: 'v0' }
+    ]);
+    sandbox.api = srv.api; sandbox.toast = () => {};
+    const { editor } = mkEnv([...srv.rows.values()], 141);
+    srv.failMode.put = async () => ({ error: Object.assign(new Error('服务暂不可用'), { status: 503 }) });
+    editor.innerHTML = '<p>一章失败稿</p>';
+    const s1 = P.captureActiveEditorSnapshot(); P.state.editorSaveSnapshot = null;
+    await P.saveChapterSnapshot(s1);
+    editor.dataset.chapterId = '142'; editor.innerHTML = '<p>二章失败稿</p>'; P.state.currentChapterId = 142;
+    const s2 = P.captureActiveEditorSnapshot(); P.state.editorSaveSnapshot = null;
+    await P.saveChapterSnapshot(s2);
+    const bothFailed = P.state.editorFailedByChapter.size === 2 && P.hasUnsavedEditorWork() && P.shouldWarnBeforeUnload();
+    srv.failMode.put = null;
+    await P.retryUnsavedEditorSaves();
+    check('NS5-5 两章同时失败：都留稿并提醒离开；一次重试后两章都恢复落库',
+      bothFailed && String(srv.rows.get(141).content).includes('一章失败稿')
+        && String(srv.rows.get(142).content).includes('二章失败稿')
+        && P.state.editorFailedByChapter.size === 0 && !P.hasUnsavedEditorWork() && !P.shouldWarnBeforeUnload());
+    resetSaveState();
+  }
+
+  // ---------- NS-005-F：显式“以本地为准”（带冲突后新输入）与“以服务端为准”仍有效 ----------
+  {
+    resetSaveState();
+    const srv = mkServer([{ id: 151, work_id: 77, title: '冲突章', content: '<p>旧</p>', summary: '', updated_at: 'v0' }]);
+    sandbox.api = srv.api; sandbox.toast = () => {};
+    const { editor, status } = mkEnv([...srv.rows.values()], 151);
+    srv.failMode.put = async ({ body, row }) => {
+      if (!srv.bumped) { srv.bumped = true; row.updated_at = 'v-remote'; row.content = '<p>远端稿</p>'; const e = new Error('冲突'); e.status = 409; return { error: e }; }
+      if (String(body._if_updated_at) !== String(row.updated_at)) { const e = new Error('冲突'); e.status = 409; return { error: e }; }
+      return null;
+    };
+    editor.innerHTML = '<p>冲突旧本地稿</p>';
+    const snap1 = P.captureActiveEditorSnapshot(); P.state.editorSaveSnapshot = null;
+    await P.saveChapterSnapshot(snap1);
+    editor.innerHTML = '<p>冲突后最新本地稿</p>';
+    P.scheduleSave();
+    const okLocal = await P.resolveEditorConflict('local', 151);
+    check('NS5-6a 显式“以本地为准”写的是冲突后继续输入的最新稿（不是旧冲突快照）',
+      okLocal === true && String(srv.rows.get(151).content).includes('冲突后最新本地稿')
+        && !P.state.editorConflictByChapter.has(151) && !P.hasUnsavedEditorWork()
+        && String(status.innerHTML).includes('采用本地版本'));
+    // 再来一次冲突，这次选服务端
+    P.state.chapters[0].updated_at = 'stale-client';
+    editor.innerHTML = '<p>将被放弃的本地稿</p>';
+    const snap2 = P.captureActiveEditorSnapshot(); P.state.editorSaveSnapshot = null;
+    await P.saveChapterSnapshot(snap2);
+    const hadConflict = P.state.editorConflictByChapter.has(151);
+    const okServer = await P.resolveEditorConflict('server', 151);
+    check('NS5-6b 显式“以服务端为准”加载服务端版本并清除待存/冲突',
+      hadConflict && okServer === true && String(editor.innerHTML).includes('冲突后最新本地稿')
+        && !P.state.editorConflictByChapter.has(151) && !P.hasUnsavedEditorWork()
+        && String(status.innerHTML).includes('已采用服务端版本'));
+    resetSaveState();
+  }
+
+  // ---------- NS-005-G：超时/刷新后的本地草稿恢复（复用 localStorage 备份，作者显式恢复） ----------
+  {
+    resetSaveState();
+    const srv = mkServer([{ id: 161, work_id: 77, title: '刷新章', content: '<p>服务器旧稿</p>', summary: '', updated_at: 'v0' }]);
+    sandbox.api = srv.api; sandbox.toast = () => {};
+    const { editor } = mkEnv([...srv.rows.values()], 161);
+    srv.failMode.put = async () => ({ error: Object.assign(new Error('服务暂不可用'), { status: 503 }) });
+    editor.innerHTML = '<p>刷新前未保存的草稿</p>';
+    const snap = P.captureActiveEditorSnapshot(); P.state.editorSaveSnapshot = null;
+    await P.saveChapterSnapshot(snap);
+    let draftRaw = {};
+    try { draftRaw = JSON.parse(sandbox.localStorage.getItem('ns_editor_drafts_v1') || '{}'); } catch (_) {}
+    check('NS5-7a 未保存稿写入本地草稿备份（按 作品:章节）', String(draftRaw['77:161']?.content || '').includes('刷新前未保存的草稿'));
+    // 模拟页面刷新：内存里的保存状态全部丢失（localStorage 与服务端保留）
+    P.state.editorSaveSnapshot = null; P.state.editorPendingByChapter = new Map(); P.state.editorSaveInFlight = new Map();
+    P.state.editorInFlightMeta = new Map(); P.state.editorConflictByChapter = new Map(); P.state.editorFailedByChapter = new Map();
+    P.state.editorEmptyBlockedByChapter = new Map(); P.state.editorConflictSnapshot = null;
+    P.state.editorSaveFailedSnapshot = null; P.state.editorEmptyBlocked = null;
+    P.state.editorMirrorConflict = null; P.state.editorMirrorFailed = null; P.state.editorMirrorEmpty = null;
+    P.state.editorLocalDrafts = new Map(); P.state.editorLocalDraftsLoaded = false;
+    P.state.chapters = [{ ...srv.rows.get(161) }];
+    editor.innerHTML = srv.rows.get(161).content;
+    srv.failMode.put = null;
+    check('NS5-7b 刷新后编辑器先显示服务端旧稿，但恢复条给出“恢复本地草稿”入口',
+      String(editor.innerHTML).includes('服务器旧稿')
+        && String(P.recoveryBarHtml(P.state.chapters[0])).includes('restore-local-draft'));
+    await P.restoreLocalDraftForChapter(161);
+    check('NS5-7c 显式恢复本地草稿后立即落库，并清理本地草稿与未保存态',
+      String(srv.rows.get(161).content).includes('刷新前未保存的草稿')
+        && String(editor.innerHTML).includes('刷新前未保存的草稿')
+        && !P.hasUnsavedEditorWork()
+        && !String(sandbox.localStorage.getItem('ns_editor_drafts_v1') || '').includes('刷新前未保存的草稿'));
+    resetSaveState();
+  }
+
+  // ---------- NS-044：导出等待目标代次保存完成；失败/冲突明示，不静默下载旧稿 ----------
+  {
+    resetSaveState();
+    const srv = mkServer([
+      { id: 171, work_id: 77, title: '导出甲', content: '<p>旧稿甲</p>', summary: '', updated_at: 'v0' },
+      { id: 172, work_id: 77, title: '导出乙', content: '<p>旧稿乙</p>', summary: '', updated_at: 'b0' }
+    ]);
+    sandbox.api = srv.api;
+    const toasts = []; const confirms = []; let downloads = []; let confirmAnswer = false;
+    sandbox.toast = (m) => toasts.push(String(m));
+    sandbox.confirm = (m) => { confirms.push(String(m)); return confirmAnswer; };
+    sandbox.downloadExport = async (p, name) => { downloads.push({ p, name, db: [...srv.rows.values()].map((r) => r.content).join('|') }); return true; };
+    const { editor, status } = mkEnv([...srv.rows.values()], 171);
+    // ① 编辑后立即导出本章：慢保存 —— 必须等落库才下载
+    let release = null; const gate = new Promise((r) => { release = r; });
+    let putN = 0;
+    srv.failMode.put = async ({ id }) => { putN += 1; if (id === 171 && putN === 1) await gate; return null; };
+    editor.innerHTML = '<p>这次新写的段落</p>';
+    const pExp = P.exportSavedDownload('/export/txt?chapter_id=171', '导出甲.txt', { chapterIds: [171], scopeLabel: '本章 TXT 导出' });
+    await waitTick(20);
+    const notYet = downloads.length === 0 && !String(status.innerHTML).includes('已自动保存');
+    release();
+    const r1 = await pExp;
+    check('NS44-1 编辑后立即导出本章：等待目标代次保存完成才下载，下载时库里已含新段落',
+      notYet && r1 === true && downloads.length === 1 && downloads[0].p === '/export/txt?chapter_id=171'
+        && String(downloads[0].db).includes('这次新写的段落'));
+    // ② 保存失败：取消＝不下载、明确提示；显式选择已保存版本＝带标注文件名且未存稿保留
+    downloads = []; toasts.length = 0; confirms.length = 0;
+    srv.failMode.put = async () => ({ error: Object.assign(new Error('服务暂不可用'), { status: 503 }) });
+    editor.innerHTML = '<p>失败但未保存的新段落</p>';
+    confirmAnswer = false;
+    const r2 = await P.exportSavedDownload('/export/txt?chapter_id=171', '导出甲.txt', { chapterIds: [171], scopeLabel: '本章 TXT 导出' });
+    check('NS44-2 保存失败时导出不静默下载旧稿（取消路径）：明确提示未保存，下载 0 次',
+      r2 === false && downloads.length === 0 && confirms.length === 1 && /未保存|保存失败/.test(confirms[0])
+        && toasts.some((t) => t.includes('已取消导出')) && P.hasUnsavedEditorWork());
+    confirmAnswer = true;
+    const r3 = await P.exportSavedDownload('/export/txt?chapter_id=171', '导出甲.txt', { chapterIds: [171], scopeLabel: '本章 TXT 导出' });
+    check('NS44-3 显式选择已保存版本：文件名标注“已保存版本”，界面提示与文件相符，未存稿仍保留',
+      r3 === true && downloads.length === 1 && downloads[0].name === '导出甲_已保存版本.txt'
+        && toasts.some((t) => t.includes('已保存的版本') && t.includes('不含本次未保存'))
+        && P.hasUnsavedEditorWork() && String(srv.rows.get(171).content).includes('这次新写的段落')
+        && !String(srv.rows.get(171).content).includes('失败但未保存') && !String(downloads[0].db).includes('失败但未保存'),
+      JSON.stringify({ r3, downloads, toasts: toasts.slice(-4), unsaved: P.hasUnsavedEditorWork(), db: srv.rows.get(171).content }));
+    // ③ 整书 MD 遇到另一章有未保存失败稿：也不能静默下载旧稿
+    downloads = []; confirms.length = 0;
+    editor.dataset.chapterId = '172'; editor.innerHTML = '<p>乙章未保存</p>'; P.state.currentChapterId = 172;
+    const s2 = P.captureActiveEditorSnapshot(); P.state.editorSaveSnapshot = null;
+    await P.saveChapterSnapshot(s2); // 503 失败，留在失败表
+    editor.dataset.chapterId = '171'; editor.innerHTML = srv.rows.get(171).content; P.state.currentChapterId = 171;
+    confirmAnswer = false;
+    const r4 = await P.exportSavedDownload('/export/md?work_id=77', '整书.md', { scopeLabel: '整书 MD 导出' });
+    check('NS44-4 整书 MD 导出等待整书范围：任一未保存失败章都会阻止静默下载并明示原因',
+      r4 === false && downloads.length === 0 && confirms.length === 1
+        && /整书 MD 导出/.test(confirms[0]) && /导出乙/.test(confirms[0]) && toasts.some((t) => t.includes('已取消导出')));
+    // ④ 冲突也明示（不静默下载旧稿）
+    resetSaveState();
+    const srv2 = mkServer([{ id: 173, work_id: 77, title: '冲突导出章', content: '<p>旧</p>', summary: '', updated_at: 'v0' }]);
+    sandbox.api = srv2.api;
+    srv2.failMode.put = async ({ row }) => {
+      if (!srv2.bumped) { srv2.bumped = true; row.updated_at = 'v-remote'; row.content = '<p>远端</p>'; const e = new Error('冲突'); e.status = 409; return { error: e }; }
+      return null;
+    };
+    const env2 = mkEnv([...srv2.rows.values()], 173);
+    env2.editor.innerHTML = '<p>冲突本地稿</p>';
+    const s3 = P.captureActiveEditorSnapshot(); P.state.editorSaveSnapshot = null;
+    await P.saveChapterSnapshot(s3);
+    downloads = []; confirms.length = 0; confirmAnswer = false;
+    const r5 = P.exportSavedDownload('/export/txt?work_id=77', '书.txt', { scopeLabel: '整书 TXT 导出' });
+    // 导出前会先尝试一次保存（仍 409），随后明确提示冲突
+    const r5v = await r5;
+    check('NS44-5 冲突时导出明确提示“保存冲突”并默认取消，不下载旧稿',
+      r5v === false && downloads.length === 0 && confirms.length === 1 && /保存冲突/.test(confirms[0])
+        && P.state.editorConflictByChapter.has(173));
+    // ⑤ 无变更对照：不打扰（不弹确认），直接进入下载
+    resetSaveState();
+    const srv3 = mkServer([{ id: 174, work_id: 77, title: '无变更章', content: '<p>干净稿</p>', summary: '', updated_at: 'v0' }]);
+    sandbox.api = srv3.api;
+    const env3 = mkEnv([...srv3.rows.values()], 174);
+    downloads = []; confirms.length = 0;
+    const r6 = await P.exportSavedDownload('/export/txt?chapter_id=174', '无变更章.txt', { chapterIds: [174], scopeLabel: '本章 TXT 导出' });
+    check('NS44-6 无变更对照：不弹确认、直接下载', r6 === true && downloads.length === 1 && confirms.length === 0);
+    resetSaveState();
+  }
+
+  // ---------- NS-037：批量生成写回带版本基线 + 空章约束；冲突不覆盖人工稿、不报整批成功 ----------
+  {
+    resetSaveState();
+    const called = []; const toasts = [];
+    P.state.workId = 88;
+    P.state.work = { id: 88, title: '批量测试书', default_chapter_words: 8 };
+    P.state.currentChapterId = 201;
+    P.state.chapters = [
+      { id: 201, work_id: 88, title: '空章一', content: '', target_words: 8 },
+      { id: 202, work_id: 88, title: '空章二', content: '', target_words: 8 }
+    ];
+    const ed = mkEl('editor-content', 'div'); ed.dataset.chapterId = '201'; ed.innerHTML = '';
+    containers['#editor-content'] = ed;
+    sandbox.toast = (m) => toasts.push(String(m));
+    sandbox.aiContextTruncated = () => true;
+    sandbox.directAIWrite = async () => '';
+    sandbox.api = async (url, opts = {}) => {
+      const u = String(url); const body = opts.body;
+      called.push({ u, body });
+      if (u.includes('/novel/empty_chapters')) {
+        return { ok: true, work_id: 88, chapters: [
+          { id: 201, title: '空章一', summary: '', position: 1, updated_at: 'e1' },
+          { id: 202, title: '空章二', summary: '', position: 2, updated_at: 'e2' }
+        ] };
+      }
+      if (u.includes('/novel/scan')) return { ok: true, total: 0, hits: [] };
+      if (u === '/novel/chapter_save') {
+        if (Number(body.chapter_id) === 201) {
+          const e = new Error('写入已回滚：章节在排队后已被人工保存或修改');
+          e.status = 409; e.code = 'CHAPTER_WRITE_CONFLICT'; e.conflict = true; e.chapter_id = 201;
+          e.candidate_draft_id = 88; e.current = { updated_at: 'manual-1', content: '<p>人工稿</p>' };
+          throw e;
+        }
+        return { ok: true, chapter_id: Number(body.chapter_id), version_id: 5 };
+      }
+      return { ok: true };
+    };
+    sandbox.runHarnessJob = async (body) => {
+      const prompt = String((body && body.prompt) || '');
+      if (prompt.includes('【蓝图】') && prompt.includes('批量自动模式')) return { output: '【蓝图】{"scene_goal":"开场","target_words":8}' };
+      return { output: '【成文】AI 生成的正文。' };
+    };
+    sandbox.loadWorkData = async () => {};
+    sandbox.render = async () => {};
+    sandbox.refreshProposalBadge = async () => {};
+    sandbox.reportClientLog = () => {};
+    await P.batchGenerateChapters(2);
+    const saves = called.filter((c) => c.u === '/novel/chapter_save').map((c) => c.body);
+    check('NS37-1 批量写回每章带选中时的 expected_updated_at 与 require_empty:true',
+      saves.length === 2 && saves[0].chapter_id === 201 && saves[0].expected_updated_at === 'e1' && saves[0].require_empty === true
+        && saves[1].chapter_id === 202 && saves[1].expected_updated_at === 'e2' && saves[1].require_empty === true,
+      JSON.stringify(saves.map((b) => ({ c: b.chapter_id, u: b.expected_updated_at, r: b.require_empty }))));
+    check('NS37-2 冲突章不中断整批：后一章照常写回，冲突提示说明人工稿保留且 AI 候选另存为草稿',
+      toasts.some((t) => t.includes('空章一') && t.includes('未写回') && t.includes('人工稿保留') && t.includes('草稿'))
+        && toasts.some((t) => t.includes('第 2/2 章已写入：空章二')));
+    const finalToast = toasts[toasts.length - 1] || '';
+    check('NS37-3 收尾不伪报整批成功：如实报出成功 1 章 + 冲突未写回 1 章，并指引草稿/提案入口',
+      finalToast.includes('1 章已写入正文') && finalToast.includes('1 章因冲突未写回') && !finalToast.includes('2 章已写入正文')
+        && finalToast.includes('待确认提案') && finalToast.includes('草稿'),
+      finalToast);
+    resetSaveState();
+  }
+
+  // ---------- NS-030：书架走轻量投影，不拉章节正文；失败不回退拉正文；更新即时刷新 ----------
+  {
+    resetSaveState();
+    const works = [{ id: 1, title: '书甲' }, { id: 2, title: '书乙' }];
+    const urls = [];
+    let metaItems = [
+      { work_id: 1, chapters: 80, words: 123456, recent_id: 11, recent_title: '第八章', recent_updated_at: '2026-12-24T10:00:00Z', revision: 'r1' },
+      { work_id: 2, chapters: 3, words: 300, recent_id: 22, recent_title: '第三章', recent_updated_at: '2026-12-24T09:00:00Z', revision: 'r2' }
+    ];
+    sandbox.api = async (p) => {
+      const u = String(p); urls.push(u);
+      if (u === '/works') return works;
+      if (u.startsWith('/works/meta')) return { ok: true, items: metaItems };
+      if (u === '/demo/status') return { exists: false };
+      return { ok: true };
+    };
+    P.state.works = []; P.state.workMeta = new Map(); P.state.worksQuery = '';
+    P.state.demoStatusLoaded = true; P.state.demoStatus = null;
+    containers['#content'] = containers['#content'] || mkEl('content', 'main');
+    await P.renderWorks();
+    const html1 = String(containers['#content'].innerHTML);
+    check('NS30-1 书架统计走 /works/meta 一次轻量请求，不调用 /chapters?work_id 拉正文',
+      urls.includes('/works/meta?ids=1,2') && !urls.some((u) => /\/chapters\?work_id=/.test(u))
+        && P.state.workMeta.get(1).chapters === 80 && P.state.workMeta.get(1).words === 123456
+        && P.state.workMeta.get(1).recentTitle === '第八章' && P.state.workMeta.get(1).revision === 'r1'
+        && html1.includes('我的作品') && html1.includes('书甲') && html1.includes('第八章'),
+      JSON.stringify(urls));
+    // 修订号变化 → 书架重新渲染时立即可见新统计
+    metaItems = metaItems.map((it) => (it.work_id === 1 ? { ...it, words: 222222, revision: 'r1b' } : it));
+    await P.renderWorks();
+    check('NS30-2 统计更新（修订号变化）后书架即时刷新字数',
+      P.state.workMeta.get(1).words === 222222 && String(containers['#content'].innerHTML).includes('222,222'));
+    // 端点不可用（旧服务端 404）→ 显示信息暂不可用，绝不回退拉正文
+    urls.length = 0;
+    sandbox.api = async (p) => {
+      const u = String(p); urls.push(u);
+      if (u === '/works') return works;
+      if (u.startsWith('/works/meta')) { const e = new Error('API not found'); e.status = 404; throw e; }
+      if (u === '/demo/status') return { exists: false };
+      return { ok: true };
+    };
+    P.state.workMeta = new Map();
+    await P.renderWorks();
+    const html2 = String(containers['#content'].innerHTML);
+    check('NS30-3 端点不可用时显示“信息暂不可用”，仍不请求章节正文',
+      P.state.workMeta.get(1).status === 'error' && html2.includes('信息暂不可用')
+        && !urls.some((u) => /\/chapters\?work_id=/.test(u)), JSON.stringify(urls));
+    // 单作品入口同样走投影
+    urls.length = 0;
+    sandbox.api = async (p) => {
+      const u = String(p); urls.push(u);
+      if (u.startsWith('/works/meta')) return { ok: true, items: [{ work_id: 2, chapters: 3, words: 300, recent_id: 22, recent_title: '第三章', revision: 'r2' }] };
+      return { ok: true };
+    };
+    P.state.workMeta = new Map();
+    const one = await P.loadWorkMeta(2, { force: true });
+    check('NS30-4 loadWorkMeta 单作品入口复用同一投影端点（不拉 /chapters）',
+      urls[0] === '/works/meta?ids=2' && one.chapters === 3 && !urls.some((u) => /\/chapters/.test(u)));
+    P.state.works = savedFe.works;
+  }
+
+  // ---------- NS-031：窄屏布局（样式 + 大纲抽屉动作；桌面偏好保留） ----------
+  {
+    const appSrcNs = fs.readFileSync(path.join(repoRoot, 'public', 'app.js'), 'utf8');
+    const cssSrcNs = fs.readFileSync(path.join(repoRoot, 'public', 'styles.css'), 'utf8');
+    check('NS31-1 写作台提供窄屏大纲/参考开合入口与处理分支',
+      /data-action="toggle-writing-panel"[^>]*data-panel="outline"/.test(appSrcNs)
+        && /data-action="toggle-writing-panel"[^>]*data-panel="reference"/.test(appSrcNs)
+        && appSrcNs.includes("case 'toggle-writing-panel'"));
+    const narrowBlock = (cssSrcNs.match(/@media \(max-width: 760px\)\s*\{[\s\S]*?\n\}/) || [''])[0];
+    check('NS31-2 窄屏媒体查询：双栏默认隐藏大纲/参考列、编辑面板占满可用宽度、状态栏可换行',
+      /\.writing-layout \.panel-outline,\s*\n?\s*\.writing-layout \.panel-reference \{ display: none; \}/.test(narrowBlock)
+        && /\.writing-layout \.panel-editor \{[\s\S]*?width: 100%/.test(narrowBlock)
+        && /\.editor-status \{[^}]*flex-wrap: wrap/.test(narrowBlock)
+        && /\.writing-layout\.narrow-outline-open \.panel-outline/.test(narrowBlock));
+    const layout = mkEl('writing-layout', 'div'); containers['#writing-layout'] = layout;
+    await P.handleAction('toggle-writing-panel', { dataset: { action: 'toggle-writing-panel', panel: 'outline' } });
+    const openedOutline = layout.classList.contains('narrow-outline-open');
+    await P.handleAction('toggle-writing-panel', { dataset: { action: 'toggle-writing-panel', panel: 'reference' } });
+    const switchedRef = layout.classList.contains('narrow-ref-open') && !layout.classList.contains('narrow-outline-open');
+    await P.handleAction('toggle-writing-panel', { dataset: { action: 'toggle-writing-panel', panel: 'reference' } });
+    const closedRef = !layout.classList.contains('narrow-ref-open');
+    check('NS31-3 大纲/参考抽屉开合动作互斥且可收起，不改 state.editorLayout（桌面偏好保留）',
+      openedOutline && switchedRef && closedRef && P.state.editorLayout === savedFe.editorLayout);
+    delete containers['#writing-layout'];
+    const pref0 = 'three';
+    sandbox.localStorage.setItem('ns_editor_layout', pref0);
+    P.state.editorLayout = pref0;
+    check('NS31-4 窄屏逻辑不覆盖桌面偏好 ns_editor_layout', sandbox.localStorage.getItem('ns_editor_layout') === 'three');
+    sandbox.localStorage.removeItem('ns_editor_layout');
+    P.state.editorLayout = savedFe.editorLayout;
+  }
+
+  // ---------- NS-034：首屏主题初始化外链脚本 + CSP 不削弱 ----------
+  {
+    const indexHtml = fs.readFileSync(path.join(repoRoot, 'public', 'index.html'), 'utf8');
+    const inlineScripts = [...indexHtml.matchAll(/<script(?![^>]*\bsrc=)[^>]*>[\s\S]*?<\/script>/gi)];
+    const bootIdx = indexHtml.indexOf('<script src="/theme-boot.js"></script>');
+    const cssIdx = indexHtml.indexOf('href="/styles.css"');
+    check('NS34-1 首屏主题初始化改为样式前加载的同源外部脚本，页面无内联脚本',
+      inlineScripts.length === 0 && bootIdx >= 0 && cssIdx > bootIdx);
+    const serverSrcNs = fs.readFileSync(path.join(repoRoot, 'server.js'), 'utf8');
+    check('NS34-2 服务端 CSP 仍为 script-src \'self\'（无 unsafe-inline，未削弱）',
+      serverSrcNs.includes('"script-src \'self\'"') && !/script-src[^"\n]*unsafe-inline/.test(serverSrcNs));
+    const bootSrc = fs.readFileSync(path.join(repoRoot, 'public', 'theme-boot.js'), 'utf8');
+    const runBoot = ({ saved, savedThrows = false, dark = false, mmThrows = false }) => {
+      const docEl = { dataset: {} };
+      const ctxB = vm.createContext({
+        document: { documentElement: docEl },
+        window: { matchMedia: () => { if (mmThrows) throw new Error('no mm'); return { matches: !!dark }; } },
+        localStorage: { getItem: () => { if (savedThrows) throw new Error('denied'); return saved; } }
+      });
+      new vm.Script(bootSrc, { filename: 'theme-boot.js' }).runInContext(ctxB);
+      return docEl.dataset.theme;
+    };
+    const cases = {
+      savedDark: runBoot({ saved: 'dark', dark: false }),
+      savedLight: runBoot({ saved: 'light', dark: true }),
+      systemDark: runBoot({ saved: null, dark: true }),
+      systemLight: runBoot({ saved: null, dark: false }),
+      storageUnreadableSystemDark: runBoot({ savedThrows: true, dark: true }),
+      storageUnreadableSystemLight: runBoot({ savedThrows: true, dark: false }),
+      garbageFallsToSystem: runBoot({ saved: 'bogus', dark: true }),
+      allUnreadable: runBoot({ savedThrows: true, dark: true, mmThrows: true })
+    };
+    check('NS34-3 明暗/系统偏好/存储不可读的首载主题都正确',
+      cases.savedDark === 'dark' && cases.savedLight === 'light' && cases.systemDark === 'dark'
+        && cases.systemLight === 'light' && cases.storageUnreadableSystemDark === 'dark'
+        && cases.storageUnreadableSystemLight === 'light' && cases.garbageFallsToSystem === 'dark'
+        && cases.allUnreadable === 'light', JSON.stringify(cases));
+  }
+
+  // ---------- 选书前拦截进行中的一键成书任务（提醒 + 关闭任务按钮）----------
+  {
+    const viewSrcAct = fs.readFileSync(path.join(repoRoot, 'public', 'one-click-book-view.js'), 'utf8');
+    const jsonRespAct = (data) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
+    const callsAct = [];
+    let activeRunAct = {
+      run_id: 'run-active-1', status: 'EXPORT_READY', stage: 'FINAL_REVIEW',
+      chapters_done: 1, chapters_total: 3, can_cancel: true,
+    };
+    const workOptionsAct = () => ({
+      works: [{
+        work_id: 7, title: '进行中之书', volumes: 1, chapters: 3, with_content: 1, characters: 1,
+        world_entries: 0, plotlines: 0, open_foreshadows: 0, story_state_enabled: true,
+        ai_route: { ok: true, config_name: 'fake', model: 'fake-model' },
+        active_run: activeRunAct,
+      }],
+      configs: [], pricing: { version: 'p', effective_at: '', source: 'test', note: '' },
+      channels: {},
+    });
+    const listenersAct = new Set();
+    const rootAct = {
+      dataset: {}, classList: { contains: () => true, add() {} }, innerHTML: '',
+      addEventListener: (type, fn) => { if (type === 'click') listenersAct.add(fn); },
+      removeEventListener: (type, fn) => { if (type === 'click') listenersAct.delete(fn); },
+      querySelector: () => null, querySelectorAll: () => [],
+    };
+    const ctxAct = vm.createContext({
+      window: null,
+      document: {
+        querySelector: () => null, querySelectorAll: () => [],
+        addEventListener() {}, createElement: () => ({ style: {}, appendChild() {}, setAttribute() {} }),
+      },
+      localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      fetch: async (url, opts = {}) => {
+        const u = String(url); const m = String(opts.method || 'GET');
+        callsAct.push({ m, u });
+        if (u.endsWith('/work-options')) return jsonRespAct(workOptionsAct());
+        if (u.endsWith('/runs/run-active-1/cancel') && m === 'POST') {
+          activeRunAct = null;
+          return jsonRespAct({ ok: true, run: { run_id: 'run-active-1', status: 'CANCELLED' } });
+        }
+        if (u.endsWith('/wizard') && m === 'POST') {
+          return jsonRespAct({ wizard: { wizard_id: 'wiz-after-close', mode: 'existing', work_id: 7, data: {}, current_step: 'preflight' } });
+        }
+        if (u.endsWith('/wizard/wiz-after-close/preflight') && m === 'POST') {
+          return jsonRespAct({
+            preflight: { verdict: 'PASS', summary: { passed: 1, warnings: 0, blocking: 0 }, items: [], warning_ids: [], blocking_ids: [] },
+            wizard: { wizard_id: 'wiz-after-close', mode: 'existing', work_id: 7, data: {}, current_step: 'preflight',
+              preflight: { verdict: 'PASS', summary: { passed: 1, warnings: 0, blocking: 0 }, items: [], warning_ids: [], blocking_ids: [] } },
+          });
+        }
+        return jsonRespAct({});
+      },
+      AbortSignal: { timeout: () => undefined },
+      console, setTimeout, clearTimeout, setInterval, clearInterval,
+    });
+    ctxAct.window = ctxAct;
+    let errAct = null;
+    try { new vm.Script(viewSrcAct, { filename: 'one-click-book-view.js' }).runInContext(ctxAct, { timeout: 10000 }); } catch (e) { errAct = e; }
+    const viewAct = ctxAct.OneClickBookView;
+    const clickAct = async (action, dataset = {}) => {
+      const el = { getAttribute: (name) => (name === 'data-ocbv' ? action : null), dataset };
+      for (const fn of [...listenersAct]) await fn({ target: { closest: () => el } });
+    };
+    const tickAct = () => new Promise((resolve) => setTimeout(resolve, 0));
+    let htmlPick = '', htmlClose = '', htmlAfter = '';
+    let wizardCallsAtPick = 0;
+    if (viewAct && !errAct) {
+      viewAct.render(rootAct, {});
+      await tickAct();
+      await clickAct('pick-work', { workId: '7' });
+      htmlPick = rootAct.innerHTML;
+      wizardCallsAtPick = callsAct.filter((c) => c.m === 'POST' && c.u.endsWith('/wizard')).length;
+      await clickAct('close-active-run', { runId: 'run-active-1', workId: '7' });
+      htmlClose = rootAct.innerHTML;
+      await clickAct('pick-work', { workId: '7' });
+      htmlAfter = rootAct.innerHTML;
+    }
+    const cancelCalls = callsAct.filter((c) => c.m === 'POST' && c.u.endsWith('/runs/run-active-1/cancel'));
+    check('ACT-1 点选有进行中任务的作品：先显示提醒与关闭任务按钮，不创建向导',
+      !errAct && htmlPick.includes('有进行中的一键成书任务')
+        && htmlPick.includes('run-active-1')
+        && htmlPick.includes('data-ocbv="close-active-run"')
+        && htmlPick.includes('关闭该任务')
+        && wizardCallsAtPick === 0,
+      errAct ? String(errAct.message) : `wizardCalls=${wizardCallsAtPick} hasConflict=${htmlPick.includes('ocbv-active-run-conflict')}`);
+    check('ACT-2 点击关闭任务：调用取消接口释放作品后恢复入口，并允许重新选书进入向导',
+      !errAct && cancelCalls.length === 1
+        && htmlClose.includes('已关闭该任务并释放作品')
+        && !htmlClose.includes('id="ocbv-active-run-conflict"')
+        && callsAct.some((c) => c.m === 'POST' && c.u.endsWith('/wizard'))
+        && !htmlAfter.includes('id="ocbv-active-run-conflict"'),
+      errAct ? String(errAct.message) : `cancelCalls=${cancelCalls.length} afterConflict=${htmlAfter.includes('ocbv-active-run-conflict')}`);
+    if (viewAct) { try { viewAct.destroy(); } catch { /* 忽略桩清理失败 */ } }
+  }
+
+  // ---------- 恢复现场 ----------
+  clearTimeout(P.state.editorSaveTimer); P.state.editorSaveTimer = null;
+  clearTimeout(P.state.editorSaveRetryTimer); P.state.editorSaveRetryTimer = null;
+  resetSaveState();
+  sandbox.api = savedFe.api; sandbox.fetch = savedFe.fetch; sandbox.toast = savedFe.toast; sandbox.confirm = savedFe.confirm;
+  sandbox.downloadExport = savedFe.downloadExport; sandbox.sanitizeEditorHtml = savedFe.sanitize;
+  sandbox.runHarnessJob = savedFe.runHarness; sandbox.loadWorkData = savedFe.loadWorkData; sandbox.render = savedFe.render;
+  sandbox.refreshProposalBadge = savedFe.refreshProposalBadge; sandbox.reportClientLog = savedFe.reportClientLog;
+  sandbox.directAIWrite = savedFe.directAIWrite; sandbox.aiContextTruncated = savedFe.aiContextTruncated;
+  P.state.workId = savedFe.workId; P.state.loadedWorkId = savedFe.loadedWorkId; P.state.work = savedFe.work;
+  P.state.view = savedFe.view; P.state.chapters = savedFe.chapters; P.state.currentChapterId = savedFe.currentChapterId;
+  P.state.works = savedFe.works; P.state.workMeta = savedFe.workMeta; P.state.editorLayout = savedFe.editorLayout;
+  P.state.worksQuery = savedFe.worksQuery; P.state.demoStatusLoaded = savedFe.demoStatusLoaded; P.state.demoStatus = savedFe.demoStatus;
+  P.state.chapterDraft = savedFe.draft; P.state.chapterReview = savedFe.review; P.state.chapterJobs = savedFe.jobs;
+  P.state.chapterBlueprints = savedFe.bps;
+  for (const [key, old] of [['#content', savedFe.content], ['#editor-content', savedFe.editorContent], ['#editor-title', savedFe.editorTitle],
+    ['#editor-status', savedFe.editorStatus], ['#chapter-recovery', savedFe.recovery]]) {
+    if (old) containers[key] = old; else delete containers[key];
+  }
 }
 
 console.log(`\n=== ${failures === 0 ? 'ALL PASS' : failures + ' FAILURES'} ===`);

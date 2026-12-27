@@ -15,6 +15,7 @@
 import { db } from '../../../db.js';
 import { prep } from './stmt.mjs';
 import { hashJson, sha16 } from './schema.mjs';
+import { assertRestoreGenerationCurrent } from './restore-fence.mjs';
 
 const now = () => new Date().toISOString();
 
@@ -42,16 +43,54 @@ export function listOrder(workId) {
   }
   const scenes = {};
   for (const [pid, ids] of scenesByParent.entries()) scenes[String(pid)] = ids;
+  const diagnostics = [];
+  const reported = new Set();
+  const note = (d) => {
+    const key = `${d.code}|${d.parent_id ?? ''}|${d.child_id ?? ''}`;
+    if (reported.has(key)) return;
+    reported.add(key);
+    diagnostics.push(d);
+  };
+  const chaptersById = new Map(chapters.map((c) => [Number(c.id), c]));
+  // 异常父引用（父章节不在本作品里，例如陈旧脏数据/跨作品引用）无法挂到任何根下：
+  // 读侧不抛错，但必须留下可诊断记录，让调用方知道目录不完整。
+  for (const c of chapters) {
+    if (c.parent_id === null || c.parent_id === undefined) continue;
+    const pid = Number(c.parent_id);
+    if (!chaptersById.has(pid)) {
+      note({
+        code: 'SCENE_PARENT_MISSING', parent_id: pid, child_id: Number(c.id),
+        message: `场景 #${String(c.id)} 的父章节 #${pid} 不在本作品中`,
+      });
+    }
+  }
   const scenesSerialized = {};
   for (const key of Object.keys(scenes).sort((a, b) => Number(a) - Number(b))) {
     const list = [];
-    const walk = (cid) => {
-      for (const child of scenes[String(cid)] || []) {
-        list.push(child);
-        walk(child);
-      }
+    const root = Number(key);
+    // 显式栈迭代 DFS：深链不再递归导致栈溢出；visited 集合保证每个节点至多入列一次（有界），
+    // 再次遇到已访问节点即回边（父子环），跳过并留下诊断，而不是无限递归。
+    const visited = new Set([root]);
+    const stack = [];
+    const childrenOf = (cid) => scenes[String(cid)] || [];
+    const pushChildren = (cid) => {
+      const kids = childrenOf(cid);
+      for (let i = kids.length - 1; i >= 0; i -= 1) stack.push({ id: kids[i], parent: cid });
     };
-    walk(Number(key));
+    pushChildren(root);
+    while (stack.length) {
+      const cur = stack.pop();
+      if (visited.has(cur.id)) {
+        note({
+          code: 'SCENE_CYCLE', parent_id: cur.parent, child_id: cur.id, start_id: root,
+          message: `场景父子环：从 #${root} 出发再次遇到 #${cur.id}（父 #${cur.parent}）`,
+        });
+        continue;
+      }
+      visited.add(cur.id);
+      list.push(cur.id);
+      pushChildren(cur.id);
+    }
     scenesSerialized[key] = list;
   }
   return {
@@ -59,6 +98,8 @@ export function listOrder(workId) {
     volumes: volumes.map((v) => Number(v.id)),
     chapters: ordered,
     scenes: scenesSerialized,
+    diagnostics,
+    valid: diagnostics.length === 0,
     byId: new Map(chapters.map((c) => [Number(c.id), c])),
     indexById: new Map(ordered.map((id, i) => [id, i])),
   };
@@ -98,6 +139,7 @@ export function orderVersionJsonOf(order) {
  *   且 INSERT OR REPLACE —— 同一份章序只会有一行。
  */
 export function ensureOrderVersion(workId, { force = false } = {}) {
+  assertRestoreGenerationCurrent(undefined, 'temporal.ensureOrderVersion');
   const w = Number(workId) || 0;
   const order = listOrder(w);
   const core = { chapters: order.chapters, scenes: order.scenes };

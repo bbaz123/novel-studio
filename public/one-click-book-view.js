@@ -67,12 +67,27 @@
     // 「自动修复记录」默认收起：长跑会积累上百条决策摘要，全量铺开会把运行页拉得很长；
     // 收起状态放 S（视图每次 renderAll 会整块替换 innerHTML，原生 <details> 的展开态会被重置）。
     autoFixOpen: false,
+    // 最近一次 boot 结果（可复制诊断：当前 screen / wizard_id / run_id / 恢复来源 / 错误）。
+    bootDiag: null,
+    // 整书审读「作者已知并保留」的理由草稿（按 run_id + finding_id 隔离）：
+    // 校验失败或服务端拒绝后 renderAll 会重画输入框，不存草稿会让作者重敲一遍理由。
+    auditDrafts: {},
+    // P1-2 作者决策 / 局部修订草稿（同样按 run_id:finding_id 隔离）：
+    // 选中的方案（opt-N）与「目标引文 + 替换/删除 + 预览结果」在重渲染后保留。
+    auditOptionDrafts: {},
+    auditRepairDrafts: {},
+    // M1 显式红线 override 入口：只有导出 409 EXPORT_REDLINE_BLOCKED 后才出现（不默认勾选/不默认带字段）。
+    exportOverride: null,
+    // 选书前的进行中任务拦截：{ work_id, work_title, run_id, run }。
+    // 非 null 时整屏只显示「有进行中的一键成书任务」+ 关闭任务按钮，不进入向导。
+    activeConflict: null,
   }
   let root = null
   let boundRoot = null
   let evtSource = null
   let pollTimer = null
   let renderTimer = null
+  let reauditPollTimer = null
 
   const $ = (sel, scope) => (scope || root || document).querySelector(sel)
   const $$ = (sel, scope) => Array.from((scope || root || document).querySelectorAll(sel))
@@ -111,6 +126,7 @@
     if (evtSource) { try { evtSource.close() } catch (_) {} evtSource = null }
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null }
     if (renderTimer) { clearTimeout(renderTimer); renderTimer = null }
+    if (reauditPollTimer) { clearTimeout(reauditPollTimer); reauditPollTimer = null }
   }
 
   function notice(text, kind, action) { S.notice = text ? { text, kind: kind || 'info', action: action || null } : null }
@@ -129,10 +145,107 @@
       S.error.code === 'PLACEHOLDER_CHAPTERS_NOT_ACKED' ? placeholderJumpAction() : null)
   }
 
+  // ── 进行中任务拦截（选书前）─────────────────────────────────────────────
+  // 真值来自服务端 active_work_id（work-options 的 active_run），不在前端按状态名猜：
+  // BLOCKED / PAUSED / EXPORT_READY 都仍占着作品锁，新运行会在最终确认时才报 WORK_RUN_ACTIVE。
+  const RUN_STATUS_TEXT = {
+    PLAN_READY: '已排队，等待启动', RUNNING: '运行中', PAUSED: '已暂停', BLOCKED: '已阻塞',
+    EXPORT_READY: '已到导出准备（尚未结束）', EXPORTING: '导出中',
+    CHAPTER_CONTEXT: '运行中（上下文）', BLUEPRINT: '运行中（蓝图）', PROSE_GENERATION: '运行中（正文）',
+    REDLINE_SCAN: '运行中（红线）', CONTINUITY_CHECK: '运行中（连续性）', QUALITY_CHECK: '运行中（质检）',
+    REPAIRING: '运行中（修复）', STATE_PROPOSAL: '运行中（状态提案）', CHAPTER_COMMIT: '运行中（提交）',
+    FINAL_REVIEW: '运行中（最终复核）',
+  }
+  function runStatusLabel(status) { return RUN_STATUS_TEXT[String(status || '')] || String(status || '进行中') }
+  function activeRunOf(work) {
+    const run = work && work.active_run
+    return run && run.run_id ? run : null
+  }
+  function conflictFrom(work, run) {
+    return {
+      work_id: Number((work && work.work_id) || (run && run.work_id) || 0) || 0,
+      work_title: (work && work.title) || '',
+      run_id: String((run && run.run_id) || ''),
+      run: run || {},
+    }
+  }
+  function activeConflictWork() {
+    const c = S.activeConflict || {}
+    const works = (S.workOptions && S.workOptions.works) || []
+    return works.find((w) => Number(w.work_id) === Number(c.work_id)) || null
+  }
+  function renderActiveRunConflict() {
+    const c = S.activeConflict || {}
+    const run = c.run || {}
+    const runId = String(c.run_id || run.run_id || '')
+    const title = c.work_title || (Number(c.work_id) > 0 ? `#${c.work_id}` : '该作品')
+    const total = Number(run.chapters_total) || 0
+    const done = Number(run.chapters_done) || 0
+    const status = String(run.status || '')
+    const stage = String(run.stage || '')
+    return `<section class="ocbv-card" id="ocbv-active-run-conflict">
+      <h2>有进行中的一键成书任务</h2>
+      <div class="ocbv-notice bad">作品《${esc(title)}》已有一个进行中的一键成书任务，已停止进入向导。请先关闭它，再重新选择这本书开始成书。</div>
+      <div class="ocbv-grid3">
+        <div class="ocbv-metric"><span>进行中的任务</span><strong><code>${esc(runId || '未知')}</code></strong></div>
+        <div class="ocbv-metric"><span>当前状态</span><strong>${esc(runStatusLabel(status))}</strong>${status ? `<span class="ocbv-muted">${esc(status)}</span>` : ''}</div>
+        <div class="ocbv-metric"><span>进度</span><strong>${total > 0 ? `${esc(done)} / ${esc(total)} 章` : '—'}</strong>${stage ? `<span class="ocbv-muted">${esc(stage)}</span>` : ''}</div>
+      </div>
+      <p class="ocbv-muted">「关闭该任务」会取消这个进行中的运行并释放作品；已提交的章节会保留，不再发起新的付费调用。暂停或阻塞中的任务也要先关闭，才能重新开始成书。</p>
+      <div class="ocbv-actions">
+        <button class="btn primary" data-ocbv="close-active-run" data-run-id="${esc(runId)}" data-work-id="${esc(c.work_id || '')}" ${S.busy || !runId ? 'disabled' : ''}>关闭该任务（取消运行）</button>
+        <button class="btn secondary" data-ocbv="dismiss-conflict">返回入口</button>
+      </div>
+    </section>`
+  }
+  async function showConflictFromError(e) {
+    const detail = (e && e.detail) || {}
+    const workId = Number(detail.work_id) || Number((S.wizard && S.wizard.work_id) || S.workId || 0) || 0
+    const existingRunId = String(detail.existing_run_id || '')
+    let work = null
+    let run = null
+    try {
+      await loadWorkOptions()
+      work = ((S.workOptions && S.workOptions.works) || []).find((w) => Number(w.work_id) === workId) || null
+      run = activeRunOf(work)
+    } catch (_) { /* 读不到列表时仍用错误里的 run_id 给出关闭入口 */ }
+    if (!run && existingRunId) {
+      try {
+        const d = await api('GET', `/runs/${encodeURIComponent(existingRunId)}`)
+        run = (d && d.run) || null
+      } catch (_) {}
+    }
+    if (!run) run = { run_id: existingRunId, status: '' }
+    S.activeConflict = conflictFrom(work, { ...run, run_id: run.run_id || existingRunId })
+    S.error = null
+    notice(null)
+    renderAll()
+  }
+  async function guardWorkHasNoActiveRun(workId) {
+    await loadWorkOptions()
+    const work = ((S.workOptions && S.workOptions.works) || []).find((w) => Number(w.work_id) === Number(workId))
+    const run = activeRunOf(work)
+    if (!run) return true
+    S.activeConflict = conflictFrom(work, run)
+    notice(null)
+    renderAll()
+    return false
+  }
+
   // ── 启动 / 恢复 ─────────────────────────────────────────────────────────
   async function boot() {
     S.busy = true
     renderAll()
+    const diag = {
+      started_at: new Date().toISOString(), stored_run_id: '', stored_wizard_id: '',
+      result: 'pending', screen: '', wizard_id: '', run_id: '', run_status: '', error: '',
+    }
+    const finishDiag = (extra = {}) => {
+      Object.assign(diag, extra)
+      diag.screen = S.screen
+      S.bootDiag = { ...diag }
+      return S.bootDiag
+    }
     try {
       S.workOptions = await api('GET', '/work-options')
       S.workId = S.workId || null
@@ -140,6 +253,8 @@
       let wizardId = null
       try { runId = localStorage.getItem(LS_RUN) } catch (_) {}
       try { wizardId = localStorage.getItem(LS_WIZ) } catch (_) {}
+      diag.stored_run_id = runId || ''
+      diag.stored_wizard_id = wizardId || ''
       if (runId) {
         try {
           const d = await api('GET', `/runs/${encodeURIComponent(runId)}`)
@@ -154,10 +269,12 @@
             attachLive()
           }
           notice('已恢复上次运行（刷新/重启后仍可继续）', 'success')
+          finishDiag({ result: 'restored_run', run_id: String(d.run.run_id || runId), run_status: String(d.run.status || '') })
           return
         } catch (e) {
           if (e.status !== 404) throw e
           try { localStorage.removeItem(LS_RUN) } catch (_) {}
+          diag.error = `stored run ${runId} 不存在（404），已清除`
         }
       }
       if (wizardId) {
@@ -169,18 +286,34 @@
           S.stepIndex = idx >= 0 ? idx : 0
           S.preflight = S.wizard.preflight || null
           S.estimate = S.wizard.estimate || null
+          // 恢复的向导若指向一部仍有进行中任务的作品：先给提醒 + 关闭任务按钮，不直接露出向导流程。
+          if (S.wizard.mode === 'existing' && S.wizard.work_id) {
+            const work = ((S.workOptions && S.workOptions.works) || []).find((w) => Number(w.work_id) === Number(S.wizard.work_id))
+            const active = activeRunOf(work)
+            if (active) {
+              S.activeConflict = conflictFrom(work, active)
+              setScreen('wizard')
+              notice(null)
+              finishDiag({ result: 'restored_wizard_active_run', wizard_id: String(S.wizard.wizard_id || wizardId), run_id: String(active.run_id || '') })
+              return
+            }
+          }
           setScreen('wizard')
           notice('已恢复上次向导：设置已保存在服务端', 'success')
+          finishDiag({ result: 'restored_wizard', wizard_id: String(S.wizard.wizard_id || wizardId) })
           return
         } catch (e) {
           if (e.status !== 404) throw e
           try { localStorage.removeItem(LS_WIZ) } catch (_) {}
+          diag.error = `${diag.error ? `${diag.error}；` : ''}stored wizard ${wizardId} 不存在（404），已清除`
         }
       }
       setScreen('landing')
+      finishDiag({ result: 'landing' })
     } catch (e) {
       fail(e)
       setScreen('landing')
+      finishDiag({ result: 'error', error: String(e?.message || e), error_code: String(e?.code || '') })
     } finally {
       S.busy = false
       renderAll()
@@ -188,6 +321,55 @@
   }
 
   function setScreen(screen) { S.screen = screen }
+
+  /** 可复制的前端状态诊断：只看界面状态与最近一次 boot 结果，不含正文、prompt 或密钥。 */
+  function diagText() {
+    const run = S.run || (S.detail && S.detail.run) || {}
+    let lsRun = ''
+    let lsWiz = ''
+    try { lsRun = localStorage.getItem(LS_RUN) || '' } catch (_) {}
+    try { lsWiz = localStorage.getItem(LS_WIZ) || '' } catch (_) {}
+    return JSON.stringify({
+      screen: S.screen || '',
+      wizard_id: String((S.wizard && S.wizard.wizard_id) || lsWiz || ''),
+      run_id: String(run.run_id || lsRun || ''),
+      run_status: String(run.status || ''),
+      busy: S.busy === true,
+      last_error: S.error ? { code: S.error.code || '', message: S.error.message || '' } : null,
+      last_boot: S.bootDiag || null,
+    }, null, 2)
+  }
+
+  function renderDiagBlock() {
+    return `<details class="ocbv-details" data-ocbv-diag><summary>状态诊断（可复制）</summary>
+      <pre class="ocbv-muted" data-ocbv-diag-text>${esc(diagText())}</pre>
+      <button class="btn small secondary" data-ocbv="copy-diag">复制状态诊断</button>
+    </details>`
+  }
+
+  async function copyDiag() {
+    const text = diagText()
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text)
+      } else {
+        const ta = document.createElement('textarea')
+        ta.value = text
+        ta.setAttribute('readonly', '')
+        ta.style.position = 'fixed'
+        ta.style.opacity = '0'
+        document.body.appendChild(ta)
+        ta.select()
+        const ok = document.execCommand && document.execCommand('copy')
+        document.body.removeChild(ta)
+        if (!ok) throw new Error('浏览器不允许写入剪贴板')
+      }
+      notice('状态诊断已复制到剪贴板（仅界面状态与 boot 结果，不含正文/密钥）', 'success')
+    } catch (e) {
+      notice(`复制失败：${String(e?.message || e)}——可手动选中「状态诊断」里的文本复制`, 'warn')
+    }
+    renderAll()
+  }
 
   function stepsOf() { return S.wizard && S.wizard.mode === 'existing' ? EXISTING_STEPS : NEW_STEPS }
 
@@ -197,10 +379,11 @@
   function renderAll() {
     if (!root) return
     if (!root.classList.contains('ocbv')) root.classList.add('ocbv')
-    const body = S.screen === 'landing' ? renderLanding()
-      : S.screen === 'wizard' ? renderWizard()
-        : S.screen === 'run' ? renderRun()
-          : renderComplete()
+    const body = S.activeConflict ? renderActiveRunConflict()
+      : S.screen === 'landing' ? renderLanding()
+        : S.screen === 'wizard' ? renderWizard()
+          : S.screen === 'run' ? renderRun()
+            : renderComplete()
     root.innerHTML = `
       <div class="ocbv-shell">
         <header class="ocbv-head">
@@ -213,10 +396,11 @@
             ${S.screen !== 'landing' ? '<button class="btn small secondary" data-ocbv="home">← 返回入口</button>' : ''}
             ${S.run ? `<span class="ocbv-chip">运行 ${esc(S.run.run_id)}</span>` : ''}
             <span class="ocbv-chip" id="ocbv-pricing-chip">${esc(S.workOptions && S.workOptions.pricing ? '价格表 ' + S.workOptions.pricing.version : '')}</span>
+            <button class="btn small secondary" data-ocbv="copy-diag" title="复制当前 screen / wizard_id / run_id / 最近一次 boot 结果（不含正文或密钥）">复制状态诊断</button>
           </div>
         </header>
         ${S.notice ? `<div class="ocbv-notice ${esc(S.notice.kind)}">${esc(S.notice.text)}${S.notice.action ? ` <button class="btn small secondary" data-ocbv="${esc(S.notice.action.ocbv)}"${S.notice.action.stepName ? ` data-step-name="${esc(S.notice.action.stepName)}"` : ''}>${esc(S.notice.action.label)}</button>` : ''}</div>` : ''}
-        <main class="ocbv-main">${body}</main>
+        <main class="ocbv-main">${body}${renderDiagBlock()}</main>
       </div>`
     bindAll()
   }
@@ -227,13 +411,15 @@
     const configs = (S.workOptions && S.workOptions.configs) || []
     const usableConfigs = configs.filter((c) => c.usable)
     const currentWork = S.workId ? works.find((w) => w.work_id === Number(S.workId)) : null
+    const currentActive = currentWork ? activeRunOf(currentWork) : null
     return `
       <section class="ocbv-card">
         <h2>1. 作品通道</h2>
         <p class="ocbv-muted">新建作品从零开始；已有作品先做确定性完整性检测，再补齐缺失项。</p>
         ${currentWork ? `
           <div class="ocbv-notice info">当前作品：<strong>${esc(currentWork.title)}</strong>（#${currentWork.work_id}）
-            <button class="btn small primary" data-ocbv="pick-work" data-work-id="${currentWork.work_id}">用当前作品开始（先做检测）</button>
+            ${currentActive ? `<span class="ocbv-status warn">有进行中的一键成书任务 · ${esc(currentActive.run_id)}</span>` : ''}
+            <button class="btn small primary" data-ocbv="pick-work" data-work-id="${currentWork.work_id}">${currentActive ? '查看并关闭进行中的任务' : '用当前作品开始（先做检测）'}</button>
           </div>` : ''}
         <div class="ocbv-grid2">
           <div class="ocbv-choice" data-ocbv="new-work">
@@ -246,12 +432,16 @@
             <span>直接选一部正式作品；先扫描结构/设定/剧情状态，再补齐。</span>
             ${works.length === 0 ? '<p class="ocbv-muted">还没有作品。先新建一个。</p>' : `
               <div class="ocbv-work-list">
-                ${works.map((w) => `
+                ${works.map((w) => {
+                  const ar = activeRunOf(w)
+                  return `
                   <button class="ocbv-work" data-ocbv="pick-work" data-work-id="${w.work_id}">
                     <span class="ocbv-work-title">${esc(w.title)} <em>#${w.work_id}</em></span>
                     <span class="ocbv-work-meta">${w.volumes} 卷 · ${w.chapters} 章（正文 ${w.with_content}） · ${w.characters} 角色 · ${w.world_entries} 设定 · ${w.plotlines} 剧情线 · 未闭合伏笔 ${w.open_foreshadows}</span>
                     <span class="ocbv-work-meta">${w.story_state_enabled ? '故事状态已启用' : '故事状态未启用'} · ${w.ai_route && w.ai_route.ok ? `路由：${esc(w.ai_route.config_name || '')} / ${esc(w.ai_route.model || '')}` : `无可用路由（${esc((w.ai_route && w.ai_route.reason) || 'NO_ROUTE')}）`}</span>
-                  </button>`).join('')}
+                    ${ar ? `<span class="ocbv-work-meta"><span class="ocbv-status warn">有进行中的一键成书任务 · ${esc(ar.run_id)} · ${esc(runStatusLabel(ar.status))}</span></span>` : ''}
+                  </button>`
+                }).join('')}
               </div>`}
           </div>
         </div>
@@ -551,14 +741,17 @@
         <label class="ocbv-check"><input type="checkbox" id="ocbv-auto-propose-memory" ${on(a.auto_propose_memory, true) ? 'checked' : ''}> 自动生成记忆提案</label>
         <label class="ocbv-check"><input type="checkbox" id="ocbv-auto-commit-memory" ${a.auto_commit_memory ? 'checked' : ''}> 自动提交记忆提案（进正典）</label>
         <label class="ocbv-check"><input type="checkbox" id="ocbv-auto-repair" ${on(a.auto_repair, true) ? 'checked' : ''}> 允许自动修复</label>
-        <label class="ocbv-check"><input type="checkbox" id="ocbv-auto-review" ${a.review_enabled ? 'checked' : ''}> 每章 AI 审稿（提交后复审，不阻断）</label>
+        <label class="ocbv-check"><input type="checkbox" id="ocbv-auto-review" ${a.review_enabled ? 'checked' : ''}> 每章 AI 审稿（提交前语义复核；major 硬伤会阻断修复）</label>
         <label class="ocbv-check"><input type="checkbox" id="ocbv-auto-pause" ${on(a.pause_near_budget, true) ? 'checked' : ''}> 接近预算上限时自动暂停</label>
         <label class="ocbv-check"><input type="checkbox" id="ocbv-auto-export" ${on(a.enter_export_ready, true) ? 'checked' : ''}> 门禁通过后进入导出准备</label>
+        <!-- 整书一致性审读：默认关闭；collectCurrentStep 显式提交 book_audit_enabled（勾选 true / 取消 false）——
+             服务端 automation 是浅合并，显式 false 才能清掉已保存的 true；只有 true 才进 consent flags / 估算。 -->
+        <label class="ocbv-check"><input type="checkbox" id="ocbv-auto-book-audit" ${a.book_audit_enabled ? 'checked' : ''}> 整书一致性审读（完成后多一次调用，只报告不自动改文）</label>
       </div>
       <div class="ocbv-grid3">
         ${fieldText('ocbv-auto-range-from', '只生成章节范围：从', a.chapter_range ? a.chapter_range.from : '', 'type="number" min="1" max="500"')}
         ${fieldText('ocbv-auto-range-to', '到（含）', a.chapter_range ? a.chapter_range.to : '', 'type="number" min="1" max="500"')}
-        ${fieldText('ocbv-auto-repairs', '每章最大修复次数', a.max_repairs_per_chapter ?? 2, 'type="number" min="0" max="5"')}
+        ${fieldText('ocbv-auto-repairs', '每章最大修复次数', a.max_repairs_per_chapter ?? 1, 'type="number" min="0" max="5"')}
         ${fieldText('ocbv-auto-calls', 'API 调用次数上限', a.api_call_limit ?? 120, 'type="number" min="1" max="10000"')}
         ${fieldText('ocbv-auto-budget', `费用上限（元；当前上限 ${cap} 元，最大可确认放大到 ${hard} 元）`, signedCny, `type="number" min="0.01" max="${hard}" step="0.01"`)}
         ${fieldText('ocbv-auto-words', '每章目标字数提示', a.words_hint ?? 2000, 'type="number" min="300" max="20000"')}
@@ -572,6 +765,7 @@
       ${saveWarnings}
       ${fieldArea('ocbv-auto-notes', '备注（会写进运行记录）', a.notes, 2)}
       <p class="ocbv-muted">题材内 AI 全权修改设定、角色、伏笔并自动入账（可回滚）；仅题材边界不可越过。</p>
+      <p class="ocbv-muted">整书一致性审读（可选，默认关闭）：开启后完成后多一次调用，只报告不自动改文，也不替作者选正典；跨章或单章内可举证的冲突会列为发现，其中 (confirmed 或作者需选口径) 的 blocker/major 阻断项须由作者逐条选方案或填写理由确认后才能导出；审读失败 / 跳过 / 未启用不阻断导出，但会如实记录在导出清单里；正文合计超过 60000 字符（约 30 章 × 2000 字）时本次审读会被跳过（TOO_LARGE），不调用模型、不产生费用，也不会自动分窗（分窗审读需作者显式授权）。</p>
       <p class="ocbv-muted">这些选择会形成服务端可验证的 run-scoped 授权（带 hash）；确认后浏览器再改也无效。</p>
       <p class="ocbv-muted">自动修复与状态提案纠错可能调用本地 DSH 子进程，usage 不可得、实际费用未知；这类调用同样占用每章修复次数与调用次数上限，并受费用上限约束。</p>
       <p class="ocbv-muted">当前单次上限 ${esc(cap)} 元（来源：${esc(S.wizard && S.wizard.budget_cap_source_label || '默认值')}），硬上限 ${esc(hard)} 元：填超过当前上限的数字会要求「金额级确认」，改上限本身请到 AI 设置页。</p>`
@@ -579,12 +773,16 @@
 
   function formWorkSelect() {
     const works = (S.workOptions && S.workOptions.works) || []
-    return `<div class="ocbv-work-list">${works.map((w) => `
+    return `<div class="ocbv-work-list">${works.map((w) => {
+      const ar = activeRunOf(w)
+      return `
       <button class="ocbv-work ${S.wizard && S.wizard.work_id === w.work_id ? 'active' : ''}" data-ocbv="choose-work" data-work-id="${w.work_id}">
         <span class="ocbv-work-title">${esc(w.title)} <em>#${w.work_id}</em></span>
         <span class="ocbv-work-meta">${w.volumes} 卷 · ${w.chapters} 章（正文 ${w.with_content}） · ${w.characters} 角色 · ${w.world_entries} 设定 · ${w.plotlines} 剧情线 · 未闭合伏笔 ${w.open_foreshadows}</span>
         <span class="ocbv-work-meta">${w.story_state_enabled ? '故事状态已启用' : '故事状态未启用'} · ${w.ai_route && w.ai_route.ok ? 'AI 路由可用' : '无 AI 路由'}</span>
-      </button>`).join('')}</div>
+        ${ar ? `<span class="ocbv-work-meta"><span class="ocbv-status warn">有进行中的一键成书任务 · ${esc(ar.run_id)} · ${esc(runStatusLabel(ar.status))}</span></span>` : ''}
+      </button>`
+    }).join('')}</div>
       <p class="ocbv-muted">选择后先做完整性检测；检测通过或显式接受风险后才允许开始。</p>`
   }
 
@@ -661,6 +859,18 @@
         <div class="ocbv-metric"><span>预算上限</span><strong>${esc((d().automation || {}).budget_cny ?? 2)} 元</strong></div>
       </div>
       ${est.status === 'unknown' ? `<div class="ocbv-notice warn">当前价格表没有该模型价格：实际费用将显示为「未知」。<label class="ocbv-check"><input type="checkbox" id="ocbv-accept-unpriced"> 我接受费用无法核实并继续（仍受调用次数上限约束）</label></div>` : ''}
+      ${(d().automation || {}).book_audit_enabled ? `<div class="ocbv-notice info">已开启整书一致性审读：本次估算已含完成后额外 1 次调用（只报告不自动改文，不替作者选正典）；审读阻断项须由作者逐条确认（作者已知并保留）后才能导出。</div>` : ''}
+      ${(() => {
+        // 长书 60k 上限提示（与 book-audit.mjs BOOK_AUDIT_MAX_CHARS=60000 同口径）：按估算的章数 × 每章目标字数判断；
+        // 超限时审读会被跳过（TOO_LARGE），不调用模型、不计费、不自动分窗。关闭审读时不显示。
+        const auto = d().automation || {}
+        if (!auto.book_audit_enabled) return ''
+        const estChapters = Number(est.chapters) || 0
+        const estWords = Number(est.words_per_chapter) || 2000
+        const projected = estChapters * estWords
+        if (!(projected >= 60000)) return ''
+        return `<div class="ocbv-notice warn" id="ocbv-audit-too-large-hint">整书审读预计会被跳过：预计正文约 ${esc(projected)} 字符（${esc(estChapters)} 章 × 每章 ${esc(estWords)} 字）达到或超过 60000 字符上限；若实际正文超过上限，审读会被跳过（TOO_LARGE），开启也不会调用模型、不产生审读费用；不会自动分窗（分窗审读需作者显式授权，当前版本未提供）。</div>`
+      })()}
       ${(() => {
         // 占位章确认：没有本章目标的章会按占位浓缩（P3.1 本章边界与 P4 越界拦截对它们不生效）。
         // 服务端会 409 PLACEHOLDER_CHAPTERS_NOT_ACKED，所以这里必须给出可勾的入口，否则作者无路可走。
@@ -746,6 +956,79 @@
         </div>`).join('')}</div>` : '<p class="ocbv-muted">无自动修复记录</p>'}
         <p class="ocbv-muted">只展示结构化决策摘要（决策码 / 章节 / 原因），不包含 prompt、正文或密钥。</p>
       </section>`
+  }
+
+  // 逐章复审遗留 minor：完成页从 preview.chapters[].review_findings 取，运行页从 detail.steps 的
+  // AI_REVIEW 步骤明细取（两处同一过滤口径：minor、未被升级为 major、引文核验未失败）。
+  function reviewMinorsOfChapter(chapter) {
+    const list = Array.isArray(chapter && chapter.review_findings) ? chapter.review_findings : []
+    return list.filter((f) => f && String(f.severity || 'minor') === 'minor'
+      && f.verified !== false && f.fact_conflict_promoted !== true)
+  }
+  function reviewMinorsOfDetail(detail) {
+    const steps = Array.isArray(detail && detail.steps) ? detail.steps : []
+    const out = []
+    for (const s of steps) {
+      if (!s || s.step !== 'AI_REVIEW' || s.status !== 'DONE') continue
+      const findings = s.detail && Array.isArray(s.detail.findings) ? s.detail.findings : []
+      const chapterIndex = Number(s.detail && s.detail.chapter_index) || Number(s.chapter_id) || 0
+      for (const f of findings) {
+        if (!f || String(f.severity || 'minor') !== 'minor') continue
+        if (f.verified === false || f.fact_conflict_promoted === true) continue
+        out.push({
+          chapter_id: s.chapter_id, chapter_index: chapterIndex,
+          quote: String(f.quote || ''), issue: String(f.issue || ''), impact: String(f.impact || ''),
+        })
+      }
+    }
+    return out
+  }
+  function reviewMinorRowsHtml(rows) {
+    return rows.map((r) => `<div class="ocbv-export-row">
+      <code>${esc(r.chapterLabel || `第 ${r.chapterIndex} 章`)}</code>
+      <span>${esc(truncateText(r.issue, 200))}${r.quote ? ` <span class="ocbv-muted">「${esc(truncateText(r.quote, 60))}」</span>` : ''}</span>
+      <span class="ocbv-status warn">minor</span>
+    </div>`).join('')
+  }
+  function renderReviewMinorCard(detail) {
+    const rows = reviewMinorsOfDetail(detail).map((r) => ({ ...r, chapterLabel: `章节 ${r.chapter_id}` }))
+    if (!rows.length) return ''
+    return `<section class="ocbv-card">
+      <h3>逐章复审遗留 minor（不阻断）</h3>
+      <p class="ocbv-muted">逐章 AI 复审标为 minor 且未被宿主升级为阻断项的意见（${rows.length} 条）。它们没有进入阻断修复，仅供作者复核。</p>
+      <div class="ocbv-table">${reviewMinorRowsHtml(rows.slice(0, 100))}</div>
+    </section>`
+  }
+
+  // 修复历史（PROSE_GENERATION 步骤明细 repair_history）：每轮修复的输入/输出字数、是否改写、
+  // 修前问题码与修后剩余问题码。只展示结构化摘要，不含 prompt 或整章正文。
+  function renderRepairHistoryCard(detail) {
+    const steps = Array.isArray(detail && detail.steps) ? detail.steps : []
+    const rows = []
+    for (const s of steps) {
+      if (!s || s.step !== 'PROSE_GENERATION') continue
+      const hist = s.detail && Array.isArray(s.detail.repair_history) ? s.detail.repair_history : []
+      for (const h of hist) if (h && typeof h === 'object') rows.push({ chapter_id: s.chapter_id, ...h })
+    }
+    if (!rows.length) return ''
+    return `<section class="ocbv-card">
+      <h3>修复历史（每次改了什么 / 还剩什么）</h3>
+      <p class="ocbv-muted">共 ${rows.length} 次修复；「已改写」表示修复后正文哈希真的变了；「剩余问题」是该轮复验后仍存在的问题码。</p>
+      <div class="ocbv-table">${rows.slice(-50).map((h) => {
+        const scope = h.scope === 'advisory' ? '建议修复' : '阻断修复'
+        const executor = h.executor === 'dsh' ? 'DSH' : '模型'
+        const before = Number(h.before_chars) || 0
+        const after = Number(h.after_chars) || 0
+        const issueCodes = Array.isArray(h.issue_codes) ? h.issue_codes.filter(Boolean) : []
+        const remaining = Array.isArray(h.remaining_codes) ? h.remaining_codes.filter(Boolean) : []
+        const reverted = h.reverted === true ? ' · 已回滚' : ''
+        return `<div class="ocbv-export-row">
+          <code>章节 ${esc(h.chapter_id)} · 第 ${esc(h.attempt)} 次 ${esc(scope)}</code>
+          <span>${esc(executor)} · ${h.changed === true ? '已改写' : '未改写'} ${before}→${after} 字${esc(reverted)}</span>
+          <span class="ocbv-muted">修前：${esc(issueCodes.join('、') || '-')} · 剩余：${esc(remaining.join('、') || '无')}</span>
+        </div>`
+      }).join('')}</div>
+    </section>`
   }
 
   // 质量门禁行的展示优先级（方案 §四.1 / CONTRACT §5）：
@@ -1056,6 +1339,7 @@
               </div>
             </div>
             ${ended ? `<div class="ocbv-notice ${run.status === 'FAILED' ? 'bad' : 'warn'}">该运行已结束（<code>${esc(run.status)}</code>）：已提交 ${esc(prog.chapters_done ?? 0)} / ${esc(prog.chapters_total ?? 0)} 章，已结束的运行不能再暂停或恢复。<br>要再写一轮请点右上角「返回入口」重新发起；已提交的章节不会丢。</div>` : ''}
+  ${renderConsistencyNotices(d0)}
             ${(() => {
               const t = run.updated_at ? Date.parse(run.updated_at) : 0
               const mins = t ? Math.floor((Date.now() - t) / 60000) : 0
@@ -1086,7 +1370,7 @@
         <div class="ocbv-run-col">
           <section class="ocbv-card">
             <h3>事件日志</h3>
-            <p class="ocbv-muted">最近状态消息：${esc((S.events[0] && (S.events[0].message || S.events[0].type)) || prog.current_step || '-')}</p>
+            <p class="ocbv-muted">最近状态消息：${esc((S.events[0] && (eventMessageOf(S.events[0]) || S.events[0].type)) || prog.current_step || '-')}</p>
             <details class="ocbv-details" open><summary>展开事件日志（${S.events.length}）</summary>
               <div class="ocbv-events">${renderEvents()}</div>
             </details>
@@ -1099,6 +1383,8 @@
         <div class="ocbv-run-col">
           ${renderGateSummary(d0)}
           ${renderAutoFixLogCard(d0)}
+          ${renderReviewMinorCard(d0)}
+          ${renderRepairHistoryCard(d0)}
 
           <section class="ocbv-card">
             <h3>用量与费用</h3>
@@ -1129,10 +1415,22 @@
     </div>`).join('')
   }
 
+  /**
+   * 事件摘要文本：SSE 帧来自 payload 展开（message 在顶层），GET /runs/:id 的事件把
+   * message 放在 payload 对象里（eventRowDto）。只读顶层 message 会让详情加载的事件
+   * 只显示 stage 名（如 QUALITY_CHECK），与实际事件内容对不上。
+   */
+  function eventMessageOf(e) {
+    if (!e || typeof e !== 'object') return ''
+    if (e.message) return String(e.message)
+    const p = e.payload && typeof e.payload === 'object' ? e.payload : null
+    return p && p.message ? String(p.message) : ''
+  }
+
   function renderEvents() {
     return S.events.slice(0, 120).map((e) => `<div class="ocbv-event">
       <code>${esc(e.type || 'event')}</code>
-      <span>${esc(e.message || e.stage || '')}</span>
+      <span>${esc(eventMessageOf(e) || e.stage || '')}</span>
       <em>${esc(e.created_at || '')}</em>
     </div>`).join('') || '<p class="ocbv-muted">暂无事件</p>'
   }
@@ -1169,6 +1467,581 @@
     return { af, attempts, resolved, remaining, exceptionCodes, hasException, status, label, cls }
   }
 
+  // ── 整书一致性审读（完成页） ─────────────────────────────────────────────
+  // 冻结 DTO：GET /runs/:id 的 detail.book_audit（requested / status / summary / audit_hash /
+  // content_hash / findings[] / dropped_count / truncated / counts）。五态一律如实显示：
+  // failed / skipped / not_requested / stale 绝不显示为「通过」；done 且 0 条阻断也只能说
+  // 「未发现需阻断的跨章冲突」——审读是模型辅助发现，不保证召回，界面不得把它夸大成
+  // 对全文的全面检查。本区文案与检查刻意不使用「通过」字样，避免与真实门禁状态混淆。
+  const BOOK_AUDIT_STATUS = {
+    not_requested: { label: '未启用', cls: '' },
+    done: { label: '完成', cls: 'ok' },
+    failed: { label: '失败', cls: 'bad' },
+    skipped: { label: '跳过', cls: 'warn' },
+    stale: { label: '过期', cls: 'bad' },
+    reaudit_in_progress: { label: '重新审读中', cls: 'warn' },
+  }
+  function bookAuditOf(detail) {
+    const ba = detail && detail.book_audit
+    return ba && typeof ba === 'object' ? ba : null
+  }
+  function normalizeBookAuditView(raw) {
+    const ba = raw && typeof raw === 'object' ? raw : {}
+    const findings = Array.isArray(ba.findings) ? ba.findings.filter((f) => f && typeof f === 'object') : []
+    let status = String(ba.status || '')
+    if (!BOOK_AUDIT_STATUS[status]) status = ba.requested === true ? 'failed' : 'not_requested'
+    // 未开启的 run 不可能有审读结论：requested=false 却带其它状态时以未启用为准。
+    if (ba.requested === false && status !== 'not_requested') status = 'not_requested'
+    const dropped = Number(ba.dropped_count)
+    return {
+      requested: ba.requested === true,
+      status,
+      summary: String(ba.summary || ''),
+      audit_hash: String(ba.audit_hash || ''),
+      content_hash: String(ba.content_hash || ''),
+      // 审读诚实性告警（v2 契约）：模型说 issues 但没有任何存活 finding 时不得当作“未发现”。
+      model_verdict: String(ba.model_verdict || ''),
+      issue_without_findings: ba.issue_without_findings === true,
+      findings,
+      dropped_count: Number.isFinite(dropped) && dropped > 0 ? Math.floor(dropped) : 0,
+      truncated: ba.truncated === true,
+      counts: ba.counts && typeof ba.counts === 'object' ? ba.counts : null,
+    }
+  }
+  // 与 v2 冻结契约一致：blocking=true 或 ((confirmed || action==='author_decide') && (blocker|major)) 才阻断；
+  // confirmed && minor、非 confirmed 且非 author_decide 只算提示（集中显示、不挡导出、无需逐条确认）。
+  function isBlockingAuditFinding(f) {
+    if (!f || typeof f !== 'object') return false
+    const sev = String(f.severity || '')
+    const blocking = (f.confirmed === true || f.action === 'author_decide') && (sev === 'blocker' || sev === 'major')
+    return f.blocking === true || blocking
+  }
+  function auditFindingsOf(ba) {
+    return ba && Array.isArray(ba.findings) ? ba.findings.filter((f) => f && typeof f === 'object') : []
+  }
+  function auditCountsOf(ba, findings) {
+    const list = findings || auditFindingsOf(ba)
+    const blocking = list.filter(isBlockingAuditFinding)
+    const computed = {
+      blocker: list.filter((f) => String(f.severity || '') === 'blocker').length,
+      major: list.filter((f) => String(f.severity || '') === 'major').length,
+      minor: list.filter((f) => String(f.severity || '') === 'minor').length,
+      total: list.length,
+      blocking: blocking.length,
+      acknowledged: list.filter((f) => f.acknowledged === true).length,
+      unacknowledged_blockers: blocking.filter((f) => f.acknowledged !== true).length,
+    }
+    const src = ba && ba.counts && typeof ba.counts === 'object' ? ba.counts : {}
+    const pick = (k) => (Number.isFinite(Number(src[k])) ? Math.max(0, Number(src[k])) : computed[k])
+    return {
+      blocker: pick('blocker'), major: pick('major'), minor: pick('minor'), total: pick('total'),
+      blocking: pick('blocking'), acknowledged: pick('acknowledged'), unacknowledged_blockers: pick('unacknowledged_blockers'),
+    }
+  }
+  function auditSafeId(id) {
+    return String(id === null || id === undefined ? '' : id).replace(/[^A-Za-z0-9_-]/g, '_')
+  }
+  function auditNoteIdOf(findingId) { return 'ocbv-audit-note-' + auditSafeId(findingId) }
+  function auditAckIdOf(findingId) { return 'ocbv-audit-ack-' + auditSafeId(findingId) }
+  function auditFindingDomIdOf(findingId) { return 'ocbv-audit-finding-' + auditSafeId(findingId) }
+  function auditDraftKeyOf(findingId) {
+    const runId = (S.run && S.run.run_id) || (S.detail && S.detail.run && S.detail.run.run_id) || ''
+    return `${runId}:${String(findingId === null || findingId === undefined ? '' : findingId)}`
+  }
+  function auditDraftOf(findingId) {
+    const drafts = S.auditDrafts && typeof S.auditDrafts === 'object' ? S.auditDrafts : {}
+    const v = drafts[auditDraftKeyOf(findingId)]
+    return typeof v === 'string' ? v : ''
+  }
+  function auditChapterLabelOf(ev) {
+    const title = String((ev && ev.chapter_title) || '').trim()
+    const idx = ev && ev.chapter_index
+    const hasIdx = idx !== null && idx !== undefined && idx !== '' && Number.isFinite(Number(idx))
+    if (hasIdx) return title ? `第 ${Number(idx)} 章 · ${title}` : `第 ${Number(idx)} 章`
+    if (title) return title
+    const cid = ev && ev.chapter_id
+    return cid !== undefined && cid !== null && cid !== '' ? `章节 #${cid}` : '未知章节'
+  }
+  function renderAuditEvidence(evidence) {
+    const list = Array.isArray(evidence) ? evidence.filter((e) => e && typeof e === 'object') : []
+    if (!list.length) return '<p class="ocbv-muted">（该发现没有引用章节引文）</p>'
+    return `<div class="ocbv-table">${list.map((ev) => `<div class="ocbv-audit-evidence">
+      <div class="ocbv-muted"><strong>${esc(auditChapterLabelOf(ev))}</strong>${ev.chapter_id !== undefined && ev.chapter_id !== null && ev.chapter_id !== '' ? ` <span>· 章节 #${esc(ev.chapter_id)}</span>` : ''}</div>
+      <div class="ocbv-prose">${esc(ev.quote || '')}</div>
+    </div>`).join('')}</div>`
+  }
+  // v2 审读发现的可选作者决策字段（action/scope/weak/author_question/options/acceptance/must_keep/
+  // do_not_add/suggested_action）：不是补丁/替换文本。P0 只做准备好的展示结构（问题+选项+验收/保护项，
+  // 理由输入沿用既有 ack 文本框）；按方案局部修订与 decision 端点在 P1 接入，当前不假装提交入口可用。
+  function renderAuditFindingMeta(f) {
+    const parts = []
+    const scope = String(f.scope || '')
+    if (scope === 'intra_chapter') parts.push('<span class="ocbv-status">单章内矛盾</span>')
+    else if (scope === 'cross_chapter') parts.push('<span class="ocbv-status">跨章冲突</span>')
+    if (f.action === 'author_decide') parts.push('<span class="ocbv-status warn">需作者选口径</span>')
+    else if (f.action === 'auto_fix') parts.push('<span class="ocbv-status">可机械局部修订</span>')
+    if (f.weak === true) parts.push('<span class="ocbv-status warn">证据较弱</span>')
+    return parts.length ? `<div class="ocbv-check-title">${parts.join(' ')}</div>` : ''
+  }
+  function renderAuditDecisionPrep(f) {
+    const question = String(f.author_question || '').trim()
+    const options = Array.isArray(f.options) ? f.options.map((o) => String(o === null || o === undefined ? '' : o).trim()).filter(Boolean) : []
+    const acceptance = String(f.acceptance || '').trim()
+    const suggested = String(f.suggested_action || '').trim()
+    const mustKeep = Array.isArray(f.must_keep) ? f.must_keep.map((x) => String(x === null || x === undefined ? '' : x).trim()).filter(Boolean) : []
+    const doNotAdd = Array.isArray(f.do_not_add) ? f.do_not_add.map((x) => String(x === null || x === undefined ? '' : x).trim()).filter(Boolean) : []
+    if (!question && !options.length && !acceptance && !mustKeep.length && !doNotAdd.length && !suggested) return ''
+    const rows = []
+    if (suggested) rows.push(`<div class="ocbv-muted">建议处理方向（不是改文文本）：${esc(suggested)}</div>`)
+    if (question) rows.push(`<div class="ocbv-notice warn" data-audit-question="${esc(String(f.id || ''))}">需作者定口径：${esc(question)}</div>`)
+    if (options.length) {
+      rows.push(`<div class="ocbv-muted">可选方案（作者选定后记录为决定；局部修订不会自动按方案改文，需作者在下方显式填写并确认）：</div>
+        <ol class="ocbv-audit-options">${options.map((opt, index) => `<li data-audit-option="${index + 1}">${esc(opt)}</li>`).join('')}</ol>`)
+    }
+    if (acceptance) rows.push(`<div class="ocbv-muted">验收判据：${esc(acceptance)}</div>`)
+    if (mustKeep.length) rows.push(`<div class="ocbv-muted">必须保留：${mustKeep.map((x) => esc(x)).join('；')}</div>`)
+    if (doNotAdd.length) rows.push(`<div class="ocbv-muted">不得新增：${doNotAdd.map((x) => esc(x)).join('；')}</div>`)
+    if (f.action === 'author_decide') {
+      rows.push('<div class="ocbv-muted">这是 author_decide 类发现：阻断时须由作者选定口径或填写保留理由；不会自动按方案改文或替作者选正典。</div>')
+    }
+    return rows.join('')
+  }
+  function renderAuditWeakHint(f) {
+    if (!f || f.weak !== true) return ''
+    return '<div class="ocbv-notice warn">证据较弱：引文过短（不足 8 字）、在正文多处出现或重复引用，不能仅凭它认定为已验证冲突；请人工复核。</div>'
+  }
+  // ── P1-2 作者决定 / 选方案 / 局部修订（完成页） ─────────────────────────────
+  // 契约：
+  //   · POST /runs/:id/book-audit/decision  {finding_id, audit_hash, content_hash, decision, option_id?, note}
+  //   · POST /runs/:id/book-audit/repair    {finding_id, chapter_id, audit_hash, content_hash, plan, patches}
+  //   · POST /runs/:id/book-audit/reaudit   {confirmed:true}
+  // 导出前：blocking 发现必须 acknowledged 或 decision ∈ {keep, fix, author_decision}（defer 不算解除）。
+  function auditDecisionSatisfied(f) {
+    if (!f || typeof f !== 'object') return false
+    if (f.acknowledged === true) return true
+    const d = f.decision && typeof f.decision === 'object' ? f.decision : null
+    if (!d) return false
+    const dv = String(d.decision || '')
+    if (dv === 'author_decision') return String(d.option_id || '') !== ''
+    if (dv === 'keep') return true
+    // fix 只是"修复意向"：必须真的有该 finding 的成功局部修订回执（repair_applied=true）才算处理。
+    // 未应用/应用失败时导出阻断必须保留（服务端同口径，见 bookAuditDecisionSatisfied）。
+    if (dv === 'fix') return f.repair_applied === true
+    return false
+  }
+  function auditDecisionLabelOf(d) {
+    const dv = String((d && d.decision) || '')
+    if (dv === 'keep') return '保留（keep）'
+    if (dv === 'fix') return '局部修订（fix）'
+    if (dv === 'defer') return '暂缓（defer）'
+    if (dv === 'author_decision') return '选定口径（author_decision）'
+    return dv || '未知'
+  }
+  function auditOptionDraftOf(findingId) {
+    const drafts = S.auditOptionDrafts && typeof S.auditOptionDrafts === 'object' ? S.auditOptionDrafts : {}
+    const v = drafts[auditDraftKeyOf(findingId)]
+    return typeof v === 'string' ? v : ''
+  }
+  function auditOptionsOf(f) {
+    return Array.isArray(f && f.options) ? f.options.map((o) => String(o === null || o === undefined ? '' : o).trim()).filter(Boolean) : []
+  }
+  function auditRepairDraftStoredOf(findingId) {
+    const drafts = S.auditRepairDrafts && typeof S.auditRepairDrafts === 'object' ? S.auditRepairDrafts : {}
+    return { targetKey: '', replacement: '', deleteMode: false, preview: null, ...(drafts[auditDraftKeyOf(findingId)] || {}) }
+  }
+  function auditRepairDraftOf(findingId) {
+    const cur = auditRepairDraftStoredOf(findingId)
+    const safe = auditSafeId(findingId)
+    const targetEl = $('#ocbv-audit-repair-target-' + safe)
+    if (targetEl) cur.targetKey = String(targetEl.value || '')
+    const replEl = $('#ocbv-audit-repair-replacement-' + safe)
+    if (replEl) cur.replacement = String(replEl.value || '')
+    const delEl = $('#ocbv-audit-repair-delete-' + safe)
+    if (delEl) cur.deleteMode = delEl.checked === true
+    return cur
+  }
+  function auditOptionValueOf(findingId) {
+    const el = $('#ocbv-audit-option-select-' + auditSafeId(findingId))
+    return el ? String(el.value || '') : auditOptionDraftOf(findingId)
+  }
+  function auditGateSummaryOf(preview) {
+    const g = preview && preview.gates && typeof preview.gates === 'object' ? preview.gates : null
+    if (!g) return '未提供复核明细'
+    const parts = []
+    const num = g.numbers && typeof g.numbers === 'object' ? g.numbers : null
+    parts.push(num ? `数字${num.ok === true ? '保持' : '变化（会被拦截）'}` : '数字未核对')
+    const mk = g.must_keep && typeof g.must_keep === 'object' ? g.must_keep : null
+    parts.push(mk ? `must_keep ${mk.ok === true ? '保留' : '被破坏'}` : 'must_keep 未核对')
+    const dna = g.do_not_add && typeof g.do_not_add === 'object' ? g.do_not_add : null
+    parts.push(dna ? `do_not_add ${dna.ok === true ? '未新增' : '被新增'}` : 'do_not_add 未核对')
+    const safety = g.safety && typeof g.safety === 'object' ? g.safety : null
+    parts.push(`安全门禁 ${safety && safety.ok === true ? '已核验' : '未通过'}`)
+    return parts.join(' · ')
+  }
+  function renderAuditDecisionStatus(f) {
+    const d = f && f.decision && typeof f.decision === 'object' ? f.decision : null
+    if (!d) return ''
+    const satisfied = auditDecisionSatisfied({ ...f, acknowledged: false })
+    const opts = auditOptionsOf(f)
+    let optionLabel = String(d.option_id || '')
+    const m = /^opt-(\d+)$/.exec(optionLabel)
+    if (m && opts[Number(m[1]) - 1]) optionLabel = `opt-${m[1]}（${opts[Number(m[1]) - 1]}）`
+    const tone = satisfied ? 'success' : 'warn'
+    const pendingFix = String(d.decision || '') === 'fix' && f.repair_applied !== true
+    const hint = satisfied ? '' : (pendingFix
+      ? '（已记录局部修订决定，但修订尚未应用：不解除导出阻断，请完成应用后重新审读）'
+      : '（暂缓不解除导出阻断，仍需选定方案/保留或局部修订）')
+    return `<div class="ocbv-notice ${tone}">已记录作者决定：${esc(auditDecisionLabelOf(d))}${optionLabel ? ` · 方案 ${esc(optionLabel)}` : ''} · 理由：${esc(d.note || '')}${d.at ? ` · 时间 ${esc(d.at)}` : ''}${hint}</div>`
+  }
+  function renderAuditDecisionControls(f, id, canAct) {
+    if (!canAct) return ''
+    const opts = auditOptionsOf(f)
+    const selected = auditOptionDraftOf(id)
+    const optionControl = opts.length
+      ? `<label class="ocbv-field"><span>选定方案（author_decide 类须选方案；也可只填理由保留）</span>
+          <select id="ocbv-audit-option-select-${esc(auditSafeId(id))}" data-audit-option-select="${esc(id)}">
+            <option value="">（未选择方案）</option>
+            ${opts.map((o, i) => `<option value="opt-${i + 1}"${selected === `opt-${i + 1}` ? ' selected' : ''}>方案 ${i + 1}：${esc(o)}</option>`).join('')}
+          </select></label>
+        <div class="ocbv-check-actions">
+          <button class="btn small secondary" data-ocbv="audit-decide-option" data-finding-id="${esc(id)}" ${S.busy ? 'disabled' : ''}>选定方案并记录（不计费）</button>
+        </div>`
+      : ''
+    return `<div class="ocbv-audit-decision" id="ocbv-audit-decision-${esc(auditSafeId(id))}">
+      ${optionControl}
+      <div class="ocbv-check-actions">
+        <button class="btn small secondary" data-ocbv="audit-decide-keep" data-finding-id="${esc(id)}" ${S.busy ? 'disabled' : ''}>记录保留决定（keep，不计费）</button>
+      </div>
+      <div class="ocbv-muted">作者决定与理由写入决策账本（不计费、不改正文）。导出前每条阻断项须已「作者已知并保留」或已决定（keep / author_decision 选定方案；fix 仅是修复意向，需局部修订成功应用；defer 不解除阻断）。</div>
+    </div>`
+  }
+  function renderAuditRepairControls(f, id, canAct, runId) {
+    if (!canAct) return ''
+    const evidence = (Array.isArray(f && f.evidence) ? f.evidence : [])
+      .map((ev, index) => ({ ev, index }))
+      .filter((x) => x.ev && Number(x.ev.chapter_id) > 0 && String(x.ev.quote || '').trim())
+    if (!evidence.length) return ''
+    const draft = auditRepairDraftStoredOf(id)
+    const preview = draft.preview && typeof draft.preview === 'object' ? draft.preview : null
+    const targetKeyDefault = draft.targetKey || `${evidence[0].ev.chapter_id}:${evidence[0].index}`
+    const targetOptions = evidence.map(({ ev, index }) => {
+      const key = `${Number(ev.chapter_id)}:${index}`
+      const label = `${auditChapterLabelOf(ev)} · ${String(ev.quote || '').slice(0, 40)}${String(ev.quote || '').length > 40 ? '…' : ''}`
+      return `<option value="${esc(key)}"${key === targetKeyDefault ? ' selected' : ''}>${esc(label)}</option>`
+    }).join('')
+    const previewHtml = preview
+      ? `<div class="ocbv-notice info" id="ocbv-audit-repair-preview-${esc(auditSafeId(id))}">
+          修订预览（尚未写库）：章节 #${esc(preview.chapter_id)} · op=${esc(preview.op || '')}；原句「${esc(preview.original || '')}」→ ${preview.op === 'delete' ? '（删除该段引文）' : `「${esc(preview.replacement || '')}」`}。
+          复核：${esc(auditGateSummaryOf(preview))}。确认应用时会再次做 CAS 校验；若正文已变化会被拒绝（BOOK_AUDIT_REPAIR_CAS_MISMATCH / BOOK_AUDIT_REPAIR_HASH_MISMATCH）。
+        </div>`
+      : ''
+    return `<div class="ocbv-audit-repair" id="ocbv-audit-repair-${esc(auditSafeId(id))}">
+      <h4>局部修订（作者显式操作；不整章重写、不自动选正典）</h4>
+      <p class="ocbv-muted">三步：选择目标引文并填写替换/删除 → 预览（只校验不写库）→ 确认应用。只改所选逐字引文这一段；数字变化、must_keep 被破坏、do_not_add 被新增或安全/红线/连续性/质量门禁不过都会被拒绝；写库前会重读正文做 CAS。</p>
+      ${previewHtml}
+      <label class="ocbv-field"><span>修订目标（只能选本发现的逐字引文；同章唯一出现才可授权）</span>
+        <select id="ocbv-audit-repair-target-${esc(auditSafeId(id))}" data-audit-repair-target="${esc(id)}">${targetOptions}</select>
+      </label>
+      <label class="ocbv-check"><input type="checkbox" id="ocbv-audit-repair-delete-${esc(auditSafeId(id))}" data-audit-repair-delete="${esc(id)}"${draft.deleteMode ? ' checked' : ''}> 删除所选引文（op=delete，replacement 为空）</label>
+      <label class="ocbv-field"><span>替换文本（op=replace；只填这一段引文改后的文字，不是整章重写）</span>
+        <textarea id="ocbv-audit-repair-replacement-${esc(auditSafeId(id))}" data-audit-repair-replacement="${esc(id)}" rows="2" placeholder="例如：间隔比先前听到的短。">${esc(draft.replacement || '')}</textarea>
+      </label>
+      <div class="ocbv-check-actions">
+        <button class="btn small secondary" data-ocbv="audit-repair-preview" data-finding-id="${esc(id)}" ${S.busy ? 'disabled' : ''}>预览修订（不写库）</button>
+        ${preview ? `<button class="btn small primary" data-ocbv="audit-repair-apply" data-finding-id="${esc(id)}" ${S.busy ? 'disabled' : ''}>确认应用修订</button>
+        <button class="btn small secondary" data-ocbv="audit-repair-cancel" data-finding-id="${esc(id)}" ${S.busy ? 'disabled' : ''}>取消预览</button>` : ''}
+      </div>
+      <div class="ocbv-muted">确认应用前会先以当前理由/方案记录「局部修订（fix）」决定（需 2–500 字理由；author_decide 类须先选定方案）。修订后审读查询自然变为「过期」，需重新审读并重新表态后才能导出。</div>
+    </div>`
+  }
+  function renderAuditReauditControls(ba, runStatus) {
+    if (!['stale', 'failed'].includes(ba.status)) return ''
+    if (!['EXPORT_READY', 'COMPLETED'].includes(runStatus)) return ''
+    return `<div class="ocbv-audit-reaudit" id="ocbv-audit-reaudit">
+      <h3>重新审读（作者显式确认）</h3>
+      <div class="ocbv-notice warn">重新审读会额外发起 1 次模型调用，计入本次运行的预算上限与调用次数上限（可能产生费用）；预算/次数不足会被服务端拒绝（不会静默计费）。新结果会替换当前审读记录，旧确认/决定随旧内容哈希失效，需重新表态。</div>
+      <label class="ocbv-check"><input type="checkbox" id="ocbv-audit-reaudit-confirm"> 我确认额外发起 1 次模型调用（计入预算与调用次数，可能产生费用）</label>
+      <div class="ocbv-check-actions"><button class="btn small primary" data-ocbv="audit-reaudit" ${S.busy ? 'disabled' : ''}>重新审读（额外 1 次调用）</button></div>
+    </div>`
+  }
+  function renderAuditBlockingFinding(f, opts) {
+    const options = opts || {}
+    const id = String(f.id === null || f.id === undefined ? '' : f.id)
+    const sev = String(f.severity || '')
+    const conf = String(f.confidence || '')
+    const acked = f.acknowledged === true
+    const canAck = options.canAck === true && !acked && id !== ''
+    const sevCls = sev === 'blocker' ? 'bad' : 'warn'
+    const metaHtml = renderAuditFindingMeta(f)
+    const prepHtml = renderAuditDecisionPrep(f)
+    const weakHtml = renderAuditWeakHint(f)
+    const head = `<div class="ocbv-check-title">
+        <code>${esc(id || 'BA-?')}</code>
+        <span class="ocbv-status ${sevCls}">${esc(sev || 'unknown')}</span>
+        ${conf ? `<span class="ocbv-muted">${esc(conf)}</span>` : ''}
+        ${f.topic ? `<strong>${esc(f.topic)}</strong>` : ''}
+        ${acked ? '<span class="ocbv-status ok">已确认（作者已知并保留）</span>' : '<span class="ocbv-status bad">待作者确认</span>'}
+      </div>
+      ${metaHtml}
+      <div>${esc(f.summary || '')}</div>
+      ${f.why ? `<div class="ocbv-muted">原因：${esc(f.why)}</div>` : ''}
+      <div class="ocbv-muted">两侧章节引文：</div>
+      ${renderAuditEvidence(f.evidence)}
+      ${prepHtml}
+      ${weakHtml}`
+    if (acked) {
+      return `<div class="ocbv-check-row ${acked ? 'ok' : 'bad'}" id="${esc(auditFindingDomIdOf(id))}">
+        ${head}
+        <div class="ocbv-notice success">已确认（作者已知并保留）：${esc(f.ack_note || '')}${f.acknowledged_at ? ` · 确认时间 ${esc(f.acknowledged_at)}` : ''}</div>
+        <button class="btn small secondary" id="${esc(auditAckIdOf(id))}" data-ocbv="ack-finding" data-finding-id="${esc(id)}" disabled>已确认（不可重复提交）</button>
+      </div>`
+    }
+    const ackControls = canAck
+      ? `<label class="ocbv-field"><span>作者理由（去首尾空白后 2–500 字；author_decide 类须写明所选口径或保留理由）</span>
+          <textarea id="${esc(auditNoteIdOf(id))}" data-audit-note="${esc(id)}" rows="2" placeholder="写明你已知此冲突并决定保留 / 接受的理由（2–500 字）">${esc(auditDraftOf(id))}</textarea></label>
+        <div class="ocbv-check-actions">
+          <button class="btn small primary" id="${esc(auditAckIdOf(id))}" data-ocbv="ack-finding" data-finding-id="${esc(id)}" ${S.busy ? 'disabled' : ''}>作者已知并保留</button>
+        </div>`
+      : '<p class="ocbv-muted">当前状态不能提交作者确认（仅「导出准备」或「已完成」且审读未过期时可确认）。</p>'
+    const decisionHtml = canAck ? renderAuditDecisionStatus(f) : ''
+    const decisionControls = renderAuditDecisionControls(f, id, canAck)
+    const repairControls = renderAuditRepairControls(f, id, canAck)
+    return `<div class="ocbv-check-row ${acked ? 'ok' : 'bad'}" id="${esc(auditFindingDomIdOf(id))}">
+      ${head}
+      ${decisionHtml}
+      ${ackControls}
+      ${decisionControls}
+      ${repairControls}
+    </div>`
+  }
+  function renderAuditAdvisoryItem(f) {
+    const id = String(f.id === null || f.id === undefined ? '' : f.id)
+    const sev = String(f.severity || '')
+    const conf = String(f.confidence || '')
+    return `<div class="ocbv-check-row warn">
+      <div class="ocbv-check-title">
+        <code>${esc(id || 'BA-?')}</code>
+        <span class="ocbv-status warn">${esc(sev || 'unknown')}</span>
+        ${conf ? `<span class="ocbv-muted">${esc(conf)}</span>` : ''}
+        ${f.topic ? `<strong>${esc(f.topic)}</strong>` : ''}
+        <span class="ocbv-status">仅提示</span>
+      </div>
+      ${renderAuditFindingMeta(f)}
+      <div>${esc(f.summary || '')}</div>
+      ${f.why ? `<div class="ocbv-muted">原因：${esc(f.why)}</div>` : ''}
+      ${renderAuditEvidence(f.evidence)}
+      ${renderAuditDecisionPrep(f)}
+      ${renderAuditWeakHint(f)}
+    </div>`
+  }
+  function renderAuditStaleItem(f) {
+    const id = String(f.id === null || f.id === undefined ? '' : f.id)
+    const sev = String(f.severity || '')
+    const conf = String(f.confidence || '')
+    return `<div class="ocbv-check-row warn">
+      <div class="ocbv-check-title">
+        <code>${esc(id || 'BA-?')}</code>
+        <span class="ocbv-status ${sev === 'blocker' || sev === 'major' ? 'bad' : 'warn'}">${esc(sev || 'unknown')}</span>
+        ${conf ? `<span class="ocbv-muted">${esc(conf)}</span>` : ''}
+        ${f.topic ? `<strong>${esc(f.topic)}</strong>` : ''}
+        <span class="ocbv-status">已失效</span>
+      </div>
+      ${renderAuditFindingMeta(f)}
+      <div>${esc(f.summary || '')}</div>
+      ${f.why ? `<div class="ocbv-muted">原因：${esc(f.why)}</div>` : ''}
+      ${renderAuditEvidence(f.evidence)}
+      ${renderAuditDecisionPrep(f)}
+      ${renderAuditWeakHint(f)}
+    </div>`
+  }
+  function renderBookAuditCard(detail, run) {
+    const ba = normalizeBookAuditView(bookAuditOf(detail))
+    const st = BOOK_AUDIT_STATUS[ba.status] || BOOK_AUDIT_STATUS.not_requested
+    const findings = ba.findings
+    const counts = auditCountsOf({ ...ba, findings }, findings)
+    const blocking = findings.filter(isBlockingAuditFinding)
+    const advisory = findings.filter((f) => !isBlockingAuditFinding(f))
+    const unacked = blocking.filter((f) => !auditDecisionSatisfied(f))
+    const handledCount = blocking.length - unacked.length
+    const runStatus = String((run && run.status) || '')
+    const canAck = ['EXPORT_READY', 'COMPLETED'].includes(runStatus)
+    const countsLine = `<div class="ocbv-table"><div class="ocbv-export-row">
+        <code>计数</code>
+        <span>共 ${esc(counts.total)} 条发现（blocker ${esc(counts.blocker)} · major ${esc(counts.major)} · minor ${esc(counts.minor)}）</span>
+        <span class="ocbv-muted">阻断项 ${esc(counts.blocking)} · 已确认/已决定 ${esc(handledCount)} · 未确认 ${esc(unacked.length)}</span>
+      </div></div>`
+    const summaryLine = ba.summary ? `<p class="ocbv-muted">审读摘要：${esc(ba.summary)}</p>` : ''
+    const droppedNotice = ba.dropped_count > 0
+      ? `<div class="ocbv-notice warn">已剔除 ${esc(ba.dropped_count)} 条不合格候选发现（证据不足、引文未逐字命中或跨范围章节），未计入上述发现。</div>`
+      : ''
+    const truncatedNotice = ba.truncated
+      ? `<div class="ocbv-notice warn">发现超上限被截断：只列出前 ${esc(findings.length)} 条，其余未列出。</div>`
+      : ''
+    let noticeHtml = ''
+    let body = ''
+    if (ba.status === 'not_requested') {
+      noticeHtml = '<div class="ocbv-notice info">未启用整书一致性审读：本次运行没有检查跨章冲突（默认关闭，可在向导「自动托管策略」勾选开启）。未启用不阻断导出，但会如实记录在导出清单里；未启用不等于已检查（未启用 ≠ 已检查）。</div>'
+    } else if (ba.status === 'failed') {
+      noticeHtml = `<div class="ocbv-notice bad">审读失败：本次没有形成可用的整书审读结论（失败不阻断导出，但会如实记录在导出清单里）。不要把失败当作已检查，也不代表没有跨章冲突。${ba.summary ? `原因：${esc(ba.summary)}` : ''}</div>`
+    } else if (ba.status === 'skipped') {
+      noticeHtml = `<div class="ocbv-notice warn">审读被跳过：未调用模型（例如正文超过 60000 字符上限 TOO_LARGE，超限不截断、不调用）。跳过不阻断导出，但会如实记录在导出清单里；不要把跳过当作已检查。${ba.summary ? `说明：${esc(ba.summary)}` : ''}</div>`
+    } else if (ba.status === 'stale') {
+      noticeHtml = '<div class="ocbv-notice bad">审读已过期：审读完成后正文又被改动（内容哈希不符），本次审读结论失效。导出会被拒：正文被改动时先触发 EXPORT_HASH_MISMATCH，已提交章节集合变化时触发 EXPORT_BOOK_AUDIT_STALE。旧发现仅供回看，不能用于确认。</div>'
+    } else if (ba.status === 'reaudit_in_progress') {
+      noticeHtml = '<div class="ocbv-notice warn">重新审读进行中：尚未形成新的审读结论。进行中导出会被暂时拒绝（EXPORT_BOOK_AUDIT_REAUDIT_IN_PROGRESS）；请等待审读完成或失败后再查看结果并导出。</div>'
+    } else if (ba.issue_without_findings) {
+      // 模型说 issues 但候选全被剔除/为空：不得静默说“未发现”，也不得当成通过。
+      const droppedHint = ba.dropped_count > 0 ? `（已剔除 ${esc(ba.dropped_count)} 条证据核验不合格的候选）` : ''
+      noticeHtml = `<div class="ocbv-notice warn">审读告警：模型判定存在问题（verdict=issues），但没有任何逐字证据核验合格的发现${droppedHint}——没有可确认的发现；这不等于未发现问题。请人工复核，或重新运行审读。${ba.summary ? `模型摘要：${esc(ba.summary)}` : ''}</div>`
+    } else if (!blocking.length) {
+      noticeHtml = '<div class="ocbv-notice info">审读完成：未发现需阻断的跨章冲突。审读是模型辅助发现，不保证召回全部问题，不能当作对全文的全面检查。</div>'
+    } else if (unacked.length) {
+      noticeHtml = `<div class="ocbv-notice bad">审读完成：有 ${esc(unacked.length)} 条阻断项尚未由作者确认，导出会被拒（EXPORT_AUTHOR_DECISION_REQUIRED）。请在下方逐条填写理由并点「作者已知并保留」，或选定方案（author_decide 类）或做局部修订（fix 决定需修订成功应用后才算处理，应用后需重新审读）；确认/决定只记录作者表态，不会自动改正文。</div>`
+    } else {
+      noticeHtml = `<div class="ocbv-notice success">审读完成：${esc(blocking.length)} 条阻断项已全部由作者确认（作者已知并保留或已记录决定），导出时会在清单里留痕。</div>`
+    }
+    if (ba.status === 'done') {
+      const blockingHtml = blocking.length
+        ? `<h3>阻断项（${esc(blocking.length)} 条，须逐条由作者确认或决定）</h3>${blocking.map((f) => renderAuditBlockingFinding(f, { canAck })).join('')}`
+        : ''
+      const advisoryHtml = advisory.length
+        ? `<details class="ocbv-details" id="ocbv-audit-advisory"><summary>提示级发现（${esc(advisory.length)} 条，不阻断导出）</summary>
+            <p class="ocbv-muted">以下为 minor 或 hypothesis 级提示：集中列出供参考，不阻断导出，无需逐条确认。</p>
+            ${advisory.map(renderAuditAdvisoryItem).join('')}
+          </details>`
+        : ''
+      body = `${summaryLine}${countsLine}${droppedNotice}${truncatedNotice}${blockingHtml}${advisoryHtml}`
+    } else if (ba.status === 'stale') {
+      const staleList = findings.length
+        ? `<details class="ocbv-details"><summary>过期审读的旧发现（${esc(findings.length)} 条，已失效，不可确认）</summary>
+            ${summaryLine}${countsLine}${droppedNotice}${truncatedNotice}
+            ${findings.map(renderAuditStaleItem).join('')}
+          </details>`
+        : ''
+      body = `${staleList}${renderAuditReauditControls(ba, runStatus)}`
+    } else if (ba.status === 'failed') {
+      body = renderAuditReauditControls(ba, runStatus)
+    }
+    return `<section class="ocbv-card" id="ocbv-book-audit">
+      <div class="ocbv-run-head">
+        <h2>整书一致性审读</h2>
+        <div><span class="ocbv-status ${esc(st.cls)}" id="ocbv-book-audit-status">${esc(st.label)}</span></div>
+      </div>
+      ${noticeHtml}
+      ${body}
+      <p class="ocbv-muted">整书审读为可选（默认关闭），只在开启时于全部章节提交后额外调用一次模型：只报告跨章或单章内可举证的冲突（含需作者定口径的称谓/规则问题），不自动改文、不替作者选正典；仅 (confirmed 或 author_decide) 且 blocker/major 的发现阻断导出，须由作者逐条选方案/填写理由保留或做作者显式确认的局部修订后才能导出。局部修订只改 finding 引文锚定的片段、绝不整章重写；修订后审读过期，需作者显式确认并重新审读（额外 1 次调用，计入预算/次数）。</p>
+    </section>`
+  }
+  // 导出区的审读门禁提示：有未确认阻断项 / 已过期时如实说明导出会被拒，但不禁用导出按钮——
+  // 门禁判定以服务端为准，这样作者点导出能拿到 EXPORT_AUTHOR_DECISION_REQUIRED / EXPORT_BOOK_AUDIT_STALE
+  // 的真实明细，而不是前端替服务端把按钮藏起来。
+  function renderExportAuditHint(detail, run) {
+    const ba = normalizeBookAuditView(bookAuditOf(detail))
+    if (ba.status === 'stale') {
+      return '<div class="ocbv-notice bad" id="ocbv-export-audit-hint">整书审读已过期（审读完成后正文又被改动）：导出会被拒——正文被改动先触发 EXPORT_HASH_MISMATCH，已提交章节集合变化触发 EXPORT_BOOK_AUDIT_STALE；请在审读区做作者显式确认的「重新审读」（额外 1 次调用，计入预算/次数）后再导出。</div>'
+    }
+    if (ba.status === 'reaudit_in_progress') {
+      return '<div class="ocbv-notice warn" id="ocbv-export-audit-hint">整书重新审读正在进行中：完成前导出会被拒绝（EXPORT_BOOK_AUDIT_REAUDIT_IN_PROGRESS），请等待审读结束后再导出。</div>'
+    }
+    if (ba.status !== 'done') return ''
+    const unacked = ba.findings.filter(isBlockingAuditFinding).filter((f) => !auditDecisionSatisfied(f))
+    if (!unacked.length) return ''
+    return `<div class="ocbv-notice bad" id="ocbv-export-audit-hint">还有 ${esc(unacked.length)} 条整书审读阻断项未由作者确认：点击导出会被拒（EXPORT_AUTHOR_DECISION_REQUIRED），请先在本页「整书一致性审读」区逐条填写理由并点「作者已知并保留」（或选定方案/做局部修订）。</div>`
+  }
+
+  // M5/M2 一致性摘要（story_state / fact_ledger）：不阻断导出，只如实展示/记录。
+  // 字段来自 GET /runs/:id 的 story_state_summary / fact_ledger_summary（旧运行没有这些字段 → 不渲染）。
+  function renderConsistencyNotices(detail) {
+    const d = detail && typeof detail === 'object' ? detail : {}
+    const ss = d.story_state_summary && typeof d.story_state_summary === 'object' ? d.story_state_summary : null
+    const fl = d.fact_ledger_summary && typeof d.fact_ledger_summary === 'object' ? d.fact_ledger_summary : null
+    const rows = []
+    if (ss) {
+      const st = String(ss.status || 'unknown')
+      const warn = ['empty', 'pending', 'failed'].includes(st)
+      const tone = st === 'failed' ? 'bad' : warn ? 'warn' : 'info'
+      const base = warn
+        ? `故事状态（story_state）：${st}——本次没有可用的已确认状态事实；不阻断导出，也不会替作者确认任何时态/状态绑定。`
+        : `故事状态（story_state）：${st}。`
+      const warnings = Array.isArray(ss.warnings) && ss.warnings.length ? ` ${ss.warnings.slice(0, 3).map((x) => String(x)).join('；')}` : ''
+      rows.push(`<div class="ocbv-notice ${tone}" id="ocbv-story-state-notice">${esc(base + warnings)}</div>`)
+    }
+    if (fl) {
+      const live = d.fact_ledger_live && typeof d.fact_ledger_live === 'object' && Number(d.fact_ledger_live.entries) > 0
+        ? d.fact_ledger_live : null
+      const pendingList = Array.isArray(d.fact_ledger_pending)
+        ? d.fact_ledger_pending.filter((x) => x && typeof x === 'object') : []
+      // 有实时账本（已存在条目）时以实时计数为准（作者确认/拒绝后立即更新）；否则沿用回执摘要。
+      const pending = live ? Math.max(0, Number(live.pending_author) || 0) : Math.max(0, Number(fl.pending_author) || 0)
+      const entries = live ? Number(live.entries) : Number(fl.entries)
+      const extra = Number.isFinite(entries) && entries >= 0 ? `（事实账本条目约 ${entries} 条）` : ''
+      const text = pending > 0
+        ? `事实账本（fact_ledger）：有 ${pending} 条 pending_author 待作者确认${extra}——不阻断导出，也不会自动替作者确认或静默覆盖正典；可在下方确认采用或拒绝。`
+        : `事实账本（fact_ledger）：无 pending_author 待作者确认${extra}。`
+      let pendingHtml = ''
+      if (pending > 0 && pendingList.length) {
+        const runStatus = String((d.run && d.run.status) || '')
+        const canDecideLedger = ['EXPORT_READY', 'COMPLETED'].includes(runStatus)
+        const rowsHtml = pendingList.map((e, idx) => {
+          const valText = JSON.stringify(e.value === undefined ? null : e.value)
+          const effList = Array.isArray(e.current_effective) ? e.current_effective : []
+          const effText = effList.length
+            ? effList.map((x) => `${JSON.stringify(x && x.value)}（第 ${x && x.chapter_id} 章）`).join('；')
+            : ''
+          const chapterId = Number(e.chapter_id) || 0
+          return `<div class="ocbv-export-row" id="ocbv-fact-ledger-entry-${idx}">
+            <code>${esc(e.id || '')}</code>
+            <span>${esc(String(e.subject || ''))}·${esc(String(e.attribute || ''))} = ${esc(valText)} <span class="ocbv-muted">（第 ${esc(chapterId)} 章）</span></span>
+            <span class="ocbv-muted">引文：${esc(String((e.evidence && e.evidence.quote) || '').slice(0, 120))}</span>
+            <span class="ocbv-muted">当前生效对照：${esc(effText || '无（该实体当前没有 effective 值）')}</span>
+            <button class="btn small primary" data-ocbv="fact-ledger-confirm" data-entry-index="${idx}" ${S.busy || !canDecideLedger ? 'disabled' : ''}>确认采用</button>
+            <button class="btn small secondary" data-ocbv="fact-ledger-reject" data-entry-index="${idx}" ${S.busy || !canDecideLedger ? 'disabled' : ''}>拒绝</button>
+          </div>`
+        }).join('')
+        pendingHtml = `<details class="ocbv-details" id="ocbv-fact-ledger-pending" open>
+          <summary>待作者确认的事实（${esc(pending)} 条；只含 pending_author，不生效、不注入后续正文）</summary>
+          <p class="ocbv-muted">确认采用：新值成为该实体当前生效值，同实体旧 effective 值标为 superseded（保留历史）；拒绝：本条目标为 superseded（保留历史）。状态变更写入决策/事件留痕，不会自动确认时态/状态绑定。</p>
+          ${canDecideLedger ? '' : '<p class="ocbv-muted">运行尚未结束：这里只展示待确认事实；待运行进入「导出准备/已完成」后才能确认或拒绝，避免后续章节提交覆盖作者决定。</p>'}
+          <div class="ocbv-table">${rowsHtml}</div>
+          ${d.fact_ledger_pending_truncated === true ? '<p class="ocbv-muted">待确认条目超过 100 条，仅显示前 100 条；其余可通过 GET /runs/:id/fact-ledger 查看。</p>' : ''}
+        </details>`
+      } else if (pending > 0) {
+        pendingHtml = '<div class="ocbv-muted">待确认条目明细暂不可用（账本表为空或读取失败）；可稍后点「刷新预览」再试。</div>'
+      }
+      rows.push(`<div class="ocbv-notice ${pending > 0 ? 'warn' : 'info'}" id="ocbv-fact-ledger-notice">${esc(text)}${pendingHtml}</div>`)
+    }
+    return rows.join('')
+  }
+
+  // M1 显式红线 override 入口：只有导出 409 EXPORT_REDLINE_BLOCKED 后才出现；只发 redline_override 字段，
+  // 绝不发送 force/override/skip_redline 等未授权字段；不会跳过 hash/密钥/连续性/审读门禁。
+  function renderRedlineOverrideSection() {
+    const ov = S.exportOverride && typeof S.exportOverride === 'object' ? S.exportOverride : null
+    if (!ov) return ''
+    const detail = ov.detail && typeof ov.detail === 'object' ? ov.detail : {}
+    const legacy = Number(detail.legacy_total) || 0
+    const sourced = Number(detail.sourced_total) || 0
+    const total = Number(detail.total) || (legacy + sourced)
+    const threshold = Number(detail.threshold) || 3
+    const hits = Array.isArray(detail.hits) ? detail.hits.slice(0, 10) : []
+    const hitsHtml = hits.length
+      ? `<div class="ocbv-table">${hits.map((h) => `<div class="ocbv-export-row"><code>${esc(h.pattern || '')}</code><span>${esc(h.kind || '')}</span><span class="ocbv-muted">${esc(h.count ?? '')} 次 · ${h.sourced === true ? 'sourced（仅提示）' : 'legacy（阻断）'}</span></div>`).join('')}</div>`
+      : ''
+    return `<div class="ocbv-notice bad" id="ocbv-redline-override">
+      <h3>显式覆盖红线门禁（仅在确认保留这些命中时）</h3>
+      <p>导出被拒（EXPORT_REDLINE_BLOCKED）：legacy 红线 ${esc(legacy)} 处（阈值 ≥${esc(threshold)} 阻断）；sourced 红线 ${esc(sourced)} 处（仅提示，不阻断）；合计 ${esc(total)} 处。</p>
+      ${hitsHtml}
+      <p class="ocbv-muted">覆盖只越过「legacy≥${esc(threshold)}」红线门禁；<strong>不会</strong>跳过 hash、密钥、连续性、整书审读门禁，也不会改动正文/正典。覆盖会写入决策账本（EXPORT_REDLINE_OVERRIDDEN）与导出清单（含理由）。</p>
+      <label class="ocbv-check"><input type="checkbox" id="ocbv-redline-override-confirm" ${ov.confirmed === true ? 'checked' : ''}> 我确认知晓并愿意保留这些 legacy 红线命中，仍要导出</label>
+      <label class="ocbv-field"><span>覆盖理由（去首尾空白后 2–500 字；会写入导出清单）</span>
+        <textarea id="ocbv-redline-override-reason" rows="2" placeholder="写明为什么确认保留这些 legacy 红线命中（2–500 字）">${esc(ov.reason || '')}</textarea></label>
+      <div class="ocbv-check-actions">
+        <button class="btn small primary" data-ocbv="export-redline-override" ${S.busy ? 'disabled' : ''}>显式覆盖并导出</button>
+        <button class="btn small secondary" data-ocbv="refresh-preview" ${S.busy ? 'disabled' : ''}>刷新预览</button>
+      </div>
+    </div>`
+  }
+
   function renderComplete() {
     const preview = S.preview
     if (!preview) return '<section class="ocbv-card"><p class="ocbv-muted">正在加载预览…</p></section>'
@@ -1198,6 +2071,7 @@
     const formats = S.exportResult ? S.exportResult.formats || [] : []
     const unsupported = S.exportResult ? S.exportResult.unsupported || [] : []
     const active = (S.run && S.run.status) || ''
+    const completeRun = S.run || (S.detail && S.detail.run) || {}
     const finishedAt = S.run && S.run.finished_at ? S.run.finished_at : ''
     return `
       <section class="ocbv-card">
@@ -1217,6 +2091,9 @@
         ${ok === 0 ? `<div class="ocbv-notice bad">本次运行没有已提交章节${hasMissingChapters ? '（提交过的章节已不在作品库中，可能已被删除）' : ''}：不能导出空文件。${active === 'EXPORT_READY' ? '该运行仍占用着本作品的发起锁，先取消它才能重新发起新运行。 <button class="btn small secondary" data-ocbv="cancel-and-home">取消该运行并返回入口</button>' : ''}</div>` : ''}
       </section>
 
+      ${renderConsistencyNotices(S.detail)}
+      ${renderBookAuditCard(S.detail, completeRun)}
+
       ${renderQualityIssues(preview.chapters)}
 
       <section class="ocbv-card">
@@ -1233,9 +2110,11 @@
         }).join('')}
       </section>
 
-      <section class="ocbv-card">
+      <section class="ocbv-card" id="ocbv-export-card">
         <h2>导出</h2>
-        <p class="ocbv-muted">导出前会检查：只含已提交章节、逐章 hash、密钥扫描、连续性硬冲突。不自动上传远端。</p>
+        <p class="ocbv-muted">导出前会检查：只含已提交章节、逐章 hash、密钥扫描、连续性硬冲突、整书审读阻断项是否已由作者逐条确认（作者已知并保留）。整书审读失败 / 跳过 / 未启用不阻断导出，但会如实记录在导出清单里。不自动上传远端。</p>
+        ${renderExportAuditHint(S.detail, completeRun)}
+        ${renderRedlineOverrideSection()}
         <div class="ocbv-grid2">
           ${['md:Markdown', 'txt:TXT', 'docx:DOCX', 'epub:EPUB', 'pdf:PDF'].map((x) => {
             const [k, label] = x.split(':')
@@ -1264,6 +2143,20 @@
       const info = chapterFixInfoOf(c)
       return info.hasException || info.remaining.length > 0
     })
+    // 逐章复审遗留 minor：质检门禁之外的意见，单独列出（不阻断交付，也不混进质检问题计数）。
+    const reviewMinorRows = []
+    for (const c of list) {
+      for (const f of reviewMinorsOfChapter(c)) {
+        reviewMinorRows.push({
+          chapterLabel: `第 ${c.index} 章`, chapterIndex: c.index, quote: f.quote, issue: f.issue, impact: f.impact,
+        })
+      }
+    }
+    const reviewMinorHtml = reviewMinorRows.length
+      ? `<h3>逐章复审遗留 minor（不阻断）</h3>
+        <p class="ocbv-muted">逐章 AI 复审标为 minor 且未被宿主升级为阻断项的意见共 ${reviewMinorRows.length} 条：它们没有进入阻断修复，仅供作者复核。</p>
+        <div class="ocbv-table">${reviewMinorRowsHtml(reviewMinorRows.slice(0, 100))}</div>`
+      : ''
     if (!withIssues.length && !fixFlagged.length) {
       // 没有任何已提交章节时不能说"已提交章节的质检全部通过"（0 章通过 = 没有结论）：
       // 典型场景是提交过的章节之后被删除（MISSING），必须如实说无法给质检结论。
@@ -1278,6 +2171,7 @@
       return `<section class="ocbv-card">
         <h2>残留问题与修改建议</h2>
         <div class="ocbv-notice success">本次运行没有残留问题：已提交章节的质检全部通过。</div>
+        ${reviewMinorHtml}
       </section>`
     }
     const sevOf = (issue) => String(issue.severity || 'unknown')
@@ -1328,6 +2222,7 @@
       <h2>残留问题与修改建议</h2>
       <p class="ocbv-muted">${intro}</p>
       ${issueChapterHtml}${fixOnlyHtml}
+      ${reviewMinorHtml}
       <p class="ocbv-muted">${bottom}</p>
     </section>`
   }
@@ -1351,7 +2246,38 @@
    */
   function onInput(ev) {
     const el = ev && ev.target
-    if (!el || el.id !== 'ocbv-auto-budget') return
+    if (!el) return
+    // 整书审读理由草稿：每次输入都记下来，校验失败/重渲染后不丢作者已写的理由。
+    const auditNoteFor = typeof el.getAttribute === 'function' ? el.getAttribute('data-audit-note') : null
+    if (auditNoteFor) {
+      S.auditDrafts = S.auditDrafts && typeof S.auditDrafts === 'object' ? S.auditDrafts : {}
+      S.auditDrafts[auditDraftKeyOf(auditNoteFor)] = String(el.value || '')
+      return
+    }
+    // P1-2 作者决策 / 局部修订草稿（重渲染后不丢已选方案与替换文本）。
+    const attr = (name) => (typeof el.getAttribute === 'function' ? el.getAttribute(name) : null)
+    const optionFor = attr('data-audit-option-select')
+    if (optionFor) {
+      S.auditOptionDrafts = S.auditOptionDrafts && typeof S.auditOptionDrafts === 'object' ? S.auditOptionDrafts : {}
+      S.auditOptionDrafts[auditDraftKeyOf(optionFor)] = String(el.value || '')
+      return
+    }
+    const repairFor = attr('data-audit-repair-target') || attr('data-audit-repair-replacement') || attr('data-audit-repair-delete')
+    if (repairFor) {
+      S.auditRepairDrafts = S.auditRepairDrafts && typeof S.auditRepairDrafts === 'object' ? S.auditRepairDrafts : {}
+      const key = auditDraftKeyOf(repairFor)
+      const cur = { targetKey: '', replacement: '', deleteMode: false, preview: null, ...(S.auditRepairDrafts[key] || {}) }
+      if (attr('data-audit-repair-target')) cur.targetKey = String(el.value || '')
+      if (attr('data-audit-repair-replacement')) cur.replacement = String(el.value || '')
+      if (attr('data-audit-repair-delete')) cur.deleteMode = el.checked === true
+      S.auditRepairDrafts[key] = cur
+      return
+    }
+    if (el.id === 'ocbv-redline-override-reason') {
+      if (S.exportOverride && typeof S.exportOverride === 'object') S.exportOverride.reason = String(el.value || '')
+      return
+    }
+    if (el.id !== 'ocbv-auto-budget') return
     syncBudgetAckBlock()
   }
 
@@ -1379,7 +2305,15 @@
     if (!el) return
     const action = el.getAttribute('data-ocbv')
     try {
-      if (action === 'home') { cleanup(); S.screen = 'landing'; S.run = null; S.detail = null; S.preview = null; S.exportResult = null; S.autoFixOpen = false; renderAll(); return }
+      if (action === 'copy-diag') { await copyDiag(); return }
+      if (action === 'home') {
+        cleanup(); S.activeConflict = null; S.screen = 'landing'; S.run = null; S.detail = null; S.preview = null; S.exportResult = null; S.autoFixOpen = false; S.auditDrafts = {}; S.auditOptionDrafts = {}; S.auditRepairDrafts = {}; S.exportOverride = null
+        // 回入口时刷新作品列表：否则运行期间占用的 active_run 标记不会出现，作者点书仍要走到确认才报错。
+        try { await loadWorkOptions() } catch (_) {}
+        renderAll(); return
+      }
+      if (action === 'close-active-run') { await closeActiveRun(el.dataset.runId, el.dataset.workId); return }
+      if (action === 'dismiss-conflict') { S.activeConflict = null; S.screen = 'landing'; renderAll(); return }
       if (action === 'toggle-autofix') { S.autoFixOpen = !S.autoFixOpen; renderAll(); return }
       if (action === 'cancel-and-home') {
         // 完成页的逃生口：EXPORT_READY 运行仍占着作品的 active_work_id（新运行会被 WORK_RUN_ACTIVE 拒绝）；
@@ -1396,7 +2330,7 @@
         }
         cleanup()
         try { localStorage.removeItem(LS_RUN) } catch (_) {}
-        S.run = null; S.detail = null; S.preview = null; S.events = []; S.exportResult = null; S.error = null; S.autoFixOpen = false
+        S.run = null; S.detail = null; S.preview = null; S.events = []; S.exportResult = null; S.error = null; S.autoFixOpen = false; S.auditDrafts = {}; S.auditOptionDrafts = {}; S.auditRepairDrafts = {}
         S.screen = 'landing'
         notice(cancelled ? '已取消该运行：作品已释放，可以回入口重新发起新运行' : '已返回入口：可以重新发起新运行', 'success')
         renderAll()
@@ -1430,9 +2364,33 @@
       if (action === 'resume') { await runControl('resume'); return }
       if (action === 'cancel') { await runControl('cancel'); return }
       if (action === 'retry') { await runControl('retry'); return }
-      if (action === 'to-complete') { await loadPreview(); S.screen = 'complete'; renderAll(); return }
-      if (action === 'refresh-preview') { await loadPreview(); renderAll(); return }
+      if (action === 'to-complete') { await enterCompletePage(); return }
+      if (action === 'refresh-preview') {
+        // 同时刷新运行详情：审读视图（detail.book_audit）来自 GET /runs/:id，只拉 preview 不会更新审读状态。
+        await refreshRunQuiet()
+        await loadPreview()
+        renderAll()
+        return
+      }
+      if (action === 'ack-finding') { await ackBookAuditFinding(el.dataset && el.dataset.findingId ? el.dataset.findingId : ''); return }
+      if (action === 'audit-decide-keep') { await decideBookAuditFinding(el.dataset && el.dataset.findingId ? el.dataset.findingId : '', 'keep'); return }
+      if (action === 'audit-decide-option') { await decideBookAuditFinding(el.dataset && el.dataset.findingId ? el.dataset.findingId : '', 'author_decision'); return }
+      if (action === 'audit-repair-preview') { await previewBookAuditRepair(el.dataset && el.dataset.findingId ? el.dataset.findingId : ''); return }
+      if (action === 'audit-repair-cancel') { cancelBookAuditRepairPreview(el.dataset && el.dataset.findingId ? el.dataset.findingId : ''); return }
+      if (action === 'audit-repair-apply') { await applyBookAuditRepairPreview(el.dataset && el.dataset.findingId ? el.dataset.findingId : ''); return }
+      if (action === 'audit-reaudit') { await reauditBookAudit(); return }
+      if (action === 'fact-ledger-confirm') { await decideFactLedgerEntryUi('confirm', Number(el.dataset && el.dataset.entryIndex)); return }
+      if (action === 'fact-ledger-reject') { await decideFactLedgerEntryUi('reject', Number(el.dataset && el.dataset.entryIndex)); return }
+      if (action === 'goto-audit') {
+        // 导出 409 的提示按钮：滚到审读区（DOM 桩里没有 scrollIntoView 时静默跳过）。
+        const auditCard = $('#ocbv-book-audit')
+        if (auditCard && typeof auditCard.scrollIntoView === 'function') {
+          try { auditCard.scrollIntoView({ behavior: 'smooth', block: 'start' }) } catch (_) {}
+        }
+        return
+      }
       if (action === 'export') { await exportRun(); return }
+      if (action === 'export-redline-override') { await exportWithRedlineOverride(); return }
       if (action === 'back-to-work') {
         const writing = document.querySelector('#sidebar-nav button[data-view="writing"]');
         const works = document.querySelector('#sidebar-nav button[data-view="works"]');
@@ -1441,6 +2399,10 @@
         return;
       }
     } catch (e) {
+      if (e && e.code === 'WORK_RUN_ACTIVE') {
+        try { await showConflictFromError(e) } catch (err2) { fail(err2); renderAll() }
+        return
+      }
       fail(e)
       renderAll()
     }
@@ -1523,6 +2485,12 @@
       // 没勾却填了更大的数，服务端会 400 BUDGET_ACK_REQUIRED（不静默截断）。
       const ackEl = $('#ocbv-budget-ack')
       if (ackEl && ackEl.checked && budgetCny > 0) out.budget_ack_cny = budgetCny
+      // 整书一致性审读：显式布尔——无论勾选与否都提交 book_audit_enabled（勾选 true / 取消 false）。
+      // 为什么不再「不勾选就不写键」：服务端 mergeStepData 对 automation 是浅合并
+      // （{...data.automation, ...patch}），缺键无法清除已保存的 true；显式 false 才能让作者真正关闭。
+      // 服务端 normalizeAutomation 只在 true 时才写 normalized / consent flags，所以 false 与旧数据
+      // 无键的 consent 形状 / hash / 估算不变（由 T3 保证）。
+      out.book_audit_enabled = checked('ocbv-auto-book-audit') === true
       return out
     }
     return {}
@@ -1643,6 +2611,8 @@
   }
 
   async function startExistingWizard(workId) {
+    // 选书即预检：该作品还有进行中的一键成书任务时，不入向导、不发 POST /wizard，先给提醒 + 关闭任务按钮。
+    if (!(await guardWorkHasNoActiveRun(workId))) return
     const channel = val('ocbv-channel') || 'auto'
     const configId = val('ocbv-config')
     const r = await api('POST', '/wizard', { mode: 'existing', work_id: workId, channel, config_id: configId ? Number(configId) : null })
@@ -1665,10 +2635,49 @@
   }
 
   async function chooseWork(workId) {
+    if (!(await guardWorkHasNoActiveRun(workId))) return
     const r = await api('POST', `/wizard/${S.wizard.wizard_id}/step`, { step: 'work', work_id: workId })
     S.wizard = r.wizard
     S.stepIndex = stepsOf().indexOf('preflight')
     await scanPreflight()
+  }
+
+  async function closeActiveRun(runId, workId) {
+    const id = String(runId || (S.activeConflict && S.activeConflict.run_id) || '')
+    if (!id) return
+    S.busy = true
+    notice('正在关闭该任务…')
+    renderAll()
+    let closed = false
+    try {
+      await api('POST', `/runs/${encodeURIComponent(id)}/cancel`)
+      closed = true
+    } catch (e) {
+      // 已经终态 / 已被别处关闭：以服务端刷新后的 active_run 为准，确实释放了就当作已关闭；
+      // 否则把错误如实抛给作者（不能假装关闭成功）。
+      try {
+        await loadWorkOptions()
+        const work = activeConflictWork() || ((S.workOptions && S.workOptions.works) || []).find((w) => Number(w.work_id) === Number(workId))
+        closed = !activeRunOf(work)
+      } catch (_) { closed = false }
+      if (!closed) { S.busy = false; throw e }
+    }
+    S.busy = false
+    if (closed) {
+      let lsRun = ''
+      try { lsRun = localStorage.getItem(LS_RUN) || '' } catch (_) {}
+      if (lsRun === id) { try { localStorage.removeItem(LS_RUN) } catch (_) {} }
+      // 先本地清除占用标记：即使随后的 work-options 刷新失败，入口也不会继续显示"进行中"。
+      const staleWorkId = Number((S.activeConflict && S.activeConflict.work_id) || workId) || 0
+      for (const w of ((S.workOptions && S.workOptions.works) || [])) {
+        if ((Number(w.work_id) === staleWorkId || Number(w.work_id) === Number(workId)) && w.active_run && String(w.active_run.run_id || '') === id) w.active_run = null
+      }
+      S.activeConflict = null
+      if (S.run && String(S.run.run_id || '') === id) { cleanup(); S.run = null; S.detail = null; S.preview = null; S.events = [] }
+      notice('已关闭该任务并释放作品：可以重新选择这本书开始一键成书', 'success')
+    }
+    try { await loadWorkOptions() } catch (_) {}
+    renderAll()
   }
 
   async function scanPreflight() {
@@ -1783,7 +2792,15 @@
         }
         if (data.type === 'end') return
         scheduleRender()
-        if (['EXPORT_READY', 'COMPLETED'].includes(data.status)) { cleanup(); loadPreview().then(() => { S.screen = 'complete'; renderAll() }).catch(() => {}) }
+        if (['EXPORT_READY', 'COMPLETED'].includes(data.status)) {
+          cleanup()
+          // 运行实时完成：先刷新详情（book_audit）再进完成页。失败时保留运行页并重画最新 run 状态
+          // （运行页的「进入完成页」按钮可重试），同时显式 catch 掉拒绝，不留未处理的 promise 错误。
+          enterCompletePage().catch((err) => {
+            try { console.warn('进入完成页失败：', err) } catch (_) {}
+            renderAll()
+          })
+        }
       } catch (_) { /* 心跳/坏帧忽略 */ }
     }
     evtSource.onerror = () => { /* EventSource 会自动重连；这里不关闭 */ }
@@ -1796,16 +2813,26 @@
         S.detail = d
         if (Array.isArray(d.events) && d.events.length) {
           const known = new Set(S.events.map((e) => e.event_id))
-          for (const e of d.events) if (!known.has(e.event_id)) S.events.push(e)
+          for (const e of d.events) {
+            if (!known.has(e.event_id)) S.events.push(e)
+            // 轮询先拿到的 seq 也要推进续传游标：否则 SSE 稍后把同一批事件再发一遍，
+            // 事件日志里同一事件出现两次（详情格式无 message + SSE 格式有 message）。
+            const seq = Number(e.seq || 0)
+            if (seq > liveLastSeq) liveLastSeq = seq
+          }
           S.events.sort((a, b) => Number(b.seq || 0) - Number(a.seq || 0))
           if (S.events.length > 400) S.events.length = 400
         }
         scheduleRender()
         if (['EXPORT_READY', 'COMPLETED'].includes(d.run.status)) {
           cleanup()
-          await loadPreview()
-          S.screen = 'complete'
-          renderAll()
+          // 轮询看到完成同样走统一入口：再取一次最新详情（book_audit 可能刚写进步骤）+ preview。
+          try {
+            await enterCompletePage()
+          } catch (err) {
+            try { console.warn('进入完成页失败：', err) } catch (_) {}
+            renderAll()
+          }
         }
       } catch (_) { /* 服务重启期间忽略 */ }
     }, 3000)
@@ -1872,19 +2899,657 @@
     S.preview = p
   }
 
+  /**
+   * 进入完成页的唯一入口：先刷新 run 详情（含 book_audit 审读视图），再拉 preview，
+   * 最后切完成页并渲染。
+   *
+   * 为什么不能只 loadPreview：book_audit 只在 GET /runs/:id（S.detail.book_audit）里，
+   * /preview 不含它。运行实时完成（SSE 收到 export_ready 帧）时 S.detail 还停在上一次
+   * 轮询的旧值（RUNNING 时 book_audit 可能是 skipped / failed / not_requested），直接进
+   * 完成页会把审读区渲染成过期状态：阻断项引文、理由输入、「作者已知并保留」按钮和导出区
+   * 未确认提示都不出现，必须再点「刷新预览」或导出撞 409 才恢复。
+   *
+   * 失败兜底：详情刷新失败不阻断进入完成页（保留现有 S.detail 继续拉 preview）；
+   * preview 失败不吞掉——向上抛出，由调用方提示或保留运行页上的重试入口。
+   */
+  async function enterCompletePage() {
+    if (!S.run || !S.run.run_id) return
+    try {
+      const d = await api('GET', `/runs/${encodeURIComponent(S.run.run_id)}`)
+      if (d && d.run) S.run = d.run
+      if (d) S.detail = d
+      if (d && Array.isArray(d.events)) S.events = d.events.slice().sort((a, b) => Number(b.seq || 0) - Number(a.seq || 0))
+    } catch (_) { /* 详情刷新失败：保留旧 S.detail 继续进入完成页，不把作者挡在运行页 */ }
+    await loadPreview()
+    S.screen = 'complete'
+    renderAll()
+  }
+
+  /**
+   * 「作者已知并保留」：对一条阻断性审读发现提交理由并写决策账本。
+   *
+   * 为什么前端先做 2–500 字门槛：服务端同样会拒（400 BOOK_AUDIT_NOTE_INVALID），
+   * 但作者不该为一个空理由/一个字的理由先发一次请求再等错误；不满足门槛直接提示、不发请求。
+   * 确认只表示「作者已知并保留/接受」，不改正文、不替作者选正典。
+   */
+  async function ackBookAuditFinding(findingId) {
+    const runId = S.run && S.run.run_id
+    const fid = String(findingId === null || findingId === undefined ? '' : findingId)
+    if (!runId || !fid) { notice('缺少要确认的审读发现编号（页面可能已过期，请刷新预览）', 'error'); renderAll(); return }
+    const ba = normalizeBookAuditView(bookAuditOf(S.detail))
+    const finding = ba.findings.find((f) => String(f.id) === fid)
+    if (!finding) { notice(`审读发现 ${fid} 不存在：页面状态可能已过期，请点「刷新预览」后重试`, 'error'); renderAll(); return }
+    if (!isBlockingAuditFinding(finding)) { notice(`发现 ${fid} 是提示级发现（非阻断项）：无需逐条确认，也不挡导出`, 'warn'); renderAll(); return }
+    if (finding.acknowledged === true) { notice(`发现 ${fid} 已确认过（作者已知并保留）：不会重复提交`, 'warn'); renderAll(); return }
+    if (ba.status !== 'done') {
+      notice(`当前整书审读状态为「${(BOOK_AUDIT_STATUS[ba.status] || BOOK_AUDIT_STATUS.not_requested).label}」：不能提交作者确认（需审读完成且正文未改动）`, 'error')
+      renderAll()
+      return
+    }
+    const runStatus = String((S.run && S.run.status) || '')
+    if (!['EXPORT_READY', 'COMPLETED'].includes(runStatus)) {
+      notice(`当前运行状态为 ${runStatus || '未知'}：仅「导出准备」或「已完成」可提交作者确认（NOT_EXPORT_READY）`, 'error')
+      renderAll()
+      return
+    }
+    const noteEl = $('#' + auditNoteIdOf(finding.id))
+    const rawNote = noteEl ? String(noteEl.value || '') : ''
+    const note = rawNote.trim()
+    const key = auditDraftKeyOf(finding.id)
+    S.auditDrafts = S.auditDrafts && typeof S.auditDrafts === 'object' ? S.auditDrafts : {}
+    if (rawNote) S.auditDrafts[key] = rawNote
+    if (note.length < 2) {
+      notice('请填写「作者已知并保留」的理由（去首尾空白后 2–500 字）：当前不足 2 字，不会提交确认', 'error')
+      renderAll()
+      return
+    }
+    if (note.length > 500) {
+      notice(`「作者已知并保留」的理由过长：去首尾空白后需 2–500 字（当前 ${note.length} 字），不会提交确认`, 'error')
+      renderAll()
+      return
+    }
+    S.busy = true
+    renderAll()
+    try {
+      const r = await api('POST', `/runs/${encodeURIComponent(runId)}/book-audit/ack`, { finding_id: String(finding.id), note }, { timeout: 45000 })
+      if (r && r.book_audit && typeof r.book_audit === 'object') {
+        // 冻结契约：ack 成功返回刷新后的完整视图，直接用它替换 S.detail.book_audit 并重渲染。
+        S.detail = S.detail && typeof S.detail === 'object' ? S.detail : {}
+        S.detail.book_audit = r.book_audit
+      } else {
+        // 兜底：响应缺 book_audit 时本地标这一条，并拉最新详情校准。
+        finding.acknowledged = true
+        finding.ack_note = r && r.ack_note !== undefined ? String(r.ack_note) : note
+        finding.acknowledged_at = r && r.acknowledged_at ? String(r.acknowledged_at) : ''
+        await refreshRunQuiet()
+      }
+      delete S.auditDrafts[key]
+      notice(`已记录「作者已知并保留」：${String((r && r.finding_id) || finding.id)}（确认只表示已知并保留，不改正文；导出时会在清单里留痕）`, 'success')
+    } catch (e) {
+      if (e && e.code === 'BOOK_AUDIT_STALE') {
+        S.error = { message: e.message ? String(e.message) : '审读已过期', code: 'BOOK_AUDIT_STALE' }
+        notice(`${e.message ? String(e.message) : '整书审读已过期'}（BOOK_AUDIT_STALE）：审读完成后正文又被改动，本次确认被拒；已尝试刷新审读状态。`, 'error')
+        await refreshRunQuiet()
+      } else {
+        fail(e)
+        if (e && ['BOOK_AUDIT_NOTE_INVALID', 'BOOK_AUDIT_FINDING_NOT_FOUND', 'NOT_EXPORT_READY'].includes(String(e.code || ''))) {
+          notice(`${e.message ? String(e.message) : '作者确认被拒'}（${e.code}）：未记录确认，理由草稿已保留。`, 'error')
+        }
+      }
+    } finally {
+      S.busy = false
+      renderAll()
+    }
+  }
+
+  // ── P1-2 作者决定 / 选方案 / 局部修订 / 重新审读 ───────────────────────────
+  function setBookAuditFromResponse(r) {
+    if (r && r.book_audit && typeof r.book_audit === 'object') {
+      S.detail = S.detail && typeof S.detail === 'object' ? S.detail : {}
+      S.detail.book_audit = r.book_audit
+      return true
+    }
+    return false
+  }
+  function auditActionContext(findingId, { requireBlocking = true } = {}) {
+    const runId = (S.run && S.run.run_id) || (S.detail && S.detail.run && S.detail.run.run_id) || ''
+    const fid = String(findingId === null || findingId === undefined ? '' : findingId)
+    if (!runId || !fid) { notice('缺少要处理的审读发现编号（页面可能已过期，请刷新预览）', 'error'); renderAll(); return null }
+    const ba = normalizeBookAuditView(bookAuditOf(S.detail))
+    const finding = ba.findings.find((f) => String(f.id) === fid)
+    if (!finding) { notice(`审读发现 ${fid} 不存在：页面状态可能已过期，请点「刷新预览」后重试`, 'error'); renderAll(); return null }
+    if (requireBlocking && !isBlockingAuditFinding(finding)) { notice(`发现 ${fid} 是提示级发现（非阻断项）：无需逐项处理，也不挡导出`, 'warn'); renderAll(); return null }
+    if (ba.status === 'stale') { notice('整书审读已过期：审读完成后正文又被改动（内容哈希不符），旧发现不能用于确认/决定/修订；请先按作者显式确认重新审读或刷新', 'error'); renderAll(); return null }
+    if (ba.status !== 'done') { notice(`当前整书审读状态为「${(BOOK_AUDIT_STATUS[ba.status] || BOOK_AUDIT_STATUS.not_requested).label}」：不能提交作者决定/修订（需审读完成且正文未改动）`, 'error'); renderAll(); return null }
+    const runStatus = String((S.run && S.run.status) || (S.detail && S.detail.run && S.detail.run.status) || '')
+    if (!['EXPORT_READY', 'COMPLETED'].includes(runStatus)) { notice(`当前运行状态为 ${runStatus || '未知'}：仅「导出准备」或「已完成」可提交作者决定/修订（NOT_EXPORT_READY）`, 'error'); renderAll(); return null }
+    return { runId, fid, ba, finding, runStatus }
+  }
+  function readAuditNoteForAction(fid) {
+    const noteEl = $('#' + auditNoteIdOf(fid))
+    const raw = noteEl ? String(noteEl.value || '') : auditDraftOf(fid)
+    const note = raw.trim()
+    S.auditDrafts = S.auditDrafts && typeof S.auditDrafts === 'object' ? S.auditDrafts : {}
+    if (raw) S.auditDrafts[auditDraftKeyOf(fid)] = raw
+    return note
+  }
+  function validateAuditNoteForAction(note, label) {
+    if (note.length < 2) {
+      notice(`请填写${label}的理由（去首尾空白后 2–500 字）：当前不足 2 字，不会提交`, 'error')
+      renderAll()
+      return false
+    }
+    if (note.length > 500) {
+      notice(`${label}的理由过长：去首尾空白后需 2–500 字（当前 ${note.length} 字），不会提交`, 'error')
+      renderAll()
+      return false
+    }
+    return true
+  }
+  function normalizeAuditOptionId(finding, raw) {
+    const opts = auditOptionsOf(finding)
+    const v = String(raw === null || raw === undefined ? '' : raw).trim()
+    if (!opts.length) return { ok: v === '' || v === 'opt-0', option_id: '' }
+    const m = /^opt-(\d+)$/.exec(v) || /^(\d+)$/.exec(v)
+    if (!m) return { ok: false, option_id: '' }
+    const n = Number(m[1])
+    if (!Number.isInteger(n) || n < 1 || n > opts.length) return { ok: false, option_id: '' }
+    return { ok: true, option_id: `opt-${n}` }
+  }
+  function auditRepairErrorDetailOf(e) {
+    const detail = e && e.detail && typeof e.detail === 'object' ? e.detail : null
+    if (!detail) return ''
+    const parts = []
+    if (Array.isArray(detail.errors)) for (const x of detail.errors.slice(0, 3)) { const t = x && (x.message || x.code); if (t) parts.push(String(t)) }
+    if (Array.isArray(detail.blocked)) for (const x of detail.blocked.slice(0, 3)) { const t = x && (x.reason || x.code || x.message); if (t) parts.push(String(t)) }
+    if (Array.isArray(detail.unresolved)) for (const x of detail.unresolved.slice(0, 2)) { const t = x && (x.reason || x.code || x.message); if (t) parts.push(String(t)) }
+    return [...new Set(parts)].join('；').slice(0, 400)
+  }
+  function auditRepairDraftEnsureKey(fid) {
+    S.auditRepairDrafts = S.auditRepairDrafts && typeof S.auditRepairDrafts === 'object' ? S.auditRepairDrafts : {}
+    return auditDraftKeyOf(fid)
+  }
+
+  async function decideBookAuditFinding(findingId, kind) {
+    const ctx = auditActionContext(findingId)
+    if (!ctx) return
+    const { runId, fid, ba, finding } = ctx
+    const note = readAuditNoteForAction(fid)
+    if (!validateAuditNoteForAction(note, kind === 'keep' ? '记录保留决定' : '选定方案并记录')) return
+    const decision = kind === 'keep' ? 'keep' : 'author_decision'
+    let optionId = ''
+    if (decision === 'author_decision') {
+      const opts = auditOptionsOf(finding)
+      if (!opts.length) { notice(`发现 ${fid} 没有可选方案：不能记录 author_decision（可填写理由保留或做局部修订）`, 'error'); renderAll(); return }
+      const picked = normalizeAuditOptionId(finding, auditOptionValueOf(fid))
+      if (!picked.ok) { notice('请先在下拉框选定一个方案（方案 1..N）再记录口径决定：未提交', 'error'); renderAll(); return }
+      optionId = picked.option_id
+    }
+    S.busy = true
+    renderAll()
+    try {
+      const body = { finding_id: fid, audit_hash: ba.audit_hash, content_hash: ba.content_hash, decision, ...(optionId ? { option_id: optionId } : {}), note }
+      const r = await api('POST', `/runs/${encodeURIComponent(runId)}/book-audit/decision`, body, { timeout: 45000 })
+      if (!setBookAuditFromResponse(r)) await refreshRunQuiet()
+      if (r && r.run) S.run = r.run
+      delete S.auditDrafts[auditDraftKeyOf(fid)]
+      notice(`已记录作者决定（${decision}${optionId ? ` · ${optionId}` : ''}）：${fid}（不计费、不改正文；导出时会在清单里留痕）`, 'success')
+    } catch (e) {
+      if (e && e.code === 'BOOK_AUDIT_STALE') {
+        S.error = { message: e.message ? String(e.message) : '审读已过期', code: 'BOOK_AUDIT_STALE' }
+        notice(`${e.message ? String(e.message) : '整书审读已过期'}（BOOK_AUDIT_STALE）：本次决定被拒；已尝试刷新审读状态。`, 'error')
+        await refreshRunQuiet()
+      } else {
+        fail(e)
+        notice(`${e && e.message ? e.message : '作者决定被拒'}（${e && e.code ? e.code : 'ERROR'}）：未记录决定，理由/方案草稿已保留。`, 'error')
+      }
+    } finally {
+      S.busy = false
+      renderAll()
+    }
+  }
+
+  function cancelBookAuditRepairPreview(findingId) {
+    const fid = String(findingId === null || findingId === undefined ? '' : findingId)
+    if (!fid) return
+    const key = auditRepairDraftEnsureKey(fid)
+    S.auditRepairDrafts[key] = { ...auditRepairDraftOf(fid), preview: null }
+    notice('已取消修订预览（未改动任何正文）', 'info')
+    renderAll()
+  }
+
+  function readAuditRepairTarget(finding, draft) {
+    const evidence = Array.isArray(finding && finding.evidence) ? finding.evidence : []
+    const eligible = evidence.map((ev, index) => ({ ev, index }))
+      .filter((x) => x.ev && Number(x.ev.chapter_id) > 0 && String(x.ev.quote || '').trim())
+    if (!eligible.length) return null
+    let picked = null
+    const m = /^(\d+):(\d+)$/.exec(String((draft && draft.targetKey) || ''))
+    if (m) {
+      const ch = Number(m[1])
+      const idx = Number(m[2])
+      picked = eligible.find((x) => x.index === idx && Number(x.ev.chapter_id) === ch) || null
+    }
+    return picked || eligible[0]
+  }
+
+  async function previewBookAuditRepair(findingId) {
+    const ctx = auditActionContext(findingId)
+    if (!ctx) return
+    const { runId, fid, ba, finding } = ctx
+    const note = readAuditNoteForAction(fid)
+    if (!validateAuditNoteForAction(note, '局部修订')) return
+    const draft = auditRepairDraftOf(fid)
+    const picked = readAuditRepairTarget(finding, draft)
+    if (!picked) { notice(`发现 ${fid} 没有可锚定的逐字引文（需在已提交章节内）：不能做局部修订`, 'error'); renderAll(); return }
+    const chapterId = Number(picked.ev.chapter_id)
+    const original = String(picked.ev.quote || '')
+    const deleteMode = draft.deleteMode === true
+    const replacement = deleteMode ? '' : String(draft.replacement || '')
+    if (!deleteMode) {
+      if (!replacement.trim()) { notice('请填写替换文本，或勾选「删除所选引文」后再预览修订（未提交）', 'error'); renderAll(); return }
+      if (replacement.trim() === original.trim()) { notice('替换文本与原文相同：无需修订（未提交）', 'error'); renderAll(); return }
+    }
+    const key = auditRepairDraftEnsureKey(fid)
+    S.auditRepairDrafts[key] = {
+      ...draft, targetKey: `${chapterId}:${picked.index}`,
+      replacement: deleteMode ? '' : replacement, deleteMode, preview: draft.preview || null,
+    }
+    S.busy = true
+    renderAll()
+    try {
+      const patches = [{ original, op: deleteMode ? 'delete' : 'replace', replacement: deleteMode ? '' : replacement }]
+      const r = await api('POST', `/runs/${encodeURIComponent(runId)}/book-audit/repair`, {
+        finding_id: fid, chapter_id: chapterId, audit_hash: ba.audit_hash, content_hash: ba.content_hash, plan: true, patches,
+      }, { timeout: 60000 })
+      if (!r || r.ok !== true) throw new Error('修订预览未通过校验')
+      const cur = auditRepairDraftStoredOf(fid)
+      S.auditRepairDrafts[key] = {
+        ...cur, targetKey: `${chapterId}:${picked.index}`, replacement: deleteMode ? '' : replacement, deleteMode,
+        preview: {
+          finding_id: fid, chapter_id: chapterId, original, op: deleteMode ? 'delete' : 'replace',
+          replacement: deleteMode ? '' : replacement, payload: r.payload || null,
+          updated_text: String(r.updated_text || ''), gates: r.gates || null,
+          before_sha256: String(r.before_sha256 || ''), after_sha256: String(r.after_sha256 || ''), receipt: r.receipt || null,
+        },
+      }
+      notice('修订预览已生成（尚未写库）：核对预览与复核结果后点「确认应用修订」，或点「取消预览」', 'success')
+    } catch (e) {
+      const cur = auditRepairDraftStoredOf(fid)
+      S.auditRepairDrafts[key] = { ...cur, preview: null }
+      const code = e && e.code ? String(e.code) : ''
+      S.error = { message: e && e.message ? String(e.message) : '局部修订预览被拒', code }
+      if (['BOOK_AUDIT_STALE', 'BOOK_AUDIT_REPAIR_HASH_MISMATCH', 'BOOK_AUDIT_REPAIR_CAS_MISMATCH'].includes(code)) {
+        notice(`${e && e.message ? e.message : '局部修订预览被拒'}（${code}）：已刷新审读状态；请重新预览（不会猜测套用旧补丁）`, 'error')
+        try { await refreshRunQuiet() } catch (_) {}
+        try { await loadPreview() } catch (_) {}
+      } else {
+        const extra = auditRepairErrorDetailOf(e)
+        notice(`${e && e.message ? e.message : '局部修订预览被拒'}（${code || 'ERROR'}）${extra ? `：${extra}` : ''}——未写库，草稿已保留`, 'error')
+      }
+    } finally {
+      S.busy = false
+      renderAll()
+    }
+  }
+
+  async function applyBookAuditRepairPreview(findingId) {
+    const ctx = auditActionContext(findingId)
+    if (!ctx) return
+    const { runId, fid, ba, finding } = ctx
+    const note = readAuditNoteForAction(fid)
+    if (!validateAuditNoteForAction(note, '局部修订')) return
+    const draft = auditRepairDraftOf(fid)
+    const preview = draft.preview && typeof draft.preview === 'object' ? draft.preview : null
+    if (!preview || !preview.payload) { notice('还没有可应用的修订预览：请先点「预览修订」并核对结果', 'error'); renderAll(); return }
+    const opts = auditOptionsOf(finding)
+    let optionId = ''
+    if (finding.action === 'author_decide' && opts.length) {
+      const picked = normalizeAuditOptionId(finding, auditOptionValueOf(fid))
+      if (!picked.ok) { notice('author_decide 类发现须先在上方选定方案（opt-N）再确认局部修订：未提交任何改动', 'error'); renderAll(); return }
+      optionId = picked.option_id
+    } else if (opts.length) {
+      const picked = normalizeAuditOptionId(finding, auditOptionValueOf(fid))
+      if (picked.ok) optionId = picked.option_id
+    }
+    const key = auditRepairDraftEnsureKey(fid)
+    let applying = false
+    S.busy = true
+    renderAll()
+    try {
+      // 1) 先记录「局部修订（fix）」决定：repair 只接受 fix / author_decision
+      const decBody = { finding_id: fid, audit_hash: ba.audit_hash, content_hash: ba.content_hash, decision: 'fix', ...(optionId ? { option_id: optionId } : {}), note }
+      const dr = await api('POST', `/runs/${encodeURIComponent(runId)}/book-audit/decision`, decBody, { timeout: 45000 })
+      setBookAuditFromResponse(dr)
+      // 2) 应用已预览的 PatchV2（带预览时的 snapshot_id/base_hash；正文已变会被 HASH_MISMATCH/CAS 拒绝）
+      applying = true
+      const r = await api('POST', `/runs/${encodeURIComponent(runId)}/book-audit/repair`, {
+        finding_id: fid, chapter_id: Number(preview.chapter_id), audit_hash: ba.audit_hash, content_hash: ba.content_hash,
+        plan: false, patches: preview.payload,
+      }, { timeout: 60000 })
+      delete S.auditRepairDrafts[key]
+      delete S.auditDrafts[key]
+      if (!setBookAuditFromResponse(r)) { /* 仍会 refreshRunQuiet */ }
+      try { await refreshRunQuiet() } catch (_) {}
+      try { await loadPreview() } catch (_) {}
+      notice(`局部修订已应用（${fid} · 章节 #${preview.chapter_id}）：只改了授权引文片段，其余逐字未变；审读结果为过期，请做作者显式确认的「重新审读」并重新表态后再导出`, 'success')
+    } catch (e) {
+      const code = e && e.code ? String(e.code) : ''
+      S.error = { message: e && e.message ? String(e.message) : '局部修订被拒', code }
+      if (!applying) {
+        // 决定记录失败：预览保留，修正后可重试
+        notice(`${e && e.message ? e.message : '作者决定被拒'}（${code || 'ERROR'}）：未记录 fix 决定，修订预览保留，未改动正文`, 'error')
+      } else {
+        const cur = auditRepairDraftStoredOf(fid)
+        S.auditRepairDrafts[key] = { ...cur, preview: null }
+        // 第一步 fix 决定已记录，但第二步修订未成功应用：fix 不算已处理，导出阻断仍保留。
+        const fixPending = '（fix 决定已记录但修订未应用，不解除导出阻断）'
+        if (['BOOK_AUDIT_STALE', 'BOOK_AUDIT_REPAIR_HASH_MISMATCH', 'BOOK_AUDIT_REPAIR_CAS_MISMATCH'].includes(code)) {
+          notice(`${e && e.message ? e.message : '局部修订被拒'}（${code}）：预览已失效（正文可能已被修改），未改动正文；已刷新页面状态，请重新预览${fixPending}`, 'error')
+          try { await refreshRunQuiet() } catch (_) {}
+          try { await loadPreview() } catch (_) {}
+        } else {
+          const extra = auditRepairErrorDetailOf(e)
+          notice(`${e && e.message ? e.message : '局部修订被拒'}（${code || 'ERROR'}）${extra ? `：${extra}` : ''}——未改动正文；预览已清空，草稿已保留${fixPending}`, 'error')
+        }
+      }
+    } finally {
+      S.busy = false
+      renderAll()
+    }
+  }
+
+  // 事实账本 pending_author 作者出口：确认采用（effective，旧 effective 标 superseded）/ 拒绝（superseded）。
+  async function decideFactLedgerEntryUi(op, index) {
+    const runId = (S.run && S.run.run_id) || (S.detail && S.detail.run && S.detail.run.run_id) || ''
+    const runStatus = String((S.run && S.run.status) || (S.detail && S.detail.run && S.detail.run.status) || '')
+    if (!['EXPORT_READY', 'COMPLETED'].includes(runStatus)) {
+      notice(`当前运行状态为 ${runStatus || '未知'}：需等待运行进入「导出准备/已完成」后才能确认或拒绝事实账本条目`, 'error')
+      renderAll()
+      return
+    }
+    const pending = S.detail && Array.isArray(S.detail.fact_ledger_pending) ? S.detail.fact_ledger_pending : []
+    const entry = Number.isInteger(index) && index >= 0 ? pending[index] : null
+    if (!runId || !entry) {
+      notice('事实账本待确认条目不存在（页面可能已过期，请点「刷新预览」后重试）', 'error')
+      renderAll()
+      return
+    }
+    S.busy = true
+    renderAll()
+    try {
+      await api('POST', `/runs/${encodeURIComponent(runId)}/fact-ledger/decide`, {
+        entry_id: entry.id,
+        chapter_id: Number(entry.chapter_id),
+        evidence_quote: String((entry.evidence && entry.evidence.quote) || ''),
+        value: entry.value,
+        action: op,
+      }, { timeout: 45000 })
+      notice(op === 'confirm'
+        ? `已确认采用事实：${String(entry.subject || '')}·${String(entry.attribute || '')}（同实体旧生效值标为 superseded；不会自动确认时态/状态绑定）`
+        : `已拒绝待确认事实：${String(entry.subject || '')}·${String(entry.attribute || '')}（标记 superseded，保留历史）`, 'success')
+      try { await refreshRunQuiet() } catch (_) {}
+    } catch (e) {
+      const code = e && e.code ? String(e.code) : ''
+      S.error = { message: e && e.message ? String(e.message) : '事实账本处理被拒', code }
+      notice(`${e && e.message ? e.message : '事实账本处理被拒'}（${code || 'ERROR'}）：未修改事实账本状态`, 'error')
+    } finally {
+      S.busy = false
+      renderAll()
+    }
+  }
+
+  // 重新审读完成/后台失败的观测游标：GET /runs/:id 返回最近 200 条事件，取当时最大 seq 作为基线，
+  // 只认 seq 更大的新事件，避免把上一次 reaudit 的旧 finished 事件当成本次结果。
+  function reauditSettledEventOf(events, afterSeq) {
+    const minSeq = Number(afterSeq) || 0
+    for (const e of Array.isArray(events) ? events : []) {
+      if (!e || Number(e.seq || 0) <= minSeq) continue
+      if (e.type === 'book_audit_reaudit_finished') return e
+      if (e.type === 'warning' && e.payload && e.payload.reaudit_background_error === true) return e
+    }
+    return null
+  }
+  function reauditEventBaselineOf(detail) {
+    const d = detail && typeof detail === 'object' ? detail : {}
+    let baseline = Number(d.latest_seq) || 0
+    for (const e of Array.isArray(d.events) ? d.events : []) {
+      if (!e) continue
+      if (e.type === 'book_audit_reaudit_finished'
+        || (e.type === 'warning' && e.payload && e.payload.reaudit_background_error === true)) {
+        baseline = Math.max(baseline, Number(e.seq) || 0)
+      } else {
+        baseline = Math.max(baseline, Number(e.seq) || 0)
+      }
+    }
+    return baseline
+  }
+
+  async function pollAuditReauditUntilSettled(runId, afterSeq = 0) {
+    // 真实模型调用上限 30 分钟：每 1s 轮询一次（约 30 分钟上限），不再用 250ms×60（15s）提前放弃。
+    return await new Promise((resolve) => {
+      let attempts = 0
+      const tick = async () => {
+        reauditPollTimer = null
+        attempts += 1
+        try {
+          const d = await api('GET', `/runs/${encodeURIComponent(runId)}`, undefined, { timeout: 20000 })
+          if (d && d.run) S.run = d.run
+          if (d) S.detail = d
+          if (d && Array.isArray(d.events)) S.events = d.events.slice().sort((a, b) => Number(b.seq || 0) - Number(a.seq || 0))
+          const finished = reauditSettledEventOf(d && d.events, afterSeq)
+          if (finished) {
+            const ba = normalizeBookAuditView(bookAuditOf(d))
+            renderAll()
+            const payload = finished.payload && typeof finished.payload === 'object' ? finished.payload : {}
+            resolve({
+              status: ba.status,
+              run_status: String((d.run && d.run.status) || ''),
+              outcome: String(payload.outcome || (finished.type === 'warning' ? 'failed' : '')),
+              code: String(payload.code || ''),
+            })
+            return
+          }
+        } catch (_) { /* 单次轮询失败继续重试 */ }
+        if (attempts >= 1800) { renderAll(); resolve(null); return }
+        reauditPollTimer = setTimeout(tick, 1000)
+      }
+      tick()
+    })
+  }
+
+  async function reauditBookAudit() {
+    const runId = (S.run && S.run.run_id) || (S.detail && S.detail.run && S.detail.run.run_id) || ''
+    if (!runId) { notice('缺少运行编号，无法重新审读', 'error'); renderAll(); return }
+    const confirmEl = $('#ocbv-audit-reaudit-confirm')
+    if (!(confirmEl && confirmEl.checked === true)) {
+      notice('请先勾选确认：重新审读会额外发起 1 次模型调用并计入预算/调用次数（可能产生费用）', 'error')
+      renderAll()
+      return
+    }
+    const ba = normalizeBookAuditView(bookAuditOf(S.detail))
+    if (!['stale', 'failed'].includes(ba.status)) {
+      notice(`当前整书审读状态为「${(BOOK_AUDIT_STATUS[ba.status] || BOOK_AUDIT_STATUS.not_requested).label}」：只有「过期」或「失败」可重新审读`, 'warn')
+      renderAll()
+      return
+    }
+    const runStatus = String((S.run && S.run.status) || (S.detail && S.detail.run && S.detail.run.status) || '')
+    if (!['EXPORT_READY', 'COMPLETED'].includes(runStatus)) {
+      notice(`当前运行状态为 ${runStatus || '未知'}：仅「导出准备」或「已完成」可重新审读（NOT_EXPORT_READY）`, 'error')
+      renderAll()
+      return
+    }
+    const baselineSeq = reauditEventBaselineOf(S.detail)
+    S.busy = true
+    notice('正在提交重新审读授权（不计费；实际审读会额外 1 次模型调用）…')
+    renderAll()
+    try {
+      const r = await api('POST', `/runs/${encodeURIComponent(runId)}/book-audit/reaudit`, { confirmed: true }, { timeout: 45000 })
+      if (r && r.run) S.run = r.run
+      setBookAuditFromResponse(r)
+      notice('已授权重新审读（额外 1 次调用，计入预算/次数）：正在重新审读…')
+      S.busy = false
+      renderAll()
+      const settled = await pollAuditReauditUntilSettled(runId, baselineSeq)
+      if (settled) {
+        try { await loadPreview() } catch (_) {}
+        if (settled.status === 'done') {
+          notice('重新审读完成：请查看新的审读结果并重新表态（旧的确认/决定已随旧内容哈希失效）', 'success')
+        } else if (settled.status === 'failed' || settled.outcome === 'failed' || settled.outcome === 'rejected') {
+          notice(`重新审读失败（${settled.code || 'BOOK_AUDIT_REAUDIT_FAILED'}）：不会当作已检查（详见审读区说明）；可稍后再显式确认重新审读`, 'warn')
+        } else {
+          notice(`重新审读结束，当前状态：${(BOOK_AUDIT_STATUS[settled.status] || { label: settled.status }).label}`, 'warn')
+        }
+      } else {
+        notice('重新审读仍在进行：可稍后点「刷新预览」查看结果', 'info')
+      }
+    } catch (e) {
+      const code = e && e.code ? String(e.code) : ''
+      const hasServerResponse = !!(e && Number(e.status) >= 400)
+      S.error = { message: e && e.message ? String(e.message) : (hasServerResponse ? '重新审读被拒' : '重新审读请求超时或网络中断'), code: code || (hasServerResponse ? '' : 'REAUDIT_REQUEST_FAILED') }
+      if (hasServerResponse) {
+        // 服务端明确拒绝（4xx/5xx）：重新审读 POST 的校验都在写授权之前，未发起调用、未计费。
+        notice(`${e && e.message ? e.message : '重新审读被拒'}（${code || 'ERROR'}）：服务端拒绝，未发起重新审读授权、未产生新费用`, 'error')
+      } else {
+        // 超时/断网不等于服务端没执行：此时服务端可能已写授权并完成/进行中计费模型调用。
+        notice('重新审读请求超时或网络中断：无法确认服务端是否已发起重新审读或产生费用；请刷新查看运行状态与审读事件，若仍在进行请勿重复点击', 'warn')
+        try { await refreshRunQuiet() } catch (_) {}
+      }
+    } finally {
+      S.busy = false
+      renderAll()
+    }
+  }
+
+  /**
+   * 导出被拒时的可读提示：两种审读门禁 409 必须带 code 与可读 detail，不能吞成通用错误。
+   * EXPORT_AUTHOR_DECISION_REQUIRED：提示还剩几条阻断项待作者确认 + 列出摘要 + 指向审读区；
+   * EXPORT_BOOK_AUDIT_STALE：提示审读已过期（已提交章节集合/内容哈希与审读时不一致；
+   *   正文被改动的场景通常先在逐章 hash 校验处命中 EXPORT_HASH_MISMATCH）。
+   * 返回 null 表示不是这两种门禁错误（交给通用 fail 处理）。
+   */
+  function exportAuditBlockedOf(e) {
+    const code = e && e.code ? String(e.code) : ''
+    if (code !== 'EXPORT_AUTHOR_DECISION_REQUIRED' && code !== 'EXPORT_BOOK_AUDIT_STALE') return null
+    const serverMsg = e && e.message ? String(e.message) : ''
+    const action = { label: '查看整书一致性审读区', ocbv: 'goto-audit' }
+    if (code === 'EXPORT_BOOK_AUDIT_STALE') {
+      return {
+        text: `导出被拒（EXPORT_BOOK_AUDIT_STALE）：整书审读已过期——当前已提交章节集合/正文与审读时的内容哈希不符（正文被改动通常先触发 EXPORT_HASH_MISMATCH），审读结论失效。${serverMsg ? `服务端说明：${serverMsg}。` : ''}请重新发起运行并开启整书审读后再导出。`,
+        action,
+      }
+    }
+    const detail = e && e.detail && typeof e.detail === 'object' ? e.detail : {}
+    const dFindings = Array.isArray(detail.findings) ? detail.findings.filter((f) => f && typeof f === 'object') : []
+    const dCounts = detail.counts && typeof detail.counts === 'object' ? detail.counts : {}
+    const pendingRaw = Number(dCounts.unacknowledged_blockers)
+    const pending = Number.isFinite(pendingRaw) && pendingRaw >= 0 ? pendingRaw : dFindings.length
+    const items = dFindings.slice(0, 5).map((f) => `${f.id || '?'}${f.severity ? `（${f.severity}）` : ''}${f.summary ? `：${f.summary}` : ''}`)
+    const more = dFindings.length > items.length ? ` 等 ${dFindings.length} 条` : ''
+    return {
+      text: `导出被拒（EXPORT_AUTHOR_DECISION_REQUIRED）：还有 ${pending} 条整书审读阻断项待作者确认${items.length ? `：${items.join('；')}${more}` : ''}。${serverMsg ? `服务端说明：${serverMsg}。` : ''}请到本页「整书一致性审读」区逐条填写理由并点「作者已知并保留」，确认后再导出。`,
+      action,
+    }
+  }
+
   async function exportRun() {
     const formats = $$('.ocbv-format').filter((c) => c.checked).map((c) => c.value)
     if (!formats.length) { notice('请至少选择一种导出格式', 'error'); renderAll(); return }
     S.busy = true
+    S.exportOverride = null
     notice('正在执行导出前门禁与格式写出…')
     renderAll()
     try {
       const r = await api('POST', `/runs/${encodeURIComponent(S.run.run_id)}/export`, { confirmed: true, formats }, { timeout: 180000 })
       S.exportResult = r
+      S.exportOverride = null
       notice(`导出完成：${(r.formats || []).map((f) => f.format).join(' / ')}`, 'success')
       try { const d = await api('GET', `/runs/${encodeURIComponent(S.run.run_id)}`); S.run = d.run; S.detail = d } catch (_) {}
       await loadPreview()
       S.screen = 'complete'
+    } catch (e) {
+      const code = e && e.code ? String(e.code) : ''
+      if (code === 'EXPORT_REDLINE_BLOCKED') {
+        const detail = e && e.detail && typeof e.detail === 'object' ? e.detail : {}
+        const ov = {
+          detail: {
+            total: Number(detail.total) || 0,
+            legacy_total: Number(detail.legacy_total) || 0,
+            sourced_total: Number(detail.sourced_total) || 0,
+            threshold: Number(detail.threshold) || 3,
+            hits: Array.isArray(detail.hits) ? detail.hits.slice(0, 10) : [],
+          },
+          formats,
+          reason: S.exportOverride && S.exportOverride.reason ? S.exportOverride.reason : '',
+          confirmed: false,
+        }
+        S.exportOverride = ov
+        S.error = { message: e && e.message ? String(e.message) : '导出被拒', code: 'EXPORT_REDLINE_BLOCKED' }
+        notice(`导出被拒（EXPORT_REDLINE_BLOCKED）：legacy 红线 ${ov.detail.legacy_total} 处达到阻断阈值（≥${ov.detail.threshold}），sourced ${ov.detail.sourced_total} 处仅提示。如确认保留这些命中，请在导出区下方勾选确认并填写 2–500 字理由后点「显式覆盖并导出」（不会跳过 hash/密钥/连续性/审读门禁）。`, 'error')
+        await refreshRunQuiet()
+        return
+      }
+      const blocked = exportAuditBlockedOf(e)
+      if (!blocked) throw e
+      // 保留结构化错误（code/detail）并给出可读提示；不把 409 吞成「请求失败」。
+      S.error = { message: e && e.message ? String(e.message) : '导出被拒', code }
+      notice(blocked.text, 'error', blocked.action)
+      // 拉起最新详情：审读状态/阻断项计数可能已在服务端变化（例如已被改成 stale）。
+      await refreshRunQuiet()
+    } finally { S.busy = false; renderAll() }
+  }
+
+  // M1 显式红线 override：只有作者二次确认 + 2–500 字理由才发送 redline_override；
+  // 绝不发送 force/override/skip_redline；失败不写覆盖决策（服务端保证），前端保留草稿可修正。
+  async function exportWithRedlineOverride() {
+    const ov = S.exportOverride && typeof S.exportOverride === 'object' ? S.exportOverride : null
+    if (!ov) { notice('没有待确认的红线覆盖请求：请先点「按所选格式导出」触发门禁', 'error'); renderAll(); return }
+    const confirmEl = $('#ocbv-redline-override-confirm')
+    if (!(confirmEl && confirmEl.checked === true)) { notice('请先勾选确认：我确认知晓并愿意保留这些 legacy 红线命中', 'error'); renderAll(); return }
+    const reasonEl = $('#ocbv-redline-override-reason')
+    const rawReason = reasonEl ? String(reasonEl.value || '') : String(ov.reason || '')
+    const reason = rawReason.trim()
+    ov.reason = rawReason
+    if (reason.length < 2) { notice('请填写覆盖理由（去首尾空白后 2–500 字）：当前不足 2 字，不会提交覆盖', 'error'); renderAll(); return }
+    if (reason.length > 500) { notice(`覆盖理由过长：去首尾空白后需 2–500 字（当前 ${reason.length} 字），不会提交覆盖`, 'error'); renderAll(); return }
+    const formats = Array.isArray(ov.formats) && ov.formats.length ? ov.formats : $$('.ocbv-format').filter((c) => c.checked).map((c) => c.value)
+    if (!formats.length) { notice('请至少选择一种导出格式', 'error'); renderAll(); return }
+    S.busy = true
+    renderAll()
+    try {
+      const r = await api('POST', `/runs/${encodeURIComponent(S.run.run_id)}/export`, { confirmed: true, formats, redline_override: { confirmed: true, reason } }, { timeout: 180000 })
+      S.exportResult = r
+      S.exportOverride = null
+      if (r && r.redline_override) notice(`导出完成（已记录显式红线覆盖：legacy ${r.redline_override.legacy_total ?? ''} 处；理由已写入导出清单与决策账本）`, 'success')
+      else notice(`导出完成：${(r.formats || []).map((f) => f.format).join(' / ')}`, 'success')
+      try { const d = await api('GET', `/runs/${encodeURIComponent(S.run.run_id)}`); S.run = d.run; S.detail = d } catch (_) {}
+      await loadPreview()
+      S.screen = 'complete'
+    } catch (e) {
+      const code = e && e.code ? String(e.code) : ''
+      const detail = e && e.detail && typeof e.detail === 'object' ? e.detail : {}
+      S.error = { message: e && e.message ? String(e.message) : '导出被拒', code }
+      if (code === 'EXPORT_OVERRIDE_INVALID') {
+        notice(`强制导出请求无效（EXPORT_OVERRIDE_INVALID · ${detail.reason_code || 'OVERRIDE_INVALID'}）：${e && e.message ? e.message : ''}；未放行、未写覆盖决策，草稿已保留。`, 'error')
+      } else if (code === 'EXPORT_REDLINE_BLOCKED') {
+        ov.detail = {
+          total: Number(detail.total) || 0, legacy_total: Number(detail.legacy_total) || 0,
+          sourced_total: Number(detail.sourced_total) || 0, threshold: Number(detail.threshold) || 3,
+          hits: Array.isArray(detail.hits) ? detail.hits.slice(0, 10) : [],
+        }
+        notice('导出仍被拒（EXPORT_REDLINE_BLOCKED）：红线命中计数可能已变化，请核对最新明细后再确认覆盖。', 'error')
+        await refreshRunQuiet()
+      } else if (exportAuditBlockedOf(e)) {
+        const blocked = exportAuditBlockedOf(e)
+        notice(blocked.text, 'error', blocked.action)
+        S.exportOverride = null
+        await refreshRunQuiet()
+      } else {
+        fail(e)
+        notice(`${e && e.message ? e.message : '导出被拒'}（${code || 'ERROR'}）：红线覆盖不会跳过 hash/密钥/连续性/审读门禁；请先处理该门禁。`, 'error')
+        S.exportOverride = null
+        await refreshRunQuiet()
+      }
     } finally { S.busy = false; renderAll() }
   }
 

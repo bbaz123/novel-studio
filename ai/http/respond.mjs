@@ -165,11 +165,21 @@ export async function readBody(req, { maxBytes = MAX_BODY_BYTES, drain = undefin
       settled = true;
       try {
         const data = chunks.length ? Buffer.concat(chunks).toString('utf8') : '';
-        resolve(data ? JSON.parse(data) : {});
-      } catch {
-        const e = new Error('Invalid JSON');
-        e.code = 'INVALID_JSON';
-        reject(e);
+        const parsed = data ? JSON.parse(data) : {};
+        // 本服务的写入口全部是对象型请求；顶层 null/数组/标量会让后续 `body.xxx` 抛内部异常，
+        // 必须在解析层统一按 400 拒绝（NS-024），而不是泄漏成 500/502。
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          const e = new Error('请求体必须是 JSON 对象');
+          e.code = 'INVALID_BODY_TYPE';
+          reject(e);
+          return;
+        }
+        resolve(parsed);
+      } catch (e) {
+        if (e && (e.code === 'INVALID_BODY_TYPE')) { reject(e); return; }
+        const err = new Error('Invalid JSON');
+        err.code = 'INVALID_JSON';
+        reject(err);
       }
     });
     req.on('error', (err) => {
@@ -193,13 +203,19 @@ export async function readBodyOrError(req, res, { maxBytes = MAX_BODY_BYTES, dra
   try {
     return { ok: true, body: await readBody(req, { maxBytes, drain }) };
   } catch (e) {
-    const tooLarge = e && e.code === 'PAYLOAD_TOO_LARGE';
+    const code = e && e.code;
+    const tooLarge = code === 'PAYLOAD_TOO_LARGE';
     // 只有在请求体**没有**被完整消费时才必须关闭连接（否则残留字节会让 413 发不回去）。
     // 已经读到 end 的越限请求是干净的 HTTP 请求：保持连接可用，客户端一定先读完 413 再结束。
     if (tooLarge && e.body_fully_drained !== true) res.setHeader('Connection', 'close');
-    sendError(res, tooLarge ? 413 : 400, e && e.code === 'INVALID_JSON'
-      ? '请求体不是合法 JSON'
-      : ((e && e.message) || '请求体读取失败'));
+    const message = tooLarge
+      ? ((e && e.message) || '请求体过大')
+      : code === 'INVALID_JSON'
+        ? '请求体不是合法 JSON'
+        : code === 'INVALID_BODY_TYPE'
+          ? '请求体必须是 JSON 对象'
+          : ((e && e.message) || '请求体读取失败');
+    sendError(res, tooLarge ? 413 : 400, message, code ? { code } : null);
     return { ok: false };
   }
 }

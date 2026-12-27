@@ -12,6 +12,7 @@ import { db, inTransaction, withTransaction } from '../../../db.js';
 import { prep } from './stmt.mjs';
 import { hashEvent, hashJson, normalizeEvent, normalizeOp, sha16, TEMPORAL_SCHEMA_VERSION } from './schema.mjs';
 import { getRevision, revisionsByIds } from './revision-store.mjs';
+import { assertRestoreGenerationCurrent } from './restore-fence.mjs';
 
 const now = () => new Date().toISOString();
 const str = (v) => (v === null || v === undefined ? '' : String(v));
@@ -44,6 +45,7 @@ export function publicEvent(row) {
  * @returns {Array<object>} 落库后的事件行（publicEvent 形状）
  */
 export function insertEvents(events) {
+  assertRestoreGenerationCurrent(undefined, 'temporal.insertEvents');
   const list = Array.isArray(events) ? events : [];
   if (!list.length) return [];
   // 先全量校验（任一非法 → 整批拒绝，不落半批），再批量落库：
@@ -127,6 +129,7 @@ export function createBinding({
   workId, chapterId, revisionId, eventIds = [], validity = 'pending',
   inputSnapshotId = null, outputSnapshotId = null, validation = {}, appearances = [], contractRef = {}, storyTime = null,
 } = {}) {
+  assertRestoreGenerationCurrent(undefined, 'temporal.createBinding');
   const w = Number(workId) || 0;
   const c = Number(chapterId) || 0;
   if (!w || !c) throw new Error('createBinding: 缺少 work_id 或 chapter_id');
@@ -151,6 +154,7 @@ export function createBinding({
  * 变更绑定状态（指针可变，记录不删）。valid 必须带 output_snapshot_id（表级 CHECK 兜底）。
  */
 export function setBindingValidity(id, validity, patch = {}) {
+  assertRestoreGenerationCurrent(undefined, 'temporal.setBindingValidity');
   const row = prep('SELECT * FROM story_chapter_bindings WHERE id = ?').get(String(id || ''));
   if (!row) return null;
   const next = {
@@ -174,6 +178,7 @@ export function setBindingValidity(id, validity, patch = {}) {
  * 只允许 pending：已确认/已作废的绑定是审计记录，不能改。
  */
 export function updateBindingProposal({ bindingId, eventIds, validation, contractRef, appearances, storyTime } = {}) {
+  assertRestoreGenerationCurrent(undefined, 'temporal.updateBindingProposal');
   const row = prep('SELECT * FROM story_chapter_bindings WHERE id = ?').get(String(bindingId || ''));
   if (!row) throw new Error('UPDATE_BINDING_NOT_FOUND');
   if (String(row.validity) !== 'pending') throw new Error(`UPDATE_BINDING_NOT_PENDING:${row.validity}`);
@@ -314,6 +319,7 @@ export function assertBindingConsistent(binding, cache = null) {
 }
 
 export function supersedePendingBindings(workId, chapterId, { exceptId = null } = {}) {
+  assertRestoreGenerationCurrent(undefined, 'temporal.supersedePendingBindings');
   const list = listBindings(workId, { chapterId, validity: 'pending', limit: 200 });
   let n = 0;
   for (const b of list) {
@@ -337,6 +343,7 @@ export function getBindingTrust(commitId, bindingId) {
   return { id: String(row.id), work_id: Number(row.work_id), commit_id: String(row.commit_id), binding_id: String(row.binding_id), validity: String(row.validity), detail };
 }
 export function setBindingTrust({ workId, commitId, bindingId, validity, detail = {} } = {}) {
+  assertRestoreGenerationCurrent(undefined, 'temporal.setBindingTrust');
   const w = Number(workId) || 0;
   const commit = String(commitId || '');
   const binding = String(bindingId || '');
@@ -355,6 +362,7 @@ export function setBindingTrust({ workId, commitId, bindingId, validity, detail 
  * @returns {number} 实际写入/更新的行数
  */
 export function setBindingTrustBulk(rows = []) {
+  assertRestoreGenerationCurrent(undefined, 'temporal.setBindingTrustBulk');
   const list = Array.isArray(rows) ? rows : [];
   if (!list.length) return 0;
   const ts = now();
@@ -397,6 +405,7 @@ export function trustValidityOfCommit(commitId) {
 }
 /** 把父提交的覆盖表复制进子提交（未重新验证的章节继续未验证）。 */
 export function copyTrustOverlay({ workId, fromCommitId, toCommitId, exceptBindingIds = [] } = {}) {
+  assertRestoreGenerationCurrent(undefined, 'temporal.copyTrustOverlay');
   if (!fromCommitId) return 0;
   const skip = new Set((exceptBindingIds || []).map(String));
   const rows = prep('SELECT * FROM story_binding_trust WHERE commit_id = ?').all(String(fromCommitId));

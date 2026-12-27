@@ -17,6 +17,7 @@ import { sendJSON, sendError, readBody, MAX_BODY_BYTES } from '../http/respond.m
 import * as store from './store.mjs';
 import * as coordinator from './coordinator.mjs';
 import { checkAuditRequest } from './security.mjs';
+import { resolveReviewQuoteBase } from '../editing/narrative-review.mjs';
 import { ERROR_CODES, LIMITS, RUN_STATUS } from './contracts.mjs';
 import { statusPayload, RUN_STATUS_LABELS } from './status.mjs';
 import { auditPluginStatus } from './provision.mjs';
@@ -58,6 +59,30 @@ function fail(res, status, code, detail = '', extra = null) {
 
 function chapterRow(chapterId) {
   return db.prepare('SELECT * FROM chapters WHERE id = ?').get(Number(chapterId) || 0) || null;
+}
+
+/**
+ * NS-024：审计写入口的请求体读取按真实原因分类——只有真正超限才是 413
+ * AUDIT_PAYLOAD_TOO_LARGE；畸形 JSON / 顶层非对象是 400 并保留 readBody 的机器码
+ * （INVALID_JSON / INVALID_BODY_TYPE），不再一律误报成体积超限。
+ * @returns {Promise<{ok:true, body:object}|{ok:false}>}
+ */
+async function readAuditBody(req, res, { maxBytes = LIMITS.maxBodyBytes } = {}) {
+  try {
+    return { ok: true, body: await readBody(req, { maxBytes }) };
+  } catch (e) {
+    const code = String((e && e.code) || '');
+    if (code === 'PAYLOAD_TOO_LARGE') {
+      if (e.body_fully_drained !== true && typeof res.setHeader === 'function') res.setHeader('Connection', 'close');
+      fail(res, 413, ERROR_CODES.AUDIT_PAYLOAD_TOO_LARGE, String((e && e.message) || '请求体过大'));
+      return { ok: false };
+    }
+    const detail = code === 'INVALID_JSON' ? '请求体不是合法 JSON'
+      : code === 'INVALID_BODY_TYPE' ? '请求体必须是 JSON 对象'
+        : String((e && e.message) || '请求体读取失败');
+    fail(res, 400, code || ERROR_CODES.AUDIT_CONTRACT_INVALID, detail);
+    return { ok: false };
+  }
 }
 
 function latestBlueprintText(chapter) {
@@ -119,13 +144,15 @@ export async function handleQualityAuditRoutes(req, res, segments, query, method
   const audit = segments[0] === 'quality-audits';
   if (!audit) return false;
 
-  const gate = checkAuditRequest(req);
+  const listenPort = Number(req && req.socket && req.socket.localPort) || Number(process.env.PORT) || 0;
+  const gate = checkAuditRequest(req, { port: listenPort });
   if (!gate.ok) {
     fail(res, 403, gate.code, gate.detail);
     return true;
   }
   const id = segments[1] ? String(segments[1]) : '';
   const action = segments[2] ? String(segments[2]) : '';
+  const localBaseUrl = `http://127.0.0.1:${listenPort || Number(process.env.PORT) || 3737}`;
 
   // ── 作者通道：列表 ───────────────────────────────────────────────────────────
   if (!id && method === 'GET') {
@@ -152,11 +179,9 @@ export async function handleQualityAuditRoutes(req, res, segments, query, method
 
   // ── 作者通道：创建 ───────────────────────────────────────────────────────────
   if (!id && method === 'POST') {
-    let body;
-    try { body = await readBody(req, { maxBytes: LIMITS.maxBodyBytes }); } catch (e) {
-      fail(res, 413, ERROR_CODES.AUDIT_PAYLOAD_TOO_LARGE, String(e && e.message || e));
-      return true;
-    }
+    const rb = await readAuditBody(req, res);
+    if (!rb.ok) return true;
+    const body = rb.body;
     const kind = String(body.kind || '');
     const chapterId = Number(body.chapter_id);
     const chapter = chapterRow(chapterId);
@@ -164,7 +189,29 @@ export async function handleQualityAuditRoutes(req, res, segments, query, method
     if (Number(body.work_id) && Number(body.work_id) !== Number(chapter.work_id)) {
       fail(res, 400, ERROR_CODES.AUDIT_SCOPE_MISMATCH, '章节不属于该作品'); return true;
     }
-    const baseUrl = String(body.base_url || `http://127.0.0.1:${process.env.PORT || 3737}`).replace(/\/+$/, '');
+    const baseUrl = String(body.base_url || localBaseUrl).replace(/\/+$/, '');
+
+    // NS-011：显式 review_id 必须先核对归属（作品 + 章节），再读取/冻结/复用复核任务。
+    // 旧实现只按主键取审稿，于是同文的另一本书/另一章也能把甲的初审报告绑定成自己的复核。
+    const explicitReviewId = body.review_id !== undefined && body.review_id !== null && body.review_id !== '';
+    let explicitReviewRow = null;
+    if (explicitReviewId) {
+      const rid = Number(body.review_id);
+      if (!Number.isInteger(rid) || rid <= 0) {
+        fail(res, 400, ERROR_CODES.AUDIT_SCOPE_MISMATCH, 'review_id 非法');
+        return true;
+      }
+      explicitReviewRow = db.prepare('SELECT * FROM chapter_reviews WHERE id = ?').get(rid) || null;
+    }
+    const assertReviewOwned = (row) => {
+      if (!row) { fail(res, 404, ERROR_CODES.AUDIT_NOT_FOUND, '没有可复核的初审报告'); return false; }
+      if (Number(row.work_id) !== Number(chapter.work_id) || Number(row.chapter_id) !== Number(chapterId)) {
+        fail(res, 400, ERROR_CODES.AUDIT_SCOPE_MISMATCH,
+          `初审报告 #${row.id} 不属于该作品与章节（报告归属 work ${row.work_id}/chapter ${row.chapter_id}，请求为 work ${chapter.work_id}/chapter ${chapterId}）：拒绝跨作品或跨章节绑定`);
+        return false;
+      }
+      return true;
+    };
 
     // 插件没装就**别创建 run**：否则会留下一条永远 INPUT_FROZEN 的账本，作者也不知道原因。
     const plugin = auditPluginStatus();
@@ -175,11 +222,15 @@ export async function handleQualityAuditRoutes(req, res, segments, query, method
     }
 
     if (kind === 'review') {
-      // 初审报告优先级：显式传入 > 数据库里指定 review_id > 本章最新审稿
+      // 初审报告优先级：显式传入 > 数据库里指定 review_id > 本章最新审稿（同一作品 + 同一章节）。
       let reviewRow = null;
-      if (body.review_id) reviewRow = db.prepare('SELECT * FROM chapter_reviews WHERE id = ?').get(Number(body.review_id)) || null;
-      else reviewRow = db.prepare('SELECT * FROM chapter_reviews WHERE chapter_id = ? ORDER BY id DESC LIMIT 1').get(chapterId) || null;
-      if (!reviewRow) { fail(res, 404, 'AUDIT_NOT_FOUND', '没有可复核的初审报告'); return true; }
+      if (explicitReviewId) {
+        reviewRow = explicitReviewRow;
+      } else {
+        reviewRow = db.prepare('SELECT * FROM chapter_reviews WHERE chapter_id = ? AND work_id = ? ORDER BY id DESC LIMIT 1')
+          .get(chapterId, Number(chapter.work_id)) || null;
+      }
+      if (!assertReviewOwned(reviewRow)) return true;
       let report = null;
       try { report = JSON.parse(reviewRow.normalized_report_json || 'null'); } catch (_) { report = null; }
       if (!report || !report.schema_version) {
@@ -188,10 +239,20 @@ export async function handleQualityAuditRoutes(req, res, segments, query, method
         report = await import('../editing/review-contract.mjs')
           .then((m) => m.normalizeStoredReviewReport(raw, reviewRow.id));
       }
+      const resources = buildReviewResources(chapter);
+      // 正文基线归属：初审报告是對著某一份正文做的（base_text）。若报告底本与本章当前正文
+      // 不一致，就不能把旧底本的初审绑定成当前正文的复核输入（同文可过、改文/串章不可过）。
+      const sourceBaseText = String((report && report.base_text) || '');
+      const baseline = resolveReviewQuoteBase({ reviewedText: sourceBaseText, chapterText: resources.article });
+      if (sourceBaseText.trim() && baseline.differs_from_chapter) {
+        fail(res, 409, ERROR_CODES.AUDIT_HASH_MISMATCH,
+          '初审报告的正文基线（base_text）与本章当前正文不一致：不能把旧底本的审稿绑定到另一版正文；请先重审本章，或选用与当前正文一致的审稿');
+        return true;
+      }
       const out = coordinator.createReviewAudit({
         workId: chapter.work_id, chapterId, reviewId: reviewRow.id,
         initialReport: report,
-        resources: buildReviewResources(chapter),
+        resources,
         baseHash: String(body.base_hash || report.review_hash || ''),
         idempotencyKey: body.idempotency_key,
         estimatedCny: body.estimated_cost_cny,
@@ -220,9 +281,11 @@ export async function handleQualityAuditRoutes(req, res, segments, query, method
       const selectedIssueIds = (Array.isArray(body.selected_issue_ids) ? body.selected_issue_ids : []).map(String);
       if (!selectedIssueIds.length) { fail(res, 400, ERROR_CODES.AUDIT_CONTRACT_INVALID, '缺少 selected_issue_ids'); return true; }
       // 选中的 findings 从审稿报告里取（按稳定 id），不在请求体里重复传正文。
+      // 显式 review_id 同样必须归属于当前作品+章节，不能借别书/别章的审稿取 findings。
       let findings = [];
-      if (body.review_id) {
-        const row = db.prepare('SELECT * FROM chapter_reviews WHERE id = ?').get(Number(body.review_id)) || null;
+      if (explicitReviewId) {
+        if (!assertReviewOwned(explicitReviewRow)) return true;
+        const row = explicitReviewRow;
         if (row) {
           let rep = null;
           try { rep = JSON.parse(row.normalized_report_json || 'null'); } catch (_) { rep = null; }
@@ -295,11 +358,12 @@ export async function handleQualityAuditRoutes(req, res, segments, query, method
 
   // ── 作者通道：启动 ───────────────────────────────────────────────────────────
   if (action === 'start' && method === 'POST') {
-    let body = {};
-    try { body = await readBody(req); } catch (_) { body = {}; }
+    const rb = await readAuditBody(req, res);
+    if (!rb.ok) return true;
+    const body = rb.body;
     const started = coordinator.startAudit(id, {
       token: tokenOf(req, body),
-      baseUrl: String(body.base_url || `http://127.0.0.1:${process.env.PORT || 3737}`).replace(/\/+$/, ''),
+      baseUrl: String(body.base_url || localBaseUrl).replace(/\/+$/, ''),
       timeoutMs: Number(body.timeout_ms) || undefined,
     });
     if (!started.ok) { fail(res, started.code === ERROR_CODES.AUDIT_TOKEN_INVALID ? 401 : 409, started.code, started.detail); return true; }
@@ -407,11 +471,9 @@ export async function handleQualityAuditRoutes(req, res, segments, query, method
   }
 
   if (action === 'submissions' && method === 'POST') {
-    let body;
-    try { body = await readBody(req, { maxBytes: LIMITS.maxBodyBytes }); } catch (e) {
-      fail(res, 413, ERROR_CODES.AUDIT_PAYLOAD_TOO_LARGE, String(e && e.message || e));
-      return true;
-    }
+    const rb = await readAuditBody(req, res);
+    if (!rb.ok) return true;
+    const body = rb.body;
     const token = tokenOf(req, body);
     const operation = String(body.operation || '');
     const payload = body.payload && typeof body.payload === 'object' ? body.payload : {};

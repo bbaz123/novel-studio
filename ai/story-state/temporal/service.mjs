@@ -33,6 +33,7 @@ import { sanitizeText, summarizeProposalEvents } from './extraction.mjs';
 import { statePanelData } from './projection.mjs';
 import { refreshCompatProjection } from './compat.mjs';
 import * as Approvals from '../approval.mjs';
+import { assertRestoreGenerationCurrent } from './restore-fence.mjs';
 function guard(workId) {
   const schema = assertTemporalSchema();
   if (!schema.ok) throw new Error(`TEMPORAL_SCHEMA_MISSING:${(schema.missing || []).join(',')}`);
@@ -222,6 +223,7 @@ export function pendingInputCheck({ workId, chapterId, binding } = {}) {
   return verifyPendingContext({ workId, chapterId, binding, stored: eventsOfBinding(binding), before });
 }
 export function refreshPendingContext({ workId, chapterId, bindingId } = {}) {
+  assertRestoreGenerationCurrent(undefined, 'temporal.refreshPendingContext');
   const w = Number(workId) || 0;
   const c = Number(chapterId) || 0;
   if (!w || !c) throw new Error('refreshPendingContext: 缺少 workId / chapterId');
@@ -265,6 +267,7 @@ export function refreshPendingContext({ workId, chapterId, bindingId } = {}) {
  * @returns {object} JSON 安全的回执
  */
 export function recordContentSave({ workId, chapterId, contentHtml, origin = {} } = {}) {
+  assertRestoreGenerationCurrent(undefined, 'temporal.recordContentSave');
   const w = Number(workId) || 0;
   const c = Number(chapterId) || 0;
   if (!w || !c) throw new Error('recordContentSave: 缺少 workId / chapterId');
@@ -361,6 +364,7 @@ export function recordContentSave({ workId, chapterId, contentHtml, origin = {} 
  * @param {string|null} [args.expectedHead] HEAD CAS；默认=当前 HEAD
  */
 export function applyChapterEvents({ workId, chapterId, events = [], source = 'author_confirm', author = 'author', expectedHead = null, contentHtml = null, approval = null } = {}) {
+  assertRestoreGenerationCurrent(undefined, 'temporal.applyChapterEvents');
   const w = Number(workId) || 0;
   const c = Number(chapterId) || 0;
   if (!w || !c) throw new Error('applyChapterEvents: 缺少 workId / chapterId');
@@ -538,17 +542,48 @@ export function analysisTarget({ workId, chapterId } = {}) {
 export function analysisContext({ workId, chapterId } = {}) {
   const t = analysisTarget({ workId, chapterId });
   if (!t.enabled) return t;
-  if (!t.revision) return { ...t, ok: false, reason: '该章节还没有正文修订：先保存正文' };
+  if (!t.revision) return { ...t, ok: false, reason: '该章节还没有正文修订：先保存正文', code: 'NO_CONTENT' };
   const w = t.work_id;
   const c = t.chapter_id;
+  // HEAD 提交的章序版本可能落后（插图/删章/一键成书插入章节后尚未确认新绑定）：先同步章序提交，
+  // 否则新章节被判 chapter_not_in_order，每次分析都失败「章前状态不可用」。
+  ensureMainCommit(w);
   const before = stateBefore({ workId: w, chapterId: c });
-  if (before.ok === false) return { ...t, ok: false, reason: before.reason || '章前状态不可用' };
+  if (before.ok === false) {
+    // P1-1：不再只回一句笼统的「章前状态不可用」——把机器可判的 code / stop / 章序版本暴露出来，
+    // 调用方（分析任务/运行诊断/作者界面）能直接看出是章序落后还是上游未确认。**绝不自动确认 binding。**
+    const stop = before.stop || null;
+    const code = String((stop && stop.reason) || before.reason || 'state_before_unavailable');
+    const detail = String((stop && stop.detail) || before.reason || '');
+    let currentOrderVersionId = null;
+    try { currentOrderVersionId = ensureOrderVersion(w).id; } catch { currentOrderVersionId = null; }
+    return {
+      ...t, ok: false,
+      reason: `章前状态不可用：${code}${detail ? `（${detail}）` : ''}`,
+      code,
+      detail,
+      diagnosis: {
+        code,
+        stop,
+        detail,
+        chapter_id: c,
+        commit_id: before.commit_id || null,
+        order_version_id: before.order_version_id || null,
+        current_order_version_id: currentOrderVersionId,
+        advisory: code === 'chapter_not_in_order'
+          ? '章节不在 HEAD 提交的章序版本里：已尝试同步章序；若仍失败请重新保存正文或为这章建立修订后再分析（不会自动确认任何绑定）'
+          : '上游章节尚未确认/处于阻塞状态：先由作者确认上游章节，再重新分析本章（不会自动确认任何绑定）',
+      },
+    };
+  }
   const names = (sql) => db.prepare(sql).all(w).map((r) => String(r.name || r.title || '')).filter(Boolean);
   return {
     ...t, ok: true,
     boundary: 'before',
     commit_id: before.commit_id || null,
     trusted: !!before.trusted,
+    stop: before.stop || null,
+    warning: before.trusted ? '' : `章前状态不完整：${before.stop ? `${before.stop.reason}${before.stop.detail ? `（${before.stop.detail}）` : ''}` : '可信前缀未知'}；本次分析仅基于可信前缀内的事实`,
     state_json: Object.fromEntries(before.state.entries()),
     known: {
       // NR-12：分析上下文的已知实体名只列活跃角色，归档角色不得被当成可再出场的实体。
@@ -558,8 +593,169 @@ export function analysisContext({ workId, chapterId } = {}) {
     },
   };
 }
+
+/**
+ * P1-1：状态层健康诊断（只读，不写任何表、不自动确认 binding）。
+ * 回答「作品开启了 story_state/temporal，而这一章的状态层现在到底是什么」：
+ *   · ok       有可信且有内容的已确认状态；
+ *   · empty    已开启但没有任何已确认事实（如新章尚未保存/确认）；
+ *   · pending  存在待确认绑定或待确认分析（含分析 failed 计数与最近错误）；
+ *   · failed   时态表缺失 / 章前状态不可用（带明确 code 与 detail）；
+ *   · disabled 未开启。
+ * 供 OCB 上下文装配写 warning + 运行页/完成页/导出清单明示（不再静默为空）。
+ * 返回的 warnings 形如「story_state: empty（…）」「story_state: pending（…）」，可直接展示。
+ */
+export function storyStateDiagnosis({ workId, chapterId = null } = {}) {
+  const w = Number(workId) || 0;
+  if (!w) throw new Error('storyStateDiagnosis: 缺少 workId');
+  const c = Number(chapterId) > 0 ? Number(chapterId) : null;
+  const config = getTemporalConfig(w);
+  const schema = assertTemporalSchema();
+  const enabled = !!(config.enabled || config.story_state_enabled);
+  const facts = {
+    state_events: 0,
+    valid_bindings: 0, pending_bindings: 0, superseded_bindings: 0, other_bindings: 0,
+    chapter_valid_bindings: 0, chapter_pending_bindings: 0,
+    analysis: { queued: 0, running: 0, done: 0, failed: 0, last_error: '' },
+    chapter_analysis: null,
+    visible_facts: 0,
+  };
+  const base = {
+    work_id: w, chapter_id: c, enabled,
+    story_state_enabled: !!config.story_state_enabled,
+    temporal_enabled: !!config.enabled,
+    schema_ok: !!schema.ok,
+    status: 'disabled',
+    summary: '未开启故事状态/时态引擎',
+    warnings: [],
+    facts, trusted: null, stop: null, chapter: null,
+  };
+  if (!enabled) return base;
+  if (!schema.ok) {
+    const msg = `story_state: failed（时态状态表缺失：${(schema.missing || []).join(',')}）`;
+    return { ...base, status: 'failed', summary: msg, warnings: [msg] };
+  }
+  try {
+    const bindingsOf = (sql, params) => {
+      const out = { valid: 0, pending: 0, superseded: 0, other: 0 };
+      for (const row of db.prepare(sql).all(...params)) {
+        const validity = String(row.validity || '');
+        const n = Number(row.c) || 0;
+        if (validity === 'valid') out.valid += n;
+        else if (validity === 'pending') out.pending += n;
+        else if (validity === 'superseded') out.superseded += n;
+        else out.other += n;
+      }
+      return out;
+    };
+    const workBindings = bindingsOf('SELECT validity, COUNT(*) AS c FROM story_chapter_bindings WHERE work_id = ? GROUP BY validity', [w]);
+    facts.valid_bindings = workBindings.valid;
+    facts.pending_bindings = workBindings.pending;
+    facts.superseded_bindings = workBindings.superseded;
+    facts.other_bindings = workBindings.other;
+    if (c) {
+      const chBindings = bindingsOf('SELECT validity, COUNT(*) AS c FROM story_chapter_bindings WHERE work_id = ? AND chapter_id = ? GROUP BY validity', [w, c]);
+      facts.chapter_valid_bindings = chBindings.valid;
+      facts.chapter_pending_bindings = chBindings.pending;
+    }
+    try {
+      facts.state_events = Number(db.prepare(c
+        ? 'SELECT COUNT(*) AS n FROM story_state_events WHERE work_id = ? AND chapter_id = ?'
+        : 'SELECT COUNT(*) AS n FROM story_state_events WHERE work_id = ?').get(...(c ? [w, c] : [w])).n) || 0;
+    } catch { facts.state_events = 0; }
+    try {
+      const rows = db.prepare(`SELECT status, last_error, COUNT(*) AS c FROM story_analysis_tasks
+        WHERE work_id = ? AND kind = 'analysis'${c ? ' AND chapter_id = ?' : ''}
+        GROUP BY status, last_error`).all(...(c ? [w, c] : [w]));
+      for (const row of rows) {
+        const status = String(row.status || '');
+        const n = Number(row.c) || 0;
+        if (status in facts.analysis) facts.analysis[status] += n;
+        if (status === 'failed' && row.last_error) facts.analysis.last_error = String(row.last_error).slice(0, 200);
+      }
+      if (c) {
+        const latest = db.prepare(`SELECT status, last_error, updated_at_ms FROM story_analysis_tasks
+          WHERE work_id = ? AND chapter_id = ? AND kind = 'analysis' ORDER BY id DESC LIMIT 1`).get(w, c) || null;
+        facts.chapter_analysis = latest ? { status: String(latest.status || ''), last_error: String(latest.last_error || '').slice(0, 200) } : null;
+      }
+    } catch { /* 分析任务表缺失时按无任务处理 */ }
+    const target = c ? analysisTarget({ workId: w, chapterId: c }) : null;
+    const before = c ? stateBefore({ workId: w, chapterId: c }) : null;
+    const analysisMeta = target && target.binding ? ((target.binding.validation || {}).analysis || {}) : {};
+    const chapterAnalysisStatus = String((target && target.analysis && target.analysis.status) || analysisMeta.status || '');
+    const chapterAnalysisError = String((target && target.analysis && target.analysis.error) || analysisMeta.error || '').slice(0, 200);
+    const beforeOk = !before || before.ok !== false;
+    const trusted = before ? !!before.trusted && beforeOk : null;
+    const stop = before ? (before.stop || null) : null;
+    const visibleFacts = before && before.state ? before.state.size : 0;
+    facts.visible_facts = visibleFacts;
+    const chapterFailed = chapterAnalysisStatus === 'failed' || !!(facts.chapter_analysis && facts.chapter_analysis.status === 'failed');
+    const chapterPending = ['pending', 'queued', 'running'].includes(chapterAnalysisStatus)
+      || !!(facts.chapter_analysis && ['queued', 'running'].includes(facts.chapter_analysis.status));
+    const pendingLike = facts.pending_bindings > 0 || facts.chapter_pending_bindings > 0 || chapterPending
+      || !!(stop && stop.reason === 'pending');
+    const failedTaskCount = facts.analysis.failed + (chapterFailed && !(facts.chapter_analysis && facts.chapter_analysis.status === 'failed') && chapterAnalysisStatus === 'failed' ? 1 : 0);
+    const lastError = chapterAnalysisError || (facts.chapter_analysis && facts.chapter_analysis.last_error) || facts.analysis.last_error;
+    const detailParts = [];
+    let status = 'empty';
+    if (c && before && before.ok === false) {
+      const code = String((stop && stop.reason) || before.reason || 'state_before_unavailable');
+      const detail = String((stop && stop.detail) || '');
+      const noRevisionYet = !!(target && (target.status === 'no_content' || !target.revision));
+      if (noRevisionYet && code === 'chapter_not_in_order') {
+        status = 'empty';
+        detailParts.push(`章序尚未同步（${code}）：本章还没有正文修订，首次保存正文时会自动建立章序同步提交`);
+      } else {
+        status = 'failed';
+        detailParts.push(`章前状态不可用：${code}${detail ? `（${detail}）` : ''}`);
+        detailParts.push('不自动确认任何绑定；请先确认上游或重新保存本章后再分析');
+      }
+    } else if (trusted === true && visibleFacts > 0 && !chapterFailed) {
+      status = 'ok';
+    } else if (pendingLike || chapterFailed) {
+      status = 'pending';
+      if (facts.pending_bindings > 0) detailParts.push(`待确认绑定 ${facts.pending_bindings} 条（时态状态须作者确认后才进入正典）`);
+      if (chapterFailed) detailParts.push(`本章分析失败${chapterAnalysisError ? `：${chapterAnalysisError}` : ''}`);
+      else if (chapterPending) detailParts.push(`本章分析进行中（${chapterAnalysisStatus}）`);
+    } else {
+      status = 'empty';
+      if (c && target && target.status === 'no_content') detailParts.push('本章尚无正文修订');
+      if (facts.valid_bindings === 0) detailParts.push('尚无可信已确认状态绑定');
+    }
+    if (failedTaskCount > 0 && status !== 'failed') {
+      detailParts.push(`分析失败 ${failedTaskCount} 条${lastError ? `（最近错误：${lastError}）` : ''}`);
+    }
+    if (trusted === false && beforeOk && stop && status !== 'failed' && !detailParts.some((p) => p.includes('可信前缀'))) {
+      detailParts.push(`可信前缀停在 ${stop.reason || 'unknown'}${stop.chapter_id ? `（章节 #${stop.chapter_id}）` : ''}`);
+    }
+    const summary = `story_state: ${status}${detailParts.length ? `（${detailParts.join('；')}）` : ''}`;
+    const warnings = status === 'ok' ? [] : [summary];
+    if (status === 'pending' && failedTaskCount > 0) warnings.push(`story_state 分析失败 ${failedTaskCount} 条${lastError ? `：${lastError}` : ''}`);
+    return {
+      ...base,
+      status,
+      summary,
+      warnings,
+      trusted,
+      stop,
+      analysis_failed: failedTaskCount,
+      chapter: c ? {
+        target_status: target ? String(target.status || '') : '',
+        analysis_status: chapterAnalysisStatus || '',
+        analysis_error: chapterAnalysisError,
+        task_status: facts.chapter_analysis ? facts.chapter_analysis.status : '',
+        pending_binding: facts.chapter_pending_bindings > 0,
+        valid_binding: facts.chapter_valid_bindings > 0,
+      } : null,
+    };
+  } catch (e) {
+    const msg = `story_state: failed（状态诊断失败：${e && e.message ? e.message : e}）`;
+    return { ...base, status: 'failed', summary: msg, warnings: [msg] };
+  }
+}
 /** 开始分析：pending → running（CAS；过期或被替代的分析不得回写）。 */
 export function beginAnalysis({ workId, chapterId, expectedBindingId = null } = {}) {
+  assertRestoreGenerationCurrent(undefined, 'temporal.beginAnalysis');
   const t = analysisTarget({ workId, chapterId });
   if (!t.enabled) return { ...t, ok: false };
   if (t.status === 'no_content' || t.status === 'up_to_date') return { ...t, ok: false };
@@ -620,6 +816,7 @@ export function analysisFenceVerdict(analysis, { requestId = '', attempt = null 
 }
 /** 分析完成：把候选事件挂到待确认绑定上（**不写正式状态**，等作者确认）。 */
 export function completeAnalysis({ workId, chapterId, bindingId, events = [], assumptions = [], provider = 'model', model = '', inputHash = '', resultHash = '', issues = [], requestId = '', attempt = null } = {}) {
+  assertRestoreGenerationCurrent(undefined, 'temporal.completeAnalysis');
   const w = Number(workId) || 0;
   const c = Number(chapterId) || 0;
   if (!w || !c) throw new Error('completeAnalysis: 缺少 workId / chapterId');
@@ -693,6 +890,7 @@ export function completeAnalysis({ workId, chapterId, bindingId, events = [], as
 }
 /** 分析失败 / 未运行（无模型）：如实记录，保存本身不受影响。 */
 export function finishAnalysis({ workId, chapterId, bindingId, status = 'failed', error = '', provider = 'model', requestId = '', attempt = null } = {}) {
+  assertRestoreGenerationCurrent(undefined, 'temporal.finishAnalysis');
   const w = Number(workId) || 0;
   const c = Number(chapterId) || 0;
   if (!w || !c) throw new Error('finishAnalysis: 缺少 workId / chapterId');
@@ -734,6 +932,7 @@ export function listProposalGroups({ workId, chapterId = null, limit = 20 } = {}
 }
 /** 作者确认一个提案组（原子：校验 → 提交 → 信任覆盖 → 下游 stale → 依赖）。 */
 export function confirmBinding({ workId, chapterId, bindingId, expectedHead = null, source = 'author_confirm', author = 'author', approvalId = null } = {}) {
+  assertRestoreGenerationCurrent(undefined, 'temporal.confirmBinding');
   const w = Number(workId) || 0;
   const c = Number(chapterId) || 0;
   if (!w || !c) throw new Error('confirmBinding: 缺少 workId / chapterId');
@@ -826,6 +1025,7 @@ export function confirmBinding({ workId, chapterId, bindingId, expectedHead = nu
 
 /** 作者更正（手工改角色/关系/剧情线等的唯一命令入口）：形成 author_correction 事件。 */
 export function correctAuthorState({ workId, chapterId, corrections = [], note = '', approvalId = null } = {}) {
+  assertRestoreGenerationCurrent(undefined, 'temporal.correctAuthorState');
   const w = Number(workId) || 0;
   const c = Number(chapterId) || 0;
   if (!w || !c) throw new Error('correctAuthorState: 缺少 workId / chapterId');

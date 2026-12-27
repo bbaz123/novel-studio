@@ -19,6 +19,7 @@
  * saveChapterVersion / ocb_commits）提供。这样离线测试能换夹具，生产路径却只有一份编排。
  */
 import { createHash } from 'node:crypto'
+import { FACT_LEDGER_KINDS, FACT_LEDGER_STATUSES } from './fact-ledger.mjs'
 
 export class CommitError extends Error {
   constructor(code, message = code, detail = null) {
@@ -90,6 +91,116 @@ function canonChangeSetIdOf(command) {
   return Number.isSafeInteger(n) && n > 0 ? n : 0
 }
 
+// ── Phase 2（P0-1）：可选事实账本命令字段 fact_ledger ──────────────────────────────────
+// 形状（冻结接口）：{ entries: Entry[], summary?: { entries, effective, pending, conflicts } }。
+// 仅当字段存在时校验/进摘要/落回执；缺省时 validateCommand / commitDigest / 回执逐字节不变。
+const isPlainObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v)
+const isPureJsonValue = (value, topLevel = true) => {
+  if (value === null) return !topLevel
+  if (typeof value === 'string' || typeof value === 'boolean') return true
+  if (typeof value === 'number') return Number.isFinite(value)
+  if (Array.isArray(value)) return value.every((item) => item !== undefined && isPureJsonValue(item, false))
+  if (isPlainObject(value)) {
+    for (const key of Object.keys(value)) {
+      if (value[key] === undefined || !isPureJsonValue(value[key], false)) return false
+    }
+    return true
+  }
+  return false
+}
+
+function factLedgerOf(command) {
+  const fl = command?.fact_ledger
+  if (fl === undefined || fl === null) return null
+  return isPlainObject(fl) && Array.isArray(fl.entries) ? fl : null
+}
+
+function validateFactLedger(fl) {
+  if (!isPlainObject(fl)) fail('COMMAND_INVALID', 'fact_ledger 必须是对象')
+  if (!Array.isArray(fl.entries)) fail('COMMAND_INVALID', 'fact_ledger.entries 必须是数组')
+  if (fl.summary !== undefined && fl.summary !== null && !isPlainObject(fl.summary)) {
+    fail('COMMAND_INVALID', 'fact_ledger.summary 必须是对象')
+  }
+  fl.entries.forEach((entry, index) => {
+    const at = `fact_ledger.entries[${index}]`
+    if (!isPlainObject(entry)) fail('COMMAND_INVALID', `${at} 必须是对象`)
+    if (typeof entry.id !== 'string' || !entry.id.trim()) fail('COMMAND_INVALID', `${at}.id 必须是非空字符串`)
+    const kind = String(entry.kind ?? '').trim()
+    if (!FACT_LEDGER_KINDS.includes(kind)) fail('COMMAND_INVALID', `${at}.kind 未知：${kind || '(空)'}`)
+    if (typeof entry.subject !== 'string' || !entry.subject.trim()) fail('COMMAND_INVALID', `${at}.subject 必须是非空字符串`)
+    if (typeof entry.attribute !== 'string' || !entry.attribute.trim()) fail('COMMAND_INVALID', `${at}.attribute 必须是非空字符串`)
+    if (!isPureJsonValue(entry.value)) fail('COMMAND_INVALID', `${at}.value 必须是纯 JSON 值且不能为 null`)
+    if (!Number.isSafeInteger(entry.chapter_id) || entry.chapter_id < 0) fail('COMMAND_INVALID', `${at}.chapter_id 必须是非负整数`)
+    if (!isPlainObject(entry.evidence)) fail('COMMAND_INVALID', `${at}.evidence 必须是对象`)
+    if (typeof entry.evidence.quote !== 'string' || !entry.evidence.quote.trim()) {
+      fail('COMMAND_INVALID', `${at}.evidence.quote 必须是非空字符串`)
+    }
+    if (!Number.isInteger(entry.evidence.offset) || entry.evidence.offset < 0) {
+      fail('COMMAND_INVALID', `${at}.evidence.offset 必须是非负整数`)
+    }
+    const status = String(entry.status ?? '').trim()
+    if (!FACT_LEDGER_STATUSES.includes(status)) {
+      fail('COMMAND_INVALID', `${at}.status 未知：${status || '(空)'}`)
+    }
+    if (typeof entry.updated_at !== 'string' || !entry.updated_at.trim()) {
+      fail('COMMAND_INVALID', `${at}.updated_at 必须是非空 ISO 时间字符串`)
+    }
+  })
+}
+
+/**
+ * 命令摘要里的账本指纹：只取会改变"提交了什么事实"的稳定字段（排除 updated_at 等易在重试时
+ * 重新生成的时间戳），按 (id, chapter_id, quote, offset) 排序 → 重试重放可稳定命中同一 digest。
+ */
+function factLedgerDigestPayload(fl) {
+  const entries = (fl.entries || []).map((e) => ({
+    id: String(e.id || '').trim(),
+    kind: String(e.kind || '').trim(),
+    subject: String(e.subject || '').trim(),
+    attribute: String(e.attribute || '').trim(),
+    value: e.value,
+    chapter_id: e.chapter_id,
+    evidence: { quote: String((e.evidence && e.evidence.quote) || '').trim(), offset: e.evidence && e.evidence.offset },
+    status: String(e.status || '').trim(),
+  }))
+  // 同一 (id, chapter, quote, offset) 下可能并存 effective 与新值 pending_author（不同 value/status）：
+  // 补上 status / value 的确定性次序，避免 entries 输入顺序不同导致 digest 漂移。
+  const valueKeyOf = (e) => {
+    try { return canonical(e.value) } catch { return '' }
+  }
+  entries.sort((a, b) => a.id.localeCompare(b.id) || a.chapter_id - b.chapter_id
+    || a.evidence.quote.localeCompare(b.evidence.quote) || a.evidence.offset - b.evidence.offset
+    || a.status.localeCompare(b.status) || valueKeyOf(a).localeCompare(valueKeyOf(b)))
+  return { entries }
+}
+
+/** 回执 detail 的账本摘要：entries/effective/pending/conflicts（+ superseded/applied 仅作补充计数）。 */
+function factLedgerSummaryOf(fl, appliedResult = null) {
+  const entries = Array.isArray(fl?.entries) ? fl.entries : []
+  let effective = 0
+  let pending = 0
+  let superseded = 0
+  for (const e of entries) {
+    const st = String((e && e.status) || 'effective').trim()
+    if (st === 'pending_author') pending += 1
+    else if (st === 'superseded') superseded += 1
+    else effective += 1
+  }
+  const provided = isPlainObject(fl?.summary) ? fl.summary : {}
+  const rawConflicts = provided.conflicts
+  const conflicts = Array.isArray(rawConflicts)
+    ? rawConflicts.length
+    : (Number.isFinite(Number(rawConflicts)) ? Number(rawConflicts) : 0)
+  const summary = { entries: entries.length, effective, pending, conflicts }
+  if (superseded > 0) summary.superseded = superseded
+  const appliedNum = appliedResult && typeof appliedResult === 'object'
+    ? (Number.isFinite(Number(appliedResult.count)) ? Number(appliedResult.count)
+      : (Number.isFinite(Number(appliedResult.applied)) ? Number(appliedResult.applied) : null))
+    : null
+  summary.applied = appliedNum === null ? entries.length : appliedNum
+  return summary
+}
+
 function validateCommand(c) {
   for (const key of ['key', 'run_id']) {
     if (typeof c[key] !== 'string' || !c[key].trim()) fail('COMMAND_INVALID', `${key} 必填`)
@@ -112,6 +223,8 @@ function validateCommand(c) {
       fail('COMMAND_INVALID', 'canon_change_set_id 必须是非负整数')
     }
   }
+  // 可选事实账本：只有命令显式带 fact_ledger 时才校验（缺省时旧命令逐字节兼容）。
+  if (c.fact_ledger !== undefined && c.fact_ledger !== null) validateFactLedger(c.fact_ledger)
   if (!validSha(c.text_sha256)) fail('COMMAND_INVALID', 'text_sha256 必须是服务端算出的 sha256')
   if (!validSha(c.stored_html_sha256)) fail('COMMAND_INVALID', 'stored_html_sha256 必须是服务端算出的 sha256')
   if (c.text_sha256 !== sha256(c.text)) fail('TEXT_HASH_MISMATCH', '提交正文与 text_sha256 不一致')
@@ -156,6 +269,9 @@ export function commitDigest(command) {
   // 设定变更组只在非空时进摘要：旧命令（无该字段或 0）的 digest 必须保持逐字节不变。
   const canonId = canonChangeSetIdOf(command)
   if (canonId > 0) payload.canon_change_set_id = canonId
+  // 事实账本只在存在时进摘要（缺省时旧 digest 逐字节不变）；取稳定字段，避免重试时间戳漂移破坏幂等重放。
+  const factLedger = factLedgerOf(command)
+  if (factLedger) payload.fact_ledger = factLedgerDigestPayload(factLedger)
   return sha256(canonical(payload))
 }
 
@@ -200,9 +316,18 @@ export function commitChapterAtomically(command, deps) {
   if (deps.applyCanonChangeSet !== undefined && deps.applyCanonChangeSet !== null) {
     assertSyncAdapter('applyCanonChangeSet', deps.applyCanonChangeSet)
   }
+  // 可选：状态层告警快照（P1-1）。只在有内容时进回执 detail.story_state，旧回执/旧调用方字段集合不变。
+  if (deps.storyStateNotice !== undefined && deps.storyStateNotice !== null) {
+    assertSyncAdapter('storyStateNotice', deps.storyStateNotice)
+  }
+  // 可选：事实账本同事务落库（Phase 2 / P0-1）。只有命令带 fact_ledger 时才会被要求。
+  if (deps.applyFactLedger !== undefined && deps.applyFactLedger !== null) {
+    assertSyncAdapter('applyFactLedger', deps.applyFactLedger)
+  }
   const c = freezeDeep(JSON.parse(canonical(command)))
   validateCommand(c)
   const canonId = canonChangeSetIdOf(c)
+  const factLedger = factLedgerOf(c)
   const digest = commitDigest(c)
   const invoke = (name, ...args) => callSync(name, deps[name], ...args)
   let bodyFinished = false
@@ -260,7 +385,30 @@ export function commitChapterAtomically(command, deps) {
       }
       canonApplied = validateCanonApplyResult(invoke('applyCanonChangeSet', c, canonId), canonId)
     }
+    // 事实账本与正文/提案/canon 同一事务（writeChapter/applyProposals/applyCanonChangeSet 之后、advanceCursor 之前）：
+    // 命令要求应用却没有适配器时 fail-closed；适配器抛错/返回非 ok → 整章回滚（正文/提案/canon/游标都不落）。
+    let factLedgerApplied = null
+    if (factLedger) {
+      if (typeof deps.applyFactLedger !== 'function') {
+        fail('FACT_LEDGER_ADAPTER_MISSING', `提交命令带 fact_ledger（${factLedger.entries.length} 条），但宿主未接线 applyFactLedger 适配器：拒绝只提交正文而漏掉事实账本`, { entries: factLedger.entries.length })
+      }
+      const appliedResult = invoke('applyFactLedger', c)
+      if (!appliedResult || typeof appliedResult !== 'object' || Array.isArray(appliedResult) || appliedResult.ok !== true) {
+        const message = appliedResult && typeof appliedResult === 'object'
+          ? String(appliedResult.message || appliedResult.error || 'adapter 未返回 ok:true')
+          : 'adapter 未返回对象'
+        fail('FACT_LEDGER_APPLY_FAILED', `事实账本应用失败：${message}：正文与账本必须一起回滚`)
+      }
+      factLedgerApplied = appliedResult
+    }
+    const factLedgerSummary = factLedger ? factLedgerSummaryOf(factLedger, factLedgerApplied) : null
     if (invoke('advanceCursor', c) !== 1) fail('CURSOR_CONFLICT', '章节游标推进失败（版本已变化）')
+    // 可选状态层告警快照：宿主诊断出 story_state 为空/待确认时随回执留痕（不参与 digest，不影响幂等重放）。
+    let storyStateNote = null
+    if (typeof deps.storyStateNotice === 'function') {
+      const note = invoke('storyStateNotice', c)
+      if (note && typeof note === 'object' && !Array.isArray(note)) storyStateNote = note
+    }
     const receipt = freezeDeep({
       key: c.key, run_id: c.run_id, chapter_id: c.chapter_id, digest,
       chapter_number: c.chapter_number,
@@ -282,6 +430,8 @@ export function commitChapterAtomically(command, deps) {
         cursor: { expected: c.expected_cursor, next: c.expected_cursor + 1 },
         draft_id: c.draft_id || 0,
         ...(canonId > 0 ? { canon_change_set_id: canonId, canon_applied: canonApplied } : {}),
+        ...(factLedgerSummary ? { fact_ledger: factLedgerSummary } : {}),
+        ...(storyStateNote ? { story_state: storyStateNote } : {}),
       },
     })
     invoke('saveReceipt', receipt)
@@ -300,6 +450,10 @@ export function commitChapterAtomically(command, deps) {
     }
   }
   const result = { committed: true, replayed: !!outcome.replayed, receipt: outcome.receipt, notification }
+  const storyStateFromReceipt = outcome.receipt?.detail?.story_state || null
+  if (storyStateFromReceipt) result.story_state = storyStateFromReceipt
+  const factLedgerFromReceipt = outcome.receipt?.detail?.fact_ledger || null
+  if (factLedgerFromReceipt) result.fact_ledger = factLedgerFromReceipt
   if (canonId > 0) {
     const appliedFromReceipt = outcome.receipt?.detail?.canon_applied
     result.canon_change_set_id = canonId

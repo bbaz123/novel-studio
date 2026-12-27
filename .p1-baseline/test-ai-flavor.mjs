@@ -25,7 +25,12 @@ import {
   AI_FLAVOR_VERSION, AI_FLAVOR_NOTES, SEMANTIC_CHECKS,
   numbersOf, compareNumbers, buildDetection, compareDetections,
 } from '../ai/editing/ai-flavor.mjs';
-import { WRITING_RULES } from '../ai/writing/policy.mjs';
+import { WRITING_RULES, OCB_REVIEW_POLICY_ANCHORS } from '../ai/writing/policy.mjs';
+import { ABILITIES } from '../ai/editing/rules.mjs';
+import {
+  OCB_REVIEW_CRITERIA, META_NARRATION_PROMPT_TERMS,
+  CHAPTER_BOUNDARY_STATE_DIMENSIONS, CHAPTER_BOUNDARY_ENTRY_RULE, CHAPTER_BOUNDARY_NO_REPLAY,
+} from '../ai/editing/ocb-text-lint.mjs';
 import { TOOL_CAPABILITIES, CAPABILITY } from '../harness-plugins/novel-writing/capabilities.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -48,6 +53,34 @@ console.log('【A. 纯模块（ai/editing/ai-flavor.mjs）】');
       && SEMANTIC_CHECKS.every((c) => c.id && c.question && policyIds.has(c.policy_rule_id)),
     JSON.stringify(SEMANTIC_CHECKS.map((c) => c.policy_rule_id).filter((id) => !policyIds.has(id))));
   ok('A2 版本号与口径说明存在', /^\d+\.\d+\.\d+$/.test(AI_FLAVOR_VERSION) && AI_FLAVOR_NOTES.length > 0);
+
+  // P2-1 判据单源化：policy ↔ rules ↔ ocb-text-lint 同义覆盖（关键词级），防止三处各自漂移。
+  const diagState = WRITING_RULES.find((r) => r.id === (OCB_REVIEW_POLICY_ANCHORS.state_regression || 'diag_state_regression'));
+  const sceneLogic = ABILITIES.find((a) => a.id === 'scene-logic');
+  const narrativeDist = ABILITIES.find((a) => a.id === 'narrative-distance');
+  ok('A1b P2-1 policy↔rules 单源：锚点均为 diagnostic，状态回归/物件清点自洽/叙述者越界三处同义覆盖',
+    Object.values(OCB_REVIEW_POLICY_ANCHORS).every((id) => {
+      const r = WRITING_RULES.find((x) => x.id === id);
+      return !!r && r.type === 'diagnostic';
+    })
+      && /已完成的任务\/移动\/持有物/.test(diagState?.text || '') && /回退成/.test(diagState?.text || '')
+      && /物件方位自洽/.test(sceneLogic?.rule || '') && /同一时刻只能有一个位置/.test(sceneLogic?.rule || '')
+      && /清点/.test(sceneLogic?.rule || '') && /不得列成两件/.test(sceneLogic?.rule || '')
+      && /持有状态/.test(sceneLogic?.rule || '') && /物件清点\/位置\/持有状态是否自洽/.test(sceneLogic?.rule || '')
+      && /叙述者/.test(narrativeDist?.rule || '') && /视角/.test(narrativeDist?.rule || ''),
+    JSON.stringify({ anchors: OCB_REVIEW_POLICY_ANCHORS, scene: sceneLogic?.id, narr: narrativeDist?.id }));
+  ok('A1c P2-1 文本复核判据（ocb-text-lint）覆盖元叙述/自相矛盾/校对/章界承接/重演，词表/章界常量与生成端同源',
+    ['meta_narration', 'self_contradiction', 'proofreading', 'chapter_boundary', 'replay_previous_action']
+      .every((k) => OCB_REVIEW_CRITERIA[k] && OCB_REVIEW_CRITERIA[k].id === k && OCB_REVIEW_CRITERIA[k].text)
+      && OCB_REVIEW_CRITERIA.meta_narration.text.includes(META_NARRATION_PROMPT_TERMS.join('/'))
+      && META_NARRATION_PROMPT_TERMS.join('/') === '上一章/下一章/本章/上一节/读者/作者'
+      && /章节自指或元叙述词/.test(OCB_REVIEW_CRITERIA.meta_narration.text)
+      && /逐句校对：病句、残字、衍字、错别字/.test(OCB_REVIEW_CRITERIA.proofreading.text)
+      && OCB_REVIEW_CRITERIA.chapter_boundary.text.includes(CHAPTER_BOUNDARY_STATE_DIMENSIONS)
+      && OCB_REVIEW_CRITERIA.chapter_boundary.text.includes('章界承接：开头与上一章末尾的状态是否一致')
+      && /重写了上一章已完成的动作/.test(OCB_REVIEW_CRITERIA.replay_previous_action.text)
+      && !!(CHAPTER_BOUNDARY_ENTRY_RULE && CHAPTER_BOUNDARY_NO_REPLAY),
+    JSON.stringify({ terms: META_NARRATION_PROMPT_TERMS, keys: Object.keys(OCB_REVIEW_CRITERIA) }));
 
   const nums = numbersOf('第1738号，命中率3.5%，1720、1738。');
   const cnt = (arr, token) => (arr.find((x) => x.token === token) || {}).count;

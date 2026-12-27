@@ -150,6 +150,20 @@ Error [ERR_MODULE_NOT_FOUND]: Cannot find package '@deepseek-ai/dsh-app-boot' im
   check('3i 依赖缺失与 key 失效是两条不同的指引（互不串味）',
     /pnpm install/.test(harnessFailureMessage(stderr, 1, repoDir, novelHome))
       && !/credentials\.yaml/.test(harnessFailureMessage(stderr, 1, repoDir, novelHome)));
+
+  // 2026-12-24 实测：profile 文件不可写时子进程只把 `node:fs:2483` 当首行，真正原因是
+  // `Error: EPERM: operation not permitted, open '...cordis.yml'`。可读错误必须给真正原因，
+  // 不能让作者看到一行无动作线索的源码定位。
+  const epermStderr = `node:fs:2483
+    return binding.writeFileUtf8(
+                   ^
+Error: EPERM: operation not permitted, open 'C:\\Users\\someone\\.dsh-novel\\profiles\\novel\\cordis.yml'
+    at writeFileSync (node:fs:2483:20)
+    at prepareProfile (file:///C:/r/profile-boot.js:188:2)
+`;
+  const epermMsg = harnessFailureMessage(epermStderr, 1, repoDir, novelHome);
+  check('3j node:fs 源码定位行不得盖住后面的 EPERM 原因',
+    epermMsg.includes('EPERM') && epermMsg.includes('cordis.yml') && epermMsg !== 'node:fs:2483', epermMsg);
 }
 
 console.log(`\n=== ${failures.length ? failures.length + ' FAILURES' : 'ALL PASS'} ===  （通过 ${passed} 条）`);

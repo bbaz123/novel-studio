@@ -11,7 +11,9 @@
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { suiteAsync } from '../temporal/harness.mjs';
 import { REPO } from '../../scripts/nsdsh/lib/isolate.mjs';
 
@@ -42,6 +44,7 @@ await suiteAsync('nsdsh/fault-matrix', [
         assert.ok(s.min <= s.median && s.median <= s.max, `${key} 的 min/median/max 必须单调`);
       }
       assert.ok(r.timings.build_fixture_ms > 0, '冷启动耗时必须 > 0');
+      assert.ok(Number(r.db_bytes) > 0, `第二组也必须读到本次隔离夹具的库体积（实际 ${r.db_bytes}）`);
       // 缓存命中的中位数不应显著劣于未命中（只做量级判断，不做硬阈值）
       assert.ok(Array.isArray(r.boundaries) && r.boundaries.length >= 3, '必须列出计时边界');
     }
@@ -96,5 +99,32 @@ await suiteAsync('nsdsh/fault-matrix', [
     const hw = Bm.hardwareProfile();
     // 本机只验证了一个平台：报告必须写明 platform，供"未测平台"标注使用
     assert.match(hw.platform, /win32|linux|darwin/);
+  }],
+
+  ['S15-M7 NS-046 隔离夹具生命周期：同进程连续两组都有效，首组失败后第二组仍可运行，进程结束后临时目录无残留', async () => {
+    // 首组在统计阶段故意失败（samples=0 → stats([]) 抛错）：第二组仍须能在同一隔离夹具有效运行
+    const failed = await Bm.benchmark({ chapters: 3, samples: 0 }).then(() => false, () => true);
+    assert.equal(failed, true, '前置：samples=0 应抛错');
+    const afterFail = await Bm.benchmark({ chapters: 4, samples: 1 });
+    assert.ok(Number(afterFail.db_bytes) > 0, `首组失败后第二组仍应读到隔离库：${afterFail.db_bytes}`);
+    const before = new Set(fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('nsdsh-bench-')));
+    const code = [
+      "const Bm = await import('./scripts/nsdsh/benchmark.mjs');",
+      "const r1 = await Bm.benchmark({ chapters: 5, samples: 1 });",
+      "const r2 = await Bm.benchmark({ chapters: 7, samples: 1 });",
+      "console.log(JSON.stringify({ first: r1.db_bytes, second: r2.db_bytes }));",
+      "process.exit(0);",
+    ].join(' ');
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', code], {
+      cwd: REPO, encoding: 'utf8', timeout: 120000, windowsHide: true,
+    });
+    assert.equal(r.status, 0, `连续两组基准子进程必须正常退出：${String(r.stderr || r.stdout || '').slice(-800)}`);
+    const line = String(r.stdout || '').split('\n').map((s) => s.trim()).filter((s) => s.startsWith('{')).pop();
+    assert.ok(line, `未找到基准输出：${String(r.stdout || '').slice(-400)}`);
+    const out = JSON.parse(line);
+    assert.ok(Number(out.first) > 0, `首组隔离库应有体积：${out.first}`);
+    assert.ok(Number(out.second) > 0, `第二组不得引用已清理目录（db_bytes=${out.second}）`);
+    const leaked = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('nsdsh-bench-') && !before.has(f));
+    assert.deepEqual(leaked, [], `进程结束后不得遗留基准隔离目录：${leaked.join('、')}`);
   }],
 ]);

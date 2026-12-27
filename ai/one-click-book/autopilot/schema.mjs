@@ -50,6 +50,8 @@ export const AUTOPILOT_TABLES = [
     budget_limit_micros INTEGER NOT NULL DEFAULT 0,
     api_call_limit INTEGER NOT NULL DEFAULT 0,
     idempotency_key TEXT NOT NULL UNIQUE,
+    -- 幂等键绑定的请求指纹（向导 / 模式 / 目标 / 授权摘要），跨向导复用同键必须被识别并拒绝（NS-016）。
+    idempotency_fingerprint TEXT NOT NULL DEFAULT '',
     consent_json TEXT NOT NULL DEFAULT '{}',
     consent_hash TEXT NOT NULL DEFAULT '',
     plan_json TEXT NOT NULL DEFAULT '{}',
@@ -121,7 +123,15 @@ export const AUTOPILOT_TABLES = [
     price_table_version TEXT NOT NULL DEFAULT '',
     estimated_cost_micros INTEGER,
     actual_cost_micros INTEGER,
-    error_code TEXT NOT NULL DEFAULT ''
+    error_code TEXT NOT NULL DEFAULT '',
+    -- 在途尝试（NS-014/015/042）：出站前先落 RESERVED → 派发前 DISPATCHED → 完成/失败 SETTLED；
+    -- 重启时 DISPATCHED 未决 → UNRESOLVED（成本未知、预占与次数保留）；未派发的 RESERVED → RELEASED。
+    state TEXT NOT NULL DEFAULT 'SETTLED',
+    reserved_cost_micros INTEGER,
+    request_hash TEXT NOT NULL DEFAULT '',
+    settled_at TEXT,
+    price_period TEXT NOT NULL DEFAULT '',
+    cost_raw_units TEXT NOT NULL DEFAULT ''
   )`,
 
   // 自动决策账本：每一次"托管替作者做的决定"都要可复核（run/chapter/decision/reason/证据/hash）。
@@ -196,6 +206,7 @@ export const AUTOPILOT_TABLES = [
   `CREATE INDEX IF NOT EXISTS ix_ocb_runs_work ON ocb_runs(work_id, created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS ix_ocb_events_run ON ocb_events(run_id, seq)`,
   `CREATE INDEX IF NOT EXISTS ix_ocb_usage_run ON ocb_usage(run_id, started_at)`,
+  `CREATE INDEX IF NOT EXISTS ix_ocb_usage_state ON ocb_usage(run_id, state)`,
   `CREATE INDEX IF NOT EXISTS ix_ocb_decisions_run ON ocb_decisions(run_id, chapter_id)`,
   `CREATE INDEX IF NOT EXISTS ix_ocb_exports_run ON ocb_exports(run_id)`,
   `CREATE INDEX IF NOT EXISTS ix_ocb_commits_run ON ocb_commits(run_id, chapter_id)`,
@@ -203,7 +214,15 @@ export const AUTOPILOT_TABLES = [
 
 /** 曾用名/早期草案的列（老库上表已存在时补齐）。当前没有，保留接线以便后续演进。 */
 const COLUMN_PATCHES = [
-  // 例：{ table: 'ocb_runs', column: 'foo', ddl: "ALTER TABLE ocb_runs ADD COLUMN foo TEXT NOT NULL DEFAULT ''" },
+  // NS-016：幂等键绑定指纹（旧库上 ocb_runs 已存在时补齐）。
+  { table: 'ocb_runs', column: 'idempotency_fingerprint', ddl: "ALTER TABLE ocb_runs ADD COLUMN idempotency_fingerprint TEXT NOT NULL DEFAULT ''" },
+  // NS-014/015/042：在途尝试持久化（旧库上 ocb_usage 已存在时补齐）。
+  { table: 'ocb_usage', column: 'state', ddl: "ALTER TABLE ocb_usage ADD COLUMN state TEXT NOT NULL DEFAULT 'SETTLED'" },
+  { table: 'ocb_usage', column: 'reserved_cost_micros', ddl: 'ALTER TABLE ocb_usage ADD COLUMN reserved_cost_micros INTEGER' },
+  { table: 'ocb_usage', column: 'request_hash', ddl: "ALTER TABLE ocb_usage ADD COLUMN request_hash TEXT NOT NULL DEFAULT ''" },
+  { table: 'ocb_usage', column: 'settled_at', ddl: 'ALTER TABLE ocb_usage ADD COLUMN settled_at TEXT' },
+  { table: 'ocb_usage', column: 'price_period', ddl: "ALTER TABLE ocb_usage ADD COLUMN price_period TEXT NOT NULL DEFAULT ''" },
+  { table: 'ocb_usage', column: 'cost_raw_units', ddl: "ALTER TABLE ocb_usage ADD COLUMN cost_raw_units TEXT NOT NULL DEFAULT ''" },
 ];
 
 function hasTable(db, name) {
@@ -228,12 +247,18 @@ function tableColumns(db, table) {
  * @param {{ now?: ()=>string }} [opts]
  */
 export function ensureAutopilotSchema(db, opts = {}) {
-  for (const ddl of AUTOPILOT_TABLES) db.exec(ddl);
+  // 顺序不能动：先建表 → 再补列（旧库）→ 最后建索引。
+  // 依赖新列的索引若先于 COLUMN_PATCHES 执行，旧库重启会以 "no such column" 失败（NS-014/015 补列时实测）。
+  const isIndexDdl = (ddl) => /^\s*CREATE\s+(UNIQUE\s+)?INDEX\b/i.test(String(ddl));
+  const tableDdls = AUTOPILOT_TABLES.filter((ddl) => !isIndexDdl(ddl));
+  const indexDdls = AUTOPILOT_TABLES.filter(isIndexDdl);
+  for (const ddl of tableDdls) db.exec(ddl);
   for (const patch of COLUMN_PATCHES) {
     if (!hasTable(db, patch.table)) continue;
     if (tableColumns(db, patch.table).has(patch.column)) continue;
     db.exec(patch.ddl);
   }
+  for (const ddl of indexDdls) db.exec(ddl);
   return { ok: true, tables: AUTOPILOT_TABLES.length };
 }
 

@@ -67,17 +67,50 @@ async function buildFixture(db, chapters) {
   const workId = Number(db.prepare('SELECT id FROM works ORDER BY id DESC LIMIT 1').get().id);
   const insChapter = db.prepare('INSERT INTO chapters (work_id, title, content, position, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)');
   db.exec('BEGIN IMMEDIATE');
-  for (let i = 0; i < chapters; i += 1) {
-    // 用确定性文本：长度随章节增长，模拟真实长篇的规模差异
-    const body = `<p>第${i + 1}章 测试正文 `.concat('甲'.repeat(200 + (i % 50)), '</p>');
-    insChapter.run(workId, `第${i + 1}章`, body, i, now, now);
+  try {
+    for (let i = 0; i < chapters; i += 1) {
+      // 用确定性文本：长度随章节增长，模拟真实长篇的规模差异
+      const body = `<p>第${i + 1}章 测试正文 `.concat('甲'.repeat(200 + (i % 50)), '</p>');
+      insChapter.run(workId, `第${i + 1}章`, body, i, now, now);
+    }
+    db.exec('COMMIT');
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch { /* 事务可能已回滚 */ }
+    throw e;
   }
-  db.exec('COMMIT');
   return { workId, buildMs: ms(t0) };
 }
 
+// NS-046：db.js 是进程级单例，首次 import 时按当时的 NOVELSTUDIO_DATA_DIR 打开库。
+// 同一进程里连续跑多组基准（100 / 1000 章）若每组结束就 cleanup()，第二组会指向已删除的隔离目录；
+// 改为整个进程共用一个隔离夹具，所有使用者结束后（process exit）再关闭数据库并清理目录。
+let benchEnv = null;
+let benchDb = null;
+let benchExitHooked = false;
+
+function cleanupBenchEnv() {
+  try { benchDb?.close?.(); } catch { /* 数据库可能已关闭 */ }
+  benchDb = null;
+  if (benchEnv) {
+    try { benchEnv.cleanup(); } catch { /* 尽力清理 */ }
+    benchEnv = null;
+  }
+}
+
+async function acquireBenchEnv() {
+  if (!benchEnv || !fs.existsSync(benchEnv.dataDir)) benchEnv = makeIsolatedEnv({ label: 'nsdsh-bench-' });
+  benchEnv.install();
+  if (!benchExitHooked) {
+    benchExitHooked = true;
+    process.once('exit', cleanupBenchEnv);
+  }
+  const mod = await import('../../db.js');
+  benchDb = mod.db;
+  return benchEnv;
+}
+
 export async function benchmark({ chapters = 100, samples = 5 } = {}) {
-  const env = makeIsolatedEnv({ label: `nsdsh-bench-${chapters}-` }).install();
+  const env = await acquireBenchEnv();
   const tCold = process.hrtime.bigint();
   const { db } = await import('../../db.js');
   const importMs = ms(tCold);
@@ -147,7 +180,6 @@ export async function benchmark({ chapters = 100, samples = 5 } = {}) {
       '样本数较少（默认 5），用于量级判断而非精确基准',
     ],
   };
-  try { env.cleanup(); } catch { /* 尽力清理 */ }
   return out;
 }
 

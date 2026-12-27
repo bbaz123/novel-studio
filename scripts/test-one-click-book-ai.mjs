@@ -55,16 +55,29 @@ const {
 const { ensureAutopilotSchema } = await import('../ai/one-click-book/autopilot/schema.mjs')
 const { AutopilotStore, canTransition } = await import('../ai/one-click-book/autopilot/store.mjs')
 const {
-  normalizeWizardData, validateStep, buildConsent, estimateRun, selectExistingChapters, progressPercent, stepsForMode, stableStringify,
+  normalizeWizardData, normalizeAutomation, validateStep, buildConsent, estimateRun, selectExistingChapters, progressPercent, stepsForMode, stableStringify,
   budgetCapCny, budgetCapSource, budgetCapInfo, setBudgetCapCny, clampBudgetCapCny, BUDGET_CAP_SOURCE_LABEL, HARD_CAP_CNY,
   mergeChapterPlan, allocateChapterPlan, buildRunPlan, PLAN_BLOCK_SIZE, PLAN_MAX_BLOCKS_PER_REQUEST,
 } = await import('../ai/one-click-book/autopilot/wizard.mjs')
-const { AutopilotEngine, evaluateChapterQuality, extractJson, resolveTargetWords, stripLeadingChapterTitle, duplicationOverlap, evaluateTemplateTics, buildBlueprintPrompt, buildProsePrompt, buildReviewPrompt, buildProposalPrompt, buildRepairPrompt, styleOnlyBlocking, parseProposalOutput, normalizeContinuityGate, stateProposalEventCap, validateBlueprintScope, BLUEPRINT_BEATS_MAX, STATE_PROPOSAL_MAX_EVENTS, STATE_PROPOSAL_MAX_EVENTS_CAP, STATE_PROPOSAL_MAX_MEMORY_CHARS, STATE_PROPOSAL_MAX_SUMMARY_CHARS, STATE_PROPOSAL_MAX_NOTE_CHARS, ADVISORY_FIXABLE_CODES, classifyGateIssues, REPAIR_TEXT_MAX_CHARS } = await import('../ai/one-click-book/autopilot/engine.mjs')
-const { dshRepairFingerprint, buildDshProseRepairPrompt, buildGenreBoundaryRepairInstruction } = await import('../ai/one-click-book/autopilot/runtime-fix.mjs')
+const { AutopilotEngine, evaluateChapterQuality, extractJson, resolveTargetWords, stripLeadingChapterTitle, duplicationOverlap, evaluateTemplateTics, buildBlueprintPrompt, buildProsePrompt, buildReviewPrompt, buildProposalPrompt, buildRepairPrompt, styleOnlyBlocking, parseProposalOutput, normalizeContinuityGate, stateProposalEventCap, validateBlueprintScope, BLUEPRINT_BEATS_MAX, STATE_PROPOSAL_MAX_EVENTS, STATE_PROPOSAL_MAX_EVENTS_CAP, STATE_PROPOSAL_MAX_MEMORY_CHARS, STATE_PROPOSAL_MAX_SUMMARY_CHARS, STATE_PROPOSAL_MAX_NOTE_CHARS, ADVISORY_FIXABLE_CODES, FIXABLE_BLOCKING_CODES, classifyGateIssues, REPAIR_TEXT_MAX_CHARS, SEMANTIC_REVIEW_MAJOR, verifiedSemanticMajorFindings, promoteVerifiedFactualReviewFindings, scanAdvisoryIssues, OBSERVATION_ADVISORY_CODES, OCB_REVIEW_CAPABILITY_MAP, OCB_SCAN_ABILITIES, ocbIssueDisposition, unregisteredMinorIssueCodes, reviewPolicyChecklist, ocbCapabilityForScanRule, ocbCapabilityForNarrativeDiagnostic, writingConstraintCatalog, writingConstraintBlock, missingConstraintDeliveries, parseReviewFindings, COMMIT_MIN_CHARS, MIN_PARAGRAPHS, SHORT_RATIO, OVERSHOOT_RATIO, TARGET_MIN_RATIO, TARGET_MAX_RATIO, DIALOGUE_TARGET_RATIO, DIALOGUE_ADVISORY_RATIO, DIALOGUE_BLOCK_RATIO, TIC_TARGET_COUNT, TIC_ADVISORY_COUNT, TIC_BLOCK_COUNT } = await import('../ai/one-click-book/autopilot/engine.mjs')
+const ReviewContract = await import('../ai/editing/review-contract.mjs')
+const { dshRepairFingerprint, repairProblemFingerprint, buildDshProseRepairPrompt, buildGenreBoundaryRepairInstruction } = await import('../ai/one-click-book/autopilot/runtime-fix.mjs')
+// P0-2：共享文本 lint（META_NARRATION / SELF_CONTRADICTION）与确定性扫描器（object-placement 握持来源）。
+const OcbTextLint = await import('../ai/editing/ocb-text-lint.mjs')
+const { scanEditing } = await import('../ai/editing/scan.mjs')
+// 事实账本（P0-1/Phase 2）：engine 只消费 M3 的纯函数；测试用同一模块构造夹具与断言格式。
+const FactLedger = await import('../ai/one-click-book/autopilot/fact-ledger.mjs')
+// P2-1 判据单源化：跨源断言要直接对照 policy / rules / ai-flavor / narrative-scan 的原始判据。
+const { ABILITIES } = await import('../ai/editing/rules.mjs')
+const { WRITING_RULES, OCB_REVIEW_POLICY_ANCHORS } = await import('../ai/writing/policy.mjs')
+const { SEMANTIC_CHECKS } = await import('../ai/editing/ai-flavor.mjs')
+const { DIAGNOSTICS: NARRATIVE_DIAGNOSTICS } = await import('../ai/editing/narrative-scan.mjs')
 const { renderPlanScopedOutline } = await import('../ai/context/assembler.mjs')
 const { runPreflight } = await import('../ai/one-click-book/autopilot/preflight.mjs')
 // PDF 导出的等待上限与快速失败路径（不依赖本机 Edge 真的能渲染）。
-const { pdfRenderTimeoutMs, renderPdf, buildPrintHtml } = await import('../ai/one-click-book/export/pdf.mjs')
+const { pdfRenderTimeoutMs, renderPdf, buildPrintHtml, isPdfUnavailableError, cleanupStaleEdgeProfiles } = await import('../ai/one-click-book/export/pdf.mjs')
+// 导出总入口：验证 PDF 不可用/失败时降级为 unsupported，不拖垮 docx/epub。
+const { exportAllFormats } = await import('../ai/one-click-book/export/index.mjs')
 // anti-drift：必达条目 / 原子提交 / 严格判据 / 契约发生性。全部是纯函数，这里按真实调用契约测。
 const { buildMandatoryItems, buildMandatoryBlock, verifyMandatoryDelivery, preflightMandatory } = await import('../ai/context/mandatory.mjs')
 const { commitChapterAtomically, commitDigest } = await import('../ai/one-click-book/autopilot/commit.mjs')
@@ -798,7 +811,8 @@ function makeFakeDeps({ prose = () => SAFE_PROSE, failProseAt = 0, budget = 2_00
       if (prompt.includes('结构编辑')) {
         // P4：允许测试注入"第 N 次蓝图返回什么"，用来验证越界拦截与只重生 1 次。
         state.blueprintCalls += 1
-        const injected = typeof blueprint === 'function' ? blueprint(state.blueprintCalls) : blueprint
+        // P0-2：回调第二参传 chapterId，供多章测试按章注入不同蓝图（同章重试仍拿同一种）。
+        const injected = typeof blueprint === 'function' ? blueprint(state.blueprintCalls, chapterId) : blueprint
         const body = injected || { goal: '进入旧站台', beats: ['压票', '听轨', '进门'], must_include: ['车票'], hook: '登记簿', target_words: 900 }
         return { text: JSON.stringify(body), usage: state.usage, finish_reason: 'stop', model: 'deepseek-flash', channel: 'direct', provider: 'fake' }
       }
@@ -1201,7 +1215,53 @@ await checkAsync('B10c listRecentEvents 返回最新 N 条（升序）：续传�
   return '最新 50 条 = 211..260，listEvents 旧语义不变'
 })
 
-await checkAsync('B11 开启每章审稿：提交后产生 AI_REVIEW 步骤，且审稿失败不阻断提交', async () => {
+await checkAsync('B10d 正文 delta 事件节流（throttleDelta:true）：60 个分片只落少量 delta，收尾字数准确', async () => {
+  const db = freshDb()
+  const store = new AutopilotStore(db)
+  const { state, deps } = makeFakeDeps()
+  deps.priceTable = () => store.getPriceTable()
+  const baseCallModel = deps.callModel
+  let now = 10_000
+  const clock = () => now
+  deps.callModel = async (args) => {
+    if (args.stage === 'PROSE_GENERATION') {
+      let acc = ''
+      for (let i = 0; i < 60; i += 1) {
+        acc += '正'
+        now += 20
+        if (typeof args.onDelta === 'function') args.onDelta('正', acc)
+      }
+      return { text: acc, usage: state.usage, finish_reason: 'stop', model: 'deepseek-flash', channel: 'direct', provider: 'fake' }
+    }
+    return baseCallModel(args)
+  }
+  const engine = new AutopilotEngine({ store, deps, clock })
+  const run = await makeRun({ db, store, chapters: 1 })
+  engine.start(run.run_id)
+  await engine.wait(run.run_id)
+  assertEqual(store.getRun(run.run_id).status, 'EXPORT_READY', '应完成')
+  const deltas = store.listEvents(run.run_id).filter((e) => e.type === 'delta')
+  assert(deltas.length >= 2 && deltas.length <= 4, `60 个分片/1200ms 应被节流到少量 delta（实际 ${deltas.length}）`)
+  const last = deltas[deltas.length - 1]
+  assertEqual(Number(last.payload?.chars_generated), 60, '最后一条 delta 的字数应是最终正文 60 字')
+  return `delta ${deltas.length} 条（未节流会是 60 条），收尾字数 60`
+})
+
+// ── P0-2（C3 方案 B）AI_REVIEW 前移到 COMMIT 之前：B11 契约显式更新（不是弱化）──
+// 旧契约：AI_REVIEW 在 COMMIT 之后运行、永远非阻断。
+// 新契约：
+//   ① 开启 review_enabled 时 AI_REVIEW 在 COMMIT **之前**产生（本用例按事件序断言）；
+//   ② minor 意见、逐字校验不通过的 major、调用失败/输出无法解析仍**不阻断**（保留旧契约的安全侧）；
+//   ③ 逐字校验通过的 major → SEMANTIC_REVIEW_MAJOR 进现有阻断修复循环（修复/复验/回滚/计数见 B11b–B11e）。
+const reviewResponse = (findings = [], { verdict = null, severity = null, summary = '复核结论' } = {}) => JSON.stringify({
+  verdict: verdict || (findings.length ? 'issues' : 'pass'),
+  severity: severity || (findings.some((f) => f.severity === 'major') ? 'major' : (findings.length ? 'minor' : 'none')),
+  summary,
+  findings,
+})
+const fakeUsage = { prompt_tokens: 120, completion_tokens: 60, reasoning_tokens: 20, prompt_cache_hit_tokens: 20, prompt_cache_miss_tokens: 100, total_tokens: 180 }
+
+await checkAsync('B11 开启每章审稿（P0-2 新契约）：提交前产生 AI_REVIEW 步骤；minor 意见与审稿失败均不阻断提交', async () => {
   const db = freshDb()
   const store = new AutopilotStore(db)
   const { state, deps } = makeFakeDeps()
@@ -1211,7 +1271,7 @@ await checkAsync('B11 开启每章审稿：提交后产生 AI_REVIEW 步骤，�
   engine.start(run.run_id)
   await engine.wait(run.run_id)
   const done = store.getRun(run.run_id)
-  assertEqual(done.status, 'EXPORT_READY', `审稿不得阻断（实际 ${done.status}：${done.failure_code || ''}）`)
+  assertEqual(done.status, 'EXPORT_READY', `minor 审稿意见不得阻断（实际 ${done.status}：${done.failure_code || ''}）`)
   const reviews = store.listSteps(run.run_id).filter((s) => s.step === 'AI_REVIEW')
   assertEqual(reviews.length, 2, '每章一条审稿记录')
   assert(reviews.every((r) => r.status === 'DONE'), '审稿步骤必须 DONE')
@@ -1219,7 +1279,18 @@ await checkAsync('B11 开启每章审稿：提交后产生 AI_REVIEW 步骤，�
   assertEqual(detail.verdict, 'issues', 'verdict 落库')
   assert(Array.isArray(detail.findings) && detail.findings.length >= 1, 'findings 落库')
   assert(detail.findings[0].quote, 'findings 必须带原文引证')
+  assertEqual(detail.findings[0].verified, true, '逐字命中正文的引文标 verified=true')
+  assertEqual(detail.findings[0].severity, 'minor', '该夹具是 minor 意见')
   assertEqual(state.calls.filter((c) => c.stage === 'AI_REVIEW').length, 2, '审稿调用计入账本')
+  // 新契约①：AI_REVIEW 先于 COMMIT（事件流顺序：AI_REVIEW stage 事件在 chapter_committed 之前）。
+  const events = store.listEvents(run.run_id)
+  const firstReviewSeq = Math.min(...events.filter((e) => e.stage === 'AI_REVIEW').map((e) => e.seq))
+  const firstCommitSeq = Math.min(...events.filter((e) => e.type === 'chapter_committed').map((e) => e.seq))
+  assert(firstReviewSeq > 0 && firstCommitSeq > 0 && firstReviewSeq < firstCommitSeq,
+    `AI_REVIEW 必须在 COMMIT 之前产生（review seq=${firstReviewSeq} / commit seq=${firstCommitSeq}）`)
+  // minor 意见不得映射为阻断/修复。
+  assertEqual(store.getStep(run.run_id, 1, 'PROSE_GENERATION').detail.repairs_used, 0, 'minor 审稿意见不得触发修复')
+  assertEqual(store.getStep(run.run_id, 1, 'COMMIT').detail.auto_fix.attempts, 0, 'minor 审稿意见不得消耗修复次数')
 
   // 审稿失败：模型抛错也必须照常提交（非阻断），并留 FAILED 步骤而不是静默丢弃。
   const db2 = freshDb()
@@ -1241,7 +1312,255 @@ await checkAsync('B11 开启每章审稿：提交后产生 AI_REVIEW 步骤，�
   const failedReviews = store2.listSteps(run2.run_id).filter((s) => s.step === 'AI_REVIEW')
   assertEqual(failedReviews.length, 1, '失败也要留一条审稿步骤')
   assertEqual(failedReviews[0].status, 'FAILED', '失败状态如实记录')
-  return `2 章审稿落库；审稿异常时仍 EXPORT_READY 且留 FAILED 记录`
+  assert(store2.listSteps(run2.run_id).some((s) => s.step === 'COMMIT' && s.status === 'DONE'), '审稿失败仍照常提交正文')
+  return `2 章提交前审稿落库（事件序 AI_REVIEW<chapter_committed）；minor 不修复；审稿异常仍 EXPORT_READY + FAILED 记录`
+})
+
+await checkAsync('B11b 语义复核 major（逐字引文命中）→ SEMANTIC_REVIEW_MAJOR 进阻断修复 → 复验复核通过后提交', async () => {
+  const REPAIRED = SAFE_PROSE.replace('他走进去时没有回头。', '他抬脚跨过门槛，没有回头。')
+  let reviewCalls = 0
+  const r = await t3Setup({
+    prose: SAFE_PROSE,
+    flags: { review_enabled: true },
+    modelHandler: async (args) => {
+      if (args.stage === 'AI_REVIEW') {
+        reviewCalls += 1
+        if (reviewCalls === 1) {
+          return {
+            text: reviewResponse([{
+              quote: '他走进去时没有回头。', issue: '章界承接：开头动作与上一章末尾状态相抵',
+              impact: '读者会以为人物状态前后矛盾', severity: 'major',
+            }]),
+            usage: fakeUsage, finish_reason: 'stop', model: 'deepseek-flash', channel: 'direct', provider: 'fake',
+          }
+        }
+        return { text: reviewResponse([]), usage: fakeUsage, finish_reason: 'stop', model: 'deepseek-flash', channel: 'direct', provider: 'fake' }
+      }
+      if (args.stage === 'REPAIRING') {
+        return { text: REPAIRED, usage: fakeUsage, finish_reason: 'stop', model: 'deepseek-flash', channel: 'direct', provider: 'fake' }
+      }
+      return undefined
+    },
+  })
+  assertEqual(r.final.status, 'EXPORT_READY', `语义复核修复后应完成（实际 ${r.final.status}:${r.final.failure_code || ''}）`)
+  assertEqual(r.state.committed.length, 1, '正文提交')
+  assertEqual(r.state.committed[0].chars, REPAIRED.length, '提交的是语义修复后的正文')
+  assertEqual(reviewCalls, 2, '语义复核：首检 major + 修复后复检 = 2 次调用')
+  assertEqual(r.seen.modelCalls.filter((c) => c.stage === 'AI_REVIEW').length, 2, '复审调用计入 seen')
+  const repairCalls = r.seen.modelCalls.filter((c) => c.stage === 'REPAIRING')
+  assertEqual(repairCalls.length, 1, '语义 major 走 1 次阻断修复')
+  const repairPrompt = repairCalls[0].prompt
+  assert(repairPrompt.includes('[major] SEMANTIC_REVIEW_MAJOR'), '修复问题清单必须带 SEMANTIC_REVIEW_MAJOR')
+  assert(repairPrompt.includes('语义复核阻断项'), '修复提示词必须带语义复核定向指令')
+  assert(repairPrompt.includes('他走进去时没有回头。'), '修复提示词必须带逐字引文')
+  // 修复提示词补传 contextText（P0-2 第 6 项）：上下文标记出现在修复提示词里。
+  assert(repairPrompt.includes('【本章上下文（供核对设定与前文事实；可能截断）】'), '修复提示词必须带 contextText 区块')
+  const proseStep = r.store.getStep(r.run.run_id, 1, 'PROSE_GENERATION')
+  assertEqual(proseStep.detail.repairs_used, 1, 'repairs_used=1（共享阻断修复预算）')
+  const decisions = r.store.listDecisions(r.run.run_id).map((d) => d.decision)
+  assert(decisions.includes('AI_REVIEW_BLOCKING_FINDINGS'), '必须记 AI_REVIEW_BLOCKING_FINDINGS 决策')
+  assert(decisions.includes('QUALITY_REPAIR_REQUESTED'), '必须走现有阻断修复循环（QUALITY_REPAIR_REQUESTED）')
+  const commit = r.store.getStep(r.run.run_id, 1, 'COMMIT')
+  assertEqual(commit.detail.auto_fix.attempts, 1, 'auto_fix.attempts=1')
+  assert(commit.detail.auto_fix.resolved_codes.includes(SEMANTIC_REVIEW_MAJOR), `resolved_codes 必须含 SEMANTIC_REVIEW_MAJOR（实际 ${commit.detail.auto_fix.resolved_codes}）`)
+  assertEqual(commit.detail.quality_exception, '', '语义 major 不属于风格例外')
+  const reviewStep = r.store.getStep(r.run.run_id, 1, 'AI_REVIEW')
+  assertEqual(reviewStep.status, 'DONE', 'AI_REVIEW 最终 DONE')
+  assertEqual(reviewStep.detail.verdict, 'pass', '修复后复检 verdict=pass')
+  assertEqual(reviewStep.input_hash, sha256(REPAIRED), 'AI_REVIEW 输入哈希绑定最终正文')
+  return '逐字校验通过的 major → SEMANTIC_REVIEW_MAJOR → 阻断修复 1 次 → 复检 pass → 提交；resolved_codes/repairs_used 齐备'
+})
+
+await checkAsync('B11f 语义复核把事实矛盾误标 minor → 宿主按硬事实信号升级 major 并触发阻断修复', async () => {
+  const CONTRADICTORY = SAFE_PROSE.replace('他走进去时没有回头。', '柜台后面那座老座钟敲了六下。五点四十一分。他走进去时没有回头。')
+  let reviewCalls = 0
+  const r = await t3Setup({
+    prose: CONTRADICTORY,
+    flags: { review_enabled: true },
+    modelHandler: async (args) => {
+      if (args.stage === 'AI_REVIEW') {
+        reviewCalls += 1
+        if (reviewCalls === 1) {
+          return {
+            text: reviewResponse([{
+              quote: '柜台后面那座老座钟敲了六下。五点四十一分',
+              issue: '座钟敲六下与五点四十一分自相矛盾：敲六下通常指六点整',
+              impact: '读者会发现时间线前后对不上', severity: 'minor',
+            }]),
+            usage: fakeUsage, finish_reason: 'stop', model: 'deepseek-flash', channel: 'direct', provider: 'fake',
+          }
+        }
+        return { text: reviewResponse([]), usage: fakeUsage, finish_reason: 'stop', model: 'deepseek-flash', channel: 'direct', provider: 'fake' }
+      }
+      if (args.stage === 'REPAIRING') {
+        return { text: SAFE_PROSE, usage: fakeUsage, finish_reason: 'stop', model: 'deepseek-flash', channel: 'direct', provider: 'fake' }
+      }
+      return undefined
+    },
+  })
+  assertEqual(r.final.status, 'EXPORT_READY', `误标 minor 的事实矛盾修复后应完成（实际 ${r.final.status}:${r.final.failure_code || ''}）`)
+  assertEqual(r.state.committed[0].chars, SAFE_PROSE.length, '提交的应是去掉时间矛盾的修复稿')
+  assertEqual(r.seen.modelCalls.filter((c) => c.stage === 'REPAIRING').length, 1, '误标 minor 的事实矛盾必须走 1 次阻断修复')
+  const repairPrompt = r.seen.modelCalls.find((c) => c.stage === 'REPAIRING').prompt
+  assert(repairPrompt.includes('SEMANTIC_REVIEW_MAJOR'), '修复提示词必须带升级后的 SEMANTIC_REVIEW_MAJOR')
+  assert(r.store.listDecisions(r.run.run_id).some((d) => d.decision === 'AI_REVIEW_BLOCKING_FINDINGS'), '必须记 AI_REVIEW_BLOCKING_FINDINGS')
+  const promoted = promoteVerifiedFactualReviewFindings(CONTRADICTORY, [{
+    quote: '柜台后面那座老座钟敲了六下。五点四十一分', issue: '时间自相矛盾', impact: '时间线对不上', severity: 'minor', verified: true,
+  }])
+  assertEqual(promoted[0].severity, 'major', '纯函数应升级逐字命中且含硬事实信号的 minor')
+  assertEqual(promoted[0].fact_conflict_promoted, true, '升级须留可审计标记')
+  assertEqual(promoted[0].severity_original, 'minor', '保留原始 severity 以便追溯')
+  const styleOnly = promoteVerifiedFactualReviewFindings(CONTRADICTORY, [{
+    quote: '柜台后面那座老座钟敲了六下。五点四十一分', verified: true, severity: 'minor',
+    issue: '同一短句内自相矛盾：十一点四十七分距离零点应为十三分钟，但句末又重复确认，属自相矛盾式赘述',
+    impact: '换算关系让读者需要回算，信息密度被稀释',
+  }])
+  assertEqual(styleOnly[0].severity, 'minor', '明确属于赘述/换算的风格意见不得升级 major')
+  const demoted = promoteVerifiedFactualReviewFindings(CONTRADICTORY, [{
+    quote: '柜台后面那座老座钟敲了六下。五点四十一分', verified: true,
+    severity: 'major', severity_original: 'minor', fact_conflict_promoted: true,
+    issue: '同一短句内自相矛盾：换算关系让读者需要回算，属赘述', impact: '信息密度被稀释',
+  }])
+  assertEqual(demoted[0].severity, 'minor', '旧轮次误升级的条目必须能按新规则回落，避免重试死循环')
+  assertEqual(demoted[0].fact_conflict_demoted, true, '回落须留可审计标记')
+  return '模型误标 minor → 宿主升级 major → 阻断修复 1 次 → 复检通过；赘述/换算不升级且旧升级可回落'
+})
+
+await checkAsync('B11g 严重度校准固定评估集：已遇到的漏升级/误升级样本全部按预期归类（宿主硬事实升级 + 风格排除 + 旧升级可回落）', async () => {
+  const TEXT = SAFE_PROSE + '柜台后面那座老座钟敲了六下。五点四十一分。送修人那栏空着，送修人姓名被潮气泡得洇开半边。离零点还差十三分钟。'
+  const LEAN_MAJOR = [
+    { name: '漏升级-座钟时间', quote: '柜台后面那座老座钟敲了六下。五点四十一分', issue: '座钟敲六下与五点四十一分自相矛盾', impact: '时间线对不上', severity: 'minor' },
+    { name: '漏升级-送修人栏状态', quote: '送修人那栏空着', issue: '与上一章送修人姓名被潮气泡开半边相矛盾', impact: '前后章事实对不上', severity: 'minor' },
+    { name: '漏升级-动作重演', quote: '他走进去时没有回头。', issue: '重复了上一章的动作场景', impact: '读者会觉得重演', severity: 'minor' },
+    { name: '漏升级-物件互斥', quote: '送修人那栏空着', issue: '同一物件状态在章内自相矛盾', impact: '前后互斥', severity: 'minor' },
+  ]
+  const KEEP_MINOR = [
+    { name: '误升级-正确换算', quote: '离零点还差十三分钟。', issue: '十一点四十七分与离零点还差十三分钟自相矛盾', impact: '同一事实的两次表述，属换算/赘述', severity: 'minor' },
+    { name: '风格-信息密度', quote: '他走进去时没有回头。', issue: '复述前句导致信息密度被稀释', impact: '节奏偏慢', severity: 'minor' },
+    { name: '无硬信号', quote: '他走进去时没有回头。', issue: '章末靠微小动作收束', impact: '追读拉力弱', severity: 'minor' },
+    { name: '未逐字命中', quote: '正文里根本不存在的句子', issue: '前后矛盾', impact: '对不上', severity: 'minor' },
+  ]
+  for (const sample of LEAN_MAJOR) {
+    const out = promoteVerifiedFactualReviewFindings(TEXT, [{ ...sample, verified: true }])
+    assertEqual(out[0].severity, 'major', `${sample.name}：应升级 major`)
+    assertEqual(out[0].fact_conflict_promoted, true, `${sample.name}：留下升级审计标记`)
+    assertEqual(out[0].severity_original, 'minor', `${sample.name}：保留原始 severity`)
+  }
+  for (const sample of KEEP_MINOR) {
+    const out = promoteVerifiedFactualReviewFindings(TEXT, [{ ...sample, verified: true }])
+    assertEqual(out[0].severity, 'minor', `${sample.name}：不得升级 major`)
+    assert(out[0].fact_conflict_promoted !== true, `${sample.name}：不得标 promoted`)
+  }
+  // 模型自己判的 major 原样尊重（不被重算）
+  const ownMajor = promoteVerifiedFactualReviewFindings(TEXT, [{ quote: '他走进去时没有回头。', issue: '语气偏弱', impact: '无', severity: 'major', verified: true }])
+  assertEqual(ownMajor[0].severity, 'major', '模型自判 major 保留')
+  // 旧轮次误升级条目按新规则回落
+  const legacy = promoteVerifiedFactualReviewFindings(TEXT, [{
+    quote: '离零点还差十三分钟。', verified: true, severity: 'major', severity_original: 'minor', fact_conflict_promoted: true,
+    issue: '与十一点四十七分自相矛盾，属换算赘述', impact: '信息密度被稀释',
+  }])
+  assertEqual(legacy[0].severity, 'minor', '旧误升级条目回落 minor')
+  assertEqual(legacy[0].fact_conflict_demoted, true, '回落留审计标记')
+  // 宿主升级表与提示词要求同向：复核提示词明确要求事实冲突标 major
+  const reviewPrompt = buildReviewPrompt({
+    text: TEXT, chapter: { index: 1, title: '第1章', target_words: 600 }, blueprint: null,
+  })
+  assert(/事实(?:冲)?突|矛盾/.test(reviewPrompt) && reviewPrompt.includes('major'), '复核提示词仍要求事实冲突标 major')
+  return `固定评估集：${LEAN_MAJOR.length} 条漏升级样本全部升 major，${KEEP_MINOR.length} 条误升级/风格样本全部保持 minor，自判 major 与旧升级回落正确`
+})
+
+await checkAsync('B11c 语义复核 major 引文不逐字命中正文 → 不得阻断、不得触发修复', async () => {
+  const r = await t3Setup({
+    prose: SAFE_PROSE,
+    flags: { review_enabled: true },
+    modelHandler: async (args) => {
+      if (args.stage === 'AI_REVIEW') {
+        return {
+          text: reviewResponse([{ quote: '这句引文在正文里根本找不到', issue: '编造引文', impact: 'x', severity: 'major' }]),
+          usage: fakeUsage, finish_reason: 'stop', model: 'deepseek-flash', channel: 'direct', provider: 'fake',
+        }
+      }
+      return undefined
+    },
+  })
+  assertEqual(r.final.status, 'EXPORT_READY', `引文不命中不得阻断（实际 ${r.final.status}:${r.final.failure_code || ''}）`)
+  assertEqual(r.seen.modelCalls.filter((c) => c.stage === 'REPAIRING').length, 0, '引文不命中不得发起修复')
+  const reviewStep = r.store.getStep(r.run.run_id, 1, 'AI_REVIEW')
+  assertEqual(reviewStep.status, 'DONE', 'AI_REVIEW 仍记录')
+  assertEqual(reviewStep.detail.findings[0].verified, false, 'findings[0].verified=false')
+  assertEqual(reviewStep.detail.major_count, 0, 'major_count=0（逐字校验未通过）')
+  const commit = r.store.getStep(r.run.run_id, 1, 'COMMIT')
+  assertEqual(commit.detail.auto_fix.attempts, 0, 'auto_fix.attempts=0')
+  assert(!r.store.listDecisions(r.run.run_id).some((d) => d.decision === 'AI_REVIEW_BLOCKING_FINDINGS'), '不得记 AI_REVIEW_BLOCKING_FINDINGS')
+  return 'major 但引文不逐字命中：review 落库 verified=false，不阻断、不修复'
+})
+
+await checkAsync('B11d 语义复核 major 修复达上限仍存在 → BLOCKED QUALITY_GATE_FAILED（correctness 不走风格例外）', async () => {
+  const majorFinding = [{ quote: '他走进去时没有回头。', issue: '章界承接矛盾', impact: 'x', severity: 'major' }]
+  const r = await t3Setup({
+    prose: SAFE_PROSE,
+    flags: { review_enabled: true, max_repairs_per_chapter: 1 },
+    modelHandler: async (args) => {
+      if (args.stage === 'AI_REVIEW') {
+        return { text: reviewResponse(majorFinding), usage: fakeUsage, finish_reason: 'stop', model: 'deepseek-flash', channel: 'direct', provider: 'fake' }
+      }
+      if (args.stage === 'REPAIRING') {
+        // 修复稿不变（同一正文）：复检复用同一哈希的复核结果 → 仍 major。
+        return { text: SAFE_PROSE, usage: fakeUsage, finish_reason: 'stop', model: 'deepseek-flash', channel: 'direct', provider: 'fake' }
+      }
+      return undefined
+    },
+  })
+  assertEqual(r.final.status, 'BLOCKED', `语义 major 修不掉必须 BLOCKED（实际 ${r.final.status}）`)
+  assertEqual(r.final.failure_code, 'QUALITY_GATE_FAILED', `失败码（实际 ${r.final.failure_code}）`)
+  assertEqual(r.state.committed.length, 0, '不得提交')
+  assertEqual(r.seen.modelCalls.filter((c) => c.stage === 'REPAIRING').length, 1, '修复上限 1：只修 1 次')
+  const decisions = r.store.listDecisions(r.run.run_id).map((d) => d.decision)
+  assert(!decisions.includes('COMMIT_WITH_STYLE_EXCEPTION'), 'correctness 类不得走风格例外提交')
+  assert(decisions.includes('AI_REVIEW_BLOCKING_FINDINGS'), '留 AI_REVIEW_BLOCKING_FINDINGS')
+  const proseStep = r.store.getStep(r.run.run_id, 1, 'PROSE_GENERATION')
+  assertEqual(proseStep.detail.repairs_used, 1, 'repairs_used=1')
+  return 'major 复用同一哈希复核结果仍失败 → 达上限 BLOCKED QUALITY_GATE_FAILED，0 提交、无风格例外'
+})
+
+await checkAsync('B11e 断点恢复：AI_REVIEW 已完成且正文哈希一致 → 复用复核结果不重复计费，仍进阻断修复', async () => {
+  const REPAIRED = SAFE_PROSE.replace('他走进去时没有回头。', '他抬脚跨过门槛，没有回头。')
+  let reviewModelCalls = 0
+  const r = await t3Setup({
+    prose: SAFE_PROSE,
+    flags: { review_enabled: true },
+    beforeStart: (store, run) => {
+      // 模拟"复审已 DONE、但 COMMIT 之前崩溃"的断点现场：输入哈希 = 当前正文哈希。
+      store.beginStep({ runId: run.run_id, chapterId: 1, step: 'AI_REVIEW', inputHash: sha256(SAFE_PROSE) })
+      store.finishStep({
+        runId: run.run_id, chapterId: 1, step: 'AI_REVIEW', status: 'DONE', outputHash: 'seed-output',
+        detail: {
+          verdict: 'issues', severity: 'major', summary: '断点前的复核结论',
+          findings: [{ quote: '他走进去时没有回头。', issue: '章界承接矛盾', impact: 'x', severity: 'major', verified: true }],
+          call_id: 'seed-call', review_id: null,
+        },
+      })
+    },
+    modelHandler: async (args) => {
+      if (args.stage === 'AI_REVIEW') {
+        reviewModelCalls += 1
+        return { text: reviewResponse([]), usage: fakeUsage, finish_reason: 'stop', model: 'deepseek-flash', channel: 'direct', provider: 'fake' }
+      }
+      if (args.stage === 'REPAIRING') {
+        return { text: REPAIRED, usage: fakeUsage, finish_reason: 'stop', model: 'deepseek-flash', channel: 'direct', provider: 'fake' }
+      }
+      return undefined
+    },
+  })
+  assertEqual(r.final.status, 'EXPORT_READY', `断点恢复后应完成（实际 ${r.final.status}:${r.final.failure_code || ''}）`)
+  assertEqual(r.state.committed[0].chars, REPAIRED.length, '提交修复后的正文')
+  assertEqual(reviewModelCalls, 1, '复用已保存复核（0 次调用）+ 修复后复检 1 次 = 1 次 AI_REVIEW 模型调用')
+  assertEqual(r.seen.modelCalls.filter((c) => c.stage === 'AI_REVIEW').length, 1, 'AI_REVIEW 模型调用只在修复后发生一次')
+  assertEqual(r.seen.modelCalls.filter((c) => c.stage === 'REPAIRING').length, 1, '复用出来的 major 仍触发修复')
+  const reviewStep = r.store.getStep(r.run.run_id, 1, 'AI_REVIEW')
+  assertEqual(reviewStep.detail.verdict, 'pass', '修复后复检 verdict=pass')
+  assertEqual(reviewStep.input_hash, sha256(REPAIRED), '复检后 input_hash 更新为修复后正文哈希')
+  return '断点复用 AI_REVIEW：同哈希不重复调用，复用 major 进修复，修复后复检 pass'
 })
 
 await checkAsync('B12 修复达上限只剩风格类问题 → 带例外提交（不再阻塞整轮）', async () => {
@@ -1371,7 +1690,6 @@ await checkAsync('D2 状态提案：非法 JSON / 截断 / 换协议 → 停下�
     '{"events":[{}],"memory":""}',                 // 空对象
     '{"events":[{"summary":""}],"memory":""}',     // 空 summary
     '{"events":[{"summary":123}],"memory":""}',    // summary 类型错
-    '{"events":[{"kind":"bad","summary":"x"}],"memory":""}', // 未知 kind
     '{"events":[{"summary":"x","foreshadow_status":"done"}],"memory":""}', // 非法伏笔状态
   ]
   for (const payload of bad) {
@@ -1391,6 +1709,18 @@ await checkAsync('D2 状态提案：非法 JSON / 截断 / 换协议 → 停下�
     assertEqual(after.status, 'BLOCKED', `非法提案必须 BLOCKED（输入 ${payload}，实际 ${after.status}）`)
     assertEqual(after.failure_code, 'STATE_PROPOSAL_INVALID', `失败码应为 STATE_PROPOSAL_INVALID（实际 ${after.failure_code}）`)
     assertEqual(state.committed.length, 0, '提案非法时不得提交正文（状态与正文同进退）')
+  }
+  // 未知 kind（模型噪声，如 "foreach"）不是事实内容非法：归一为 event，原样回报被修正的条目。
+  {
+    const normalized = parseProposalOutput(JSON.stringify({
+      events: [{ kind: 'foreach', summary: 'x' }, { summary: 'y' }], memory: '',
+    }), { maxEvents: 10 })
+    assertEqual(normalized.events.length, 2, '未知 kind 不丢条目')
+    assertEqual(normalized.events[0].kind, 'event', '未知 kind 归一为 event')
+    assertEqual(normalized.events[0].summary, 'x', 'summary 原样保留')
+    assertEqual(normalized.events[1].kind, undefined, '缺省 kind 不被改写')
+    assertEqual(JSON.stringify(normalized.kind_fixes), JSON.stringify([{ index: 0, kind: 'foreach' }]),
+      `kind_fixes 必须如实列出条目与原始 kind（实际 ${JSON.stringify(normalized.kind_fixes)}）`)
   }
   // 超过本章额度（600 字 → 10 条）：不静默裁剪成 10 条，而是停下（多出来的状态不能无声消失）。
   {
@@ -2103,6 +2433,106 @@ check('E2 PDF 打印失败时快速返回（不再卡满 120 秒），且不留�
   return `假 Edge 提前退出：${error.code}，${elapsed}ms，无空文件/HTML/profile 残留；假 Edge 建 profile 后失败也被清理`
 })
 
+check('E2c PDF 渲染锁与陈旧 profile 清理：活跃锁 → 降级不调用浏览器；陈旧锁可回收；渲染结束锁释放；陈旧 profile 被清理', () => {
+  const dir = path.join(TMP_ROOT, 'pdf-lock')
+  fs.mkdirSync(dir, { recursive: true })
+  const lockDir = path.join(dir, '.pdf-render.lock')
+  fs.mkdirSync(lockDir, { recursive: true })
+  const prevEdge = process.env.NOVELSTUDIO_EDGE_PATH
+  const fakeEdgeFile = path.join(TMP_ROOT, 'fake-edge-lock.txt')
+  fs.writeFileSync(fakeEdgeFile, 'fake edge')
+  process.env.NOVELSTUDIO_EDGE_PATH = fakeEdgeFile
+  let spawnCalls = 0
+  const fakeSpawn = () => { spawnCalls += 1; return { status: 3, sig: null, error: null } }
+  let busyErr = null
+  try {
+    renderPdf({ html: buildPrintHtml({ title: 't', chapters: [{ title: '一章', text: '正文' }] }), workDir: dir, title: 't', spawn: fakeSpawn })
+  } catch (e) { busyErr = e }
+  assert(busyErr && busyErr.code === 'PDF_RENDER_FAILED', `活跃锁应抛 PDF_RENDER_FAILED（实际 ${busyErr && busyErr.code}）`)
+  assert(String(busyErr.message).includes('已有另一个 PDF 渲染进行中'), '锁冲突原因写明（可读）')
+  assert(isPdfUnavailableError(busyErr), '锁冲突属于可降级的 PDF 不可用错误')
+  assertEqual(spawnCalls, 0, '活跃锁存在时不得启动浏览器')
+  assert(fs.existsSync(lockDir), '活跃锁不得被他人释放')
+
+  // 陈旧锁（超 5 分钟）：回收并继续渲染（假浏览器退出→PDF_RENDER_FAILED），结束后锁释放
+  const old = new Date(Date.now() - 10 * 60 * 1000)
+  fs.utimesSync(lockDir, old, old)
+  let staleErr = null
+  try {
+    renderPdf({ html: buildPrintHtml({ title: 't', chapters: [{ title: '一章', text: '正文' }] }), workDir: dir, title: 't', spawn: fakeSpawn })
+  } catch (e) { staleErr = e }
+  assert(staleErr && staleErr.code === 'PDF_RENDER_FAILED' && !String(staleErr.message).includes('已有另一个 PDF 渲染进行中'),
+    `陈旧锁应被回收后继续渲染（实际 ${staleErr && staleErr.code}：${staleErr && staleErr.message}）`)
+  assertEqual(spawnCalls, 1, '陈旧锁回收后浏览器被调用 1 次')
+  assert(!fs.existsSync(lockDir), '渲染结束后锁必须释放')
+
+  // 陈旧 profile 清理：只删足够旧且带 ocb-edge-profile- 前缀的目录
+  const fakeTmp = path.join(TMP_ROOT, 'pdf-stale-tmp')
+  fs.mkdirSync(fakeTmp, { recursive: true })
+  const staleProfile = path.join(fakeTmp, 'ocb-edge-profile-stale')
+  const freshProfile = path.join(fakeTmp, 'ocb-edge-profile-fresh')
+  const otherDir = path.join(fakeTmp, 'ocb-edge-profile-other-old')
+  fs.mkdirSync(staleProfile); fs.mkdirSync(freshProfile); fs.mkdirSync(otherDir)
+  const oldTime = new Date(Date.now() - 60 * 60 * 1000)
+  fs.utimesSync(staleProfile, oldTime, oldTime)
+  fs.utimesSync(otherDir, oldTime, oldTime)
+  let removed = 0
+  try { removed = cleanupStaleEdgeProfiles({ tmpDir: fakeTmp }) } catch (e) { removed = -1 }
+  assertEqual(removed, 2, '清理 2 个陈旧 ocb-edge-profile-* 目录')
+  assert(!fs.existsSync(staleProfile) && !fs.existsSync(otherDir), '陈旧 profile 被删除')
+  assert(fs.existsSync(freshProfile), '新的 profile 目录不得被误删')
+
+  if (prevEdge === undefined) delete process.env.NOVELSTUDIO_EDGE_PATH
+  else process.env.NOVELSTUDIO_EDGE_PATH = prevEdge
+  fs.rmSync(dir, { recursive: true, force: true })
+  fs.rmSync(fakeTmp, { recursive: true, force: true })
+  return '活跃锁阻止并发渲染并降级；陈旧锁回收；finally 释放锁；陈旧 profile 清理且不误删新目录'
+})
+
+check('E2b PDF 不可用/失败降级：超时/失败/非法输出记 unsupported 并写原因，不拖垮其它格式导出', () => {
+  // 1) 错误码分类：四类 PDF 不可用错误可降级；其他错误必须继续抛（不能吞掉真错误）
+  for (const code of ['UNSUPPORTED_EXPORT', 'PDF_RENDER_TIMEOUT', 'PDF_RENDER_FAILED', 'PDF_INVALID']) {
+    assert(isPdfUnavailableError({ code }), `${code} 必须按 PDF 不可用降级`)
+  }
+  assert(!isPdfUnavailableError({ code: 'ENOENT' }), '无关错误不得当成 PDF 不可用')
+  assert(!isPdfUnavailableError(null), '空错误不得当成 PDF 不可用')
+  // 2) 超时错误路径（spawn 注入假浏览器模拟 ETIMEDOUT）：仍抛 PDF_RENDER_TIMEOUT 且可降级
+  const dir = path.join(TMP_ROOT, 'pdf-degrade')
+  fs.mkdirSync(dir, { recursive: true })
+  const prevEdge = process.env.NOVELSTUDIO_EDGE_PATH
+  const prevTimeout = process.env.NOVELSTUDIO_PDF_RENDER_TIMEOUT_MS
+  process.env.NOVELSTUDIO_EDGE_PATH = process.execPath
+  process.env.NOVELSTUDIO_PDF_RENDER_TIMEOUT_MS = '10000'
+  let timeoutError = null
+  try {
+    renderPdf({
+      html: buildPrintHtml({ title: 't', chapters: [{ title: '一章', text: '正文' }] }), workDir: dir, title: 't',
+      spawn: () => ({ status: null, signal: 'SIGKILL', error: Object.assign(new Error('spawnSync ETIMEDOUT'), { code: 'ETIMEDOUT' }) }),
+    })
+  } catch (e) { timeoutError = e }
+  assert(timeoutError && timeoutError.code === 'PDF_RENDER_TIMEOUT', `超时必须抛 PDF_RENDER_TIMEOUT（实际 ${timeoutError && timeoutError.code}）`)
+  assert(isPdfUnavailableError(timeoutError), '超时错误按 PDF 不可用降级')
+  // 3) exportAllFormats：假 Edge 立即失败（不产出文件）→ 不抛错；docx/epub 照出，pdf 进 unsupported 带原因
+  let result = null
+  let exportError = null
+  try {
+    result = exportAllFormats({ bookDir: path.join(dir, 'book'), title: 't', chapters: [{ id: '001', title: '第 1 章', text: '正文。\n' }] })
+  } catch (e) { exportError = e }
+  if (prevEdge === undefined) delete process.env.NOVELSTUDIO_EDGE_PATH
+  else process.env.NOVELSTUDIO_EDGE_PATH = prevEdge
+  if (prevTimeout === undefined) delete process.env.NOVELSTUDIO_PDF_RENDER_TIMEOUT_MS
+  else process.env.NOVELSTUDIO_PDF_RENDER_TIMEOUT_MS = prevTimeout
+  assertEqual(exportError, null, `PDF 失败不得拖垮整次导出（实际 ${exportError && exportError.message}）`)
+  assert(Array.isArray(result.formats) && result.formats.some((f) => f.kind === 'docx') && result.formats.some((f) => f.kind === 'epub'), 'docx/epub 照常产出')
+  assert(!result.formats.some((f) => f.kind === 'pdf'), '没有 PDF 产物（不伪造）')
+  const pdfUnsupported = result.unsupported.find((u) => u.kind === 'pdf')
+  assert(pdfUnsupported, 'pdf 必须进 unsupported')
+  assertEqual(pdfUnsupported.reason, 'PDF_RENDER_FAILED', 'unsupported 写明原因码')
+  assert(String(pdfUnsupported.detail || '').length > 0, 'unsupported 带 detail 说明')
+  fs.rmSync(dir, { recursive: true, force: true })
+  return '四类 PDF 不可用错误可降级；超时/失败时 docx/epub 照出、pdf 如实进 unsupported（带 reason+detail）'
+})
+
 // ── C. 预检 ─────────────────────────────────────────────────────────────
 check('C1 预检：空作品把"没有章节/没有配置"列为阻塞，而不是通过', () => {  const db = freshDb()
   db.exec(`CREATE TABLE works (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, description TEXT DEFAULT '', default_chapter_words INTEGER DEFAULT 2000, total_chapters INTEGER DEFAULT 0, story_structure TEXT DEFAULT '', narrative_pov TEXT DEFAULT '', style_positive TEXT DEFAULT '', created_at TEXT, updated_at TEXT)`)
@@ -2153,10 +2583,18 @@ check('C1c NR-12 预检/工作台计数只统计活跃角色（归档角色不�
  *
  * 这两个 sha256 是 P3.1 收紧**之前**（`git show HEAD:…engine.mjs`）对下面这组固定入参算出的
  * 输出指纹：谁动了无 goal 分支的一个字符，这里就红。旧 plan 与非 OCB 路径走的正是这条分支。
+ *
+ * 2026-12-22 P0-2 有意更新（不是弱化断言）：
+ *   · blueprint 追加「本章必须从上一章结束之后的新时刻/新动作切入 / 不得重列上一章已完成动作」
+ *     与「数量/状态措辞必须自洽（不得写半枚完整）」；蓝图回看校验（validateBlueprintScope）
+ *     会拒绝这两类错误，提示词必须同步给出可执行约束。
+ *   · prose 追加【内容与事实硬约束】四条：对白之外禁章节自指/元叙述、逐句自查病句残字衍字、
+ *     同一物件同一时刻只有一个位置且清点不列两件、开头承接上一章末句状态。
+ * 下面 F1 另外逐条断言新条款存在；sha 只是把"无 goal 分支其余文本未漂移"锁住。
  */
 const NO_GOAL_PROMPT_SHA = Object.freeze({
-  blueprint: '624d5006576c077279ec64ec016a47e9abb82b58e80c901570b605ed502f6b8f',
-  prose: '2c62713f7cdc29441d89725705cc33cd5fdb03c94cdc206b7e0212a42fa6294d',
+  blueprint: 'f954247f2c86f15211a0aced7dabb772bdd0b787e770e360537ac7ea67870392',
+  prose: '1fe52cfd395dea6892a2a9e6e09e3577714fb59278ff84b39b5952c7af0dfe4a',
 })
 const NO_GOAL_BLUEPRINT_ARGS = Object.freeze({
   contextText: '【作品】测试作品\n【角色】林川',
@@ -2181,6 +2619,10 @@ check('F1 本章边界：无 goal 提示词逐字节不变；有 goal 才收紧 
   const plain = buildBlueprintPrompt(NO_GOAL_BLUEPRINT_ARGS)
   assert(!plain.includes('【本章边界'), '无 goal 不得出现本章边界段')
   assert(plain.includes('3-6 个必须发生的节拍') && plain.includes('beats 3–6 条'), '无 goal 的 beats 提示仍是 3–6')
+  // P0-2：蓝图提示词新增的生成端约束（与 validateBlueprintScope 回看/矛盾校验成对）。
+  assert(plain.includes('从上一章结束之后的新时刻/新动作切入'), '蓝图提示词缺「从上一章结束之后的新时刻/新动作切入」')
+  assert(plain.includes('不得重列上一章已完成的动作'), '蓝图提示词缺「不得重列上一章已完成动作」')
+  assert(plain.includes('数量/状态措辞必须自洽') && plain.includes('半枚完整'), '蓝图提示词缺数量/状态自洽约束')
   // 2) 有 goal：边界段 + 目标原文 + beats 收紧到 3–4（与 P4 的 BLUEPRINT_BEATS_MAX 同一个数字）。
   const goalArgs = { ...NO_GOAL_BLUEPRINT_ARGS, chapter: { ...NO_GOAL_BLUEPRINT_ARGS.chapter, goal: '在旧站台把车票交出去' } }
   const bp = buildBlueprintPrompt(goalArgs)
@@ -2196,7 +2638,14 @@ check('F1 本章边界：无 goal 提示词逐字节不变；有 goal 才收紧 
   const prose = buildProsePrompt({ ...NO_GOAL_PROSE_ARGS, chapter: { ...NO_GOAL_PROSE_ARGS.chapter, goal: '在旧站台把车票交出去' } })
   assert(prose.includes('【本章边界（必须遵守）】'), '正文缺本章边界段')
   assert(prose.includes('后续章目标禁止写入'), '正文缺「后续章目标禁止写入」')
-  return '两条 sha256 冻结基线一致；有 goal 插入边界段并收紧到 3–4'
+  // P0-2：正文提示词四条硬约束（元叙述/校对/物件唯一位置/章界承接）必须逐条存在。
+  const prosePlain = buildProsePrompt(NO_GOAL_PROSE_ARGS)
+  assert(prosePlain.includes('【内容与事实硬约束（违反会被退回重写）】'), '正文缺 P0-2 内容与事实硬约束块')
+  assert(prosePlain.includes('不得出现「上一章/下一章/本章/上一节/读者/作者」等章节自指或元叙述词'), '缺元叙述禁令')
+  assert(prosePlain.includes('不得出现病句、残字、衍字、错别字或明显搭配不当'), '缺逐句自查/校对约束')
+  assert(prosePlain.includes('同一物件在同一时刻只能有一个位置') && prosePlain.includes('不得把同一件东西列成两件'), '缺物件唯一位置/清点约束')
+  assert(prosePlain.includes('开头第一句必须承接上一章末句的状态'), '缺章界承接约束')
+  return '两条 sha256 冻结基线一致（P0-2 有意更新见注释）；有 goal 插入边界段并收紧到 3–4；四条硬约束齐备'
 })
 
 check('F2 validateBlueprintScope：无 goal / beats 超限 / 后续章被提前实现 / 未命中 / 缺字段', () => {
@@ -2209,10 +2658,11 @@ check('F2 validateBlueprintScope：无 goal / beats 超限 / 后续章被提前�
     ],
   }
   const planned = plan.chapters[0]
-  // 1) 无 goal（旧计划）：skipped，判定整段跳过
+  // 1) 无 goal + 蓝图有内容（P0-2 契约更新）：不再整段 skipped——仍做蓝图/上章事实校验，
+  //    但不收紧 beats（3-6 允许）也不判后续章越界；只有蓝图与目标都为空才 skipped。
   const old = validateBlueprintScope({ blueprint: { beats: ['a', 'b'] }, plan: { chapters: [{ chapter_id: 1, index: 1, title: '第一章' }] }, planned: { chapter_id: 1, index: 1 } })
-  assertEqual(old.ok, true, '无 goal 必须 ok')
-  assertEqual(old.skipped, true, '无 goal 必须 skipped（零额外调用）')
+  assertEqual(old.ok, true, '无 goal 无违规时 ok')
+  assertEqual(old.skipped, false, '无 goal 但蓝图有内容是事实校验对象：不能再整段 skipped')
   // 2) beats 超限
   const five = validateBlueprintScope({ blueprint: { goal: '夜里在修理厂换掉刹车片', beats: ['一', '二', '三', '四', '五'], hook: '敲门' }, plan, planned })
   assertEqual(five.ok, false, '5 拍必须被拒')
@@ -2247,12 +2697,55 @@ check('F2 validateBlueprintScope：无 goal / beats 超限 / 后续章被提前�
   })
   assertEqual(shared.ok, true, `共享物件（车票）不得被判越界：${JSON.stringify(shared.codes)}`)
   assertEqual(shared.hits.length, 0, '负样本不得有命中章')
-  return '五类输入 + 共享物件的负样本：skipped / BEATS_OVER_BUDGET / OUT_OF_SCOPE(章2, ≥0.6) / 放行 / 缺字段不抛错'
+  // 7) P0-2 回看上一章已完成动作：F010 夹具——本章 beats/must_include 重列第 3 章已拔纸签 → 拒
+  const prevCh3 = {
+    index: 3, title: '第三章', goal: '拿到纸签',
+    beats: ['拔下丑时纸签，翻看背面'], must_include: ['纸签被拔下，背面空白'], hook: '灯灭了', tail: '他捏着纸签。',
+  }
+  const replay = validateBlueprintScope({
+    blueprint: {
+      beats: ['辰舟拔下丑时纸签，粮道尽头钝响逼近', '蹲下看粮袋破口'],
+      must_include: ['丑时纸签被拔下，背面空白'], hook: '钝响逼近',
+    },
+    plan: { chapters: [{ chapter_id: 13, index: 4, title: '第四章' }] },
+    planned: { chapter_id: 13, index: 4 },
+    prev: prevCh3,
+  })
+  assertEqual(replay.ok, false, '重列上一章已完成动作必须被拒')
+  assert(replay.codes.includes('REPLAYS_PREV_ACTION'), `应含 REPLAYS_PREV_ACTION（实际 ${replay.codes}）`)
+  assert(replay.replays.length >= 1 && replay.replays[0].coverage >= 0.6, '回看结果必须带覆盖率证据')
+  // 负例：只共享物件/后果，不是重演上一章动作 → 放行
+  const replayNeg = validateBlueprintScope({
+    blueprint: { beats: ['辰舟把丑时纸签的缺口按进槽口', '门外有人敲门'], must_include: ['纸签的缺口'], hook: '门开了一线' },
+    plan: { chapters: [{ chapter_id: 13, index: 4, title: '第四章' }] },
+    planned: { chapter_id: 13, index: 4 },
+    prev: prevCh3,
+  })
+  assertEqual(replayNeg.ok, true, `只共享物件不重演动作不得误报：${JSON.stringify(replayNeg.codes)}`)
+  // 8) P0-2 蓝图数量/状态矛盾措辞：F011「半枚完整」（无 goal 也查）
+  const contradiction = validateBlueprintScope({
+    blueprint: { goal: '查看丑时时辰印', beats: ['查看丑时时辰印'], must_include: ['丑时时辰印只有半枚完整'], hook: '灯灭' },
+    plan: { chapters: [{ chapter_id: 21, index: 1 }] }, planned: { chapter_id: 21, index: 1 },
+  })
+  assertEqual(contradiction.ok, false, '蓝图「半枚完整」必须被拒')
+  assert(contradiction.codes.includes('BLUEPRINT_CONTRADICTION'), `应含 BLUEPRINT_CONTRADICTION（实际 ${contradiction.codes}）`)
+  assertEqual(contradiction.contradictions[0].term, '半枚完整', '记录矛盾短语')
+  // 负例：正常数量/状态措辞不误报
+  const contradictionNeg = validateBlueprintScope({
+    blueprint: { goal: '查看印', beats: ['半枚印章是完整的'], must_include: ['一块完整的印'], hook: '灯灭' },
+    plan: { chapters: [{ chapter_id: 21, index: 1 }] }, planned: { chapter_id: 21, index: 1 },
+  })
+  assertEqual(contradictionNeg.ok, true, `正常数量/状态措辞不得误报：${JSON.stringify(contradictionNeg.codes)}`)
+  return '五类输入 + 共享物件负样本 + 回看重演正负例 + 半枚完整正负例：skipped / BEATS_OVER_BUDGET / OUT_OF_SCOPE / REPLAYS_PREV_ACTION / BLUEPRINT_CONTRADICTION 全部符合'
 })
 
 await checkAsync('F3 引擎级：无 goal 零额外调用；越界只重生 1 次；两次越界落 BLOCKED + failure_code', async () => {
   const GOOD_BP = { goal: '夜里在修理厂换掉刹车片', beats: ['拆下旧片', '发现卡钳裂纹', '车主没回来'], must_include: ['刹车片'], hook: '电话响', target_words: 600 }
   const OOR_BP = { goal: '夜里在修理厂换掉刹车片', beats: ['在图书馆找到旧档案与日记', '回厂里装回轮胎'], must_include: [], hook: '电话响', target_words: 600 }
+  // P0-2 起 validateBlueprintScope 会回看上一章：第 2 章不能再复用第 1 章同一份蓝图
+  //（否则 REPLAYS_PREV_ACTION 正确触发重生）。这里给第 2 章一份不同动作的蓝图，保持本用例
+  // "无 goal 不收紧 beats / 越界只重生 1 次" 的原验证意图不变。
+  const CH2_GOAL_BP = { goal: '把修好的车开出厂', beats: ['启动引擎试车', '驶出厂门'], must_include: ['修好的车'], hook: '前方路口站着人', target_words: 600 }
   const GOALS = ['夜里在修理厂换掉刹车片', '在图书馆找到旧档案与日记']
   const runCase = async ({ planGoals, blueprint, chapters = Math.max(1, (planGoals || []).length) }) => {
     const db = freshDb()
@@ -2268,8 +2761,8 @@ await checkAsync('F3 引擎级：无 goal 零额外调用；越界只重生 1 �
     await engine.wait(run.run_id)
     return { store, state, prompts, run: store.getRun(run.run_id) }
   }
-  // ① 无 goal：每章只 1 次蓝图调用（P4 整段跳过，零额外调用），提示词不含边界段
-  const a = await runCase({ planGoals: null, chapters: 2, blueprint: () => GOOD_BP })
+  // ① 无 goal：每章只 1 次蓝图调用（不因无 goal 触发越界重生），提示词不含边界段
+  const a = await runCase({ planGoals: null, chapters: 2, blueprint: (n, chapterId) => (chapterId === 1 ? GOOD_BP : CH2_GOAL_BP) })
   assertEqual(a.state.blueprintCalls, 2, `无 goal 两章应各 1 次蓝图调用（实际 ${a.state.blueprintCalls}）`)
   assert(['EXPORT_READY', 'COMPLETED'].includes(a.run.status), `无 goal 应正常跑完（实际 ${a.run.status}）`)
   const aBp = a.prompts.filter((p) => p.stage === 'BLUEPRINT').map((p) => p.prompt)
@@ -2291,7 +2784,7 @@ await checkAsync('F3 引擎级：无 goal 零额外调用；越界只重生 1 �
   assert(bRetry.includes('【越界纠正'), '第二次提示词必须带【越界纠正】块')
   assert(bRetry.includes('第 2 章目标'), '纠正块必须点名后续章号与目标')
   // ③ 第一次越界、第二次合规：放行并落库**纠正后**的蓝图
-  const c = await runCase({ planGoals: GOALS, blueprint: (n) => (n === 1 ? OOR_BP : GOOD_BP) })
+  const c = await runCase({ planGoals: GOALS, blueprint: (n, chapterId) => (chapterId === 2 ? CH2_GOAL_BP : (n === 1 ? OOR_BP : GOOD_BP)) })
   assertEqual(c.state.blueprintCalls, 3, `两章 + 1 次重生 = 3 次蓝图调用（实际 ${c.state.blueprintCalls}）`)
   assert(['EXPORT_READY', 'COMPLETED'].includes(c.run.status), `重生后应正常跑完（实际 ${c.run.status}）`)
   const saved = JSON.parse(c.state.blueprints.get(1) || '{}')
@@ -2709,7 +3202,7 @@ await checkAsync('G5 memory 超限同策略：一次合并纠正成功；纠正�
 await checkAsync('G6 STATE_PROPOSAL_INVALID 不自动纠正：直接 BLOCKED，零额外调用', async () => {
   let correctionCalls = 0
   const r = await t2Setup({
-    extraction: JSON.stringify({ events: [{ kind: 'bad-kind', summary: '非法条目' }], memory: '' }),
+    extraction: JSON.stringify({ events: [{ kind: 'event', summary: '' }], memory: '' }),
     correctionHandler: () => { correctionCalls += 1; return { text: '{}', usage: {}, finish_reason: 'stop', model: 'deepseek-flash', channel: 'direct', provider: 'fake' } },
   })
   assertEqual(r.final.status, 'BLOCKED', '必须 BLOCKED')
@@ -2721,12 +3214,41 @@ await checkAsync('G6 STATE_PROPOSAL_INVALID 不自动纠正：直接 BLOCKED，�
   const step = r.store.getStep(r.run.run_id, 1, 'STATE_PROPOSALS')
   assertEqual(step.status, 'FAILED', '步骤 FAILED')
   assertEqual(step.detail.error_code, 'STATE_PROPOSAL_INVALID', 'step error_code')
-  assertEqual(step.detail.reason, 'ITEM_KIND_INVALID', 'step reason')
+  assertEqual(step.detail.reason, 'ITEM_SUMMARY_INVALID', 'step reason')
   assertEqual(step.detail.corrections, 0, 'corrections=0')
   assertEqual(step.detail.proposal_correction_used, false, '未使用纠正')
   assertEqual(step.detail.calls, 1, 'calls=1')
   assert(!r.store.listDecisions(r.run.run_id).some((d) => d.decision === 'STATE_PROPOSAL_CORRECTION_RETRY'), '不得记纠正重试决策')
   return '非法提案直接 BLOCKED，0 纠正调用'
+})
+
+await checkAsync('G6b 状态提案未知 kind（如 foreach）归一为 event 并入账，非静默留痕', async () => {
+  const r = await t2Setup({
+    extraction: JSON.stringify({
+      events: [
+        { kind: 'event', summary: '事实1' },
+        { kind: 'foreach', summary: '事实2' },
+      ],
+      memory: '',
+    }),
+  })
+  assertEqual(r.final.status, 'EXPORT_READY', `未知 kind 不应阻塞整本书（实际 ${r.final.status}:${r.final.failure_code || ''}:${r.final.failure_message || ''}）`)
+  assertEqual(r.seen.proposeEventsArgs.length, 1, 'proposeEvents 调用 1 次')
+  assertEqual(r.seen.proposeEventsArgs[0].events.length, 2, '两条事实都入账（不丢条目）')
+  assertEqual(r.seen.proposeEventsArgs[0].events[1].kind, 'event', '宿主收到归一后的 kind=event')
+  assertEqual(r.seen.proposeEventsArgs[0].events[1].summary, '事实2', 'summary 原样保留')
+  const step = r.store.getStep(r.run.run_id, 1, 'STATE_PROPOSALS')
+  assertEqual(step.status, 'DONE', '步骤 DONE')
+  assertEqual(JSON.stringify(step.detail.normalized_kinds), JSON.stringify([{ index: 1, kind: 'foreach' }]),
+    `step detail 必须记录被归一的条目与原始 kind（实际 ${JSON.stringify(step.detail.normalized_kinds)}）`)
+  const decisions = r.store.listDecisions(r.run.run_id).map((d) => d.decision)
+  assert(decisions.includes('STATE_PROPOSAL_KIND_NORMALIZED'), '必须留 STATE_PROPOSAL_KIND_NORMALIZED 决策（非静默）')
+  const warn = r.store.listEvents(r.run.run_id).find((e) => e.type === 'warning' && String(e.payload?.message || '').includes('kind'))
+  assert(warn, '必须发出警告事件（界面/日志可见）')
+  assertEqual(JSON.stringify(warn.payload?.normalized_kinds), JSON.stringify([{ index: 1, kind: 'foreach' }]), '警告事件 payload 带 normalized_kinds')
+  const prompt = buildProposalPrompt({ text: '正文', chapter: { index: 1, title: '一章', target_words: 600 }, wants: { events: true, memory: true } })
+  assert(prompt.includes('只能是 event、foreshadow、relationship、state 四个小写英文单词之一'), '提示词必须写明 kind 枚举')
+  return '未知 kind 归一为 event；事实原样入账；step/决策/警告三处留痕'
 })
 
 await checkAsync('G7 引擎级 summary/note 超长：走同一轮纠正；仍超长 BLOCKED（不裁剪、不截断落库）', async () => {
@@ -3176,6 +3698,9 @@ async function t3Setup({
   budgetMicros = 2_000_000,
   omit = [],
   beforeStart = null,
+  // P0-1/Phase 2：事实账本依赖 & 提交命令捕获（commitArgs）/额外 deps 钩子。
+  loadFactLedger = null,
+  depsHook = null,
 } = {}) {
   const db = freshDb()
   const store = new AutopilotStore(db)
@@ -3185,7 +3710,7 @@ async function t3Setup({
     const baseMeta = deps.getChapterMeta
     deps.getChapterMeta = (args) => ({ ...baseMeta(args), target_words: targetWords })
   }
-  const seen = { modelCalls: [], dshCalls: [], scanCalls: [], continuityCalls: [], drafts: [] }
+  const seen = { modelCalls: [], dshCalls: [], scanCalls: [], continuityCalls: [], drafts: [], commitArgs: [] }
   const origScan = deps.scanRedlines
   deps.scanRedlines = (args) => {
     seen.scanCalls.push(args)
@@ -3221,6 +3746,14 @@ async function t3Setup({
     }
   }
   for (const key of omit) delete deps[key]
+  if (typeof loadFactLedger === 'function') deps.loadFactLedger = loadFactLedger
+  if (typeof depsHook === 'function') depsHook(deps, seen)
+  // 捕获提交命令（只观测、原样转发；用于断言 fact_ledger 等可选字段是否随命令下发）。
+  const origCommitChapter = deps.commitChapter
+  deps.commitChapter = (args) => {
+    seen.commitArgs.push(args)
+    return origCommitChapter(args)
+  }
   const engine = new AutopilotEngine({ store, deps })
   const run = await makeRun({ db, store, chapters, flags, apiCallLimit, budgetMicros })
   if (typeof beforeStart === 'function') await beforeStart(store, run)
@@ -3455,12 +3988,15 @@ await checkAsync('H5 DSH 门禁类错误/取消不回落模型：API_CALL_LIMIT_
   assert(!d1.includes('DSH_REPAIR_FAILED') && !d1.includes('DSH_REPAIR_REJECTED'), '次数闸门：门禁错误不得记成 DSH 失败/拒绝')
   assertEqual(byLimit.state.committed.length, 0, '次数闸门：不得提交')
   // ② 预算闸门：预算只够蓝图+正文，DSH 修复预占超预算 → BUDGET_REACHED，不回落模型
+  // 预算值随提示词增长重标定（本轮约束前置给正文/修复提示词加了「写前约束对照」块，预占随输入上界上升）：
+  //   正文预占 ≈27,134 + 已花 ≈681 ≈ 27,815 ≤ 29,000；DSH 修复（已花 ≈1,362 + 预占 ≈29,600）> 29,000
+  //   → 仍在"正文生成之后、DSH 修复之前"被预算闸门拦住，测到"DHS 修复预占超预算"这条回归意图。
   const byBudget = await t3Setup({
     prose: () => T3_REDLINE_MAJOR_PROSE,
     scanRedlines: t3RedlineScan,
     continuityCheck: t3ContinuityPass,
     dshHandler: () => ({ text: JSON.stringify({ kind: 'prose_repair', run_id: 'x', chapter_id: 1, text: SAFE_PROSE }), usage: null, model: 'deepseek-flash', channel: 'dsh' }),
-    budgetMicros: 12_000,
+    budgetMicros: 29_000,
   })
   assertEqual(byBudget.final.status, 'BLOCKED', `预算闸门：必须 BLOCKED（实际 ${byBudget.final.status}:${byBudget.final.failure_code || ''}）`)
   assertEqual(byBudget.final.failure_code, 'BUDGET_REACHED', '预算闸门：失败码')
@@ -3831,6 +4367,9 @@ check('J1 新提示词参数：题材全权 / 叙事块 / canon_changes；旧调
   assert(bpNew.includes('题材边界是唯一硬门槛'), '蓝图新块必须写明题材边界是唯一硬门槛')
   assert(bpNew.includes('题材内 AI 全权'), '蓝图新块必须写明题材内全权')
   assert(bpNew.includes('"canon_changes"'), '蓝图 JSON 结构必须含 canon_changes')
+  assert(bpNew.includes('add 省略 id') && bpNew.includes('op=add 不要写 id'), '蓝图提示词必须说明 add 不写 id（id 只用于 update/remove/resolve 定位已有实体）')
+  assert(bpNew.includes('【canon_changes 字段与定位规则') && bpNew.includes('character_knowledge：一律用 op=add') && bpNew.includes('lookup.character') && bpNew.includes('story_event 的 update/remove 只认 id') && bpNew.includes('world_entry：add 需 data.title'), '蓝图提示词必须逐 target 说明 data 字段名与定位规则（防止写 description/known/status 等无效字段或漏 id）')
+  assert(bpNew.includes('chapter_id 不要写') && bpNew.includes('不是“第几章”的序号'), '蓝图提示词必须说明 chapter_id 是数据库主键而不是章序号（省略时系统自动归属当前章）')
   assert(bpNew.includes('1 个主线推进') && bpNew.includes('0–1 个支线触点'), '单章结构改为 1 主线推进 + 可选支线触点/闲笔')
   assert(!bpNew.includes('单章只写 1 个主场景'), '启用新口径后不再要求"单章只写 1 个主场景"')
   assert(bpNew.includes('不得提前实现后续章节的目标'), '章界约束保留')
@@ -3864,6 +4403,9 @@ check('J1 新提示词参数：题材全权 / 叙事块 / canon_changes；旧调
   const propNew = buildProposalPrompt({ text: '正文', chapter: { index: 1, title: '一章', target_words: 600 }, wants, canonEnabled: true })
   assert(propNew.includes('抽取可以入账'), '旧首句保留')
   assert(propNew.includes('"canon_changes"') && propNew.includes('不受 events/memory 授权开关影响'), '状态抽取提示词必须要求 canon_changes 且不受授权开关限制')
+  assert(propNew.includes('add 省略 id') && propNew.includes('op=add 不要写 id'), '状态抽取提示词必须说明 add 不写 id（id 只用于 update/remove/resolve 定位已有实体）')
+  assert(propNew.includes('【canon_changes 字段与定位规则') && propNew.includes('character_knowledge：一律用 op=add') && propNew.includes('lookup.character') && propNew.includes('story_event 的 update/remove 只认 id'), '状态抽取提示词必须逐 target 说明 data 字段名与定位规则')
+  assert(propNew.includes('chapter_id 不要写') && propNew.includes('不是“第几章”的序号'), '状态抽取提示词必须说明 chapter_id 是数据库主键而不是章序号')
   const propLimited = buildProposalPrompt({ text: '正文', chapter: { index: 1, title: '一章', target_words: 600 }, wants: { events: false, memory: false }, canonEnabled: true })
   assert(propLimited.includes('本次运行未授权事件提案：events 返回空数组。') && propLimited.includes('本次运行未授权记忆提案：memory 返回空字符串。'), 'events/memory 未授权约束保留')
   assert(propLimited.includes('"canon_changes"'), 'events/memory 未授权仍要求 canon_changes')
@@ -4197,6 +4739,93 @@ await checkAsync('J5c stageCanonChanges 抛错 → 正文前阻断（未生成�
   return 'stage 失败在正文前阻断：1 次蓝图调用、无正文、无提交'
 })
 
+await checkAsync('J5f 蓝图 canon_changes 确定性校验拒绝 → 带错误反馈重生蓝图 1 次后成功（不重放坏蓝图永久撞回）', async () => {
+  let bpCalls = 0
+  let stageCalls = 0
+  let retryPrompt = ''
+  const { db, store, deps, state } = makeCanonDepsSetup({
+    blueprintCanon: null,
+    extractionCanon: [],
+    extractionEvents: [],
+    extractionMemory: '',
+    stageImpl: async () => {
+      stageCalls += 1
+      if (stageCalls === 1) {
+        const err = new Error('设定变更校验失败：第 1 条变更（故事事件 update）：缺少定位信息（必须提供 id）')
+        err.code = 'CANON_CHANGES_INVALID'
+        throw err
+      }
+      return { change_set_id: 41, items: [{ item_id: 1 }], block: '【草稿设定变更】修正后的伏笔。' }
+    },
+  })
+  const baseCallModel = deps.callModel
+  deps.callModel = async (args) => {
+    if (String(args.prompt || '').includes('结构编辑')) {
+      bpCalls += 1
+      if (bpCalls === 2) retryPrompt = String(args.prompt || '')
+      const body = bpCalls === 1
+        ? { goal: '进入旧站台', beats: ['压票'], hook: '登记簿', target_words: 900, canon_changes: [{ op: 'update', target: 'story_event', name: '旧事件', data: { status: '已推进' } }] }
+        : { goal: '进入旧站台', beats: ['压票'], hook: '登记簿', target_words: 900, canon_changes: [{ op: 'add', target: 'foreshadow', data: { summary: '修正后的伏笔' } }] }
+      return { text: JSON.stringify(body), usage: state.usage, finish_reason: 'stop', model: 'deepseek-flash', channel: 'direct', provider: 'fake' }
+    }
+    return baseCallModel(args)
+  }
+  const engine = new AutopilotEngine({ store, deps })
+  const run = await makeRun({ db, store, chapters: 1 })
+  engine.start(run.run_id)
+  await engine.wait(run.run_id)
+  const final = store.getRun(run.run_id)
+  assertEqual(final.status, 'EXPORT_READY', `应完成（实际 ${final.status}:${final.failure_code || ''}:${final.failure_message || ''}）`)
+  assertEqual(bpCalls, 2, '蓝图重生 1 次（首次 + 带错误反馈重生）')
+  assertEqual(stageCalls, 2, 'stage 共 2 次：首次确定性拒绝 + 重生后成功')
+  assert(retryPrompt.includes('缺少定位信息') && retryPrompt.includes('上次蓝图的 canon_changes 校验失败'), '重生提示词必须带上次校验错误')
+  assert(store.listDecisions(run.run_id).some((d) => d.decision === 'BLUEPRINT_CANON_RETRY'), '记录重生决策')
+  const bpStep = store.getStep(run.run_id, 1, 'BLUEPRINT')
+  assertEqual(bpStep.status, 'DONE', 'BLUEPRINT DONE')
+  assertEqual(bpStep.detail.change_set_id, 41, '带重生后登记的 change_set_id')
+  assertEqual(bpStep.detail.canon_stage?.status, 'staged', 'canon_stage 为 staged')
+  return '确定性校验拒绝 → 带错误反馈重生 1 次 → stage 成功；不永久重放坏蓝图'
+})
+
+await checkAsync('J5g 蓝图 canon_changes 连续两次确定性校验拒绝 → BLOCKED 且只重生 1 次（不无限重试）', async () => {
+  let bpCalls = 0
+  let stageCalls = 0
+  const bad = [{ op: 'update', target: 'story_event', name: '旧事件', data: { status: '已推进' } }]
+  const { db, store, deps, state } = makeCanonDepsSetup({
+    blueprintCanon: bad,
+    extractionCanon: [],
+    extractionEvents: [],
+    extractionMemory: '',
+    stageImpl: async () => {
+      stageCalls += 1
+      const err = new Error('设定变更校验失败：第 1 条变更（故事事件 update）：缺少定位信息（必须提供 id）')
+      err.code = 'CANON_CHANGES_INVALID'
+      throw err
+    },
+  })
+  const baseCallModel = deps.callModel
+  deps.callModel = async (args) => {
+    if (String(args.prompt || '').includes('结构编辑')) {
+      bpCalls += 1
+      const body = { goal: '进入旧站台', beats: ['压票'], hook: '登记簿', target_words: 900, canon_changes: bad }
+      return { text: JSON.stringify(body), usage: state.usage, finish_reason: 'stop', model: 'deepseek-flash', channel: 'direct', provider: 'fake' }
+    }
+    return baseCallModel(args)
+  }
+  const engine = new AutopilotEngine({ store, deps })
+  const run = await makeRun({ db, store, chapters: 1 })
+  engine.start(run.run_id)
+  await engine.wait(run.run_id)
+  const final = store.getRun(run.run_id)
+  assertEqual(final.status, 'BLOCKED', '应 BLOCKED')
+  assertEqual(final.failure_code, 'CANON_CHANGES_INVALID', 'failure_code 保留原错误码')
+  assertEqual(bpCalls, 2, '只重生 1 次（首次 + 重生），不无限调用')
+  assertEqual(stageCalls, 2, 'stage 2 次后阻断')
+  assertEqual(store.countCalls(run.run_id), 2, '只调用蓝图 2 次，无正文调用')
+  assert(!store.listSteps(run.run_id).some((s) => s.step === 'PROSE_GENERATION' && s.status === 'DONE'), '不得生成正文')
+  return '二次仍拒绝 → BLOCKED；最多一次重生，不无限循环'
+})
+
 await checkAsync('J5d appendCanonChanges 抛错 → 阻断提交（正文不入账、步骤 FAILED）', async () => {
   const { db, store, deps, seen } = makeCanonDepsSetup({
     blueprintCanon: [{ op: 'update', target: 'character', name: '林川', data: { status: '警觉' }, reason: 'r', evidence: 'e' }],
@@ -4292,6 +4921,17 @@ check('J6 前端说明：授权/确认区有题材内全权与回滚文案，运
   return '授权/确认区文案 + 运行详情 change_set 展示齐备'
 })
 
+check('J6b 前端状态诊断可复制（screen/wizard_id/run_id/boot）+ 复审遗留 minor / 修复历史卡已接线', () => {
+  const src = fs.readFileSync(path.join(REPO, 'public', 'one-click-book-view.js'), 'utf8')
+  for (const token of ['data-ocbv="copy-diag"', 'function diagText()', 'last_boot', 'bootDiag', 'result: \'restored_run\'', 'result: \'restored_wizard\'', 'result: \'landing\'', 'wizard_id:', 'run_id:', 'screen: S.screen']) {
+    assert(src.includes(token), `状态诊断缺少：${token}`)
+  }
+  assert(src.includes('renderReviewMinorCard') && src.includes('reviewMinorsOfChapter') && src.includes('review_findings'), '复审遗留 minor 展示已接线')
+  assert(src.includes('renderRepairHistoryCard') && src.includes('repair_history'), '修复历史展示已接线')
+  assert(!src.includes('api_key') && !src.includes('prompt:'), '诊断/卡片不渲染密钥或 prompt')
+  return '可复制诊断（screen/wizard_id/run_id/最近 boot 结果）+ 遗留 minor 卡 + 修复历史卡'
+})
+
 check('J7 红线分级：sourced 新规只进建议级，legacy ≥3 命中仍阻断', () => {
   const text = SAFE_PROSE
   // G6 sourced 红线（常见词/格式）：3+ 命中只应是建议级（minor），不阻断提交。
@@ -4351,9 +4991,9 @@ check('P3-07 estimateRun：auto_repair=false 时不为提案纠正预留调用/�
   assertEqual(base.calls.max, 6, '基础 = 2 章 × (蓝图+正文+提案) = 6 次')
   assertEqual(off.calls.max, 6, 'auto_repair=false：MAX 不得多算修复/纠正调用（仍 6 次）')
   assertEqual(off.cost_micros.max, base.cost_micros.max, 'auto_repair=false：MAX 费用不得多出纠正预留（等于基础费用）')
-  assertEqual(auto.calls.max, 12, 'auto_repair=true：MAX = 2 章 × (3 + 1 纠正 + 2 修复) = 12 次')
+  assertEqual(auto.calls.max, 14, 'auto_repair=true：MAX = 2 章 × (3 + 1 纠正 + 2 常规修复 + 1 例外修复) = 14 次')
   assert(BigInt(off.cost_micros.max) < BigInt(auto.cost_micros.max), '关闭自动修复后 MAX 费用必须更低')
-  return 'auto_repair=false：MAX 6 次/基础费用；auto_repair=true：MAX 12 次'
+  return 'auto_repair=false：MAX 6 次/基础费用；auto_repair=true：MAX 14 次（含每章 1 次例外修复预留）'
 })
 
 await checkAsync('CR-14 蓝图 canon_changes 非数组显式失败（不静默丢弃）；缺省/合法数组保持兼容', async () => {
@@ -5166,6 +5806,2259 @@ await checkAsync('P3-08 dsh_applied_fingerprints 用于恢复判定：只留 app
   const decisions = r.store.listDecisions(r.run.run_id).map((d) => d.decision)
   assert(!decisions.includes('DSH_REPAIR_REQUESTED'), '不得记 DSH_REPAIR_REQUESTED（未重复尝试）')
   return '旧明细只有 applied 指纹：恢复按已尝试处理，0 次 DSH 重复调用，回退模型修复成功'
+})
+
+// ── L. 2026-12-21 整书一致性审读（T3：wizard/consent/估算 + 引擎 + 视图/ack/导出门禁）──
+const BookAudit = await import('../ai/one-click-book/autopilot/book-audit.mjs')
+const { createAutopilotService } = await import('../ai/one-click-book/autopilot/service.mjs')
+const BOOK_AUDIT_PASS_JSON = JSON.stringify({ verdict: 'pass', summary: '未发现可举证的跨章冲突', findings: [] })
+
+check('L1 整书审读：归一化/consent 形状仅在开启时出现；估算关闭时逐字节不变、开启固定 +1 次调用', () => {
+  const onAuto = normalizeAutomation({ book_audit_enabled: true })
+  const offAuto = normalizeAutomation({ book_audit_enabled: false })
+  const missingAuto = normalizeAutomation({})
+  assertEqual(onAuto.book_audit_enabled, true, '开启才写 book_audit_enabled:true')
+  assert(!Object.prototype.hasOwnProperty.call(offAuto, 'book_audit_enabled'), '显式 false 不写键')
+  assert(!Object.prototype.hasOwnProperty.call(missingAuto, 'book_audit_enabled'), '缺省不写键')
+  assertEqual(stableStringify(offAuto), stableStringify(missingAuto), '显式 false 与缺省归一化结果逐字节一致')
+  assertEqual(stableStringify(normalizeAutomation({ book_audit_enabled: 'false' })), stableStringify(missingAuto), '字符串 false 不算开启')
+  // validateStep：显式 false 让 patch 带 false（浅合并能清掉已存 true）；旧调用不带键 → patch 形状不变
+  const noKey = validateStep('automation', { budget_cny: 2 })
+  assert(!Object.prototype.hasOwnProperty.call(noKey.data.automation, 'book_audit_enabled'), '旧调用 patch 不带键')
+  const explicitFalse = validateStep('automation', { budget_cny: 2, book_audit_enabled: false })
+  assertEqual(explicitFalse.data.automation.book_audit_enabled, false, '显式 false → patch 带 false')
+  const explicitTrue = validateStep('automation', { budget_cny: 2, book_audit_enabled: true })
+  assertEqual(explicitTrue.data.automation.book_audit_enabled, true, '开启 → patch 带 true')
+  const merged = { ...onAuto, ...explicitFalse.data.automation }
+  assert(!Object.prototype.hasOwnProperty.call(normalizeAutomation(merged), 'book_audit_enabled'), '浅合并后被 normalize 去掉键（取消勾选真的能关掉）')
+  assertEqual(normalizeAutomation(merged).book_audit_enabled, undefined, '已存 true 被显式 false 清掉')
+  // consent：关闭时 flags 无键且与显式 false 同 hash；开启时进 flags 且 hash 改变
+  const dataOff = normalizeWizardData({ automation: { budget_cny: 2, api_call_limit: 60 } })
+  const dataFalse = normalizeWizardData({ automation: { budget_cny: 2, api_call_limit: 60, book_audit_enabled: false } })
+  const dataOn = normalizeWizardData({ automation: { budget_cny: 2, api_call_limit: 60, book_audit_enabled: true } })
+  const mkConsent = (data) => buildConsent({ data, workId: 1, mode: 'new', channel: 'direct', configId: 1, model: 'deepseek-flash', estimate: { chapters: 2 } })
+  const cOff = mkConsent(dataOff)
+  const cFalse = mkConsent(dataFalse)
+  const cOn = mkConsent(dataOn)
+  assert(!Object.prototype.hasOwnProperty.call(cOff.consent.flags, 'book_audit_enabled'), '关闭时 consent.flags 不含键')
+  assertEqual(cFalse.hash, cOff.hash, '显式 false 与缺省 consent hash 相同（旧 hash 不变）')
+  assertEqual(stableStringify(cFalse.consent), stableStringify(cOff.consent), '显式 false 与缺省 consent 形状一致')
+  assertEqual(cOn.consent.flags.book_audit_enabled, true, '开启时进 consent.flags')
+  assert(cOn.hash !== cOff.hash, '开启改变 consent hash（范围扩张必须进 hash）')
+  // 估算：关闭时逐字节一致；开启 +1 次独立调用、tokens/cost 同步、不随章节数变化
+  const table = builtinReferenceTable()
+  const base = { auto_propose_events: false, auto_propose_memory: false, review_enabled: false, auto_repair: false, max_repairs_per_chapter: 0 }
+  const strip = (e) => { const { generated_at: _g, ...rest } = e; return rest }
+  const estOff = estimateRun({ chapters: 2, wordsPerChapter: 600, model: 'deepseek-flash', priceTable: table, automation: { ...base } })
+  const estFalse = estimateRun({ chapters: 2, wordsPerChapter: 600, model: 'deepseek-flash', priceTable: table, automation: { ...base, book_audit_enabled: false } })
+  assertEqual(stableStringify(strip(estFalse)), stableStringify(strip(estOff)), '关闭时估算对象逐字节一致')
+  assertEqual(estOff.calls.p50, 4, '关闭时 calls.p50 仍为 2章×2 次')
+  const estOn = estimateRun({ chapters: 2, wordsPerChapter: 600, model: 'deepseek-flash', priceTable: table, automation: { ...base, book_audit_enabled: true } })
+  assertEqual(estOn.calls.p50, estOff.calls.p50 + 1, '开启 calls.p50 +1')
+  assertEqual(estOn.calls.p90, estOff.calls.p90 + 1, '开启 calls.p90 +1')
+  assertEqual(estOn.calls.max, estOff.calls.max + 1, '开启 calls.max +1')
+  const deltaIn = estOn.tokens.input - estOff.tokens.input
+  const deltaOut = estOn.tokens.output - estOff.tokens.output
+  assert(deltaIn > 0 && deltaOut > 0, 'tokens 同步按新增调用形态计算')
+  assertEqual(estOn.tokens.reasoning, Math.round(estOn.tokens.output * 0.35), 'reasoning 随 output 同步')
+  const auditPrice = computeCostMicros('deepseek-flash', normalizeUsage({
+    prompt_tokens: deltaIn, prompt_cache_hit_tokens: 0, prompt_cache_miss_tokens: deltaIn, completion_tokens: deltaOut,
+  }), table)
+  assertEqual(auditPrice.status, 'known', '审读形态可定价')
+  for (const k of ['p50', 'p90', 'max']) {
+    assertEqual(Number(estOn.cost_micros[k]) - Number(estOff.cost_micros[k]), Number(auditPrice.cost_micros), `${k} 费用增加恰一次审读形态`)
+  }
+  const estOff1 = estimateRun({ chapters: 1, wordsPerChapter: 600, model: 'deepseek-flash', priceTable: table, automation: { ...base } })
+  const estOn1 = estimateRun({ chapters: 1, wordsPerChapter: 600, model: 'deepseek-flash', priceTable: table, automation: { ...base, book_audit_enabled: true } })
+  assertEqual(estOn1.tokens.input - estOff1.tokens.input, deltaIn, '1 章与 2 章的审读 tokens 增量相同（不随章节数变化）')
+  assertEqual(estOn1.tokens.output - estOff1.tokens.output, deltaOut, '1 章与 2 章的审读输出增量相同')
+  assertEqual(Number(estOn1.cost_micros.max) - Number(estOff1.cost_micros.max), Number(auditPrice.cost_micros), '1 章费用增量同样是一次审读形态')
+  // 未定价模型：仍为 unknown，不假装 0 或已知
+  const estUnknownOff = estimateRun({ chapters: 2, wordsPerChapter: 600, model: 'no-such-model', priceTable: table, automation: { ...base } })
+  const estUnknownOn = estimateRun({ chapters: 2, wordsPerChapter: 600, model: 'no-such-model', priceTable: table, automation: { ...base, book_audit_enabled: true } })
+  assertEqual(estUnknownOn.status, 'unknown', '未定价模型仍为 unknown')
+  assertEqual(estUnknownOn.unknown_reason, 'MODEL_NOT_PRICED', 'unknown_reason 保留')
+  assertEqual(estUnknownOn.cost_micros.p50, null, '未定价 p50 仍 null')
+  assertEqual(estUnknownOn.cost_micros.max, null, '未定价 max 仍 null')
+  assertEqual(estUnknownOn.calls.p50, estUnknownOff.calls.p50 + 1, '未定价模型 calls 仍 +1')
+  // 0 章：开启仍视为 +1 次独立调用（估算宁多估不低估）；关闭保持旧口径（0 次 / cost null）
+  const estZeroOff = estimateRun({ chapters: 0, wordsPerChapter: 600, model: 'deepseek-flash', priceTable: table, automation: { ...base } })
+  const estZeroOn = estimateRun({ chapters: 0, wordsPerChapter: 600, model: 'deepseek-flash', priceTable: table, automation: { ...base, book_audit_enabled: true } })
+  assertEqual(estZeroOff.calls.p50, 0, '0 章关闭仍为 0 次')
+  assertEqual(estZeroOff.cost_micros.p50, null, '0 章关闭 cost 仍 null')
+  assertEqual(estZeroOn.calls.p50, 1, '0 章开启 calls +1（不随章节数变化）')
+  assertEqual(Number(estZeroOn.cost_micros.p50), Number(auditPrice.cost_micros), '0 章开启 cost = 一次审读形态')
+  return `关闭逐字节一致；开启 calls 各 +1、tokens +${deltaIn}/${deltaOut}、cost 增加 ${auditPrice.cost_micros} 微元；未定价仍 unknown`
+})
+
+function bookAuditFindingBlocker(over = {}) {
+  return {
+    severity: 'blocker', confidence: 'confirmed', topic: '物件归属',
+    summary: '同一张车票在两章里的归属互相矛盾', why: '同一件物品不可能同时在两处',
+    evidence: [
+      { chapter_id: 1, quote: '林川把车票压在掌心，纸边被汗浸软。' },
+      { chapter_id: 2, quote: '通道尽头有一张桌子，桌上放着一本登记簿。' },
+    ],
+    ...over,
+  }
+}
+
+/**
+ * 整书审读的引擎级夹具：临时库 + 假模型；deps.rawContent 只在本夹具挂上（提交时存正文，
+ * 模拟宿主从 DB 读正文），避免影响既有测试里"回库读上一章"的行为。
+ */
+async function bookAuditRun({
+  chapters = 2, flags = {}, prose = null, auditHandler = null, budgetMicros = 2_000_000, apiCallLimit = 100,
+  targetWords = null, beforeStart = null,
+} = {}) {
+  const db = freshDb()
+  const store = new AutopilotStore(db)
+  const { state, deps } = makeFakeDeps(prose ? { prose } : {})
+  deps.priceTable = () => store.getPriceTable()
+  const texts = new Map()
+  const baseCommit = deps.commitChapter
+  deps.commitChapter = (args) => {
+    texts.set(Number(args.chapterId), String(args.text || ''))
+    return baseCommit(args)
+  }
+  deps.rawContent = (chapterId) => texts.get(Number(chapterId)) || ''
+  if (targetWords !== null) {
+    const baseMeta = deps.getChapterMeta
+    deps.getChapterMeta = (args) => ({ ...baseMeta(args), target_words: targetWords })
+  }
+  const seen = { auditCalls: [], auditPrompts: [], auditStarted: null }
+  let resolveAuditStarted
+  seen.auditStarted = new Promise((resolve) => { resolveAuditStarted = resolve })
+  const baseCallModel = deps.callModel
+  deps.callModel = async (args) => {
+    if (args.stage === 'BOOK_AUDIT') {
+      seen.auditCalls.push(args)
+      seen.auditPrompts.push({
+        prompt: String(args.prompt || ''), system: String(args.system || ''),
+        maxTokens: args.maxTokens, reasoningEffort: args.reasoningEffort, chapterId: args.chapterId,
+      })
+      resolveAuditStarted()
+      if (typeof auditHandler !== 'function') throw new Error('测试未配置 auditHandler（不应发生 BOOK_AUDIT 调用）')
+      const res = await auditHandler(args, { store, state, deps, texts })
+      if (res && typeof res === 'object') return res
+      return { text: String(res ?? ''), usage: state.usage, finish_reason: 'stop', model: 'deepseek-flash', channel: 'direct', provider: 'fake' }
+    }
+    return baseCallModel(args)
+  }
+  const engine = new AutopilotEngine({ store, deps })
+  const run = await makeRun({ db, store, chapters, flags, apiCallLimit, budgetMicros })
+  if (typeof beforeStart === 'function') await beforeStart(store, run, engine, { deps, seen, texts })
+  return { db, store, state, deps, engine, run, seen, texts }
+}
+
+await checkAsync('L2 引擎整书审读：开启后恰一次额外调用并落步骤/决策/账本；未开启调用数与形状完全不变', async () => {
+  const off = await bookAuditRun({ chapters: 2 })
+  off.engine.start(off.run.run_id)
+  await off.engine.wait(off.run.run_id)
+  const offRun = off.store.getRun(off.run.run_id)
+  assertEqual(offRun.status, 'EXPORT_READY', '未开启应照常完成')
+  assertEqual(off.seen.auditCalls.length, 0, '未开启不得发生整书审读调用')
+  assertEqual(off.store.countCalls(off.run.run_id), 6, '未开启调用数仍为 2 章×3')
+  assert(!off.store.listSteps(off.run.run_id).some((s) => s.step === 'BOOK_AUDIT'), '未开启不得有 BOOK_AUDIT 步骤')
+  assert(!off.store.listDecisions(off.run.run_id).some((d) => String(d.decision).startsWith('BOOK_AUDIT')), '未开启不得有 BOOK_AUDIT 决策')
+  assert(!Object.prototype.hasOwnProperty.call(offRun.consent.flags, 'book_audit_enabled'), '未开启 consent.flags 不含键')
+
+  const on = await bookAuditRun({ chapters: 2, flags: { book_audit_enabled: true }, auditHandler: () => BOOK_AUDIT_PASS_JSON })
+  assertEqual(on.store.getRun(on.run.run_id).consent.flags.book_audit_enabled, true, '开启进入 consent.flags')
+  on.engine.start(on.run.run_id)
+  await on.engine.wait(on.run.run_id)
+  const final = on.store.getRun(on.run.run_id)
+  assertEqual(final.status, 'EXPORT_READY', `开启应完成（实际 ${final.status} ${final.failure_code || ''}）`)
+  assertEqual(on.seen.auditCalls.length, 1, '恰一次额外调用')
+  assertEqual(on.store.countCalls(on.run.run_id), 7, '2章×3 + 审读 1 = 7 次调用')
+  const usageRows = on.store.listUsage(on.run.run_id).filter((u) => u.stage === 'BOOK_AUDIT')
+  assertEqual(usageRows.length, 1, 'usage 账本恰 1 条 BOOK_AUDIT')
+  assertEqual(usageRows[0].chapter_id, 0, 'BOOK_AUDIT usage chapter_id=0')
+  assertEqual(usageRows[0].retry_index, 0, '不重试 retry_index=0')
+  assertEqual(usageRows[0].success, true, '调用成功')
+  const step = on.store.getStep(on.run.run_id, 0, 'BOOK_AUDIT')
+  assertEqual(step.status, 'DONE', 'BOOK_AUDIT 步骤 DONE')
+  const expectedHash = BookAudit.bookAuditContentHash(Array.from({ length: 2 }, (_, i) => ({ chapter_id: i + 1, title: `章${i + 1}`, text: SAFE_PROSE })))
+  assertEqual(step.detail.content_hash, expectedHash, 'content_hash 绑定有序 chapter_id + 正文 sha256')
+  assertEqual(step.detail.verdict, 'pass', 'verdict pass')
+  assertEqual(step.detail.summary, '未发现可举证的跨章冲突', 'summary 落步骤')
+  assertEqual(step.detail.findings.length, 0, '0 findings')
+  assertEqual(step.detail.counts.total, 0, 'counts.total 0')
+  assertEqual(step.detail.counts.blocking, 0, 'counts.blocking 0')
+  assertEqual(step.detail.truncated, false, 'truncated false')
+  assert(step.detail.call_id && step.detail.call_id === usageRows[0].call_id, '步骤记录 call_id 与账本一致')
+  const p = on.seen.auditPrompts[0]
+  assertEqual(p.chapterId, 0, '审读调用 chapter_id=0')
+  assertEqual(p.system, BookAudit.BOOK_AUDIT_SYSTEM_PROMPT, 'system 使用模块提示词')
+  assert(p.prompt.includes('章1') && p.prompt.includes('章2'), '提示词含当前章节标题')
+  assert(p.prompt.includes('chapter_id=1') && p.prompt.includes('chapter_id=2'), '提示词含全部章节 id')
+  assert(p.prompt.includes(SAFE_PROSE), '提示词含章节原文')
+  const recorded = on.store.listDecisions(on.run.run_id).filter((d) => d.decision === 'BOOK_AUDIT_RECORDED')
+  assertEqual(recorded.length, 1, 'BOOK_AUDIT_RECORDED 恰 1 条')
+  assert(recorded[0].evidence_refs.includes(`audit:${step.detail.audit_hash}`), '证据引用 audit:<hash>')
+  assert(recorded[0].evidence_refs.includes(`content:${expectedHash}`), '证据引用 content:<hash>')
+  assertEqual(on.state.committed.length, 2, '章节提交不受影响')
+  return '未开启 6 次调用/无步骤；开启 7 次调用/1 步骤/1 决策；content_hash 与纯模块一致'
+})
+
+await checkAsync('L2b 引擎整书审读：BOOK_AUDIT 步骤起步落库失败 → 不调用模型（不冒无步骤调用后恢复再调的风险）', async () => {
+  const r = await bookAuditRun({
+    chapters: 1, flags: { book_audit_enabled: true }, auditHandler: () => BOOK_AUDIT_PASS_JSON,
+    beforeStart: (store) => {
+      const origBegin = store.beginStep.bind(store)
+      store.beginStep = (args) => {
+        if (args && args.step === 'BOOK_AUDIT') {
+          const err = new Error('模拟 DB 写失败')
+          err.code = 'SIMULATED_BEGIN_FAIL'
+          throw err
+        }
+        return origBegin(args)
+      }
+    },
+  })
+  r.engine.start(r.run.run_id)
+  await r.engine.wait(r.run.run_id)
+  const final = r.store.getRun(r.run.run_id)
+  assertEqual(r.seen.auditCalls.length, 0, '步骤起步失败 → 不发起审读调用')
+  assertEqual(final.status, 'EXPORT_READY', `普通失败不阻断，继续完成（实际 ${final.status} ${final.failure_code || ''}）`)
+  assertEqual(r.store.countCalls(r.run.run_id), 3, '1 章×3 次调用，无额外审读调用')
+  assertEqual(r.store.getStep(r.run.run_id, 0, 'BOOK_AUDIT'), null, '步骤未落库（不伪造成 DONE/SKIPPED）')
+  const failedDecisions = r.store.listDecisions(r.run.run_id).filter((d) => d.decision === 'BOOK_AUDIT_FAILED')
+  assertEqual(failedDecisions.length, 1, '记 BOOK_AUDIT_FAILED 决策')
+  assert(String(failedDecisions[0].reason).includes('BOOK_AUDIT_STEP_WRITE_FAILED'), '失败理由带短错误码')
+  assertEqual(r.state.committed.length, 1, '已提交章节不受影响')
+  return 'beginStep 失败：0 次审读调用、EXPORT_READY、仅记失败决策'
+})
+
+await checkAsync('L3 引擎整书审读解析：逐字证据核验、剔除计数、稳定 ID 与阻断判定；只报告不改正文', async () => {
+  const output = JSON.stringify({
+    verdict: 'issues',
+    summary: '发现车票归属与称呼两类跨章问题',
+    findings: [
+      bookAuditFindingBlocker(),
+      {
+        severity: 'major', confidence: 'confirmed', topic: '伪造证据', summary: '引文不在原文里', why: '模型编造',
+        evidence: [{ chapter_id: 1, quote: '这句话不在正文里' }, { chapter_id: 2, quote: '这句话也不在' }],
+      },
+      {
+        severity: 'minor', confidence: 'hypothesis', topic: '称呼', summary: '称呼可能不一致', why: '仍属怀疑',
+        evidence: [{ chapter_id: 1, quote: '林川把车票压在掌心' }, { chapter_id: 2, quote: '林川把车票压在掌心' }],
+      },
+    ],
+  })
+  const r = await bookAuditRun({ chapters: 2, flags: { book_audit_enabled: true }, auditHandler: () => output })
+  r.engine.start(r.run.run_id)
+  await r.engine.wait(r.run.run_id)
+  assertEqual(r.store.getRun(r.run.run_id).status, 'EXPORT_READY', '应完成')
+  const step = r.store.getStep(r.run.run_id, 0, 'BOOK_AUDIT')
+  assertEqual(step.status, 'DONE', 'DONE')
+  const d = step.detail
+  assertEqual(d.verdict, 'issues', 'verdict issues')
+  assertEqual(d.findings.length, 2, '伪造引文的 finding 被整条剔除')
+  assertEqual(d.findings[0].id, 'BA-1', '稳定 ID BA-1')
+  assertEqual(d.findings[0].blocking, true, 'confirmed+blocker 阻断')
+  assertEqual(d.findings[0].confirmed, true, 'confirmed=true')
+  assertEqual(d.findings[1].id, 'BA-2', '稳定 ID BA-2')
+  assertEqual(d.findings[1].blocking, false, 'hypothesis+minor 不阻断')
+  assertEqual(d.findings[1].confirmed, false, 'hypothesis confirmed=false')
+  assertEqual(d.dropped_count, 1, 'dropped_count=1（整条剔除）')
+  assertEqual(d.dropped_evidence_count, 2, 'dropped_evidence_count=2（伪造引文两条）')
+  assertEqual(d.counts.total, 2, 'counts.total 2')
+  assertEqual(d.counts.blocker, 1, 'counts.blocker 1')
+  assertEqual(d.counts.minor, 1, 'counts.minor 1')
+  assertEqual(d.counts.blocking, 1, 'counts.blocking 1')
+  assertEqual(d.truncated, false, 'truncated false')
+  assertEqual(d.audit_hash, BookAudit.auditHashOf({ verdict: d.verdict, summary: d.summary, findings: d.findings }), 'audit_hash 与纯模块 auditHashOf 一致')
+  assertEqual(r.state.committed.length, 2, '审读不改已提交章节')
+  assertEqual(r.state.committed.map((c) => c.chars).join(','), [SAFE_PROSE.length, SAFE_PROSE.length].join(','), '已提交正文字数不变')
+  assertEqual(r.texts.get(1), SAFE_PROSE, '第 1 章正文未被改')
+  assertEqual(r.texts.get(2), SAFE_PROSE, '第 2 章正文未被改')
+  const commitSteps = r.store.listSteps(r.run.run_id).filter((s) => s.step === 'COMMIT')
+  assertEqual(commitSteps.length, 2, 'COMMIT 步骤仍 2 个')
+  assert(commitSteps.every((s) => s.status === 'DONE'), 'COMMIT 全 DONE')
+  const decisions = r.store.listDecisions(r.run.run_id)
+  const rec = decisions.find((x) => x.decision === 'BOOK_AUDIT_RECORDED')
+  assert(rec && rec.reason.includes('2 条') && rec.reason.includes('阻断 1 条'), '决策摘要包含发现数与阻断数')
+  assert(!JSON.stringify(decisions).includes('这句话不在正文里'), '被剔除的伪造引文不进决策账本')
+  assert(!JSON.stringify(decisions).includes('prose_repair'), '审读不产生改写决策')
+  return '伪造证据剔除；BA-1 阻断/BA-2 仅提示；audit_hash 与纯模块一致；提交步骤与正文未变'
+})
+
+await checkAsync('L4 引擎整书审读：解析失败 → 步骤 FAILED(BOOK_AUDIT_RESPONSE_INVALID) + 不重试；继续 EXPORT_READY', async () => {
+  const r = await bookAuditRun({ chapters: 1, flags: { book_audit_enabled: true }, auditHandler: () => '这不是 JSON，也没有花括号，只是模型的解释' })
+  r.engine.start(r.run.run_id)
+  await r.engine.wait(r.run.run_id)
+  const run = r.store.getRun(r.run.run_id)
+  assertEqual(run.status, 'EXPORT_READY', `解析失败不得阻断后续（实际 ${run.status}:${run.failure_code || ''}）`)
+  assertEqual(r.seen.auditCalls.length, 1, '不重试：只调用 1 次')
+  assertEqual(r.store.countCalls(r.run.run_id), 4, '1章×3 + 1 次审读 = 4')
+  const usage = r.store.listUsage(r.run.run_id).filter((u) => u.stage === 'BOOK_AUDIT')
+  assertEqual(usage.length, 1, '审读调用 1 行 usage（未重试）')
+  assertEqual(usage[0].retry_index, 0, 'retry_index=0')
+  const step = r.store.getStep(r.run.run_id, 0, 'BOOK_AUDIT')
+  assertEqual(step.status, 'FAILED', '步骤 FAILED')
+  assertEqual(step.detail.error_code, 'BOOK_AUDIT_RESPONSE_INVALID', '短错误码')
+  assertEqual(step.detail.error_reason, 'MALFORMED_JSON', '保留 detail.reason')
+  assertEqual(step.detail.findings.length, 0, '失败不产出 findings')
+  assertEqual(step.detail.call_id, usage[0].call_id, '失败记录 call_id')
+  const decisions = r.store.listDecisions(r.run.run_id)
+  assert(decisions.some((d) => d.decision === 'BOOK_AUDIT_FAILED'), '决策账本记 BOOK_AUDIT_FAILED')
+  assert(!decisions.some((d) => d.decision === 'BOOK_AUDIT_RECORDED'), '失败不得记 BOOK_AUDIT_RECORDED')
+  assertEqual(r.store.listSteps(r.run.run_id).filter((s) => s.step === 'COMMIT' && s.status === 'DONE').length, 1, '已提交章节完好')
+  const events = r.store.listEvents(r.run.run_id)
+  assert(events.some((e) => e.payload?.book_audit_status === 'FAILED'), '事件如实标 FAILED')
+  return '1 次调用、步骤 FAILED(BOOK_AUDIT_RESPONSE_INVALID/MALFORMED_JSON)、EXPORT_READY、章节完好'
+})
+
+await checkAsync('L5 引擎整书审读：模型调用失败 → 步骤 FAILED(MODEL_CALL_FAILED) + 1 次调用不重试；不 BLOCKED', async () => {
+  const r = await bookAuditRun({
+    chapters: 2, flags: { book_audit_enabled: true },
+    auditHandler: () => { const e = new Error('fake audit provider down'); e.code = 'FAKE_AUDIT_DOWN'; throw e },
+  })
+  r.engine.start(r.run.run_id)
+  await r.engine.wait(r.run.run_id)
+  const run = r.store.getRun(r.run.run_id)
+  assertEqual(run.status, 'EXPORT_READY', `普通失败不得把运行改成 BLOCKED（实际 ${run.status}:${run.failure_code || ''}）`)
+  assertEqual(r.seen.auditCalls.length, 1, '模型失败也只调用 1 次（不重试）')
+  assertEqual(r.store.countCalls(r.run.run_id), 7, '2章×3 + 1 次失败审读 = 7 行 usage')
+  const usage = r.store.listUsage(r.run.run_id).filter((u) => u.stage === 'BOOK_AUDIT')
+  assertEqual(usage.length, 1, '失败也记 1 行 usage')
+  assertEqual(usage[0].success, false, 'usage success=false')
+  assertEqual(usage[0].retry_index, 0, 'retry_index=0')
+  const step = r.store.getStep(r.run.run_id, 0, 'BOOK_AUDIT')
+  assertEqual(step.status, 'FAILED', '步骤 FAILED')
+  assertEqual(step.detail.error_code, 'MODEL_CALL_FAILED', '短错误码 MODEL_CALL_FAILED')
+  assertEqual(step.detail.error_detail?.cause_code, 'FAKE_AUDIT_DOWN', '保留底层 cause_code')
+  const decisions = r.store.listDecisions(r.run.run_id)
+  assert(decisions.some((d) => d.decision === 'BOOK_AUDIT_FAILED') && !decisions.some((d) => d.decision === 'BOOK_AUDIT_RECORDED'), '记 BOOK_AUDIT_FAILED，不记 RECORDED')
+  assertEqual(r.store.listSteps(r.run.run_id).filter((s) => s.step === 'COMMIT' && s.status === 'DONE').length, 2, '两章 COMMIT 仍 DONE')
+  assertEqual(r.state.committed.length, 2, '已提交章节保留')
+  return '1 次失败调用、步骤 FAILED(MODEL_CALL_FAILED)、EXPORT_READY、两章提交完好'
+})
+
+await checkAsync('L6 引擎整书审读：正文超过 60000 字符 → 不调用模型、步骤 SKIPPED(TOO_LARGE)，继续 EXPORT_READY', async () => {
+  const huge = gFillerProse(61000)
+  assert(huge.length > 60000, '夹具正文必须超过 60000 字符')
+  const r = await bookAuditRun({
+    chapters: 1,
+    flags: { book_audit_enabled: true, auto_propose_events: false, auto_propose_memory: false },
+    prose: () => huge, targetWords: 61000,
+    auditHandler: () => { throw new Error('超限不得调用模型') },
+  })
+  r.engine.start(r.run.run_id)
+  await r.engine.wait(r.run.run_id)
+  const run = r.store.getRun(r.run.run_id)
+  assertEqual(run.status, 'EXPORT_READY', `超限不得阻断后续（实际 ${run.status}:${run.failure_code || ''}）`)
+  assertEqual(r.seen.auditCalls.length, 0, '超限不调用模型')
+  assertEqual(r.store.listUsage(r.run.run_id).filter((u) => u.stage === 'BOOK_AUDIT').length, 0, '无审读 usage')
+  assertEqual(r.store.countCalls(r.run.run_id), 2, '仅蓝图+正文 2 次调用')
+  const step = r.store.getStep(r.run.run_id, 0, 'BOOK_AUDIT')
+  assertEqual(step.status, 'SKIPPED', 'SKIPPED')
+  assertEqual(step.detail.code, 'TOO_LARGE', 'code TOO_LARGE')
+  assertEqual(step.detail.chars, huge.length, `chars=${huge.length}`)
+  assert(step.detail.summary.includes('TOO_LARGE') && step.detail.summary.includes('60000'), 'summary 如实说明超限')
+  assertEqual(step.detail.content_hash, BookAudit.bookAuditContentHash([{ chapter_id: 1, title: '章1', text: huge }]), '仍记录 content_hash')
+  const skipped = r.store.listDecisions(r.run.run_id).filter((d) => d.decision === 'BOOK_AUDIT_SKIPPED')
+  assertEqual(skipped.length, 1, '决策记 BOOK_AUDIT_SKIPPED')
+  assertEqual(r.state.committed.length, 1, '已提交章节保留')
+  assertEqual(r.state.committed[0].chars, huge.length, '已提交正文完整')
+  return `正文 ${huge.length} 字符 > 60000：0 次审读调用、SKIPPED(TOO_LARGE)、EXPORT_READY`
+})
+
+await checkAsync('L7 引擎整书审读：预算不足 → 步骤 FAILED(BUDGET_REACHED)，不调用模型、不阻断后续', async () => {
+  let metaCalls = 0
+  const r = await bookAuditRun({
+    chapters: 1, flags: { book_audit_enabled: true },
+    auditHandler: () => { throw new Error('预算不足时不得调用模型') },
+    beforeStart: (store, run, engine, ctx) => {
+      const baseMeta = ctx.deps.getChapterMeta
+      ctx.deps.getChapterMeta = (args) => {
+        metaCalls += 1
+        // 1 章场景：第 1 次是正文前的章节元数据（#runChapter），第 2 次是审读取当前标题 → 压低预算模拟到达审读时已不足。
+        if (metaCalls === 2) store.updateRun(run.run_id, { budget_limit_micros: 1 })
+        return baseMeta(args)
+      }
+    },
+  })
+  r.engine.start(r.run.run_id)
+  await r.engine.wait(r.run.run_id)
+  const run = r.store.getRun(r.run.run_id)
+  assertEqual(run.status, 'EXPORT_READY', `预算不足（审读）不得阻断后续（实际 ${run.status}:${run.failure_code || ''}）`)
+  assertEqual(r.seen.auditCalls.length, 0, '预算不足不得发起调用')
+  assertEqual(r.store.countCalls(r.run.run_id), 3, '仅章节 3 次调用')
+  assertEqual(r.store.listUsage(r.run.run_id).filter((u) => u.stage === 'BOOK_AUDIT').length, 0, '无审读 usage')
+  const step = r.store.getStep(r.run.run_id, 0, 'BOOK_AUDIT')
+  assertEqual(step.status, 'FAILED', '步骤 FAILED')
+  assertEqual(step.detail.error_code, 'BUDGET_REACHED', '短错误码 BUDGET_REACHED')
+  const decisions = r.store.listDecisions(r.run.run_id)
+  assert(decisions.some((d) => d.decision === 'BOOK_AUDIT_FAILED'), '记 BOOK_AUDIT_FAILED')
+  assertEqual(r.state.committed.length, 1, '已提交章节保留')
+  return '预算不足：0 次审读调用、步骤 FAILED(BUDGET_REACHED)、EXPORT_READY'
+})
+
+await checkAsync('L8 引擎整书审读：调用次数上限已用尽 → 步骤 FAILED(API_CALL_LIMIT_REACHED)，不调用、不阻断后续', async () => {
+  const r = await bookAuditRun({
+    chapters: 1, flags: { book_audit_enabled: true }, apiCallLimit: 3,
+    auditHandler: () => { throw new Error('次数上限不得调用') },
+  })
+  r.engine.start(r.run.run_id)
+  await r.engine.wait(r.run.run_id)
+  const run = r.store.getRun(r.run.run_id)
+  assertEqual(run.status, 'EXPORT_READY', `调用次数上限（审读）不得阻断后续（实际 ${run.status}:${run.failure_code || ''}）`)
+  assertEqual(r.seen.auditCalls.length, 0, '次数上限不得发起调用')
+  assertEqual(r.store.countCalls(r.run.run_id), 3, '仅章节 3 次调用（上限 3 已用满）')
+  assertEqual(r.store.listUsage(r.run.run_id).filter((u) => u.stage === 'BOOK_AUDIT').length, 0, '无审读 usage')
+  const step = r.store.getStep(r.run.run_id, 0, 'BOOK_AUDIT')
+  assertEqual(step.status, 'FAILED', '步骤 FAILED')
+  assertEqual(step.detail.error_code, 'API_CALL_LIMIT_REACHED', '短错误码 API_CALL_LIMIT_REACHED')
+  assert(r.store.listDecisions(r.run.run_id).some((d) => d.decision === 'BOOK_AUDIT_FAILED'), '记 BOOK_AUDIT_FAILED')
+  assertEqual(r.state.committed.length, 1, '已提交章节保留')
+  return '上限用尽：0 次审读调用、步骤 FAILED(API_CALL_LIMIT_REACHED)、EXPORT_READY'
+})
+
+await checkAsync('L9 引擎整书审读：调用期间暂停 → 结果已落账；恢复后不重复调用/不重复计费，直接进入导出准备', async () => {
+  let paused = false
+  const r = await bookAuditRun({
+    chapters: 2, flags: { book_audit_enabled: true },
+    auditHandler: (args, ctx) => {
+      if (!paused) {
+        paused = true
+        ctx.store.transition(args.run.run_id, 'PAUSED', { paused_at: new Date().toISOString() })
+      }
+      return BOOK_AUDIT_PASS_JSON
+    },
+  })
+  r.engine.start(r.run.run_id)
+  await r.engine.wait(r.run.run_id)
+  const pausedRun = r.store.getRun(r.run.run_id)
+  assertEqual(pausedRun.status, 'PAUSED', `调用期间暂停应按暂停语义收尾（实际 ${pausedRun.status}）`)
+  assertEqual(r.seen.auditCalls.length, 1, '暂停前那次调用已完成并记账')
+  const step = r.store.getStep(r.run.run_id, 0, 'BOOK_AUDIT')
+  assertEqual(step.status, 'DONE', '已付费的审读结果如实落库 DONE')
+  assertEqual(r.store.listUsage(r.run.run_id).filter((u) => u.stage === 'BOOK_AUDIT').length, 1, '审读 usage 1 行')
+  // 恢复：不再调用审读（已有步骤），不重复计费，直接 finalReview → EXPORT_READY
+  r.store.transition(r.run.run_id, 'RUNNING', { paused_at: null, current_step: '恢复运行' })
+  const wrapped = r.deps.callModel
+  r.deps.callModel = async (args) => {
+    if (args.stage === 'BOOK_AUDIT') { r.seen.auditCalls.push(args); throw new Error('恢复后不得再次调用整书审读') }
+    return wrapped(args)
+  }
+  const engine2 = new AutopilotEngine({ store: r.store, deps: r.deps })
+  engine2.start(r.run.run_id)
+  await engine2.wait(r.run.run_id)
+  const after = r.store.getRun(r.run.run_id)
+  assertEqual(after.status, 'EXPORT_READY', `恢复后应完成（实际 ${after.status}:${after.failure_code || ''}）`)
+  assertEqual(r.seen.auditCalls.length, 1, '恢复后 0 次额外审读调用')
+  assertEqual(r.store.listUsage(r.run.run_id).filter((u) => u.stage === 'BOOK_AUDIT').length, 1, '审读 usage 仍 1 行（不重复计费）')
+  assertEqual(r.store.listDecisions(r.run.run_id).filter((d) => d.decision === 'BOOK_AUDIT_RECORDED').length, 1, 'BOOK_AUDIT_RECORDED 仍 1 条')
+  return '暂停时 DONE+1 次计费；恢复后 0 次审读调用、usage 仍 1 行、EXPORT_READY'
+})
+
+await checkAsync('L10 引擎整书审读：取消/中止（AbortError）交回循环 → 运行 CANCELLED、步骤 FAILED(ABORTED)', async () => {
+  const r = await bookAuditRun({
+    chapters: 1, flags: { book_audit_enabled: true },
+    auditHandler: ({ signal }) => new Promise((resolve, reject) => {
+      const err = new Error('aborted'); err.name = 'AbortError'
+      if (signal?.aborted) { reject(err); return }
+      signal?.addEventListener('abort', () => reject(err), { once: true })
+    }),
+  })
+  r.engine.start(r.run.run_id)
+  await r.seen.auditStarted
+  r.engine.stop(r.run.run_id, 'cancelled')
+  await r.engine.wait(r.run.run_id)
+  const run = r.store.getRun(r.run.run_id)
+  assertEqual(run.status, 'CANCELLED', `中止后应 CANCELLED（实际 ${run.status}）`)
+  assertEqual(r.seen.auditCalls.length, 1, '中止前只发起 1 次审读调用')
+  const step = r.store.getStep(r.run.run_id, 0, 'BOOK_AUDIT')
+  assertEqual(step.status, 'FAILED', '步骤 FAILED')
+  assertEqual(step.detail.error_code, 'ABORTED', '错误码 ABORTED')
+  assertEqual(r.state.committed.length, 1, '已提交章节保留')
+  assertEqual(r.store.listSteps(r.run.run_id).filter((s) => s.step === 'COMMIT' && s.status === 'DONE').length, 1, 'COMMIT 步骤保留')
+  return 'CANCELLED（非 BLOCKED/EXPORT_READY）、步骤 FAILED(ABORTED)、章节保留'
+})
+
+await checkAsync('L11 引擎整书审读：已有 BOOK_AUDIT 步骤（DONE/INTERRUPTED）绝不再调用；中断态落 FAILED(INTERRUPTED)', async () => {
+  // (a) 已有 DONE：不再调用、不覆盖步骤、不重复记决策
+  const done = await bookAuditRun({
+    chapters: 1, flags: { book_audit_enabled: true },
+    auditHandler: () => { throw new Error('已有 DONE 步骤不得再次调用') },
+    beforeStart: (store, run) => {
+      store.beginStep({ runId: run.run_id, chapterId: 0, step: 'BOOK_AUDIT', inputHash: 'seed' })
+      store.finishStep({
+        runId: run.run_id, chapterId: 0, step: 'BOOK_AUDIT', status: 'DONE', outputHash: 'seed-audit',
+        detail: { audit_hash: 'seed-audit', content_hash: 'seed-content', verdict: 'pass', summary: 'seed', findings: [], dropped_count: 0, truncated: false, counts: { total: 0, blocker: 0, major: 0, minor: 0, confirmed: 0, hypothesis: 0, blocking: 0 } },
+      })
+    },
+  })
+  done.engine.start(done.run.run_id)
+  await done.engine.wait(done.run.run_id)
+  assertEqual(done.store.getRun(done.run.run_id).status, 'EXPORT_READY', '已有 DONE 步骤照常完成')
+  assertEqual(done.seen.auditCalls.length, 0, '已有 BOOK_AUDIT 步骤不得再次调用')
+  assertEqual(done.store.listUsage(done.run.run_id).filter((u) => u.stage === 'BOOK_AUDIT').length, 0, '无新增审读 usage')
+  assertEqual(done.store.getStep(done.run.run_id, 0, 'BOOK_AUDIT').detail.summary, 'seed', '已有步骤内容不被重写')
+  assert(!done.store.listDecisions(done.run.run_id).some((d) => d.decision === 'BOOK_AUDIT_RECORDED'), '不重复记 BOOK_AUDIT_RECORDED')
+  // (b) INTERRUPTED（模拟重启回收）：不再调用；步骤落 FAILED(INTERRUPTED) + 1 条失败决策
+  const intr = await bookAuditRun({
+    chapters: 1, flags: { book_audit_enabled: true },
+    auditHandler: () => { throw new Error('INTERRUPTED 步骤不得再次调用') },
+    beforeStart: (store, run) => {
+      store.beginStep({ runId: run.run_id, chapterId: 0, step: 'BOOK_AUDIT', inputHash: 'seed' })
+      store.interruptInFlightSteps(run.run_id)
+    },
+  })
+  intr.engine.start(intr.run.run_id)
+  await intr.engine.wait(intr.run.run_id)
+  assertEqual(intr.store.getRun(intr.run.run_id).status, 'EXPORT_READY', '中断态不阻断后续')
+  assertEqual(intr.seen.auditCalls.length, 0, 'INTERRUPTED 也不得再次调用')
+  const intrStep = intr.store.getStep(intr.run.run_id, 0, 'BOOK_AUDIT')
+  assertEqual(intrStep.status, 'FAILED', '中断态落 FAILED')
+  assertEqual(intrStep.detail.error_code, 'INTERRUPTED', '错误码 INTERRUPTED')
+  assertEqual(intr.store.listDecisions(intr.run.run_id).filter((d) => d.decision === 'BOOK_AUDIT_FAILED').length, 1, '补 1 条 BOOK_AUDIT_FAILED 决策')
+  return 'DONE/INTERRUPTED 两次运行均为 0 次审读模型调用；中断态落 FAILED(INTERRUPTED) + 1 条失败决策'
+})
+
+// ── 服务层（不经过 HTTP）：book_audit 视图 / ack / 导出门禁 ─────────────────
+function serviceAuditDb() {
+  const db = freshDb()
+  db.exec('CREATE TABLE IF NOT EXISTS works (id INTEGER PRIMARY KEY, title TEXT)')
+  db.exec('CREATE TABLE IF NOT EXISTS volumes (id INTEGER PRIMARY KEY, work_id INTEGER, title TEXT, position INTEGER)')
+  db.exec('CREATE TABLE IF NOT EXISTS chapters (id INTEGER PRIMARY KEY, work_id INTEGER, title TEXT, content TEXT, volume_id INTEGER, target_words INTEGER)')
+  return db
+}
+
+function serviceCall(service, { method = 'GET', segments = [], body = null, query = {} } = {}) {
+  const payload = body === null ? '' : JSON.stringify(body)
+  const handlers = {}
+  const req = {
+    headers: { 'content-length': String(Buffer.byteLength(payload)) },
+    on(event, cb) {
+      ;(handlers[event] || (handlers[event] = [])).push(cb)
+      if (event === 'end') {
+        setImmediate(() => {
+          if (payload) for (const f of handlers.data || []) f(Buffer.from(payload))
+          for (const f of handlers.end || []) f()
+        })
+      }
+      return req
+    },
+    off() { return req },
+    resume() {},
+  }
+  const res = {
+    status: 0, body: '', headersSent: false, writableEnded: false,
+    writeHead(status) { this.status = status; this.headersSent = true },
+    end(chunk) { this.body = chunk === undefined ? '' : String(chunk); this.writableEnded = true },
+  }
+  return service.handle(req, res, segments, query, method).then(() => ({
+    status: res.status, json: res.body ? JSON.parse(res.body) : null,
+  }))
+}
+
+function makeServiceAuditFixture({ chapters = 2, auditEnabled = true, auditRaw = null, auditStatus = null, auditExtra = {}, runStatus = 'EXPORT_READY', deleteChapterIds = [] } = {}) {
+  const db = serviceAuditDb()
+  const store = new AutopilotStore(db)
+  const rawByChapter = new Map()
+  const plainByChapter = new Map()
+  db.prepare('INSERT INTO works (id, title) VALUES (?, ?)').run(1, '服务层审读之书')
+  const planChapters = []
+  for (let i = 1; i <= chapters; i += 1) {
+    const plain = i === 1 ? '第一章正文：林川把车票压在掌心，纸边被汗浸软。' : '第二章正文：通道尽头有一张桌子，桌上放着一本登记簿。'
+    plainByChapter.set(i, plain)
+    rawByChapter.set(i, `<p>${plain}</p>`)
+    db.prepare('INSERT INTO chapters (id, work_id, title, content, volume_id, target_words) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(i, 1, `章${i}`, rawByChapter.get(i), 1, 600)
+    planChapters.push({ chapter_id: i, title: `章${i}`, index: i, target_words: 600, skip: false })
+  }
+  const deps = {
+    priceTable: () => store.getPriceTable(),
+    plainText: (html) => String(html || '').replace(/<[^>]+>/g, ''),
+    rawContent: (chapterId) => rawByChapter.get(Number(chapterId)) || '',
+    scanSecrets: () => [],
+    scanRedlines: async () => ({ enabled: true, total: 0, hits: [] }),
+    exportBook: async (args) => ({ formats: [{ format: 'md', kind: 'md', path: '/tmp/fake-book.md', sha256: 'fake-sha', producer: 'fake', tool_version: 'v', format_ok: true, bytes: 1 }], unsupported: [] }),
+  }
+  const exported = []
+  const baseExportBook = deps.exportBook
+  deps.exportBook = async (args) => { exported.push(args); return baseExportBook(args) }
+  const service = createAutopilotService({ db, withTx: (fn) => fn(), deps, store })
+  const consent = buildConsent({
+    data: normalizeWizardData({ automation: { budget_cny: 2, api_call_limit: 60, book_audit_enabled: auditEnabled === true } }),
+    workId: 1, mode: 'existing', channel: 'direct', configId: 1, model: 'deepseek-flash', estimate: { chapters },
+  })
+  const created = store.createRun({
+    workId: 1, mode: 'existing', channel: 'direct', configId: 1, model: 'deepseek-flash', reasoningEffort: 'high',
+    status: runStatus, chaptersTotal: chapters, automationScope: 'one_run', budgetMicros: 2_000_000, apiCallLimit: 60,
+    idempotencyKey: `svc-book-audit-${Math.random()}`, consent: consent.consent, consentHash: consent.hash,
+    plan: { work_id: 1, chapters: planChapters, automation: consent.consent.flags, estimate: { status: 'known' } },
+  })
+  const run = created.run
+  for (let i = 1; i <= chapters; i += 1) {
+    const digest = sha256(rawByChapter.get(i))
+    store.beginStep({ runId: run.run_id, chapterId: i, step: 'COMMIT', inputHash: digest })
+    store.finishStep({
+      runId: run.run_id, chapterId: i, step: 'COMMIT', status: 'DONE', outputHash: digest,
+      detail: { stored_sha256: digest, text_sha256: digest, chars: plainByChapter.get(i).length },
+    })
+  }
+  const auditChapters = planChapters.map((p) => ({ chapter_id: p.chapter_id, title: `章${p.chapter_id}`, text: plainByChapter.get(p.chapter_id) }))
+  let parsed = null
+  if (auditRaw !== null || auditStatus !== null) {
+    const prepared = BookAudit.prepareBookAudit({ chapters: auditChapters })
+    if (auditRaw !== null) {
+      parsed = BookAudit.parseBookAuditResponse(auditRaw, { chapters: auditChapters })
+      store.beginStep({ runId: run.run_id, chapterId: 0, step: 'BOOK_AUDIT', inputHash: parsed.content_hash })
+      store.finishStep({
+        runId: run.run_id, chapterId: 0, step: 'BOOK_AUDIT', status: 'DONE', outputHash: parsed.audit_hash,
+        detail: { ...parsed, chars: prepared.chars, call_id: 'call-fake-audit', ...auditExtra },
+      })
+    } else {
+      store.beginStep({ runId: run.run_id, chapterId: 0, step: 'BOOK_AUDIT', inputHash: prepared.content_hash })
+      store.finishStep({
+        runId: run.run_id, chapterId: 0, step: 'BOOK_AUDIT', status: auditStatus, outputHash: '',
+        detail: {
+          code: '', error_code: '', content_hash: prepared.content_hash, summary: '', audit_hash: '',
+          findings: [], dropped_count: 0, truncated: false,
+          counts: { total: 0, blocker: 0, major: 0, minor: 0, confirmed: 0, hypothesis: 0, blocking: 0 },
+          ...auditExtra,
+        },
+      })
+      if (auditStatus === 'INTERRUPTED' || auditStatus === 'RUNNING') store.interruptInFlightSteps(run.run_id)
+    }
+  }
+  for (const id of deleteChapterIds) db.prepare('DELETE FROM chapters WHERE id = ?').run(id)
+  return { db, store, service, run, deps, exported, rawByChapter, plainByChapter, auditChapters, parsed }
+}
+
+function serviceBlockingAuditRaw() {
+  return JSON.stringify({
+    verdict: 'issues', summary: '发现两条阻断与一条提示，另有一条伪造引文',
+    findings: [
+      bookAuditFindingBlocker(),
+      {
+        severity: 'major', confidence: 'confirmed', topic: '空间位置', summary: '登记簿位置矛盾', why: '位置互斥',
+        evidence: [{ chapter_id: 1, quote: '纸边被汗浸软' }, { chapter_id: 2, quote: '通道尽头有一张桌子' }],
+      },
+      {
+        severity: 'minor', confidence: 'hypothesis', topic: '称呼', summary: '称呼可能不一致', why: '可能是有意保留',
+        evidence: [{ chapter_id: 1, quote: '林川把车票压在掌心' }, { chapter_id: 2, quote: '桌上放着一本登记簿' }],
+      },
+      {
+        severity: 'major', confidence: 'confirmed', topic: '伪造', summary: '引文不在正文', why: '模型编造',
+        evidence: [{ chapter_id: 1, quote: '不在正文的引文甲' }, { chapter_id: 2, quote: '不在正文的引文乙' }],
+      },
+    ],
+  })
+}
+
+await checkAsync('L12 服务层 book_audit 视图 + ack + 导出门禁：409 → 逐条确认 → 导出成功且 gates 留痕', async () => {
+  const fx = makeServiceAuditFixture({ chapters: 2, auditEnabled: true, auditRaw: serviceBlockingAuditRaw() })
+  const { service, store, run, exported } = fx
+  // 1) 视图：done，证据映射 chapter_index/chapter_title，逐字段对齐冻结 DTO
+  const detail = await serviceCall(service, { segments: ['runs', run.run_id] })
+  assertEqual(detail.status, 200, 'GET run detail 200')
+  const ba = detail.json.book_audit
+  assertEqual(ba.requested, true, 'requested true')
+  assertEqual(ba.status, 'done', 'status done')
+  assertEqual(ba.summary, fx.parsed.summary, 'summary 来自审读结果')
+  assertEqual(ba.audit_hash, fx.parsed.audit_hash, 'audit_hash 透传')
+  assertEqual(ba.content_hash, fx.parsed.content_hash, 'content_hash 透传')
+  assertEqual(ba.dropped_count, 1, 'dropped_count=1（伪造 finding 被剔除）')
+  assertEqual(ba.truncated, false, 'truncated false')
+  assertEqual(ba.findings.length, 3, '3 条存活发现')
+  const f0 = ba.findings[0]
+  assertEqual(f0.id, 'BA-1', 'id')
+  assertEqual(f0.severity, 'blocker', 'severity')
+  assertEqual(f0.confidence, 'confirmed', 'confidence')
+  assertEqual(f0.topic, '物件归属', 'topic')
+  assertEqual(f0.summary, '同一张车票在两章里的归属互相矛盾', 'summary')
+  assertEqual(f0.why, '同一件物品不可能同时在两处', 'why')
+  assertEqual(f0.blocking, true, 'blocking true')
+  assertEqual(f0.confirmed, true, 'confirmed true')
+  assertEqual(f0.acknowledged, false, '初始未确认')
+  assertEqual(f0.ack_note, '', '初始 ack_note 空串')
+  assertEqual(f0.acknowledged_at, '', '初始 acknowledged_at 空串')
+  assertEqual(f0.evidence.length, 2, '两条证据')
+  assertEqual(f0.evidence[0].chapter_id, 1, '证据 chapter_id')
+  assertEqual(f0.evidence[0].chapter_index, 1, '证据 chapter_index=1 起章序')
+  assertEqual(f0.evidence[0].chapter_title, '章1', '证据 chapter_title 当前章节标题')
+  assertEqual(f0.evidence[0].quote, '林川把车票压在掌心，纸边被汗浸软。', '证据 quote 原样')
+  assertEqual(f0.evidence[1].chapter_index, 2, '第 2 条证据 chapter_index=2')
+  assertEqual(f0.evidence[1].chapter_title, '章2', '第 2 条证据 chapter_title')
+  assertEqual(ba.findings[2].blocking, false, 'hypothesis+minor 不阻断')
+  assertEqual(stableStringify(ba.counts), stableStringify({ blocker: 1, major: 1, minor: 1, total: 3, blocking: 2, acknowledged: 0, unacknowledged_blockers: 2 }), 'counts 与冻结 DTO 口径一致')
+  assert(!JSON.stringify(ba).includes('不在正文的引文甲'), '被剔除的伪造证据不进入视图')
+  // 2) 导出：未确认阻断项 → 409 EXPORT_AUTHOR_DECISION_REQUIRED，detail 白名单且不含整章正文/密钥
+  let r = await serviceCall(service, { method: 'POST', segments: ['runs', run.run_id, 'export'], body: { confirmed: true, formats: ['md'] } })
+  assertEqual(r.status, 409, `未确认阻断必须 409（实际 ${r.status}）`)
+  assertEqual(r.json.code, 'EXPORT_AUTHOR_DECISION_REQUIRED', '错误码')
+  assertEqual(r.json.detail.findings.length, 2, '只列未确认阻断项（提示级不在内）')
+  assertEqual(r.json.detail.findings[0].id, 'BA-1', 'detail 首条 BA-1')
+  assertEqual(stableStringify(Object.keys(r.json.detail.findings[0])), stableStringify(['id', 'severity', 'summary', 'why', 'evidence']), 'detail findings 字段白名单 id/severity/summary/why/evidence')
+  assertEqual(r.json.detail.counts.unacknowledged_blockers, 2, 'detail.counts.unacknowledged_blockers')
+  assert(!JSON.stringify(r.json.detail).includes('第一章正文：'), 'detail 不放整章正文')
+  assert(!JSON.stringify(r.json.detail).includes('sk-'), 'detail 不放密钥')
+  assertEqual(exported.length, 0, '被拒时未开始导出')
+  // 3) ack 校验：理由 2–500 字（trim 后）、finding 必须存在
+  const ack = (body) => serviceCall(service, { method: 'POST', segments: ['runs', run.run_id, 'book-audit', 'ack'], body })
+  for (const [body, label] of [
+    [{ finding_id: 'BA-1', note: '' }, '空理由'],
+    [{ finding_id: 'BA-1', note: '   ' }, '纯空白理由'],
+    [{ finding_id: 'BA-1', note: ' 好 ' }, 'trim 后仅 1 字'],
+    [{ finding_id: 'BA-1', note: '长'.repeat(501) }, '超过 500 字'],
+  ]) {
+    const bad = await ack(body)
+    assertEqual(bad.status, 400, `${label} 必须 400`)
+    assertEqual(bad.json.code, 'BOOK_AUDIT_NOTE_INVALID', `${label} 错误码`)
+  }
+  let missing = await ack({ finding_id: 'BA-999', note: '已知并保留' })
+  assertEqual(missing.status, 404, '假 finding 必须 404')
+  assertEqual(missing.json.code, 'BOOK_AUDIT_FINDING_NOT_FOUND', '假 finding 错误码')
+  missing = await ack({ note: '已知并保留' })
+  assertEqual(missing.status, 404, '空 finding_id 必须 404')
+  // 4) ack BA-1（带首尾空白 → 落 trim 后的理由），决策账本 + 重复确认取最新
+  const ok1 = await ack({ finding_id: 'BA-1', note: '  作者已知此冲突，保留原稿  ' })
+  assertEqual(ok1.status, 200, `ack BA-1 HTTP ${ok1.status} ${ok1.json?.code || ''}`)
+  assertEqual(ok1.json.ok, true, 'ack ok')
+  assertEqual(ok1.json.finding_id, 'BA-1', 'finding_id')
+  assertEqual(ok1.json.ack_note, '作者已知此冲突，保留原稿', 'ack_note trim 后')
+  assert(ok1.json.acknowledged_at, 'acknowledged_at 非空')
+  assertEqual(ok1.json.book_audit.findings[0].acknowledged, true, '刷新后的视图标已确认')
+  assertEqual(ok1.json.book_audit.findings[0].ack_note, '作者已知此冲突，保留原稿', '视图 ack_note')
+  assertEqual(ok1.json.book_audit.findings[0].acknowledged_at, ok1.json.acknowledged_at, '视图时间与响应一致')
+  assertEqual(ok1.json.book_audit.counts.acknowledged, 1, 'acknowledged 1')
+  assertEqual(ok1.json.book_audit.counts.unacknowledged_blockers, 1, 'unacknowledged_blockers 1')
+  let decisions = store.listDecisions(run.run_id).filter((d) => d.decision === 'BOOK_AUDIT_ACKNOWLEDGED')
+  assertEqual(decisions.length, 1, '决策账本 1 条 BOOK_AUDIT_ACKNOWLEDGED')
+  assertEqual(decisions[0].reason, '作者已知此冲突，保留原稿', 'reason=note')
+  assert(decisions[0].evidence_refs.includes('finding:BA-1'), 'evidence_refs 带 finding:BA-1')
+  assert(decisions[0].evidence_refs.includes(`audit:${ba.audit_hash}`), 'evidence_refs 带 audit:<hash>')
+  assert(decisions[0].evidence_refs.includes(`content:${ba.content_hash}`), 'evidence_refs 带 content:<hash>')
+  assertEqual(decisions[0].chapter_id, null, '确认是 run 级决策（chapter_id null）')
+  const ok1b = await ack({ finding_id: 'BA-1', note: '再次确认：保留原稿，后续修订再处理' })
+  assertEqual(ok1b.status, 200, '重复确认允许')
+  decisions = store.listDecisions(run.run_id).filter((d) => d.decision === 'BOOK_AUDIT_ACKNOWLEDGED')
+  assertEqual(decisions.length, 2, '重复确认追加新行（历史不删）')
+  assertEqual(ok1b.json.book_audit.findings[0].ack_note, '再次确认：保留原稿，后续修订再处理', '视图取最新确认')
+  // 5) 还有 1 条未确认 → 仍 409（只列 BA-2）
+  r = await serviceCall(service, { method: 'POST', segments: ['runs', run.run_id, 'export'], body: { confirmed: true, formats: ['md'] } })
+  assertEqual(r.status, 409, '仍有一条未确认 → 409')
+  assertEqual(r.json.detail.findings.length, 1, '只剩 1 条待确认')
+  assertEqual(r.json.detail.findings[0].id, 'BA-2', '待确认的是 BA-2')
+  // 6) ack BA-2 → 导出成功；gates.book_audit 留痕（状态/哈希/计数/已确认 id+note），不含整章正文
+  const ok2 = await ack({ finding_id: 'BA-2', note: '已核实登记簿位置冲突，作者决定保留' })
+  assertEqual(ok2.status, 200, 'ack BA-2 200')
+  r = await serviceCall(service, { method: 'POST', segments: ['runs', run.run_id, 'export'], body: { confirmed: true, formats: ['md'] } })
+  assertEqual(r.status, 200, `全部确认后导出应成功（实际 ${r.status} ${r.json?.code || ''}）`)
+  assertEqual(exported.length, 1, '导出被调用 1 次')
+  const gate = exported[0].gates.book_audit
+  assert(gate, 'gates 必须带 book_audit')
+  assertEqual(gate.status, 'done', 'gate.status done')
+  assertEqual(gate.audit_hash, ba.audit_hash, 'gate.audit_hash')
+  assertEqual(gate.content_hash, ba.content_hash, 'gate.content_hash')
+  assertEqual(stableStringify(gate.counts), stableStringify({ blocker: 1, major: 1, minor: 1, total: 3, blocking: 2, acknowledged: 2, unacknowledged_blockers: 0 }), 'gate.counts')
+  assertEqual(stableStringify(gate.acknowledged), stableStringify([
+    { finding_id: 'BA-1', note: '再次确认：保留原稿，后续修订再处理' },
+    { finding_id: 'BA-2', note: '已核实登记簿位置冲突，作者决定保留' },
+  ]), 'gate.acknowledged 逐条留痕（最新理由）')
+  assert(!JSON.stringify(gate).includes('第一章正文：'), 'gates 不含整章正文')
+  assert(!JSON.stringify(gate).includes('sk-'), 'gates 不含密钥')
+  // 7) 确认不改正文/正典：DB 正文逐字未变
+  assertEqual(fx.db.prepare('SELECT content FROM chapters WHERE id = 1').get().content, fx.rawByChapter.get(1), '第 1 章正文未变')
+  assertEqual(fx.db.prepare('SELECT content FROM chapters WHERE id = 2').get().content, fx.rawByChapter.get(2), '第 2 章正文未变')
+  return 'done 视图/证据映射正确；未确认 409 白名单；理由与假 finding 被拒；逐条 ack 后 200；gates 留痕且不改正文'
+})
+
+await checkAsync('L13 服务层五态与拒绝路径：not_requested/failed/skipped/interrupted 如实显示且不阻断导出；stale 拒绝确认与导出', async () => {
+  const exportOnce = async (fx) => serviceCall(fx.service, { method: 'POST', segments: ['runs', fx.run.run_id, 'export'], body: { confirmed: true, formats: ['md'] } })
+  // (a) not_requested：未开启 → 视图 not_requested；导出不阻断，gates 如实记 not_requested
+  const notReq = makeServiceAuditFixture({ chapters: 1, auditEnabled: false })
+  let d = await serviceCall(notReq.service, { segments: ['runs', notReq.run.run_id] })
+  assertEqual(stableStringify(d.json.book_audit), stableStringify({
+    requested: false, status: 'not_requested', summary: '', audit_hash: '', content_hash: '',
+    findings: [], dropped_count: 0, truncated: false,
+    counts: { blocker: 0, major: 0, minor: 0, total: 0, blocking: 0, acknowledged: 0, unacknowledged_blockers: 0 },
+  }), '未开启视图逐字段符合冻结 DTO（not_requested，不是通过）')
+  let r = await exportOnce(notReq)
+  assertEqual(r.status, 200, '未开启导出不阻断')
+  assertEqual(notReq.exported[0].gates.book_audit.status, 'not_requested', 'gates 如实记 not_requested')
+  assertEqual(stableStringify(notReq.exported[0].gates.book_audit.acknowledged), '[]', '未开启无确认记录')
+  // (b) failed：步骤 FAILED → 视图 failed（summary 如实带错误）+ 导出不阻断 + gates 记 failed
+  const failed = makeServiceAuditFixture({
+    chapters: 1, auditEnabled: true, auditStatus: 'FAILED',
+    auditExtra: { error_code: 'MODEL_CALL_FAILED', summary: '整书审读调用失败（MODEL_CALL_FAILED）：provider down' },
+  })
+  d = await serviceCall(failed.service, { segments: ['runs', failed.run.run_id] })
+  assertEqual(d.json.book_audit.requested, true, 'failed: requested true')
+  assertEqual(d.json.book_audit.status, 'failed', 'failed: status failed')
+  assert(d.json.book_audit.summary.includes('MODEL_CALL_FAILED'), 'failed: summary 如实带错误码')
+  assertEqual(d.json.book_audit.findings.length, 0, 'failed: 无 findings（不显示通过）')
+  assertEqual(d.json.book_audit.audit_hash, '', 'failed: 无 audit_hash')
+  r = await exportOnce(failed)
+  assertEqual(r.status, 200, 'failed 导出不阻断')
+  assertEqual(failed.exported[0].gates.book_audit.status, 'failed', 'gates 如实记 failed')
+  assertEqual(failed.exported[0].gates.book_audit.acknowledged.length, 0, 'failed 无确认')
+  let badAck = await serviceCall(failed.service, { method: 'POST', segments: ['runs', failed.run.run_id, 'book-audit', 'ack'], body: { finding_id: 'BA-1', note: '已知并保留' } })
+  assertEqual(badAck.status, 409, 'failed 状态 ack 拒绝')
+  assertEqual(badAck.json.code, 'BOOK_AUDIT_FINDING_NOT_FOUND', 'failed 状态 ack 错误码')
+  // (c) skipped（TOO_LARGE）→ 视图 skipped；导出不阻断；gates 记 skipped
+  const skipped = makeServiceAuditFixture({
+    chapters: 1, auditEnabled: true, auditStatus: 'SKIPPED',
+    auditExtra: { code: 'TOO_LARGE', summary: '正文 61000 字符超过上限 60000 字符（TOO_LARGE）：未截断、未调用模型' },
+  })
+  d = await serviceCall(skipped.service, { segments: ['runs', skipped.run.run_id] })
+  assertEqual(d.json.book_audit.status, 'skipped', 'skipped: status skipped')
+  assert(d.json.book_audit.summary.includes('TOO_LARGE'), 'skipped: summary 含 TOO_LARGE')
+  assertEqual(d.json.book_audit.counts.total, 0, 'skipped: counts 全 0')
+  r = await exportOnce(skipped)
+  assertEqual(r.status, 200, 'skipped 导出不阻断')
+  assertEqual(skipped.exported[0].gates.book_audit.status, 'skipped', 'gates 如实记 skipped')
+  // (d) 已开启但无 BOOK_AUDIT 步骤 → skipped（不得显示通过）；不重读全章、不重算 content_hash（性能）
+  const noStep = makeServiceAuditFixture({ chapters: 1, auditEnabled: true })
+  const origPlainText = noStep.deps.plainText
+  let plainCalls = 0
+  noStep.deps.plainText = (html) => { plainCalls += 1; return origPlainText(html) }
+  d = await serviceCall(noStep.service, { segments: ['runs', noStep.run.run_id] })
+  noStep.deps.plainText = origPlainText
+  assertEqual(plainCalls, 0, '已开启但无 BOOK_AUDIT 步骤：GET 不读全章/不重算哈希')
+  assertEqual(d.json.book_audit.requested, true, '无步骤: requested true')
+  assertEqual(d.json.book_audit.status, 'skipped', '已开启但无步骤 → skipped（绝不显示通过）')
+  assertEqual(d.json.book_audit.content_hash, '', '无步骤不暴露当前正文的 content_hash')
+  r = await exportOnce(noStep)
+  assertEqual(r.status, 200, '无步骤导出不阻断')
+  assertEqual(noStep.exported[0].gates.book_audit.status, 'skipped', '无步骤 gates 记 skipped')
+  // (e) INTERRUPTED → failed
+  const intr = makeServiceAuditFixture({
+    chapters: 1, auditEnabled: true, auditStatus: 'INTERRUPTED',
+    auditExtra: { error_code: 'INTERRUPTED', summary: '整书审读被中断：不再调用模型（不重复计费）' },
+  })
+  d = await serviceCall(intr.service, { segments: ['runs', intr.run.run_id] })
+  assertEqual(d.json.book_audit.status, 'failed', 'INTERRUPTED → failed')
+  r = await exportOnce(intr)
+  assertEqual(r.status, 200, 'INTERRUPTED 导出不阻断')
+  assertEqual(intr.exported[0].gates.book_audit.status, 'failed', 'INTERRUPTED gates 记 failed')
+  // (f) 非 EXPORT_READY/COMPLETED：ack 拒绝 NOT_EXPORT_READY
+  const blocked = makeServiceAuditFixture({ chapters: 1, auditEnabled: true, auditRaw: serviceBlockingAuditRaw(), runStatus: 'BLOCKED' })
+  badAck = await serviceCall(blocked.service, { method: 'POST', segments: ['runs', blocked.run.run_id, 'book-audit', 'ack'], body: { finding_id: 'BA-1', note: '已知并保留' } })
+  assertEqual(badAck.status, 409, '非 EXPORT_READY ack 拒绝')
+  assertEqual(badAck.json.code, 'NOT_EXPORT_READY', '非 EXPORT_READY 错误码')
+  // (g) 改正文后哈希过期 → 视图 stale；ack 拒绝 BOOK_AUDIT_STALE；导出先被既有 hash 门禁拒绝
+  const stale = makeServiceAuditFixture({ chapters: 2, auditEnabled: true, auditRaw: serviceBlockingAuditRaw() })
+  stale.db.prepare('UPDATE chapters SET content = ? WHERE id = 1').run('<p>第一章正文已被作者改写，车票归属改成了别人的。</p>')
+  stale.rawByChapter.set(1, '<p>第一章正文已被作者改写，车票归属改成了别人的。</p>')
+  d = await serviceCall(stale.service, { segments: ['runs', stale.run.run_id] })
+  assertEqual(d.json.book_audit.status, 'stale', '改正文后视图 stale')
+  assertEqual(d.json.book_audit.findings.length, 3, 'stale 仍给出旧发现（供回看）')
+  assertEqual(d.json.book_audit.findings[0].acknowledged, false, 'stale 旧发现不可确认')
+  assertEqual(d.json.book_audit.audit_hash, stale.parsed.audit_hash, 'stale 保留旧审读 audit_hash')
+  badAck = await serviceCall(stale.service, { method: 'POST', segments: ['runs', stale.run.run_id, 'book-audit', 'ack'], body: { finding_id: 'BA-1', note: '已知并保留' } })
+  assertEqual(badAck.status, 409, 'stale ack 拒绝')
+  assertEqual(badAck.json.code, 'BOOK_AUDIT_STALE', 'stale ack 错误码 BOOK_AUDIT_STALE')
+  r = await exportOnce(stale)
+  assertEqual(r.status, 409, 'stale 导出被拒')
+  assertEqual(r.json.code, 'EXPORT_HASH_MISMATCH', '既有 hash 门禁在审读门禁之前（先报 EXPORT_HASH_MISMATCH）')
+  // (h) 章节集合变化（删章）但单章 hash 仍匹配 → 导出 409 EXPORT_BOOK_AUDIT_STALE；证据 chapter_index 映射不到 → null
+  const dropped = makeServiceAuditFixture({ chapters: 2, auditEnabled: true, auditRaw: serviceBlockingAuditRaw(), deleteChapterIds: [2] })
+  d = await serviceCall(dropped.service, { segments: ['runs', dropped.run.run_id] })
+  assertEqual(d.json.book_audit.status, 'stale', '删章后 content_hash 变化 → stale')
+  const ev1 = d.json.book_audit.findings[0].evidence[1]
+  assertEqual(ev1.chapter_index, null, '已不在本次导出集合的章节 chapter_index=null')
+  assertEqual(ev1.chapter_title, '', '已不在本次导出集合的章节 chapter_title 空串')
+  r = await exportOnce(dropped)
+  assertEqual(r.status, 409, `删章后导出 409（实际 ${r.status} ${r.json?.code || ''}）`)
+  assertEqual(r.json.code, 'EXPORT_BOOK_AUDIT_STALE', '错误码 EXPORT_BOOK_AUDIT_STALE')
+  assertEqual(dropped.exported.length, 0, 'stale 导出未开始')
+  return 'not_requested/failed/skipped/interrupted 如实透传且不阻断导出；无步骤→skipped；非 EXPORT_READY ack 拒；stale ack 409 与删章导出 409 EXPORT_BOOK_AUDIT_STALE'
+})
+
+// ── M. P0-2 生成/质检语义（M2，2026-12-22）────────────────────────────────
+check('M1 共享 lint：META_NARRATION / SELF_CONTRADICTION 命中 F009/F011 夹具，排除对白与书名语境并带负例', () => {
+  const f009 = '第二声跟上，间隔比上一章听到的短，音调也偏，报的不是整点。'
+  const hits = OcbTextLint.findMetaNarration(f009)
+  assertEqual(hits.length, 1, 'F009 必须命中 1 条元叙述')
+  assertEqual(hits[0].term, '上一章', '命中词')
+  assert(hits[0].quote.includes('间隔比上一章听到的短'), '命中必须附原文片段')
+  for (const ok of [
+    '他说：「上一章你不是已经看过了吗？」',
+    '“下一章再说。”她把书合上。',
+    '他翻开一本《读者》，目录里夹着车票。',
+    '他指着书架上《上一章》的标题笑了。',
+    '这本杂志的作者不详。',
+    '他是这家书店的畅销书作者。',
+    '他看见读者们在书架前排队。',
+    '他把稿子递给编辑，作者身份还没有公开。',
+    '这本杂志的作者在书后写了致谢。',
+  ]) assertEqual(OcbTextLint.findMetaNarration(ok).length, 0, `不得误报：${ok}`)
+  // 读者/作者只保留为提示词软约束：不进入确定性 META_NARRATION 命中，也不触发建议级付费修复
+  assert(OcbTextLint.META_NARRATION_PROMPT_TERMS.includes('读者') && OcbTextLint.META_NARRATION_PROMPT_TERMS.includes('作者'), '提示词词表仍保留 读者/作者 软约束')
+  const qAuthor = evaluateChapterQuality({
+    text: [('他是这家书店的畅销书作者。他看见读者们在书架前排队。'.repeat(3)).repeat(10)].join('\n\n'), targetWords: 600,
+  })
+  assert(!qAuthor.issues.some((i) => i.code === 'META_NARRATION'), '正常叙事的 作者/读者 不得进入 META_NARRATION（避免付费建议修复误改）')
+  const sc = OcbTextLint.findSelfContradiction('丑时时辰印。只剩半枚完整。')
+  assertEqual(sc.length, 1, 'F011 半枚完整必须命中')
+  assertEqual(sc[0].term, '半枚完整', '命中短语')
+  for (const ok of ['只剩半枚，边缘完整。', '半枚印章是完整的。', '另一半完好无损。', '他拿着一块完整的地砖。', '“半枚完整。”他照着念。']) {
+    assertEqual(OcbTextLint.findSelfContradiction(ok).length, 0, `不得误报自相矛盾：${ok}`)
+  }
+  const seg = '第二声跟上，间隔比上一章听到的短。只剩半枚完整。'
+  const qBad = evaluateChapterQuality({ text: [seg.repeat(10), seg.repeat(10), seg.repeat(10)].join('\n\n'), targetWords: 600 })
+  assert(qBad.issues.some((i) => i.code === 'META_NARRATION' && i.severity === 'minor'), 'evaluateChapterQuality 必须产出 META_NARRATION minor')
+  assert(qBad.issues.some((i) => i.code === 'SELF_CONTRADICTION' && i.severity === 'minor'), 'evaluateChapterQuality 必须产出 SELF_CONTRADICTION minor')
+  assertEqual(qBad.ok, true, '两条机械码只做建议级，不得阻断')
+  const qGood = evaluateChapterQuality({ text: SAFE_PROSE, targetWords: 600 })
+  assert(!qGood.issues.some((i) => i.code === 'META_NARRATION' || i.code === 'SELF_CONTRADICTION'), '正常正文不得命中新码')
+  return 'F009/F011 命中；对白/书名/正常表达负例 0 误报；只进 minor'
+})
+
+check('M2 新码登记 ADVISORY_FIXABLE_CODES + 修复提示词定向指令（engine 与 DSH 同文）', () => {
+  for (const code of ['META_NARRATION', 'SELF_CONTRADICTION']) assert(ADVISORY_FIXABLE_CODES.includes(code), `ADVISORY_FIXABLE_CODES 必须含 ${code}`)
+  const issues = [
+    { code: 'META_NARRATION', severity: 'minor', message: '元叙述' },
+    { code: 'SELF_CONTRADICTION', severity: 'minor', message: '矛盾' },
+    { code: 'SEMANTIC_REVIEW_MAJOR', severity: 'major', message: '语义复核 major：x（引文：「y」）' },
+  ]
+  const chapter = { index: 1, title: '一章', target_words: 600 }
+  const prompt = buildRepairPrompt({ text: SAFE_PROSE, issues, chapter, contextText: '【上下文标记CTX9】' })
+  assert(prompt.includes('本轮重点（元叙述/章节自指）') && prompt.includes('删掉「上一章/下一章/本章/上一节/读者/作者」'), '缺 META_NARRATION 定向指令')
+  assert(prompt.includes('本轮重点（自相矛盾的措辞）') && prompt.includes('半枚完整'), '缺 SELF_CONTRADICTION 定向指令')
+  assert(prompt.includes('本轮重点（语义复核阻断项）') && prompt.includes('逐字引文'), '缺 SEMANTIC_REVIEW_MAJOR 定向指令')
+  assert(prompt.includes('【本章上下文（供核对设定与前文事实；可能截断）】') && prompt.includes('【上下文标记CTX9】'), 'contextText 必须进修复提示词')
+  const noCtx = buildRepairPrompt({ text: SAFE_PROSE, issues, chapter })
+  assert(!noCtx.includes('【本章上下文（供核对设定与前文事实；可能截断）】'), '不传 contextText 不应新增上下文块')
+  const cls = classifyGateIssues(issues)
+  assertEqual(cls.unfixable.length, 0, 'SEMANTIC_REVIEW_MAJOR 不得落在 unfixable')
+  assertEqual(cls.advisory.map((i) => i.code).sort().join(','), 'META_NARRATION,SELF_CONTRADICTION', '两条新 minor 进 advisory 集合')
+  for (const [code, marker] of [['META_NARRATION', '元叙述/章节自指'], ['SELF_CONTRADICTION', '自相矛盾的措辞'], ['SEMANTIC_REVIEW_MAJOR', '语义复核阻断项']]) {
+    const p = buildDshProseRepairPrompt({ runId: 'r', chapterId: 1, chapterText: '正文', issues: [{ code, severity: code === 'SEMANTIC_REVIEW_MAJOR' ? 'major' : 'minor', message: 'x' }] })
+    assert(p.includes(marker), `DSH 定向指令缺 ${code}`)
+  }
+  return '新码进建议/可修集合；engine/DSH 定向指令同文；contextText 区块与旧调用兼容'
+})
+
+check('M3 buildReviewPrompt：新增 5 类检查项 + prevTail/chapterIndex + 统一复核清单（policy/ai-flavor 同源）', () => {
+  const prevTail = `${'前情铺垫。'.repeat(50)}上一章末句：走廊的灯在他退到第五步时灭了。`
+  const prompt = buildReviewPrompt({
+    text: SAFE_PROSE, chapter: { index: 3, title: '第三章 灯灭', target_words: 600 }, blueprint: { goal: '进门' },
+    prevTail, chapterIndex: 3,
+  })
+  for (const marker of ['章节自指或元叙述词', '逐句校对：病句、残字、衍字、错别字', '物件清点/位置/持有状态是否自洽', '章界承接：开头与上一章末尾的状态是否一致', '重写了上一章已完成的动作']) {
+    assert(prompt.includes(marker), `复核检查项缺失：${marker}`)
+  }
+  assert(prompt.includes('上一章末句：走廊的灯在他退到第五步时灭了。'), 'prevTail 必须进入审稿提示词')
+  assert(prompt.includes('【上一章结尾原文'), '缺上一章结尾原文区块')
+  assert(prompt.includes('【本章】第 3 章'), 'chapterIndex 必须用于章号')
+  assert(prompt.includes('【统一复核清单'), '缺统一复核清单区块')
+  assert(prompt.includes('[diag_state_regression]') && prompt.includes('已完成的任务/移动/持有物'), '统一清单必须含 policy 的 diag_state_regression')
+  for (const sid of ['over_explanation', 'negative_explanation', 'false_foreshadow']) {
+    assert(prompt.includes(`[diag_${sid}]`), `统一清单缺 ${sid} 对应 policy id`)
+  }
+  assert(prompt.includes('含义已经由动作/对白/结果表达之后，是否又补了一句总结或解释？'), '必须采用 SEMANTIC_CHECKS 的问句文本')
+  assert(prompt.includes('引文不逐字命中的 major 意见不会阻断提交'), '必须说明逐字校验契约')
+  const noPrev = buildReviewPrompt({ text: '正文', chapter: { index: 1, title: '第一章', target_words: 600 }, blueprint: {} })
+  assert(!noPrev.includes('【上一章结尾原文'), '无 prevTail 不得出现上一章区块')
+  return '5 类新检查项 + prevTail/chapterIndex + 统一清单（含 diag_state_regression 与 SEMANTIC_CHECKS 问句）齐备'
+})
+
+check('M4 确定性修复校验：verifiedSemanticMajorFindings 只放行逐字命中且不短于下限的 major', () => {
+  const text = '他走进去时没有回头。身后那盏灯管终于灭了。'
+  const major = verifiedSemanticMajorFindings(text, [
+    { quote: '他走进去时没有回头。', issue: 'a', severity: 'major' },
+    { quote: '编造的引文八个字', issue: 'b', severity: 'major' },
+    { quote: '他', issue: 'c', severity: 'major' },
+    { quote: '身后那盏灯管终于灭了。', issue: 'd', severity: 'minor' },
+    { quote: '他走进去时没有回头。', issue: 'a', severity: 'major' },
+    { quote: '编造的引文八个字', issue: 'e', severity: 'major', verified: false },
+  ])
+  assertEqual(major.length, 1, `只应放行 1 条逐字命中的 major（实际 ${JSON.stringify(major)}）`)
+  assertEqual(major[0].quote, '他走进去时没有回头。', '保留原引文')
+  assertEqual(verifiedSemanticMajorFindings(text, [{ quote: '身后那盏灯管终于灭了。', issue: 'x', severity: 'major' }]).length, 1, '另一条真实引文 major 命中')
+  return '逐字命中且 ≥4 字才阻断；编造/过短/非 major/verified:false 均被挡'
+})
+
+check('M5 scanEditing 握持位置来源（攥/握/拿/揣）：F013 式 右口袋 vs 左拳攥印 → object-placement-conflict；负例不报', () => {
+  const hit = scanEditing(
+    '丑时印在右口袋里。他低头看自己的左拳——刚才攥丑时印攥得太紧，指甲在掌缘掐出四个月牙。',
+    { abilities: ['scene-logic'], genre: 'general', task: 'review' },
+  )
+  assert(hit.findings.some((f) => f.rule_id === 'deterministic:object-placement-conflict' && String(f.excerpt).includes('丑时印')), 'F013 式口袋 vs 握持必须命中原位冲突')
+  const hands = scanEditing('他左手攥着铁楔。过了一会儿，他右手握着铁楔。', { abilities: ['scene-logic'], genre: 'general', task: 'review' })
+  assert(hands.findings.some((f) => f.rule_id === 'deterministic:object-placement-conflict'), '同一物在左右手之间漂移必须命中')
+  for (const ok of ['他右手握着铁楔，站了很久。', '林川把车票压在掌心，纸边被汗浸软。', '他把车票拿在手里看了看，然后把车票放回口袋里。']) {
+    const res = scanEditing(ok, { abilities: ['scene-logic'], genre: 'general', task: 'review' })
+    assert(!res.findings.some((f) => f.rule_id === 'deterministic:object-placement-conflict'), `握持扩展不得误报：${ok}`)
+  }
+  return 'F013 式冲突命中；单次握持/正常移动负例 0 误报'
+})
+
+check('M6 scanAdvisoryIssues：scanEditing/narrative-scan 映射为观察级 minor（不阻断、不进可自动修集合）', () => {
+  assertEqual(scanAdvisoryIssues(SAFE_PROSE, { genre: 'general' }).length, 0, '正常正文不得产生观察级问题')
+  const obs = scanAdvisoryIssues('铁楔在抽屉里。他右手握着铁楔，站了很久。', { genre: 'general' })
+  assert(obs.some((i) => i.code === 'EDITING_SCAN_ADVISORY' && i.severity === 'minor'), 'object-placement 冲突应映射为 EDITING_SCAN_ADVISORY minor')
+  assertEqual(obs.every((i) => i.severity === 'minor'), true, '观察级一律 minor')
+  for (const code of OBSERVATION_ADVISORY_CODES) {
+    assert(!ADVISORY_FIXABLE_CODES.includes(code), `观察级码 ${code} 不得注册进 ADVISORY_FIXABLE_CODES（先观察误报率，不触发付费修复）`)
+  }
+  const cls = classifyGateIssues(obs)
+  assertEqual(cls.blocking.length, 0, '观察级不得阻断')
+  assertEqual(cls.advisory.length, 0, '观察级不进可自动修复 advisory')
+  return `${OBSERVATION_ADVISORY_CODES.join(' / ')} 只记录不阻断；正常正文 0 观察项`
+})
+
+await checkAsync('M7 引擎级：扫描器观察项落 QUALITY_CHECK 明细、不阻断提交、不污染 auto_fix.remaining_codes', async () => {
+  const proseWithConflict = `${SAFE_PROSE}\n\n铁楔在抽屉里。他右手握着铁楔，站了很久。`
+  const r = await t3Setup({ prose: proseWithConflict, continuityCheck: t3ContinuityPass })
+  assertEqual(r.final.status, 'EXPORT_READY', `观察级 minor 不得阻断提交（实际 ${r.final.status}:${r.final.failure_code || ''}）`)
+  const qStep = r.store.getStep(r.run.run_id, 1, 'QUALITY_CHECK')
+  const obsIssue = (qStep.detail.issues || []).find((i) => i.code === 'EDITING_SCAN_ADVISORY')
+  assert(obsIssue && obsIssue.severity === 'minor', 'QUALITY_CHECK 明细必须含 EDITING_SCAN_ADVISORY minor')
+  const commit = r.store.getStep(r.run.run_id, 1, 'COMMIT')
+  assertEqual(commit.detail.auto_fix.attempts, 0, '观察级不触发修复')
+  assert(!commit.detail.auto_fix.remaining_codes.includes('EDITING_SCAN_ADVISORY'), '观察级不得进 auto_fix.remaining_codes')
+  assert(!commit.detail.auto_fix.resolved_codes.includes('EDITING_SCAN_ADVISORY'), '观察级不得进 auto_fix.resolved_codes')
+  assert(Array.isArray(commit.detail.auto_fix.remaining_codes), 'auto_fix 形状保持')
+  return 'EDITING_SCAN_ADVISORY 进 QUALITY_CHECK 明细；0 修复、0 阻断、不进 auto_fix 残留/已修集合'
+})
+
+// ── N. P0-1 Phase 2：事实账本 engine 接线（M2，2026-12-22）──────────────────
+const FL_NOW = '2026-12-22T00:00:00.000Z'
+const FL_NAME_ENTRY = Object.freeze({
+  id: 'fl:item:丑时铜印:name_char_count', kind: 'item', subject: '丑时铜印', attribute: 'name_char_count', value: 3,
+  chapter_id: 1, evidence: { quote: '丑时铜印背面錾着三个字。', offset: 0 }, status: 'effective', updated_at: FL_NOW,
+})
+const FL_RULE_ENTRY = Object.freeze({
+  id: 'fl:rule:敲三下:effect', kind: 'rule', subject: '敲三下', attribute: 'effect', value: '规矩正一正，冻土退半尺',
+  chapter_id: 1, evidence: { quote: '我敲三下，规矩正一正，冻土退半尺。', offset: 0 }, status: 'effective', updated_at: FL_NOW,
+})
+const FL_SPACE_ENTRY = Object.freeze({
+  id: 'fl:space:粮道:topology', kind: 'space', subject: '粮道', attribute: 'topology', value: '仅一条走廊',
+  chapter_id: 1, evidence: { quote: '粮道尽头有一扇门。', offset: 0 }, status: 'effective', updated_at: FL_NOW,
+})
+const FL_BLOCK = FactLedger.formatFactBlock([FL_NAME_ENTRY, FL_RULE_ENTRY, FL_SPACE_ENTRY], { maxChars: 1200, chapterId: 2 })
+
+check('N1 事实块硬注入（blueprint/prose/repair/DSH/proposal/review）：与 mandatory 同区、在 slice/正文之前；空串/缺省逐字节不变', () => {
+  assert(FL_BLOCK.includes('【事实账本') && FL_BLOCK.includes('丑时铜印') && FL_BLOCK.includes('字数=3') && FL_BLOCK.includes('敲三下'), '夹具事实块应包含账本内容')
+  // blueprint：长上下文被 slice(26000) 截断，但事实块必须留在切片之前
+  const bpArgs = { ...NO_GOAL_BLUEPRINT_ARGS, contextText: `【作品】测试作品\n${'长'.repeat(30000)}` }
+  const bpBase = buildBlueprintPrompt(bpArgs)
+  assertEqual(buildBlueprintPrompt({ ...bpArgs, factBlock: '' }), bpBase, 'blueprint：factBlock 空串必须与缺省逐字节一致')
+  const bpWithFact = buildBlueprintPrompt({ ...bpArgs, factBlock: FL_BLOCK })
+  assert(bpWithFact.includes(FL_BLOCK), 'blueprint 必须含事实块')
+  assert(bpWithFact.indexOf(FL_BLOCK) < bpWithFact.indexOf('【服务端装配的本章上下文'), 'blueprint 事实块必须在 contextText.slice 之前（不被 26000 截断）')
+  // prose
+  const proseBase = buildProsePrompt(NO_GOAL_PROSE_ARGS)
+  assertEqual(buildProsePrompt({ ...NO_GOAL_PROSE_ARGS, factBlock: '' }), proseBase, 'prose：factBlock 空串必须与缺省逐字节一致')
+  const proseWithFact = buildProsePrompt({ ...NO_GOAL_PROSE_ARGS, contextText: `【作品】测试作品\n${'长'.repeat(30000)}`, factBlock: FL_BLOCK })
+  assert(proseWithFact.includes(FL_BLOCK), 'prose 必须含事实块')
+  assert(proseWithFact.indexOf(FL_BLOCK) < proseWithFact.indexOf('【本章上下文】'), 'prose 事实块必须在上下文区块之前（不被 26000 截断）')
+  // repair：事实块 + 冲突引文 + 定向指令
+  const conflictIssue = {
+    code: 'FACT_LEDGER_CONFLICT', severity: 'major',
+    message: '事实账本冲突 1 条：丑时铜印/name_char_count（name_chars）：账本=3，草稿=4，引文「丑时铜印背面錾着四个字。」',
+    conflicts: [{ subtype: 'name_chars', subject: '丑时铜印', attribute: 'name_char_count', expected: 3, found: 4, quote: '丑时铜印背面錾着四个字。' }],
+  }
+  const repArgs = { text: SAFE_PROSE, issues: [conflictIssue], chapter: { index: 1, title: '一章', target_words: 600 }, contextText: '上下文CTX' }
+  const repBase = buildRepairPrompt(repArgs)
+  assertEqual(buildRepairPrompt({ ...repArgs, factBlock: '' }), repBase, 'repair：factBlock 空串必须与缺省逐字节一致')
+  const repWithFact = buildRepairPrompt({ ...repArgs, factBlock: FL_BLOCK })
+  assert(repWithFact.includes(FL_BLOCK), 'repair 必须含事实块')
+  assert(repWithFact.indexOf(FL_BLOCK) < repWithFact.indexOf('【质检问题】'), 'repair 事实块必须在质检问题/原正文之前')
+  assert(repWithFact.includes('【事实账本冲突引文（必须逐条消除）】') && repWithFact.includes('丑时铜印背面錾着四个字。') && repWithFact.includes('账本=3') && repWithFact.includes('草稿=4'), 'repair 必须带事实冲突引文与账本/草稿值')
+  assert(repWithFact.includes('本轮重点（事实账本冲突）'), 'repair 必须带 FACT_LEDGER_CONFLICT 定向指令')
+  // DSH repair
+  const dshArgs = { runId: 'r', chapterId: 1, chapterText: '正文', issues: [conflictIssue] }
+  const dshBase = buildDshProseRepairPrompt(dshArgs)
+  assertEqual(buildDshProseRepairPrompt({ ...dshArgs, factBlock: '' }), dshBase, 'DSH：factBlock 空串必须与缺省一致')
+  const dshFact = buildDshProseRepairPrompt({ ...dshArgs, factBlock: FL_BLOCK })
+  assert(dshFact.includes(FL_BLOCK) && dshFact.includes('事实账本冲突'), 'DSH 修复提示词必须含事实块与定向指令')
+  // proposal
+  const propArgs = { text: SAFE_PROSE, chapter: { index: 1, title: '一章', target_words: 600 }, wants: { events: true, memory: true } }
+  const propBase = buildProposalPrompt(propArgs)
+  assertEqual(buildProposalPrompt({ ...propArgs, factBlock: '' }), propBase, 'proposal：factBlock 空串必须与缺省一致')
+  const propWithFact = buildProposalPrompt({ ...propArgs, factBlock: FL_BLOCK })
+  assert(propWithFact.includes(FL_BLOCK), 'proposal 必须含事实块')
+  assert(propWithFact.indexOf(FL_BLOCK) < propWithFact.indexOf('【正文（完整）】'), 'proposal 事实块必须在正文之前')
+  // review：事实块 + 语义复核清单（checks/hints）
+  const revArgs = { text: SAFE_PROSE, chapter: { index: 2, title: '第二章', target_words: 600 }, blueprint: { goal: 'g' }, chapterIndex: 2 }
+  const revBase = buildReviewPrompt(revArgs)
+  assertEqual(buildReviewPrompt({ ...revArgs, factBlock: '', factReview: null }), revBase, 'review：空事实块/无 factReview 与缺省一致')
+  const revWithFact = buildReviewPrompt({
+    ...revArgs, factBlock: FL_BLOCK,
+    factReview: {
+      required: true,
+      checks: ['物件清点/持有状态/位置是否前后一致', '空间拓扑（门/走廊/粮道等）与在场人物'],
+      hints: [{ type: 'semantic_entries_present', kinds: ['space'], note: '空间拓扑/关键承诺需语义复核' }],
+    },
+  })
+  assert(revWithFact.includes(FL_BLOCK), 'review 必须含事实块')
+  assert(revWithFact.includes('【事实账本语义复核清单'), 'review 必须含事实账本语义复核清单')
+  assert(revWithFact.includes('物件清点/持有状态/位置是否前后一致') && revWithFact.includes('线索：') && revWithFact.includes('semantic_entries_present'), 'review 必须渲染 checks 与 hints')
+  // 空/缺省 factBlock 下冻结指纹保持（提示词未漂移）
+  assertEqual(sha256(buildProsePrompt(NO_GOAL_PROSE_ARGS)), NO_GOAL_PROMPT_SHA.prose, '空/缺省 factBlock 下冻结指纹保持')
+  return '事实块进 blueprint/prose/repair/DSH/proposal/review，均在 slice/正文前；空串逐字节不变'
+})
+
+await checkAsync('N2 引擎级：既有账本硬注入 + FACT_LEDGER_CONFLICT 阻断→定向修复→复验通过→提交命令带 fact_ledger', async () => {
+  const CONFLICT_PROSE = `${SAFE_PROSE}\n\n丑时铜印背面錾着四个字。`
+  const r = await t3Setup({
+    prose: ({ call }) => (call === 1 ? CONFLICT_PROSE : SAFE_PROSE),
+    loadFactLedger: () => [FL_NAME_ENTRY],
+  })
+  assertEqual(r.final.status, 'EXPORT_READY', `冲突修复后应完成（实际 ${r.final.status}:${r.final.failure_code || ''}）`)
+  assertEqual(r.state.committed.length, 1, '正文提交')
+  assertEqual(r.state.committed[0].chars, SAFE_PROSE.length, '提交的是修复后的干净正文')
+  const stagePrompts = (stage) => r.seen.modelCalls.filter((c) => c.stage === stage).map((c) => c.prompt)
+  for (const stage of ['BLUEPRINT', 'PROSE_GENERATION', 'STATE_PROPOSALS']) {
+    const prompts = stagePrompts(stage)
+    assert(prompts.length >= 1, `应有 ${stage} 调用`)
+    assert(prompts.every((p) => p.includes('【事实账本') && p.includes('丑时铜印') && p.includes('字数=3')), `${stage} 提示词必须硬注入事实块`)
+  }
+  const repairPrompts = stagePrompts('REPAIRING')
+  assertEqual(repairPrompts.length, 1, '冲突走 1 次阻断修复')
+  const rp = repairPrompts[0]
+  assert(rp.includes('【事实账本') && rp.includes('字数=3'), '修复提示词必须带事实块')
+  assert(rp.includes('FACT_LEDGER_CONFLICT') && rp.includes('事实账本冲突引文'), '修复提示词必须带冲突码与逐条引文块')
+  assert(rp.includes('丑时铜印背面錾着四个字。') && rp.includes('账本=3') && rp.includes('草稿=4'), '修复提示词必须带冲突引文与账本/草稿值')
+  assert(rp.includes('本轮重点（事实账本冲突）'), '修复提示词必须带定向指令')
+  const proseStep = r.store.getStep(r.run.run_id, 1, 'PROSE_GENERATION')
+  assertEqual(proseStep.detail.repairs_used, 1, 'repairs_used=1')
+  const decisions = r.store.listDecisions(r.run.run_id).map((d) => d.decision)
+  assert(decisions.includes('QUALITY_REPAIR_REQUESTED'), '必须记 QUALITY_REPAIR_REQUESTED')
+  const qStep = r.store.getStep(r.run.run_id, 1, 'QUALITY_CHECK')
+  assert(qStep.detail.fact_ledger && qStep.detail.fact_ledger.ok === true && qStep.detail.fact_ledger.conflicts === 0, '最终 QUALITY_CHECK 明细记事实核对通过')
+  const ctxStep = r.store.getStep(r.run.run_id, 1, 'CONTEXT')
+  assertEqual(ctxStep.detail.fact_ledger_entries, 1, 'CONTEXT detail 记读取到的账本条目数')
+  assert(Number(ctxStep.detail.fact_block_chars) > 0, 'CONTEXT detail 记事实块字数')
+  assertEqual(r.seen.commitArgs.length, 1, '提交命令 1 次')
+  const cmd = r.seen.commitArgs[0]
+  assert(cmd.fact_ledger && Array.isArray(cmd.fact_ledger.entries), 'commitCommand 必须带 fact_ledger.entries')
+  assert(cmd.fact_ledger.entries.some((e) => e && e.id === FL_NAME_ENTRY.id && e.status === 'effective'), '并入账本保留既有 effective 条目')
+  assertEqual(cmd.fact_ledger.summary.effective, cmd.fact_ledger.entries.filter((e) => e.status === 'effective').length, 'summary.effective 一致')
+  assertEqual(cmd.fact_ledger.summary.pending, 0, 'summary.pending=0')
+  assertEqual(cmd.fact_ledger.summary.conflicts, 0, 'summary.conflicts=0')
+  const commit = r.store.getStep(r.run.run_id, 1, 'COMMIT')
+  assertEqual(commit.detail.fact_ledger.entries, cmd.fact_ledger.summary.entries, 'COMMIT detail 带事实账本摘要')
+  assertEqual(commit.detail.auto_fix.resolved_codes.includes('FACT_LEDGER_CONFLICT'), true, 'resolved_codes 含 FACT_LEDGER_CONFLICT')
+  return '账本硬注入三阶段；冲突阻断→1 次定向修复→复验通过；commitCommand.fact_ledger 含合并账本'
+})
+
+await checkAsync('N3 引擎级：相反新规则并入账本为 pending_author（不生效、不覆盖旧规则），commit 带 pending 摘要与决策', async () => {
+  const RULE_PROSE = `${SAFE_PROSE}\n\n她敲三下，规矩正一正，冻土退了一尺。`
+  const r = await t3Setup({ prose: () => RULE_PROSE, loadFactLedger: () => [FL_RULE_ENTRY] })
+  assertEqual(r.final.status, 'EXPORT_READY', `相反新规则不得阻断（实际 ${r.final.status}:${r.final.failure_code || ''}）`)
+  assertEqual(r.seen.modelCalls.filter((c) => c.stage === 'REPAIRING').length, 0, '确定性核对通过（同向效果）不触发修复')
+  assert(r.seen.modelCalls.find((c) => c.stage === 'PROSE_GENERATION').prompt.includes('敲三下 → 规矩正一正，冻土退半尺'), 'prose 事实块含既有规则')
+  const cmd = r.seen.commitArgs[0]
+  assert(cmd.fact_ledger, 'commitCommand 带 fact_ledger')
+  const effectiveRule = cmd.fact_ledger.entries.find((e) => e.id === FL_RULE_ENTRY.id && e.status === 'effective')
+  assert(effectiveRule && String(effectiveRule.value).includes('半尺'), '旧生效规则保持（不静默覆盖）')
+  const pendingRule = cmd.fact_ledger.entries.find((e) => e.subject === '敲三下' && e.attribute === 'effect' && e.status === 'pending_author')
+  assert(pendingRule && String(pendingRule.value).includes('一尺'), '相反新规则并入为 pending_author')
+  assertEqual(cmd.fact_ledger.summary.pending, 1, 'summary.pending=1')
+  assert(cmd.fact_ledger.summary.conflicts >= 1, 'merge 记录账本冲突')
+  const decisions = r.store.listDecisions(r.run.run_id).map((d) => d.decision)
+  assert(decisions.includes('FACT_LEDGER_PENDING_AUTHOR'), '必须记 FACT_LEDGER_PENDING_AUTHOR 决策')
+  const commit = r.store.getStep(r.run.run_id, 1, 'COMMIT')
+  assertEqual(commit.detail.fact_ledger.pending, 1, 'COMMIT detail 带 pending 摘要')
+  assertEqual(
+    FactLedger.formatFactBlock(cmd.fact_ledger.entries, { maxChars: 1200, chapterId: 3 }),
+    FactLedger.formatFactBlock([FL_RULE_ENTRY], { maxChars: 1200, chapterId: 3 }),
+    '下一章事实块只注入 effective 旧规则，pending_author 不注入',
+  )
+  return '新规则入账为 pending_author，旧规则保持生效；决策/提交摘要/不注入边界均符合'
+})
+
+await checkAsync('N4 引擎级：FACT_LEDGER_CONFLICT 修 1 次仍冲突 → QUALITY_GATE_FAILED BLOCKED（correctness 不走风格例外、不提交）', async () => {
+  const CONFLICT_PROSE = `${SAFE_PROSE}\n\n丑时铜印背面錾着四个字。`
+  const r = await t3Setup({
+    prose: () => CONFLICT_PROSE,
+    loadFactLedger: () => [FL_NAME_ENTRY],
+    flags: { max_repairs_per_chapter: 1 },
+  })
+  assertEqual(r.final.status, 'BLOCKED', `仍冲突必须 BLOCKED（实际 ${r.final.status}）`)
+  assertEqual(r.final.failure_code, 'QUALITY_GATE_FAILED', `失败码（实际 ${r.final.failure_code}）`)
+  assertEqual(r.state.committed.length, 0, '不得提交')
+  assertEqual(r.seen.commitArgs.length, 0, '不得下发提交命令')
+  assertEqual(r.seen.modelCalls.filter((c) => c.stage === 'REPAIRING').length, 1, '修复上限 1：只修 1 次')
+  const decisions = r.store.listDecisions(r.run.run_id).map((d) => d.decision)
+  assert(!decisions.includes('COMMIT_WITH_STYLE_EXCEPTION'), 'correctness 类不走风格例外')
+  assert(decisions.includes('QUALITY_REPAIR_REQUESTED'), '留修复请求决策')
+  const proseStep = r.store.getStep(r.run.run_id, 1, 'PROSE_GENERATION')
+  assertEqual(proseStep.detail.repairs_used, 1, 'repairs_used=1')
+  return '事实冲突修不掉：达上限 BLOCKED QUALITY_GATE_FAILED、0 提交、无风格例外'
+})
+
+await checkAsync('N5 引擎级：loadFactLedger 读取失败/形状非法 → fail-closed BLOCKED FACT_LEDGER_LOAD_FAILED（0 模型调用、0 提交）', async () => {
+  for (const [label, load] of [
+    ['抛错', () => { throw new Error('ledger db offline') }],
+    ['非数组', () => ({ entries: [] })],
+  ]) {
+    const r = await t3Setup({ loadFactLedger: load })
+    assertEqual(r.final.status, 'BLOCKED', `${label}：必须 BLOCKED`)
+    assertEqual(r.final.failure_code, 'FACT_LEDGER_LOAD_FAILED', `${label}：失败码`)
+    assertEqual(r.seen.modelCalls.length, 0, `${label}：读取失败不得发起任何模型调用`)
+    assertEqual(r.state.committed.length, 0, `${label}：不得提交`)
+    const decisions = r.store.listDecisions(r.run.run_id).map((d) => d.decision)
+    assert(decisions.includes('FACT_LEDGER_LOAD_FAILED'), `${label}：必须留 FACT_LEDGER_LOAD_FAILED 决策`)
+  }
+  return '读取失败/形状非法都在生成前 fail-closed，0 调用 0 提交'
+})
+
+await checkAsync('N6 无/空账本兼容 + AI_REVIEW 接入事实账本语义复核清单（checks/hints/factBlock）', async () => {
+  // ① 无 loadFactLedger deps：旧行为逐字节不变（无 fact_ledger 字段、提示词无事实块）
+  const plain = await t3Setup({ prose: () => SAFE_PROSE })
+  assertEqual(plain.final.status, 'EXPORT_READY', '无账本 deps 旧路径应完成')
+  assert(!Object.prototype.hasOwnProperty.call(plain.seen.commitArgs[0], 'fact_ledger'), '无账本 deps 时 commitCommand 不得出现 fact_ledger 字段')
+  assert(plain.seen.modelCalls.every((c) => !c.prompt.includes('【事实账本')), '无账本 deps 时提示词不得出现事实块')
+  const qPlain = plain.store.getStep(plain.run.run_id, 1, 'QUALITY_CHECK')
+  assert(!Object.prototype.hasOwnProperty.call(qPlain.detail, 'fact_ledger'), '无账本 deps 时 QUALITY_CHECK 明细形状不变')
+  // ② 账本启用但空账本 + 无候选：提示词仍不出现事实块，提交命令不带 fact_ledger
+  const empty = await t3Setup({ prose: () => SAFE_PROSE, loadFactLedger: () => [] })
+  assertEqual(empty.final.status, 'EXPORT_READY', '空账本应完成')
+  assert(!Object.prototype.hasOwnProperty.call(empty.seen.commitArgs[0], 'fact_ledger'), '空账本且无候选时 commitCommand 不带 fact_ledger')
+  assert(empty.seen.modelCalls.every((c) => !c.prompt.includes('【事实账本')), '空账本时提示词不出现事实块')
+  const qEmpty = empty.store.getStep(empty.run.run_id, 1, 'QUALITY_CHECK')
+  assert(qEmpty.detail.fact_ledger && qEmpty.detail.fact_ledger.ok === true, '账本启用时 QUALITY_CHECK 明细记录事实核对结果')
+  // ③ AI_REVIEW 收到事实块 + semantic_review checks/hints
+  const reviewed = await t3Setup({
+    prose: () => SAFE_PROSE,
+    loadFactLedger: () => [FL_RULE_ENTRY, FL_SPACE_ENTRY],
+    flags: { review_enabled: true },
+    modelHandler: async (args) => {
+      if (args.stage === 'AI_REVIEW') return { text: reviewResponse([]), usage: fakeUsage, finish_reason: 'stop', model: 'deepseek-flash', channel: 'direct', provider: 'fake' }
+      return undefined
+    },
+  })
+  assertEqual(reviewed.final.status, 'EXPORT_READY', '带账本审稿应完成')
+  const reviewPrompt = reviewed.seen.modelCalls.find((c) => c.stage === 'AI_REVIEW')?.prompt || ''
+  assert(reviewPrompt.includes('【事实账本') && reviewPrompt.includes('敲三下 → 规矩正一正，冻土退半尺'), 'AI_REVIEW 提示词必须带事实块')
+  assert(reviewPrompt.includes('【事实账本语义复核清单'), 'AI_REVIEW 提示词必须带事实账本语义复核清单')
+  assert(reviewPrompt.includes('物件清点/持有状态/位置是否前后一致'), 'checks 并入清单')
+  assert(reviewPrompt.includes('线索：') && reviewPrompt.includes('semantic_entries_present'), 'hints 并入清单')
+  return '无 deps/空账本旧形状不变；有账本时 AI_REVIEW 收事实块+语义清单（checks/hints）'
+})
+
+// ── O. P2-1 判据单源化（M2，2026-12-22）────────────────────────────────────
+check('O1 单源复核清单：lint/rules/policy 三源逐字引用、不复制第二份；policy↔rules 同义覆盖；提示词逐项渲染', () => {
+  // policy 锚点存在且是 diagnostic
+  for (const [key, id] of Object.entries(OCB_REVIEW_POLICY_ANCHORS)) {
+    const rule = WRITING_RULES.find((r) => r && r.id === id)
+    assert(rule && rule.type === 'diagnostic', `policy 锚点 ${key}→${id} 必须是 diagnostic 规则`)
+  }
+  const stateRule = WRITING_RULES.find((r) => r.id === OCB_REVIEW_POLICY_ANCHORS.state_regression)
+  assert(stateRule && /已完成的任务\/移动\/持有物/.test(stateRule.text) && /回退成/.test(stateRule.text),
+    'diag_state_regression 必须覆盖状态回归（已完成任务/移动/持有物回退）')
+  // rules.mjs 同义覆盖（scene-logic / narrative-distance）
+  const sceneAbility = ABILITIES.find((a) => a.id === 'scene-logic')
+  const narrAbility = ABILITIES.find((a) => a.id === 'narrative-distance')
+  assert(sceneAbility && /物件方位自洽/.test(sceneAbility.rule) && /同一时刻只能有一个位置/.test(sceneAbility.rule),
+    'scene-logic 必须覆盖物件方位/同一时刻唯一位置')
+  assert(/清点/.test(sceneAbility.rule) && /不得列成两件/.test(sceneAbility.rule) && /持有状态/.test(sceneAbility.rule),
+    'scene-logic 必须覆盖清点不得两列与持有状态')
+  assert(sceneAbility.rule.includes('物件清点/位置/持有状态是否自洽'), 'scene-logic 含复核清单同义锚点文案（两处同步）')
+  assert(narrAbility && /叙述者/.test(narrAbility.rule) && /视角/.test(narrAbility.rule), 'narrative-distance 覆盖叙述者越界/视角')
+  // lint 单源五项
+  const lintKeys = ['meta_narration', 'self_contradiction', 'proofreading', 'chapter_boundary', 'replay_previous_action']
+  for (const key of lintKeys) {
+    const c = OcbTextLint.OCB_REVIEW_CRITERIA[key]
+    assert(c && c.id === key && c.text, `OCB_REVIEW_CRITERIA 缺 ${key}`)
+  }
+  assert(OcbTextLint.OCB_REVIEW_CRITERIA.meta_narration.text.includes(OcbTextLint.META_NARRATION_PROMPT_LIST),
+    'lint 清单元叙述词必须取自共享词表')
+  assertEqual(OcbTextLint.META_NARRATION_PROMPT_TERMS.join('/'), '上一章/下一章/本章/上一节/读者/作者', '提示词词表顺序/内容稳定')
+  // 清单逐项与三源一致
+  const checklist = reviewPolicyChecklist()
+  const byId = new Map(checklist.map((c) => [c.id, c]))
+  assertEqual(byId.size, checklist.length, '统一复核清单 id 唯一')
+  for (const key of lintKeys) {
+    assertEqual(byId.get(key)?.question, OcbTextLint.OCB_REVIEW_CRITERIA[key].text, `清单 ${key} 必须逐字引用 lint 判据`)
+  }
+  assertEqual(byId.get('ability:scene-logic')?.question, sceneAbility.rule, '清单必须逐字引用 rules.mjs scene-logic 规则原文（不复制）')
+  assertEqual(byId.get('ability:narrative-distance')?.question, narrAbility.rule, '清单必须逐字引用 narrative-distance 规则原文')
+  for (const rule of WRITING_RULES.filter((r) => r && r.type === 'diagnostic' && r.id)) {
+    const item = byId.get(rule.id)
+    assert(item, `清单缺 policy 诊断项 ${rule.id}`)
+    assertEqual(item.source, 'policy.mjs:WRITING_RULES', `${rule.id} source`)
+    const sem = SEMANTIC_CHECKS.find((c) => c.policy_rule_id === rule.id)
+    if (sem) assertEqual(item.question, sem.question, `${rule.id} 有 SEMANTIC_CHECKS 问句时必须引用问句（同源去重）`)
+  }
+  for (const sem of SEMANTIC_CHECKS) {
+    assert(byId.get(sem.policy_rule_id), `SEMANTIC_CHECKS ${sem.id} 的 policy 规则必须进清单`)
+  }
+  // prompt 逐项渲染 + 既有 marker 保留（marker 来自单源文本本身）
+  const prompt = buildReviewPrompt({ text: SAFE_PROSE, chapter: { index: 2, title: '第二章', target_words: 600 }, blueprint: {} })
+  for (const item of checklist) assert(prompt.includes(`[${item.id}] ${item.question}`), `审稿提示词缺清单项 [${item.id}]`)
+  for (const marker of ['章节自指或元叙述词', '逐句校对：病句、残字、衍字、错别字', '物件清点/位置/持有状态是否自洽', '章界承接：开头与上一章末尾的状态是否一致', '重写了上一章已完成的动作']) {
+    assert(prompt.includes(marker), `审稿提示词缺 marker：${marker}`)
+  }
+  // 生成端硬约束与 lint 单源同词表/同常量（不是两套文本）
+  const prosePrompt = buildProsePrompt(NO_GOAL_PROSE_ARGS)
+  assert(prosePrompt.includes(`「${OcbTextLint.META_NARRATION_PROMPT_LIST}」等章节自指或元叙述词`), 'prose 提示词元叙述词必须来自同一词表')
+  assert(prosePrompt.includes(`（${OcbTextLint.CHAPTER_BOUNDARY_STATE_DIMENSIONS}），${OcbTextLint.CHAPTER_BOUNDARY_ENTRY_RULE}，${OcbTextLint.CHAPTER_BOUNDARY_NO_REPLAY}。`),
+    'prose 章界承接约束必须来自同一组常量')
+  return `清单 ${checklist.length} 项：lint 5 + rules 2 + policy/SEMANTIC_CHECKS 同源去重；提示词逐项渲染且单源引用`
+})
+
+check('O2 能力→码表（OCB_REVIEW_CAPABILITY_MAP）：五源覆盖、每码登记唯一集合、旗标与集合一致、scan/narrative 查表消费', () => {
+  const map = OCB_REVIEW_CAPABILITY_MAP
+  assert(map.length >= 25, `码表应覆盖 lint/scan/narrative/semantic/policy（实际 ${map.length}）`)
+  assertEqual(new Set(map.map((e) => e.id)).size, map.length, 'capability id 唯一')
+  for (const e of map) {
+    assert(['deterministic', 'semantic'].includes(e.tier), `${e.id} tier 非法`)
+    assert(typeof e.code === 'string' && e.code, `${e.id} 缺 code`)
+    assert(['minor', 'major', 'critical'].includes(e.severity), `${e.id} severity 非法`)
+    const disp = ocbIssueDisposition(e.code)
+    assert(disp.registered, `${e.id} 的码 ${e.code} 未登记在阻断可修/建议可修/观察级集合`)
+    assertEqual(e.blocking, disp.blocking, `${e.id} blocking 与码登记不一致`)
+    assertEqual(e.autoFixable, disp.autoFixable, `${e.id} autoFixable 与码登记不一致`)
+    assertEqual(e.observation, disp.observation, `${e.id} observation 与码登记不一致`)
+    assertEqual(e.observation, OBSERVATION_ADVISORY_CODES.includes(e.code), `${e.id} observation 必须与 OBSERVATION_ADVISORY_CODES 一致`)
+    assertEqual(e.autoFixable, FIXABLE_BLOCKING_CODES.includes(e.code) || ADVISORY_FIXABLE_CODES.includes(e.code), `${e.id} autoFixable 必须落在可修集合之一`)
+    assertEqual(e.blocking, FIXABLE_BLOCKING_CODES.includes(e.code), `${e.id} blocking 必须等价于 FIXABLE_BLOCKING_CODES`)
+  }
+  // 三源覆盖：narrative-scan 全部诊断 / ai-flavor 全部语义检查 / policy 全部诊断项
+  for (const d of NARRATIVE_DIAGNOSTICS) {
+    const cap = ocbCapabilityForNarrativeDiagnostic(d)
+    assert(cap && cap.code === 'NARRATIVE_SCAN_ADVISORY' && cap.tier === 'semantic' && cap.observation === true, `narrative-scan 诊断 ${d} 必须有映射`)
+  }
+  for (const check of SEMANTIC_CHECKS) {
+    assert(map.some((e) => e.source === 'ai-flavor:SEMANTIC_CHECKS' && e.checkId === check.id && e.code === SEMANTIC_REVIEW_MAJOR),
+      `SEMANTIC_CHECKS ${check.id} 必须有映射`)
+  }
+  for (const rule of WRITING_RULES.filter((r) => r && r.type === 'diagnostic' && r.id)) {
+    assert(map.some((e) => e.source === 'policy.mjs:WRITING_RULES' && e.policy_rule_id === rule.id && e.code === SEMANTIC_REVIEW_MAJOR),
+      `policy 诊断 ${rule.id} 必须有映射`)
+  }
+  // 能力→码：scanEditing 启用能力由表派生；detail-recall 已映射；style-density 登记但未启用
+  assertEqual(JSON.stringify(OCB_SCAN_ABILITIES), JSON.stringify(['scene-logic', 'narrative-distance']), 'OCB_SCAN_ABILITIES 由码表派生')
+  const occ = ocbCapabilityForScanRule('deterministic:object-placement-conflict')
+  assert(occ && occ.code === 'EDITING_SCAN_ADVISORY' && occ.observation === true && occ.blocking === false && occ.autoFixable === false,
+    'object-placement-conflict 映射为观察级（不阻断、不可自动修）')
+  const recallCap = ocbCapabilityForScanRule('deterministic:detail-recall')
+  assert(recallCap && recallCap.code === 'EDITING_SCAN_ADVISORY' && recallCap.ability === 'scene-logic', 'detail-recall 映射为观察级')
+  const ndCap = ocbCapabilityForScanRule('deterministic:narrator-distance')
+  assert(ndCap && ndCap.code === 'EDITING_SCAN_ADVISORY' && ndCap.ability === 'narrative-distance', 'narrator-distance 映射为观察级')
+  assertEqual(ocbCapabilityForScanRule('deterministic:never-registered-rule'), null, '未登记 rule_id 返回 null')
+  const sdRows = map.filter((e) => e.source === 'scanEditing' && e.ability === 'style-density')
+  assert(sdRows.length === 2 && sdRows.every((e) => e.abilityEnabled === false && e.code === 'EDITING_SCAN_ADVISORY'),
+    'style-density 两类叙述痕迹登记映射但未在 OCB 扫描中启用')
+  // 真实产出码都在登记集合里
+  const seg = '第二声跟上，间隔比上一章听到的短。只剩半枚完整。'
+  const produced = [
+    ...evaluateChapterQuality({ text: SAFE_PROSE, targetWords: 600 }).issues,
+    ...evaluateChapterQuality({ text: [seg.repeat(10), seg.repeat(10), seg.repeat(10)].join('\n\n'), targetWords: 600 }).issues,
+    ...scanAdvisoryIssues(SAFE_PROSE, { genre: 'general' }),
+    ...scanAdvisoryIssues('铁楔在抽屉里。他右手握着铁楔，站了很久。', { genre: 'general' }),
+    ...scanAdvisoryIssues('方的纸，0731。\n短信上是0731检测中心。\n他又看了一遍0731那几个数字。\n纸条上的0731和短信前面那四个一样。', { genre: 'general' }),
+  ]
+  for (const issue of produced) {
+    assert(ocbIssueDisposition(issue.code).registered, `真实产出码 ${issue.code} 必须登记在可修/观察集合之一`)
+  }
+  return `码表 ${map.length} 项（lint 2 / scan 5 / narrative ${NARRATIVE_DIAGNOSTICS.length} / semantic_check ${SEMANTIC_CHECKS.length} / policy ${WRITING_RULES.filter((r) => r.type === 'diagnostic' && r.id).length}）全登记且旗标自洽`
+})
+
+check('O3 未知码不得被当成可修或可过：未登记映射/未登记码 fail-closed；scan/narrative 按码表消费', () => {
+  const unknown = ocbIssueDisposition('SOME_NEW_UNKNOWN_CODE')
+  assertEqual(unknown.registered, false, '未知码 registered=false')
+  assertEqual(unknown.scope, 'unregistered', '未知码 scope=unregistered')
+  assertEqual(unknown.autoFixable, false, '未知码不得被当成可自动修')
+  assertEqual(unknown.observation, false, '未知码不得被当成观察级')
+  assertEqual(unknown.blocking, null, '未知码不得被静默当成阻断或通过')
+  for (const list of [FIXABLE_BLOCKING_CODES, ADVISORY_FIXABLE_CODES, OBSERVATION_ADVISORY_CODES]) {
+    assert(!list.includes('SOME_NEW_UNKNOWN_CODE'), '未知码不得出现在任何登记集合')
+  }
+  // 未知 major：blocking + unfixable（停下，不会自动修/提交）；未知 minor：unregistered（不修、不当作检查通过）
+  const clsMajor = classifyGateIssues([{ code: 'UNKNOWN_MAJOR', severity: 'major', message: 'x' }])
+  assertEqual(clsMajor.blocking.length, 1, '未知 major 归 blocking')
+  assertEqual(clsMajor.unfixable.length, 1, '未知 major 归 unfixable')
+  assertEqual(clsMajor.advisory.length, 0, '未知 major 不进 advisory')
+  const clsMinor = classifyGateIssues([{ code: 'UNKNOWN_MINOR', severity: 'minor', message: 'x' }])
+  assertEqual(clsMinor.advisory.length, 0, '未知 minor 不进可自动修 advisory')
+  assertEqual(clsMinor.observation.length, 0, '未知 minor 不进 observation')
+  assertEqual(clsMinor.unregistered.length, 1, '未知 minor 必须标 unregistered')
+  assertEqual(unregisteredMinorIssueCodes([{ code: 'UNKNOWN_MINOR', severity: 'minor' }]).join(','), 'UNKNOWN_MINOR', 'unregisteredMinorIssueCodes 找出未知 minor')
+  assertEqual(unregisteredMinorIssueCodes([
+    { code: 'META_NARRATION', severity: 'minor' }, { code: 'EDITING_SCAN_ADVISORY', severity: 'minor' },
+    { code: 'NARRATIVE_SCAN_ADVISORY', severity: 'minor' }, { code: 'SEMANTIC_REVIEW_MAJOR', severity: 'major' },
+  ]).length, 0, '已登记建议级/观察级/阻断码不得被误报未登记')
+  // 码表消费：scanAdvisoryIssues 产出 capability_id，且 detail-recall 走同一映射
+  const placement = scanAdvisoryIssues('铁楔在抽屉里。他右手握着铁楔，站了很久。', { genre: 'general' })
+  const po = placement.find((i) => i.code === 'EDITING_SCAN_ADVISORY')
+  assert(po && po.capability_id === 'scan:scene-logic:object-placement-conflict', 'scan 映射产出 capability_id')
+  const recall = scanAdvisoryIssues('方的纸，0731。\n短信上是0731检测中心。\n他又看了一遍0731那几个数字。\n纸条上的0731和短信前面那四个一样。', { genre: 'general' })
+  const rr = recall.find((i) => i.code === 'EDITING_SCAN_ADVISORY' && i.rule_id === 'deterministic:detail-recall')
+  assert(rr && rr.capability_id === 'scan:scene-logic:detail-recall', 'detail-recall 由码表映射为观察级')
+  // 叙事候选全部观察级且带 capability_id（无映射时显式 unmapped，不静默丢弃）
+  const narrativeProbe = scanAdvisoryIssues(
+    '「这一段是对白，用来交代冲突与情绪，故意写得长一点，好让统计明确落在对话段落里。」\n\n'.repeat(20),
+    { genre: 'general' },
+  )
+  assert(narrativeProbe.every((i) => i.code === 'NARRATIVE_SCAN_ADVISORY' && i.severity === 'minor'), '叙事候选一律观察级 minor')
+  return '未知码 0 可修 / 0 通过；未知 major→unfixable、未知 minor→unregistered；scan/narrative 按码表消费'
+})
+
+// ── R. P1-2 engine.reaudit（作者授权驱动的第二轮整书审读）──────────────────
+/** 写一条与 service reaudit 端点同形的授权决策（含 content:<hash> 绑定当前正文）。 */
+function addReauditAuthorization(store, runId, contentHash, extraRefs = []) {
+  return store.addDecision({
+    runId, chapterId: null, decision: 'BOOK_AUDIT_REAUDIT_AUTHORIZED',
+    reason: '作者显式确认重新审读（额外 1 次模型调用，计入预算/调用次数）',
+    automationScope: 'author_decision',
+    evidenceRefs: [
+      `run:${runId}`, 'confirmed:true', 'estimated_calls:1',
+      ...(contentHash ? [`content:${contentHash}`] : []), ...extraRefs,
+    ],
+    inputHash: String(contentHash || ''), outputHash: 'BOOK_AUDIT_REAUDIT_AUTHORIZED',
+  })
+}
+
+await checkAsync('R1 reaudit：无未消费授权/伪造 authorized:true/证据不全/状态不符 → 拒绝，0 模型调用 0 费用 旧步骤不动', async () => {
+  const r = await bookAuditRun({ chapters: 1, flags: { book_audit_enabled: true }, auditHandler: () => BOOK_AUDIT_PASS_JSON })
+  r.engine.start(r.run.run_id)
+  await r.engine.wait(r.run.run_id)
+  const oldStep = r.store.getStep(r.run.run_id, 0, 'BOOK_AUDIT')
+  assertEqual(oldStep.status, 'DONE', '首轮 BOOK_AUDIT 完成')
+  const callsBefore = r.store.countCalls(r.run.run_id)
+  const auditBefore = r.seen.auditCalls.length
+  const expectCode = async (fn, code, label) => {
+    let err = null
+    try { await fn() } catch (e) { err = e }
+    assert(err && err.code === code, `${label}：应抛 ${code}（实际 ${err && err.code}）`)
+    return err
+  }
+  await expectCode(() => r.engine.reaudit(r.run.run_id), 'BOOK_AUDIT_REAUDIT_NOT_AUTHORIZED', '无授权')
+  await expectCode(() => r.engine.reaudit(r.run.run_id, { authorized: true }), 'BOOK_AUDIT_REAUDIT_NOT_AUTHORIZED', 'authorized:true 不得绕过决策')
+  assertEqual(r.seen.auditCalls.length, auditBefore, '无授权不得调用模型')
+  assertEqual(r.store.countCalls(r.run.run_id), callsBefore, '无授权不产生 usage')
+  assertEqual(r.store.getStep(r.run.run_id, 0, 'BOOK_AUDIT').detail.audit_hash, oldStep.detail.audit_hash, '旧步骤未变')
+  assert(!r.store.listSteps(r.run.run_id).some((s) => String(s.step).startsWith('BOOK_AUDIT_R')), '无授权不得归档旧步骤')
+  // 证据不全：缺 confirmed:true 或 estimated_calls:1 都不算有效授权
+  r.store.addDecision({
+    runId: r.run.run_id, chapterId: null, decision: 'BOOK_AUDIT_REAUDIT_AUTHORIZED', reason: '缺 confirmed',
+    automationScope: 'author_decision', evidenceRefs: ['estimated_calls:1', 'content:' + oldStep.detail.content_hash],
+  })
+  r.store.addDecision({
+    runId: r.run.run_id, chapterId: null, decision: 'BOOK_AUDIT_REAUDIT_AUTHORIZED', reason: '缺 estimated_calls',
+    automationScope: 'author_decision', evidenceRefs: ['confirmed:true', 'content:' + oldStep.detail.content_hash],
+  })
+  await expectCode(() => r.engine.reaudit(r.run.run_id), 'BOOK_AUDIT_REAUDIT_NOT_AUTHORIZED', '授权证据不全')
+  assertEqual(r.seen.auditCalls.length, auditBefore, '证据不全不得调用模型')
+  // 状态不符：PAUSED 不允许 reaudit（仅 EXPORT_READY / COMPLETED）
+  addReauditAuthorization(r.store, r.run.run_id, oldStep.detail.content_hash)
+  r.store.transition(r.run.run_id, 'PAUSED', { current_step: '测试暂停' })
+  await expectCode(() => r.engine.reaudit(r.run.run_id), 'BOOK_AUDIT_REAUDIT_NOT_READY', 'PAUSED 状态')
+  assertEqual(r.seen.auditCalls.length, auditBefore, '状态不符不得调用模型')
+  assertEqual(r.store.countCalls(r.run.run_id), callsBefore, '状态不符不产生 usage')
+  return '无授权/伪造参数/证据不全/状态不符全部拒绝：0 新调用、0 费用、旧步骤不动'
+})
+
+await checkAsync('R2 reaudit（EXPORT_READY）：有授权恰 1 次新调用 → 归档 BOOK_AUDIT_R1 + 新结果绑定当前正文 + 消费标记；二次拒绝', async () => {
+  let auditN = 0
+  const secondAudit = JSON.stringify({ verdict: 'issues', summary: '第二轮发现一件跨章冲突', findings: [bookAuditFindingBlocker()] })
+  const r = await bookAuditRun({
+    chapters: 2, flags: { book_audit_enabled: true },
+    auditHandler: () => { auditN += 1; return auditN === 1 ? BOOK_AUDIT_PASS_JSON : secondAudit },
+  })
+  r.engine.start(r.run.run_id)
+  await r.engine.wait(r.run.run_id)
+  const before = r.store.getStep(r.run.run_id, 0, 'BOOK_AUDIT')
+  assertEqual(before.status, 'DONE', '首轮审读 DONE')
+  assertEqual(r.store.getRun(r.run.run_id).status, 'EXPORT_READY', '初态 EXPORT_READY')
+  const callsBefore = r.store.countCalls(r.run.run_id)
+  const usageBefore = r.store.listUsage(r.run.run_id).filter((u) => u.stage === 'BOOK_AUDIT').length
+  const committedBefore = r.state.committed.length
+  const authId = addReauditAuthorization(r.store, r.run.run_id, before.detail.content_hash)
+  const result = await r.engine.reaudit(r.run.run_id)
+  assertEqual(result.ok, true, 'reaudit 成功')
+  assertEqual(result.outcome, 'done', 'outcome done')
+  assertEqual(result.archived_step, 'BOOK_AUDIT_R1', '旧步骤归档为 BOOK_AUDIT_R1')
+  assertEqual(r.seen.auditCalls.length, 2, '首轮 1 + 重审 1 = 恰 1 次新调用')
+  assertEqual(r.store.countCalls(r.run.run_id), callsBefore + 1, '调用账本 +1')
+  assertEqual(r.store.listUsage(r.run.run_id).filter((u) => u.stage === 'BOOK_AUDIT').length, usageBefore + 1, 'BOOK_AUDIT usage 恰 +1')
+  assertEqual(r.store.getRun(r.run.run_id).status, 'EXPORT_READY', '运行仍为 EXPORT_READY')
+  assertEqual(r.state.committed.length, committedBefore, '不重 COMMIT 章节')
+  const fresh = r.store.getStep(r.run.run_id, 0, 'BOOK_AUDIT')
+  assertEqual(fresh.status, 'DONE', '新 BOOK_AUDIT DONE')
+  assertEqual(fresh.detail.verdict, 'issues', '新结果 verdict issues 落库')
+  assertEqual(fresh.detail.audit_hash, result.audit_hash, '返回 audit_hash 与步骤一致')
+  assert(fresh.detail.audit_hash !== before.detail.audit_hash, 'audit_hash 已更新（新结果）')
+  assertEqual(fresh.detail.content_hash, before.detail.content_hash, 'content_hash 绑定当前已提交正文')
+  const archivedStep = r.store.getStep(r.run.run_id, 0, 'BOOK_AUDIT_R1')
+  assert(archivedStep && archivedStep.status === 'DONE' && archivedStep.detail.audit_hash === before.detail.audit_hash, '归档步骤保留旧结果与原哈希')
+  const decisions = r.store.listDecisions(r.run.run_id)
+  const completed = decisions.filter((d) => d.decision === 'BOOK_AUDIT_REAUDIT_COMPLETED')
+  assertEqual(completed.length, 1, '写 1 条 BOOK_AUDIT_REAUDIT_COMPLETED 决策')
+  assert(completed[0].evidence_refs.includes(`authorization:${authId}`), '消费标记引用授权决策 id')
+  assert(completed[0].evidence_refs.includes(`call:${fresh.detail.call_id}`), '消费标记带 call:<call_id>')
+  assert(completed[0].evidence_refs.includes('archived:BOOK_AUDIT_R1'), '消费标记带归档步骤名')
+  const finishedEvents = r.store.listEvents(r.run.run_id).filter((e) => e.type === 'book_audit_reaudit_finished')
+  assertEqual(finishedEvents.length, 1, '写 1 条 book_audit_reaudit_finished 事件')
+  assertEqual(finishedEvents[0].payload.authorization_decision_id, authId, '事件记录授权 id')
+  assertEqual(finishedEvents[0].payload.outcome, 'done', '事件 outcome done')
+  // 二次 reaudit：授权已消费 → 拒绝，0 新调用
+  const callsNow = r.store.countCalls(r.run.run_id)
+  const auditNow = r.seen.auditCalls.length
+  let err = null
+  try { await r.engine.reaudit(r.run.run_id) } catch (e) { err = e }
+  assert(err && err.code === 'BOOK_AUDIT_REAUDIT_NOT_AUTHORIZED', `二次消费应 NOT_AUTHORIZED（实际 ${err && err.code}）`)
+  assertEqual(r.seen.auditCalls.length, auditNow, '二次拒绝不得再调用模型')
+  assertEqual(r.store.countCalls(r.run.run_id), callsNow, '二次拒绝不产生 usage')
+  return 'EXPORT_READY：+1 调用/+1 usage；旧步骤归档 R1；新审计哈希更新；COMPLETED 决策 + finished 事件；二次拒绝'
+})
+
+await checkAsync('R3 reaudit（COMPLETED）：不破坏终态/不重 COMMIT/不改正文；成功落新结果且返回后仍 COMPLETED', async () => {
+  let auditN = 0
+  const r = await bookAuditRun({
+    chapters: 1, flags: { book_audit_enabled: true },
+    auditHandler: () => { auditN += 1; return BOOK_AUDIT_PASS_JSON },
+  })
+  r.engine.start(r.run.run_id)
+  await r.engine.wait(r.run.run_id)
+  assertEqual(r.store.getRun(r.run.run_id).status, 'EXPORT_READY', '先跑完到 EXPORT_READY')
+  // 正常导出完成路径：EXPORT_READY → EXPORTING → COMPLETED（store 合法迁移），模拟已完成作品
+  r.store.transition(r.run.run_id, 'EXPORTING', { stage: 'EXPORTING' })
+  r.store.transition(r.run.run_id, 'COMPLETED', { stage: 'COMPLETED', finished_at: new Date().toISOString() })
+  const final0 = r.store.getRun(r.run.run_id)
+  assertEqual(final0.status, 'COMPLETED', `初态应为 COMPLETED（实际 ${final0.status}）`)
+  const finishedAt0 = final0.finished_at
+  const before = r.store.getStep(r.run.run_id, 0, 'BOOK_AUDIT')
+  assertEqual(before.status, 'DONE', '首轮审读 DONE')
+  const committed0 = r.state.committed.length
+  const authId = addReauditAuthorization(r.store, r.run.run_id, before.detail.content_hash)
+  const result = await r.engine.reaudit(r.run.run_id)
+  assertEqual(result.ok, true, 'COMPLETED 上 reaudit 成功')
+  assertEqual(result.archived_step, 'BOOK_AUDIT_R1', '旧步骤归档 R1')
+  const final1 = r.store.getRun(r.run.run_id)
+  assertEqual(final1.status, 'COMPLETED', '终态保持 COMPLETED')
+  assertEqual(final1.finished_at, finishedAt0, 'finished_at 不被改写')
+  assertEqual(r.state.committed.length, committed0, '不重复 COMMIT 章节')
+  assertEqual(r.seen.auditCalls.length, 2, '恰 1 次新审读调用')
+  const fresh = r.store.getStep(r.run.run_id, 0, 'BOOK_AUDIT')
+  assertEqual(fresh.status, 'DONE', '新 BOOK_AUDIT DONE')
+  assertEqual(fresh.detail.content_hash, before.detail.content_hash, '新结果 content_hash 绑定当前正文')
+  assertEqual(r.store.getStep(r.run.run_id, 0, 'BOOK_AUDIT_R1')?.detail.audit_hash, before.detail.audit_hash, '旧结果保留在归档步骤')
+  assert(r.store.listDecisions(r.run.run_id).some((d) => d.decision === 'BOOK_AUDIT_REAUDIT_COMPLETED' && d.evidence_refs.includes(`authorization:${authId}`)), '消费标记落库')
+  return 'COMPLETED 保持终态与 finished_at；1 次新调用；旧步骤归档、新结果 DONE'
+})
+
+await checkAsync('R4 reaudit：预算/调用次数门禁拒绝 → 不扣费、不改旧步骤/不写新结果，但授权被消费（同一授权不可重试）', async () => {
+  for (const [label, shrink, expectCode] of [
+    ['预算不足', (store, runId) => {
+      const s = store.usageSummary(runId)
+      store.updateRun(runId, { budget_limit_micros: Math.max(1, Number(s.spent_micros) || 1) })
+    }, 'BUDGET_REACHED'],
+    ['调用次数上限', (store, runId) => {
+      const s = store.usageSummary(runId)
+      store.updateRun(runId, { api_call_limit: Math.max(0, Number(s.calls) || 0) })
+    }, 'API_CALL_LIMIT_REACHED'],
+  ]) {
+    const r = await bookAuditRun({ chapters: 1, flags: { book_audit_enabled: true }, auditHandler: () => BOOK_AUDIT_PASS_JSON })
+    r.engine.start(r.run.run_id)
+    await r.engine.wait(r.run.run_id)
+    const before = r.store.getStep(r.run.run_id, 0, 'BOOK_AUDIT')
+    const callsBefore = r.store.countCalls(r.run.run_id)
+    const auditBefore = r.seen.auditCalls.length
+    shrink(r.store, r.run.run_id)
+    const authId = addReauditAuthorization(r.store, r.run.run_id, before.detail.content_hash)
+    let err = null
+    try { await r.engine.reaudit(r.run.run_id) } catch (e) { err = e }
+    assert(err && (err.code === expectCode || (expectCode === 'BUDGET_REACHED' && err.code === 'BUDGET_EXCEEDED')),
+      `${label}：应抛 ${expectCode}（实际 ${err && err.code}）`)
+    assertEqual(r.seen.auditCalls.length, auditBefore, `${label}：不得调用模型`)
+    assertEqual(r.store.countCalls(r.run.run_id), callsBefore, `${label}：不扣费（不新增 usage）`)
+    const still = r.store.getStep(r.run.run_id, 0, 'BOOK_AUDIT')
+    assertEqual(still.status, 'DONE', `${label}：旧 BOOK_AUDIT 仍为 DONE（不写新结果）`)
+    assertEqual(still.detail.audit_hash, before.detail.audit_hash, `${label}：旧审读结果未被覆盖`)
+    assert(!r.store.listSteps(r.run.run_id).some((s) => String(s.step).startsWith('BOOK_AUDIT_R')), `${label}：不得归档旧步骤`)
+    const decisions = r.store.listDecisions(r.run.run_id)
+    const failed = decisions.filter((d) => d.decision === 'BOOK_AUDIT_REAUDIT_FAILED')
+    assert(failed.some((d) => d.evidence_refs.includes(`authorization:${authId}`) && d.evidence_refs.includes(`code:${err.code}`)),
+      `${label}：写失败消费标记并记录拒绝码`)
+    // 同一授权已被消费：再次 reaudit 必须 NOT_AUTHORIZED，而不是再次撞预算门禁
+    let err2 = null
+    try { await r.engine.reaudit(r.run.run_id) } catch (e) { err2 = e }
+    assert(err2 && err2.code === 'BOOK_AUDIT_REAUDIT_NOT_AUTHORIZED', `${label}：二次调用应 NOT_AUTHORIZED（实际 ${err2 && err2.code}）`)
+    assertEqual(r.seen.auditCalls.length, auditBefore, `${label}：二次拒绝不调用模型`)
+  }
+  return '预算不足与调用次数上限都被前置门禁拒绝：0 调用、0 usage、旧步骤原样、消费标记落库、二次调用被拒'
+})
+
+await checkAsync('R5 reaudit：并发安全（恰 1 次成功调用，另一并发被拒）；失败结果也消费授权并写 finished 事件', async () => {
+  // ① 并发：两条 reaudit 同时进入，只有一条拿到锁并消费授权
+  const r = await bookAuditRun({ chapters: 1, flags: { book_audit_enabled: true }, auditHandler: () => BOOK_AUDIT_PASS_JSON })
+  r.engine.start(r.run.run_id)
+  await r.engine.wait(r.run.run_id)
+  const step0 = r.store.getStep(r.run.run_id, 0, 'BOOK_AUDIT')
+  addReauditAuthorization(r.store, r.run.run_id, step0.detail.content_hash)
+  const auditBefore = r.seen.auditCalls.length
+  const settled = await Promise.allSettled([r.engine.reaudit(r.run.run_id), r.engine.reaudit(r.run.run_id)])
+  const fulfilled = settled.filter((s) => s.status === 'fulfilled')
+  const rejected = settled.filter((s) => s.status === 'rejected')
+  assertEqual(fulfilled.length, 1, '并发两次只有一次成功')
+  assertEqual(rejected.length, 1, '另一并发被拒')
+  assertEqual(rejected[0].reason?.code, 'BOOK_AUDIT_REAUDIT_IN_PROGRESS', `并发拒绝码（实际 ${rejected[0].reason?.code}）`)
+  assertEqual(r.seen.auditCalls.length, auditBefore + 1, '并发下恰 1 次新审读调用')
+  assertEqual(r.store.getStep(r.run.run_id, 0, 'BOOK_AUDIT').status, 'DONE', '新步骤 DONE')
+  assertEqual(r.store.getStep(r.run.run_id, 0, 'BOOK_AUDIT_R1')?.status, 'DONE', '旧步骤归档 R1')
+
+  // ② 失败路径（解析失败）：写 FAILED 消费标记 + finished 事件，旧步骤仍归档，不重试
+  let n = 0
+  const rf = await bookAuditRun({
+    chapters: 1, flags: { book_audit_enabled: true },
+    auditHandler: () => { n += 1; return n === 1 ? BOOK_AUDIT_PASS_JSON : '这段输出不是 JSON，也没有花括号' },
+  })
+  rf.engine.start(rf.run.run_id)
+  await rf.engine.wait(rf.run.run_id)
+  const beforeF = rf.store.getStep(rf.run.run_id, 0, 'BOOK_AUDIT')
+  const callsBefore = rf.store.countCalls(rf.run.run_id)
+  const authF = addReauditAuthorization(rf.store, rf.run.run_id, beforeF.detail.content_hash)
+  const resultF = await rf.engine.reaudit(rf.run.run_id)
+  assertEqual(resultF.ok, false, '解析失败 reaudit 返回 ok:false')
+  assertEqual(resultF.outcome, 'failed', 'outcome failed')
+  assertEqual(resultF.code, 'BOOK_AUDIT_RESPONSE_INVALID', `失败短码（实际 ${resultF.code}）`)
+  assertEqual(rf.seen.auditCalls.length, 2, '失败不重试：1 次新调用')
+  assertEqual(rf.store.countCalls(rf.run.run_id), callsBefore + 1, '失败调用记 1 行 usage')
+  assertEqual(rf.store.getStep(rf.run.run_id, 0, 'BOOK_AUDIT').status, 'FAILED', '新 BOOK_AUDIT FAILED')
+  assertEqual(rf.store.getStep(rf.run.run_id, 0, 'BOOK_AUDIT_R1')?.status, 'DONE', '旧步骤归档 R1（未被删）')
+  const failedDecisions = rf.store.listDecisions(rf.run.run_id).filter((d) => d.decision === 'BOOK_AUDIT_REAUDIT_FAILED')
+  assertEqual(failedDecisions.length, 1, '失败也写消费标记决策')
+  assert(failedDecisions[0].evidence_refs.includes(`authorization:${authF}`), '失败消费标记引用授权 id')
+  assert(failedDecisions[0].evidence_refs.includes('code:BOOK_AUDIT_RESPONSE_INVALID'), '失败消费标记记录错误码')
+  const evF = rf.store.listEvents(rf.run.run_id).filter((e) => e.type === 'book_audit_reaudit_finished')
+  assertEqual(evF.length, 1, '失败也写 finished 事件')
+  assertEqual(evF[0].payload.outcome, 'failed', '事件 outcome failed')
+  let errF = null
+  try { await rf.engine.reaudit(rf.run.run_id) } catch (e) { errF = e }
+  assert(errF && errF.code === 'BOOK_AUDIT_REAUDIT_NOT_AUTHORIZED', '失败后同一授权也不可再消费')
+  assertEqual(rf.store.getRun(rf.run.run_id).status, 'EXPORT_READY', '失败不破坏导出准备状态')
+  return '并发仅 1 次调用成功（另一 IN_PROGRESS）；解析失败写 FAILED 消费标记 + finished 事件、旧步骤保留、授权不可重复用'
+})
+
+await checkAsync('R6 reaudit 生命周期：取消中止在途调用，授权 FAILED、步骤非 DONE、run 保持 CANCELLED', async () => {
+  let auditN = 0
+  let aborted = false
+  let notifySecond = null
+  const secondStarted = new Promise((resolve) => { notifySecond = resolve })
+  const r = await bookAuditRun({
+    chapters: 1, flags: { book_audit_enabled: true },
+    auditHandler: ({ signal }) => {
+      auditN += 1
+      if (auditN === 1) return BOOK_AUDIT_PASS_JSON
+      notifySecond()
+      return new Promise((resolve, reject) => {
+        const fail = () => {
+          aborted = signal?.aborted === true
+          const err = new Error('aborted')
+          err.name = 'AbortError'
+          reject(err)
+        }
+        if (signal?.aborted) { fail(); return }
+        signal?.addEventListener('abort', fail, { once: true })
+      })
+    },
+  })
+  r.engine.start(r.run.run_id)
+  await r.engine.wait(r.run.run_id)
+  const runId = r.run.run_id
+  const before = r.store.getStep(runId, 0, 'BOOK_AUDIT')
+  assertEqual(before.status, 'DONE', '首轮审读 DONE')
+  const authId = addReauditAuthorization(r.store, runId, before.detail.content_hash)
+  const pending = r.engine.reaudit(runId)
+  await secondStarted
+  assertEqual(r.engine.reauditInProgress(runId), true, '重审在途时 reauditInProgress=true')
+  assertEqual(r.engine.isRunning(runId), true, '重审已登记进 engine 生命周期（isRunning）')
+  r.store.transition(runId, 'CANCELLED', { failure_message: '作者取消' })
+  r.engine.stop(runId, 'cancelled')
+  const result = await pending
+  assertEqual(aborted, true, '取消必须通过 AbortSignal 中止在途模型请求')
+  assertEqual(r.engine.reauditInProgress(runId), false, '结束后清理重审锁')
+  assertEqual(r.engine.isRunning(runId), false, '结束后清理任务登记')
+  assertEqual(result.ok, false, '取消后重审不得返回成功')
+  assertEqual(result.outcome, 'failed', 'outcome=failed')
+  assertEqual(result.code, 'CANCELLED', '结果码=CANCELLED')
+  assertEqual(r.store.getRun(runId).status, 'CANCELLED', 'run 保持 CANCELLED')
+  const step = r.store.getStep(runId, 0, 'BOOK_AUDIT')
+  assertEqual(step.status, 'FAILED', '新 BOOK_AUDIT 步骤不得为 DONE')
+  assertEqual(step.detail.error_code, 'ABORTED', '步骤记录中止原因')
+  const decisions = r.store.listDecisions(runId)
+  assert(!decisions.some((d) => d.decision === 'BOOK_AUDIT_REAUDIT_COMPLETED'), '取消不得写 COMPLETED 消费标记')
+  const failed = decisions.filter((d) => d.decision === 'BOOK_AUDIT_REAUDIT_FAILED')
+  const mine = failed.find((d) => d.evidence_refs.includes(`authorization:${authId}`))
+  assert(mine && mine.evidence_refs.includes('code:CANCELLED'), '授权按 FAILED/CANCELLED 消费')
+  const usage = r.store.listUsage(runId).filter((u) => u.stage === 'BOOK_AUDIT')
+  assertEqual(usage.filter((u) => u.success === true).length, 1, '取消后不得新增成功的 BOOK_AUDIT usage')
+  assert(usage.every((u) => !u.success ? u.total_tokens === 0 : true), '失败调用不虚报 token 用量')
+  return '取消中止在途调用、任务登记清理、授权 FAILED/CANCELLED、步骤 FAILED、run 保持 CANCELLED'
+})
+
+check('H14 问题指纹：只看阻断问题集合、数字折叠、minor 不计入', () => {
+  const a = repairProblemFingerprint({ issues: [
+    { code: 'TOO_SHORT_TO_COMMIT', severity: 'critical', message: '正文 120 字，目标 600 字' },
+    { code: 'OVERSHOOTS_TARGET', severity: 'minor', message: '轻微超长' },
+  ] })
+  const b = repairProblemFingerprint({ issues: [
+    { code: 'TOO_SHORT_TO_COMMIT', severity: 'critical', message: '正文 180 字，目标 600 字' },
+  ] })
+  const c = repairProblemFingerprint({ issues: [
+    { code: 'TOO_SHORT_TO_COMMIT', severity: 'critical', message: '正文 120 字，目标 600 字' },
+    { code: 'CONTINUITY_CRITICAL', severity: 'critical', message: '时间线冲突' },
+  ] })
+  assertEqual(a, b, '同码同消息（数字不同）→ 同指纹；minor 不参与')
+  assert(a && c && a !== c, '新增阻断问题 → 指纹不同')
+  assertEqual(repairProblemFingerprint({ issues: [{ code: 'TIC_OVERUSE', severity: 'minor', message: 'x' }] }), '', '只有 minor → 空指纹')
+})
+
+await checkAsync('H15 修复循环早停：修复确实改写正文但同一问题指纹复现 → 立刻终止不再付费，repair_history 记清改了什么/剩什么', async () => {
+  const r = await t3Setup({
+    // 首轮 5 字；每次修复都改文字（尾部加字）但仍远短于目标 → 同一问题指纹 + 正文哈希变化
+    prose: ({ stage, call }) => (stage === 'REPAIRING' ? `短稿修复第${call}版。` : '短稿初版。'),
+    flags: { max_repairs_per_chapter: 3 },
+  })
+  assertEqual(r.final.status, 'BLOCKED', `应提前阻塞（实际 ${r.final.status}:${r.final.failure_code || ''}）`)
+  assertEqual(r.final.failure_code, 'QUALITY_GATE_FAILED', '失败码 QUALITY_GATE_FAILED')
+  assertEqual(r.seen.modelCalls.filter((c) => c.stage === 'REPAIRING').length, 1, '只修 1 次：同指纹复现后不再发起第 2 次付费修复')
+  assertEqual(r.state.committed.length, 0, '不得提交')
+  const step = r.store.getStep(r.run.run_id, 1, 'PROSE_GENERATION')
+  assertEqual(step.detail.repairs_used, 1, 'repairs_used=1（预算 3 未用完即早停）')
+  const hist = step.detail.repair_history
+  assert(Array.isArray(hist) && hist.length === 1, 'repair_history 记 1 条')
+  assertEqual(hist[0].scope, 'blocking', 'scope=blocking')
+  assertEqual(hist[0].executor, 'model', 'executor=model')
+  assertEqual(hist[0].changed, true, 'changed=true（正文确实被改写）')
+  assert(hist[0].issue_codes.includes('TOO_SHORT_TO_COMMIT'), '记录本轮修前问题码')
+  assert(hist[0].before_sha256 && hist[0].after_sha256 && hist[0].before_sha256 !== hist[0].after_sha256, '前后哈希不同')
+  assert(Array.isArray(hist[0].remaining_codes) && hist[0].remaining_codes.includes('TOO_SHORT_TO_COMMIT'), '剩余问题码已补全')
+  assert(hist[0].remaining_blocking >= 1, '剩余阻断数已补全')
+  assert(Array.isArray(step.detail.repair_problem_attempts) && step.detail.repair_problem_attempts.length === 1, '问题指纹尝试记录 1 条')
+  const decisions = r.store.listDecisions(r.run.run_id)
+  assert(decisions.some((d) => d.decision === 'REPAIR_REPEAT_FINGERPRINT_STOP'), '记 REPAIR_REPEAT_FINGERPRINT_STOP 决策')
+  const stop = decisions.find((d) => d.decision === 'REPAIR_REPEAT_FINGERPRINT_STOP')
+  assert(stop.reason.includes('TOO_SHORT_TO_COMMIT') && stop.reason.includes('提前终止'), '决策原因说明复现的码与早停')
+  return '修复 1 次改写了正文但同指纹复现 → 不再付费；repair_history 记录修前/修后哈希、字数、问题码与剩余码'
+})
+
+await checkAsync('H16 DSH 修复前置健康检查：不可写 → 整轮禁用 DSH（0 次 DSH 尝试、留痕原因），修复走模型回退', async () => {
+  const r = await t3Setup({
+    prose: ({ stage }) => (stage === 'REPAIRING' ? SAFE_PROSE : '短稿初版。'),
+    dshHandler: () => { throw new Error('前置检查未通过时不应调用 DSH') },
+    depsHook: (deps) => {
+      deps.probeDshRepair = async () => ({ ok: false, code: 'DSH_PROFILE_UNWRITABLE', reason: 'EPERM: operation not permitted, open cordis.patch.yml' })
+    },
+  })
+  assertEqual(r.final.status, 'EXPORT_READY', `模型回退后应完成（实际 ${r.final.status}:${r.final.failure_code || ''}）`)
+  assertEqual(r.seen.dshCalls.length, 0, 'DSH 一次都没被调用（不逐章尝试失败）')
+  assertEqual(r.seen.modelCalls.filter((c) => c.stage === 'REPAIRING').length, 1, '阻断修复走模型回退 1 次')
+  const decisions = r.store.listDecisions(r.run.run_id)
+  const pre = decisions.filter((d) => d.decision === 'DSH_REPAIR_PRECHECK')
+  assertEqual(pre.length, 1, 'DSH_REPAIR_PRECHECK 决策恰 1 条（运行开始时一次）')
+  assert(pre[0].reason.includes('DSH_PROFILE_UNWRITABLE') && pre[0].reason.includes('禁用 DSH 修复'), '留痕写明原因与禁用')
+  assert(!decisions.some((d) => d.decision === 'DSH_REPAIR_REQUESTED'), '不得逐章记 DSH_REPAIR_REQUESTED')
+  assert(!decisions.some((d) => d.decision === 'DSH_REPAIR_FAILED'), '不得记 DSH_REPAIR_FAILED')
+  const usage = r.store.listUsage(r.run.run_id)
+  assert(!usage.some((u) => u.stage === 'DSH_REPAIR'), '不产生 DSH usage/估算行')
+
+  // 前置检查通过：DSH 仍按原路尝试（这里 DSH 返回非 JSON → 校验拒绝后回退模型，既有语义不变）
+  const okRun = await t3Setup({
+    prose: ({ stage }) => (stage === 'REPAIRING' ? SAFE_PROSE : '短稿初版。'),
+    dshHandler: () => ({ text: '不是 JSON', usage: null, finish_reason: null, model: 'deepseek-flash', channel: 'dsh', provider: 'dsh' }),
+    depsHook: (deps) => {
+      deps.probeDshRepair = async () => ({ ok: true, code: 'OK', reason: 'DSH 修复通道可用（profile=novel）' })
+    },
+  })
+  assertEqual(okRun.final.status, 'EXPORT_READY', 'DSH 不可用输出回退模型后完成')
+  assertEqual(okRun.seen.dshCalls.length, 1, '前置通过时仍走 DSH 修复')
+  assert(okRun.store.listDecisions(okRun.run.run_id).some((d) => d.decision === 'DSH_REPAIR_PRECHECK' && d.reason.includes('通过')), '前置通过留痕')
+  return '前置不可写：一次性探测 → 整轮禁用 DSH + 明确原因 + 模型回退；前置通过：DSH 照常尝试且失败回退模型'
+})
+
+await checkAsync('L9 整书审读影子核对：逐章遗留矛盾带进审读线索；模型仍判 pass → 确定性兜底报 finding + BOOK_AUDIT_SHADOW_CONFLICT（不写 BOOK_AUDIT_RECORDED）', async () => {
+  const QUOTE = '他走进去时没有回头。'
+  const injectLegacyReview = (store, run) => {
+    store.beginStep({ runId: run.run_id, chapterId: 1, step: 'AI_REVIEW', inputHash: sha256(SAFE_PROSE) })
+    store.finishStep({
+      runId: run.run_id, chapterId: 1, step: 'AI_REVIEW', status: 'DONE', outputHash: '',
+      detail: {
+        verdict: 'issues', summary: '遗留复审意见', major_count: 0,
+        findings: [{ quote: QUOTE, issue: '与上一章时间前后矛盾，前后对不上', impact: '时间错乱', severity: 'minor', verified: true }],
+      },
+    })
+  }
+  const r = await bookAuditRun({
+    chapters: 1, flags: { book_audit_enabled: true }, auditHandler: () => BOOK_AUDIT_PASS_JSON,
+    beforeStart: injectLegacyReview,
+  })
+  r.engine.start(r.run.run_id)
+  await r.engine.wait(r.run.run_id)
+  const final = r.store.getRun(r.run.run_id)
+  assertEqual(final.status, 'EXPORT_READY', `引擎不因审读兜底中止（实际 ${final.status} ${final.failure_code || ''}）`)
+  assertEqual(r.seen.auditPrompts.length, 1, '审读恰 1 次调用')
+  assert(r.seen.auditPrompts[0].prompt.includes(BookAudit.BOOK_AUDIT_CLUES_VERSION), '审读提示词带线索区块版本')
+  assert(r.seen.auditPrompts[0].prompt.includes(QUOTE), '审读提示词带逐章遗留引文')
+  const step = r.store.getStep(r.run.run_id, 0, 'BOOK_AUDIT')
+  assertEqual(step.status, 'DONE', 'BOOK_AUDIT 步骤 DONE')
+  assertEqual(step.detail.verdict, 'issues', '兜底后 verdict=issues（不再是 pass）')
+  assertEqual(step.detail.findings.length, 1, '确定性兜底至少报告 1 条')
+  assertEqual(step.detail.findings[0].source, 'chapter_review_shadow', 'finding 标明影子核对来源')
+  assertEqual(step.detail.findings[0].blocking, true, '兜底 finding 为阻断项（需作者确认或重审）')
+  assertEqual(step.detail.model_verdict, 'pass', '保留模型原判 pass')
+  assertEqual(step.detail.untrusted_model_pass, true, '标记模型 pass 不可信')
+  assertEqual(step.detail.shadow_check.triggered, true, '影子核对触发')
+  assertEqual(step.detail.review_clues_count, 1, '线索计数 1')
+  assertEqual(step.detail.counts.total, 1, 'counts.total 1')
+  assertEqual(step.detail.audit_hash, BookAudit.auditHashOf({ verdict: step.detail.verdict, summary: step.detail.summary, findings: step.detail.findings }), 'audit_hash 按兜底后结果重算')
+  const decisions = r.store.listDecisions(r.run.run_id)
+  assert(!decisions.some((d) => d.decision === 'BOOK_AUDIT_RECORDED'), '不得写 BOOK_AUDIT_RECORDED')
+  const shadowDec = decisions.filter((d) => d.decision === 'BOOK_AUDIT_SHADOW_CONFLICT')
+  assertEqual(shadowDec.length, 1, '写 BOOK_AUDIT_SHADOW_CONFLICT 1 条')
+  assert(shadowDec[0].reason.includes('不可信'), '决策原因说明审读结果不可信')
+  assert(shadowDec[0].evidence_refs.includes(`audit:${step.detail.audit_hash}`), '证据引用兜底后的 audit hash')
+
+  // 模型自己已经报出 finding：不触发兜底、不覆盖模型结果，仍记 BOOK_AUDIT_RECORDED
+  const reported = JSON.stringify({
+    verdict: 'issues', summary: '发现一处时间矛盾',
+    findings: [{
+      severity: 'major', confidence: 'confirmed', action: 'author_decide', scope: 'intra_chapter', topic: '时间矛盾',
+      summary: '座钟时间与叙述不一致', why: '同一章里两处互斥',
+      evidence: [{ chapter_id: 1, quote: QUOTE }, { chapter_id: 1, quote: '身后那盏灯管终于灭了，站台安静得只剩他的脚步。' }],
+    }],
+  })
+  const r2 = await bookAuditRun({
+    chapters: 1, flags: { book_audit_enabled: true }, auditHandler: () => reported,
+    beforeStart: injectLegacyReview,
+  })
+  r2.engine.start(r2.run.run_id)
+  await r2.engine.wait(r2.run.run_id)
+  const step2 = r2.store.getStep(r2.run.run_id, 0, 'BOOK_AUDIT')
+  assertEqual(step2.detail.untrusted_model_pass, false, '模型已报发现时不触发兜底')
+  assertEqual(step2.detail.findings.length, 1, '保留模型 finding')
+  assert(!step2.detail.findings[0].source, '不把模型 finding 改写成影子 finding')
+  assert(r2.store.listDecisions(r2.run.run_id).some((d) => d.decision === 'BOOK_AUDIT_RECORDED'), '模型已报发现记 BOOK_AUDIT_RECORDED')
+  return '遗留矛盾进提示词；模型 pass 被确定性兜底为 issues+阻断 finding+SHADOW_CONFLICT 决策；模型已报发现时不覆盖'
+})
+
+// ── 2026-12-26 一键成书修复闭环改造（约束前置 / 复审结构化 / 循环预算与例外修复）──
+
+check('F-A 约束前置：条款目录三分类 + 体量上限 + 替换去重 + 旧调用冻结', () => {
+  const catalog = writingConstraintCatalog()
+  const byId = new Map(catalog.map((c) => [c.id, c]))
+  assertEqual(catalog.filter((c) => c.kind === 'hard').map((c) => c.id).join(','), 'gate:length,gate:redlines,gate:genre_boundary,gate:fact_ledger,gate:continuity', 'hard 目录 5 项')
+  assertEqual(catalog.filter((c) => c.kind === 'guard').map((c) => c.id).join(','), 'meta_narration,self_contradiction,gate:dialogue_ratio', 'guard 目录 3 项')
+  assertEqual(catalog.filter((c) => c.kind === 'soft').map((c) => c.id).join(','), 'proofreading,chapter_boundary,diag_over_explanation', 'soft 目录 3 项')
+  for (const c of catalog) {
+    assert(c.id && c.text && ['hard', 'guard', 'soft'].includes(c.kind) && ['code', 'llm'].includes(c.enforcedBy), `条款形状非法：${JSON.stringify(c)}`)
+    if (c.kind === 'soft') {
+      const q = reviewPolicyChecklist().find((x) => x.id === c.id)
+      assertEqual(c.text, q.question, `soft 条款 ${c.id} 必须逐字引用 reviewPolicyChecklist 问句`)
+    }
+  }
+  assertEqual(byId.get('gate:length').code, 'TOO_SHORT_TO_COMMIT / SHORT_OF_TARGET / OVERSHOOTS_TARGET / TOO_FEW_PARAGRAPHS', 'gate:length 码表')
+  const block = writingConstraintBlock(catalog)
+  const entryLines = block.split('\n').slice(1)
+  assertEqual(entryLines.filter((l) => l.includes('[硬|') || l.includes('[边界|')).length, 8, '硬+边界恰 8 行（≤8）')
+  assertEqual(entryLines.filter((l) => l.includes('[软|')).length, 3, '软恰 3 行（≤3）')
+  // 旧手写约束块（反模板硬约束 + 内容与事实硬约束）字符基线
+  const legacyPrompt = buildProsePrompt(NO_GOAL_PROSE_ARGS)
+  const legacyBlock = legacyPrompt.slice(legacyPrompt.indexOf('【反模板硬约束'))
+  assert(block.length <= legacyBlock.length, `约束块净字符数必须 ≤ 旧手写约束块（新 ${block.length} / 旧 ${legacyBlock.length}）`)
+  assert(!/ability:(scene-logic|narrative-distance)/.test(block), '不得把 ability:* 长问句塞进生成约束块')
+  for (const id of ['diag_state_regression', 'diag_space_gap', 'diag_world_boundary', 'replay_previous_action']) assert(!block.includes(id), `超上限条款 ${id} 不得进生成约束块`)
+  // 替换去重：旧调用逐字节不变；传入后覆盖条目只出现一次、不再保留旧措辞
+  assertEqual(sha256(legacyPrompt), NO_GOAL_PROMPT_SHA.prose, '旧调用 sha 冻结保持')
+  assertEqual(buildProsePrompt({ ...NO_GOAL_PROSE_ARGS, constraintList: null }), legacyPrompt, 'constraintList=null 与不传逐字节一致')
+  const active = buildProsePrompt({ ...NO_GOAL_PROSE_ARGS, constraintList: catalog })
+  assert(active.includes(block), '传 constraintList 时写前约束对照块必须进入正文提示词')
+  assert(active.indexOf('【写前约束对照') < active.indexOf('【本章上下文】'), '约束块必须在可裁剪上下文之前')
+  assert(!active.includes('【反模板硬约束'), '传入约束清单后不得叠加旧反模板硬约束块')
+  assert(!active.includes('【内容与事实硬约束'), '传入约束清单后不得叠加旧内容与事实硬约束块')
+  assert(!active.includes('不要超过上限') && !active.includes('退回修复'), '字数不得再声称"超出即退回修复"')
+  assert(!active.includes('三项状态') && !active.includes('可触摸的具体物件') && !active.includes('单次不超过 2 句'), '无检查器的数量类要求不得进生成 prompt')
+  assert(active.includes(`建议控制在 ${Math.round(2000 * TARGET_MIN_RATIO)}–${Math.round(2000 * TARGET_MAX_RATIO)} 字`), '建议区间与共享常量一致')
+  assert(active.includes(`低于 ${Math.round(2000 * SHORT_RATIO)} 字（${Math.round(SHORT_RATIO * 100)}%）`), '阻断下限与共享常量一致')
+  assert(active.includes(`超过 ${Math.round(2000 * OVERSHOOT_RATIO)} 字只记标记`), '超长只记标记')
+  // 三个 builder 传入同一清单 → 同一份 id 与文本
+  const repairArgs = { text: '正文', issues: [{ code: 'SHORT_OF_TARGET', severity: 'major', message: '偏短' }], chapter: { index: 5, title: '第五章', target_words: 2000 } }
+  const repairLegacy = buildRepairPrompt(repairArgs)
+  assertEqual(buildRepairPrompt({ ...repairArgs, constraintList: null }), repairLegacy, '修复提示词不传 constraintList 逐字节不变')
+  const repairActive = buildRepairPrompt({ ...repairArgs, constraintList: catalog })
+  assert(repairActive.includes(block), '修复提示词必须包含同一份约束块')
+  assert(repairActive.indexOf('【写前约束对照') < repairActive.indexOf('【质检问题】'), '修复提示词约束块位置在质检问题之前')
+  const dshArgs = { runId: 'r-c1', chapterId: 1, chapterText: '正文', issues: repairArgs.issues }
+  const dshLegacy = buildDshProseRepairPrompt(dshArgs)
+  assertEqual(buildDshProseRepairPrompt({ ...dshArgs, constraintList: null }), dshLegacy, 'DSH 修复提示词不传 constraintList 逐字节不变')
+  const dshActive = buildDshProseRepairPrompt({ ...dshArgs, constraintList: catalog })
+  assert(dshActive.includes(block), 'DSH 修复提示词必须包含同一份约束块')
+  for (const line of entryLines) {
+    assert(active.includes(line), `prose 缺条款行：${line.slice(0, 40)}`)
+    assert(repairActive.includes(line), `repair 缺条款行：${line.slice(0, 40)}`)
+    assert(dshActive.includes(line), `dsh 缺条款行：${line.slice(0, 40)}`)
+  }
+  // 送达校验：纯函数缺口探测
+  assertEqual(missingConstraintDeliveries(active, catalog).length, 0, '完整 prompt 无送达缺口')
+  const stripped = active.replace(block, '')
+  assertEqual(missingConstraintDeliveries(stripped, catalog).length, catalog.length, '删除约束块后逐条报缺')
+  return `条款 ${catalog.length} 项；约束块 ${block.length} 字符 ≤ 旧手写 ${legacyBlock.length} 字符；三 builder 同 id 同文本、旧调用冻结`
+})
+
+check('F-B 阈值同源：evaluateChapterQuality/evaluateTemplateTics 与提示词数字一致；字数只作建议', () => {
+  assertEqual(COMMIT_MIN_CHARS, 300, 'COMMIT_MIN_CHARS')
+  assertEqual(MIN_PARAGRAPHS, 3, 'MIN_PARAGRAPHS')
+  assertEqual(SHORT_RATIO, 0.6, 'SHORT_RATIO')
+  assertEqual(OVERSHOOT_RATIO, 1.8, 'OVERSHOOT_RATIO')
+  assertEqual(TARGET_MIN_RATIO, 0.9, 'TARGET_MIN_RATIO')
+  assertEqual(TARGET_MAX_RATIO, 1.15, 'TARGET_MAX_RATIO')
+  assertEqual(DIALOGUE_ADVISORY_RATIO, 0.58, 'DIALOGUE_ADVISORY_RATIO')
+  assertEqual(DIALOGUE_BLOCK_RATIO, 0.72, 'DIALOGUE_BLOCK_RATIO')
+  assertEqual(TIC_ADVISORY_COUNT, 3, 'TIC_ADVISORY_COUNT')
+  assertEqual(TIC_BLOCK_COUNT, 6, 'TIC_BLOCK_COUNT')
+  const tics = (n) => evaluateTemplateTics({ text: '看了一眼'.repeat(n), ticWords: ['看了一眼'] })
+  assert(!tics(2).some((i) => i.code === 'TIC_OVERUSE'), '2 次不标记')
+  assertEqual(tics(TIC_ADVISORY_COUNT).find((i) => i.code === 'TIC_OVERUSE')?.severity, 'minor', '3 次记 minor')
+  assertEqual(tics(TIC_BLOCK_COUNT).find((i) => i.code === 'TIC_OVERUSE')?.severity, 'major', '6 次记 style major')
+  // 篇幅：目标 600 → 门槛 360 / 1080 与共享常量一致；超长只 minor（ok 仍为 true）
+  const threeParas = (n) => {
+    const a = Math.floor(n / 3)
+    return [`字`.repeat(a), `字`.repeat(a), `字`.repeat(n - 2 * a)].join('\n\n')
+  }
+  const shortProse = evaluateChapterQuality({ text: threeParas(Math.ceil(600 * SHORT_RATIO) - 1), targetWords: 600 })
+  assert(shortProse.issues.some((i) => i.code === 'SHORT_OF_TARGET' && i.severity === 'major'), '低于 0.6 倍 → SHORT_OF_TARGET 阻断')
+  const okLen = evaluateChapterQuality({ text: threeParas(Math.ceil(600 * SHORT_RATIO)), targetWords: 600 })
+  assert(!okLen.issues.some((i) => i.code === 'SHORT_OF_TARGET'), '恰好 0.6 倍不判短')
+  const overProse = evaluateChapterQuality({ text: threeParas(Math.floor(600 * OVERSHOOT_RATIO) + 1), targetWords: 600 })
+  const over = overProse.issues.find((i) => i.code === 'OVERSHOOTS_TARGET')
+  assert(over && over.severity === 'minor', '超过 1.8 倍只记 minor 标记')
+  assertEqual(overProse.ok, true, '超长 minor 不阻断（不再声称超出即退回）')
+  const tiny = evaluateChapterQuality({ text: '短', targetWords: 600 })
+  assert(tiny.issues.some((i) => i.code === 'TOO_SHORT_TO_COMMIT' && i.message.includes(String(COMMIT_MIN_CHARS))), '低于 300 字 critical 文案读同一常量')
+  const singlePara = evaluateChapterQuality({ text: '字'.repeat(400), targetWords: 600 })
+  assert(singlePara.issues.some((i) => i.code === 'TOO_FEW_PARAGRAPHS'), '段落少于 3 记阻断')
+  // 对话：24 段，15 段对白 62.5% → minor；18 段 75% → major style
+  const dialogueText = (n) => Array.from({ length: 24 }, (_, i) => (i < n ? `「好，我们走吧。」${'字'.repeat(20)}` : '字'.repeat(30))).join('\n\n')
+  const heavy = evaluateChapterQuality({ text: dialogueText(15), targetWords: 600 })
+  assertEqual(heavy.issues.find((i) => i.code === 'DIALOGUE_HEAVY')?.severity, 'minor', '>58% 记 DIALOGUE_HEAVY minor')
+  assert(!heavy.issues.some((i) => i.code === 'DIALOGUE_OVERLOAD'), '≤72% 不判阻断')
+  const overload = evaluateChapterQuality({ text: dialogueText(18), targetWords: 600 })
+  assertEqual(overload.issues.find((i) => i.code === 'DIALOGUE_OVERLOAD')?.severity, 'major', '>72% 记 DIALOGUE_OVERLOAD major')
+  assertEqual(overload.issues.find((i) => i.code === 'DIALOGUE_OVERLOAD')?.tier, 'style', '对话过载属 style 例外级')
+  // 提示词数字与常量一致
+  const catalog = writingConstraintCatalog()
+  const catBlock = writingConstraintBlock(catalog)
+  assert(catBlock.includes(`低于目标 ${Math.round(SHORT_RATIO * 100)}%`), '约束块字数下限百分比读常量')
+  assert(catBlock.includes(`超过 ${Math.round(OVERSHOOT_RATIO * 100)}% 只记标记`), '约束块超长百分比读常量')
+  assert(catBlock.includes(`≤${Math.round(DIALOGUE_TARGET_RATIO * 100)}%`) && catBlock.includes(`超过 ${Math.round(DIALOGUE_ADVISORY_RATIO * 100)}% 会被标记`) && catBlock.includes(`超过 ${Math.round(DIALOGUE_BLOCK_RATIO * 100)}% 会被阻断`), '约束块对话百分比读常量')
+  const active = buildProsePrompt({ ...NO_GOAL_PROSE_ARGS, constraintList: catalog })
+  assert(active.includes(`达到 ${TIC_ADVISORY_COUNT} 次会被标记、${TIC_BLOCK_COUNT} 次会被阻断`), '生成提示惯性词阈值读常量')
+  const repairPrompt = buildRepairPrompt({
+    text: SAFE_PROSE, issues: [{ code: 'DIALOGUE_HEAVY', severity: 'minor', message: '对话偏多' }, { code: 'TIC_OVERUSE', severity: 'minor', message: '惯性词' }],
+    chapter: { index: 1, title: '一章', target_words: 600 },
+  })
+  assert(repairPrompt.includes(`明显低于 ${Math.round(DIALOGUE_TARGET_RATIO * 100)}%`), '修复提示对话目标读常量')
+  assert(repairPrompt.includes(`压到每章各不超过 ${TIC_TARGET_COUNT} 次`), '修复提示惯性词目标读常量')
+  return '常量/门禁/提示词三处数字一致；超长只 minor 不阻断'
+})
+
+await checkAsync('F-C 约束前置主路径：约束随生成提示送达 → 代码门禁 → 一次 AI 复审 → 提交（0 修复调用）', async () => {
+  const block = writingConstraintBlock(writingConstraintCatalog())
+  const r = await t3Setup({ prose: SAFE_PROSE, flags: { review_enabled: true, max_repairs_per_chapter: 1 } })
+  assertEqual(r.final.status, 'EXPORT_READY', `应一次通过（实际 ${r.final.status}:${r.final.failure_code || ''}:${r.final.failure_message || ''}）`)
+  assertEqual(r.state.committed.length, 1, '提交 1 章')
+  const proseCall = r.seen.modelCalls.find((c) => c.stage === 'PROSE_GENERATION')
+  assert(proseCall && proseCall.prompt.includes(block), '生成提示必须携带完整写前约束对照块（送达校验已通过）')
+  assertEqual(r.seen.modelCalls.filter((c) => c.stage === 'AI_REVIEW').length, 1, '独立 AI 复审 1 次（不取消）')
+  assertEqual(r.seen.modelCalls.filter((c) => c.stage === 'REPAIRING').length, 0, '0 修复调用')
+  const proseStep = r.store.getStep(r.run.run_id, 1, 'PROSE_GENERATION')
+  assertEqual(proseStep.detail.repairs_used, 0, 'repairs_used=0')
+  assertEqual(proseStep.detail.exception_repair_used, false, 'exception_repair_used=false')
+  const commit = r.store.getStep(r.run.run_id, 1, 'COMMIT')
+  assertEqual(commit.detail.auto_fix.attempts, 0, 'auto_fix.attempts=0')
+  assertEqual(commit.detail.auto_fix.exception_repairs, 0, 'auto_fix.exception_repairs=0')
+  const decisions = r.store.listDecisions(r.run.run_id).map((d) => d.decision)
+  assert(!decisions.includes('CONSTRAINT_NOT_DELIVERED'), '完整送达不得记 NOT_DELIVERED')
+  assert(!decisions.includes('QUALITY_REPAIR_REQUESTED'), '不得有修复请求')
+  return '生成 → 门禁 → 复审 1 次 → 提交，0 修复；约束块已随生成 prompt 送达'
+})
+
+check('F-E 复审结构化：buildReviewPrompt schema ruleId + parseReviewFindings 白名单/span + 修复提示词带规则位置 + 契约保留', () => {
+  const reviewPrompt = buildReviewPrompt({ text: SAFE_PROSE, chapter: { index: 1, title: '第一章', target_words: 600 }, blueprint: {} })
+  assert(reviewPrompt.includes('"ruleId":"命中的下方统一复核清单 id，无对应项写空字符串"'), '复审 JSON 结构必须带 ruleId')
+  const q1 = '林川把车票压在掌心，纸边被汗浸软。'
+  const q2 = '门确实开了。'
+  const parsed = parseReviewFindings(SAFE_PROSE, {
+    findings: [
+      { quote: q1, issue: 'a', impact: 'b', severity: 'major', ruleId: 'proofreading' },
+      { quote: q2, issue: 'c', impact: 'd', severity: 'major', ruleId: 'no_such_rule' },
+      { quote: '正文里根本没有的句子', issue: 'e', impact: 'f', severity: 'major', ruleId: 'chapter_boundary' },
+      { quote: q2, issue: 'g', impact: 'h', severity: 'minor', rule_id: 'meta_narration' },
+    ],
+  })
+  const idx1 = SAFE_PROSE.indexOf(q1)
+  assertEqual(parsed[0].rule_id, 'proofreading', '已知 ruleId 保留')
+  assertEqual(JSON.stringify(parsed[0].span), JSON.stringify({ start: idx1, end: idx1 + q1.length }), 'span = 正文 indexOf 偏移（UTF-16，end 不含）')
+  assertEqual(parsed[1].rule_id, '', '未知 ruleId 置空')
+  assertEqual(parsed[1].span.start, SAFE_PROSE.indexOf(q2), '未知 id 不影响 span 计算')
+  assertEqual(parsed[2].span, null, '引文不命中 → span=null')
+  assertEqual(parsed[2].verified, false, '引文不命中 → verified=false')
+  assertEqual(parsed[3].rule_id, 'meta_narration', '兼容 snake_case rule_id')
+  const majors = verifiedSemanticMajorFindings(SAFE_PROSE, parsed)
+  assertEqual(majors.length, 2, '只有逐字命中的 major 进入汇总')
+  assertEqual(majors[0].rule_id, 'proofreading', '汇总透传 rule_id')
+  assertEqual(majors[0].span.start, idx1, '汇总透传 span')
+  assertEqual(majors[1].rule_id, '', '未知 id 在汇总中仍为空串')
+  const issue = {
+    code: SEMANTIC_REVIEW_MAJOR, severity: 'major', source: 'AI_REVIEW', message: '语义复核 major',
+    quote: q1, issue: '措辞与设定冲突', impact: '读者困惑',
+    rule_id: majors[0].rule_id, span: majors[0].span,
+  }
+  const repairPrompt = buildRepairPrompt({ text: SAFE_PROSE, issues: [issue], chapter: { index: 1, title: '第一章', target_words: 600 } })
+  const listStart = repairPrompt.indexOf('【语义复核阻断项逐条清单（共')
+  const listEnd = repairPrompt.indexOf('\n【质检问题】', listStart)
+  assert(listStart >= 0 && listEnd > listStart, '修复提示词必须有语义复核逐条清单段')
+  const block = repairPrompt.slice(listStart, listEnd)
+  assert(block.includes('规则：[proofreading]'), '修复语义清单附 规则：[id]')
+  assert(block.includes(`位置：第 ${idx1}–${idx1 + q1.length} 字`), '修复语义清单附 位置：第 start–end 字')
+  assert(block.includes(`引文：「${q1}」`) && block.includes('问题：措辞与设定冲突') && block.includes('影响：读者困惑'), '原有 引文/问题/影响 字段保留')
+  // review-contract 归一化保留可选字段
+  const nf = ReviewContract.normalizeFinding({ id: 'OCB-1-1', severity: 'high', rule_id: 'proofreading', span: { start: 3, end: 9 } }, 0)
+  assertEqual(nf.rule_id, 'proofreading', 'normalizeFinding 保留 rule_id')
+  assertEqual(JSON.stringify(nf.span), JSON.stringify({ start: 3, end: 9 }), 'normalizeFinding 保留 span')
+  const nfCamel = ReviewContract.normalizeFinding({ id: 'OCB-1-2', severity: 'medium', ruleId: 'chapter_boundary' }, 1)
+  assertEqual(nfCamel.rule_id, 'chapter_boundary', 'normalizeFinding 兼容 ruleId')
+  assertEqual(nfCamel.span, null, '缺省 span=null')
+  assertEqual(ReviewContract.normalizeFinding({ id: 'OCB-1-3', span: { start: 5, end: 2 } }, 2).span, null, '非法 span 归 null')
+  return 'ruleId 白名单 + span 偏移 + 修复提示词规则/位置 + normalizeFinding 保留字段'
+})
+
+await checkAsync('F-F 复审结构化（引擎级）：major 带 ruleId → 修复提示词带规则与位置 → 复检通过提交', async () => {
+  const q1 = '林川把车票压在掌心，纸边被汗浸软。'
+  const FIXED1 = SAFE_PROSE.replace(q1, '林川把车票夹在指间，纸边被汗浸软。')
+  let reviewCalls = 0
+  const savedReviews = []
+  const r = await t3Setup({
+    prose: SAFE_PROSE,
+    flags: { review_enabled: true, max_repairs_per_chapter: 1 },
+    depsHook: (deps) => {
+      deps.saveReview = async (args) => { savedReviews.push(args); return { review_id: savedReviews.length } }
+    },
+    modelHandler: async (args) => {
+      if (args.stage === 'AI_REVIEW') {
+        reviewCalls += 1
+        if (reviewCalls === 1) {
+          return { text: reviewResponse([{ quote: q1, issue: '措辞与设定冲突', impact: '读者困惑', severity: 'major', ruleId: 'proofreading' }]), usage: fakeUsage, finish_reason: 'stop', model: 'deepseek-flash', channel: 'direct', provider: 'fake' }
+        }
+        return { text: reviewResponse([]), usage: fakeUsage, finish_reason: 'stop', model: 'deepseek-flash', channel: 'direct', provider: 'fake' }
+      }
+      if (args.stage === 'REPAIRING') return { text: FIXED1, usage: fakeUsage, finish_reason: 'stop', model: 'deepseek-flash', channel: 'direct', provider: 'fake' }
+      return undefined
+    },
+  })
+  assertEqual(r.final.status, 'EXPORT_READY', `修复后应完成（实际 ${r.final.status}:${r.final.failure_code || ''}）`)
+  assertEqual(r.state.committed.length, 1, '提交 1 章')
+  const idx1 = SAFE_PROSE.indexOf(q1)
+  const repairCall = r.seen.modelCalls.find((c) => c.stage === 'REPAIRING')
+  assert(repairCall, '应发起 1 次修复')
+  assert(repairCall.prompt.includes('规则：[proofreading]'), '引擎修复提示词带 规则：[proofreading]')
+  assert(repairCall.prompt.includes(`位置：第 ${idx1}–${idx1 + q1.length} 字`), '引擎修复提示词带 位置：第 start–end 字')
+  assert(repairCall.prompt.includes(writingConstraintBlock(writingConstraintCatalog())), '修复提示词同样携带约束块')
+  // 首检的 findings（rule_id/span）经 saveReview 传给工坊审稿表；步骤行在复检后只保留最后一次结论。
+  assertEqual(savedReviews.length, 2, '初检 + 复检各落一次审稿')
+  assertEqual(savedReviews[0].findings[0].rule_id, 'proofreading', 'saveReview 入参保留 rule_id')
+  assertEqual(JSON.stringify(savedReviews[0].findings[0].span), JSON.stringify({ start: idx1, end: idx1 + q1.length }), 'saveReview 入参保留 span')
+  const reviewStep = r.store.getStep(r.run.run_id, 1, 'AI_REVIEW')
+  assertEqual(reviewStep.detail.verdict, 'pass', '复检通过')
+  return 'ruleId/span 从复审进入修复提示词与 saveReview，修复后复检通过'
+})
+
+check('F-G 预算默认值：normalizeAutomation 默认 max_repairs_per_chapter=1，显式 0/5 原样', () => {
+  assertEqual(normalizeAutomation({}).max_repairs_per_chapter, 1, '默认 1 轮常规修复')
+  assertEqual(normalizeAutomation({ max_repairs_per_chapter: 0 }).max_repairs_per_chapter, 0, '显式 0 保留')
+  assertEqual(normalizeAutomation({ max_repairs_per_chapter: 5 }).max_repairs_per_chapter, 5, '显式 5 保留')
+  assertEqual(normalizeAutomation({ max_repairs_per_chapter: 9 }).max_repairs_per_chapter, 5, '超上限钳到 5')
+  assertEqual(normalizeAutomation({ auto_repair: false }).auto_repair, false, 'auto_repair=false 保留')
+  const src = fs.readFileSync(path.join(REPO, 'public', 'one-click-book-view.js'), 'utf8')
+  assert(src.includes("a.max_repairs_per_chapter ?? 1"), '前端默认值同为 1')
+  return '默认 1；0/5 原样；前端默认 1'
+})
+
+const redlineScanTwo = ({ text }) => {
+  const s = String(text || '')
+  const hits = []
+  for (const pattern of ['微微', '烟雾']) {
+    const count = (s.match(new RegExp(pattern, 'g')) || []).length
+    if (count > 0) hits.push({ pattern, count })
+  }
+  return { total: hits.reduce((a, h) => a + h.count, 0), hits }
+}
+const F_GEN1 = `${SAFE_PROSE}\n\n林川微微点头，微微皱眉，又微微侧身。\n\n赵四吐出一口烟雾。`
+const F_GEN2 = `${SAFE_PROSE}\n\n林川微微点头，微微皱眉，又微微侧身。`
+
+await checkAsync('F-H 例外修复（有进展）：max_repairs=1 首修消掉部分阻断仍有残留 → 第 2 次修好 → 提交', async () => {
+  const r = await t3Setup({
+    prose: ({ call }) => (call === 1 ? F_GEN1 : (call === 2 ? F_GEN2 : SAFE_PROSE)),
+    scanRedlines: redlineScanTwo,
+    continuityCheck: t3ContinuityPass,
+    flags: { max_repairs_per_chapter: 1 },
+  })
+  assertEqual(r.final.status, 'EXPORT_READY', `例外修复修好后应提交（实际 ${r.final.status}:${r.final.failure_code || ''}）`)
+  assertEqual(r.state.committed.length, 1, '提交 1 章')
+  assertEqual(r.state.committed[0].chars, SAFE_PROSE.length, '提交第 2 次修复后的正文')
+  const repairCalls = r.seen.modelCalls.filter((c) => c.stage === 'REPAIRING')
+  assertEqual(repairCalls.length, 2, '常规 1 次 + 例外 1 次 = 2 次修复调用')
+  const commit = r.store.getStep(r.run.run_id, 1, 'COMMIT')
+  assertEqual(commit.detail.auto_fix.attempts, 2, 'auto_fix.attempts=2')
+  assertEqual(commit.detail.auto_fix.exception_repairs, 1, 'auto_fix.exception_repairs=1')
+  const decisions = r.store.listDecisions(r.run.run_id).map((d) => d.decision)
+  assert(decisions.includes('QUALITY_EXCEPTION_REPAIR_GRANTED'), '必须记 QUALITY_EXCEPTION_REPAIR_GRANTED')
+  assert(!decisions.includes('QUALITY_REPAIR_NO_PROGRESS_STOP'), '有进展不得记 NO_PROGRESS_STOP')
+  const proseStep = r.store.getStep(r.run.run_id, 1, 'PROSE_GENERATION')
+  assertEqual(proseStep.detail.exception_repair_used, true, 'proseStep.detail.exception_repair_used=true')
+  assertEqual(proseStep.detail.repairs_used, 2, 'repairs_used=2')
+  const hist = proseStep.detail.repair_history
+  assertEqual(hist.length, 2, 'repair_history 2 条')
+  assertEqual(hist[0].exception_repair, false, '首次为常规修复')
+  assertEqual(hist[1].exception_repair, true, '第二次标注 exception_repair')
+  const attempts = proseStep.detail.repair_problem_attempts
+  assertEqual(attempts.length, 2, 'repair_problem_attempts 2 条')
+  assert(Array.isArray(attempts[0].before_signatures) && attempts[0].before_signatures.includes('REDLINE_HITS|红线命中 # 处：微微、烟雾'), `before_signatures 记录修复前阻断签名（实际 ${JSON.stringify(attempts[0].before_signatures)}）`)
+  assert(attempts[1].before_signatures.includes('REDLINE_HITS|红线命中 # 处：微微'), '第二次的 before_signatures 只剩残留项')
+  assert(repairCalls[1].prompt.includes(writingConstraintBlock(writingConstraintCatalog())), '例外修复同样带约束块')
+  return '常规 1 次（消掉烟雾）+ 例外 1 次（清微微）→ 提交；exception_repairs=1'
+})
+
+await checkAsync('F-I 例外修复（无进展）：首修未消掉任何原阻断 → 不发起第 2 次修复，直接 BLOCKED', async () => {
+  const r = await t3Setup({
+    prose: () => T3_REDLINE_MAJOR_PROSE,
+    scanRedlines: t3RedlineScan,
+    continuityCheck: t3ContinuityPass,
+    flags: { max_repairs_per_chapter: 1 },
+  })
+  assertEqual(r.final.status, 'BLOCKED', `无进展必须 BLOCKED（实际 ${r.final.status}:${r.final.failure_code || ''}）`)
+  assertEqual(r.final.failure_code, 'QUALITY_GATE_FAILED', '失败码 QUALITY_GATE_FAILED')
+  assertEqual(r.state.committed.length, 0, '不得提交')
+  assertEqual(r.seen.modelCalls.filter((c) => c.stage === 'REPAIRING').length, 1, '只修 1 次，不发起第 2 次模型修复')
+  const decisions = r.store.listDecisions(r.run.run_id)
+  const names = decisions.map((d) => d.decision)
+  assert(names.includes('QUALITY_REPAIR_NO_PROGRESS_STOP'), '必须记 QUALITY_REPAIR_NO_PROGRESS_STOP')
+  assert(!names.includes('QUALITY_EXCEPTION_REPAIR_GRANTED'), '无进展不得授予例外')
+  const proseStep = r.store.getStep(r.run.run_id, 1, 'PROSE_GENERATION')
+  assertEqual(proseStep.detail.exception_repair_used, false, 'exception_repair_used 保持 false')
+  assertEqual(proseStep.detail.repairs_used, 1, 'repairs_used=1')
+  return '无进展 → NO_PROGRESS_STOP → BLOCKED，只修 1 次'
+})
+
+await checkAsync('F-J 例外用完仍失败：第 2 次修复后仍有正确性阻断 → BLOCKED，不再有第 3 次修复', async () => {
+  const r = await t3Setup({
+    prose: ({ call }) => (call === 1 ? F_GEN1 : (call === 2 ? F_GEN2 : F_GEN2)),
+    scanRedlines: redlineScanTwo,
+    continuityCheck: t3ContinuityPass,
+    flags: { max_repairs_per_chapter: 1 },
+  })
+  assertEqual(r.final.status, 'BLOCKED', `必须 BLOCKED（实际 ${r.final.status}:${r.final.failure_code || ''}）`)
+  assertEqual(r.final.failure_code, 'QUALITY_GATE_FAILED', '失败码 QUALITY_GATE_FAILED')
+  assert(String(r.final.failure_message || '').includes('例外修复已用'), `阻塞文案注明例外修复已用（实际 ${r.final.failure_message}）`)
+  assertEqual(r.state.committed.length, 0, '不得提交')
+  assertEqual(r.seen.modelCalls.filter((c) => c.stage === 'REPAIRING').length, 2, '最多 2 次修复（常规 1 + 例外 1）')
+  const decisions = r.store.listDecisions(r.run.run_id).map((d) => d.decision)
+  assert(decisions.includes('QUALITY_EXCEPTION_REPAIR_GRANTED'), '例外已授予并使用')
+  assert(!decisions.includes('QUALITY_REPAIR_NO_PROGRESS_STOP'), '第二次用尽后不再走进展判定')
+  const repairRequests = r.store.listDecisions(r.run.run_id).filter((d) => d.decision === 'QUALITY_REPAIR_REQUESTED')
+  assertEqual(repairRequests.length, 2, 'QUALITY_REPAIR_REQUESTED 恰 2 条（无第 3 次）')
+  const proseStep = r.store.getStep(r.run.run_id, 1, 'PROSE_GENERATION')
+  assertEqual(proseStep.detail.exception_repair_used, true, 'exception_repair_used=true')
+  assertEqual(proseStep.detail.repairs_used, 2, 'repairs_used=2')
+  return '第 2 次修复仍失败 → 例外已用 → BLOCKED，无第 3 次修复'
+})
+
+await checkAsync('F-K 未授权不授予例外：auto_repair=false / max_repairs=0 → 0 修复调用，BLOCKED', async () => {
+  for (const [label, flags] of [['auto_repair=false', { auto_repair: false }], ['max_repairs=0', { max_repairs_per_chapter: 0 }]]) {
+    const r = await t3Setup({
+      prose: () => T3_REDLINE_MAJOR_PROSE,
+      scanRedlines: t3RedlineScan,
+      continuityCheck: t3ContinuityPass,
+      flags,
+    })
+    assertEqual(r.final.status, 'BLOCKED', `${label}：必须 BLOCKED（实际 ${r.final.status}）`)
+    assertEqual(r.final.failure_code, 'QUALITY_GATE_FAILED', `${label}：失败码`)
+    assertEqual(r.seen.modelCalls.filter((c) => c.stage === 'REPAIRING').length, 0, `${label}：0 修复调用`)
+    const decisions = r.store.listDecisions(r.run.run_id).map((d) => d.decision)
+    assert(!decisions.includes('QUALITY_EXCEPTION_REPAIR_GRANTED'), `${label}：不得授予例外`)
+    assertEqual(r.state.committed.length, 0, `${label}：0 提交`)
+  }
+  return '未授权自动修复或上限 0：不授予例外，0 修复调用，BLOCKED'
+})
+
+await checkAsync('F-L 断点恢复：exception_repair_used=true 预置 → 预算用尽仍有正确性阻断时不授予例外，直接阻塞', async () => {
+  const r = await t3Setup({
+    prose: () => T3_REDLINE_MAJOR_PROSE,
+    scanRedlines: t3RedlineScan,
+    continuityCheck: t3ContinuityPass,
+    flags: { max_repairs_per_chapter: 1 },
+    depsHook: (deps) => {
+      deps.readDraft = ({ draftId }) => ({ text: Number(draftId) === 1 ? T3_REDLINE_MAJOR_PROSE : '' })
+    },
+    beforeStart: (store, run) => {
+      store.beginStep({ runId: run.run_id, chapterId: 1, step: 'PROSE_GENERATION', inputHash: 'seed' })
+      store.finishStep({
+        runId: run.run_id, chapterId: 1, step: 'PROSE_GENERATION', status: 'DONE', outputHash: sha256(T3_REDLINE_MAJOR_PROSE),
+        detail: {
+          draft_id: 1, chars: T3_REDLINE_MAJOR_PROSE.length, repairs_used: 1, exception_repair_used: true,
+          source_content_sha256: '',
+          repair_problem_attempts: [{ fp: 'seed', textHash: sha256(T3_REDLINE_MAJOR_PROSE), attempt: 1, before_signatures: ['REDLINE_HITS|红线命中 # 处：微微'] }],
+        },
+      })
+    },
+  })
+  assertEqual(r.final.status, 'BLOCKED', `必须 BLOCKED（实际 ${r.final.status}:${r.final.failure_code || ''}）`)
+  assertEqual(r.final.failure_code, 'QUALITY_GATE_FAILED', '失败码 QUALITY_GATE_FAILED')
+  assert(String(r.final.failure_message || '').includes('例外修复已用'), `阻塞文案注明例外修复已用（实际 ${r.final.failure_message}）`)
+  assertEqual(r.seen.modelCalls.filter((c) => c.stage === 'REPAIRING').length, 0, '已用过例外：不得再发起模型修复')
+  assertEqual(r.seen.modelCalls.filter((c) => c.stage === 'PROSE_GENERATION').length, 0, '恢复草稿，不重新生成正文')
+  const decisions = r.store.listDecisions(r.run.run_id).map((d) => d.decision)
+  assert(!decisions.includes('QUALITY_EXCEPTION_REPAIR_GRANTED'), '断点恢复不得重复授予例外')
+  assertEqual(r.state.committed.length, 0, '0 提交')
+  return '预置 exception_repair_used=true → 不重复授予 → BLOCKED，0 修复调用'
+})
+
+await checkAsync('F-M style-only 仍带例外提交；默认 1 常规 + 例外 1 次时 AI_REVIEW ≤ 3、修复 ≤ 2（有界）', async () => {
+  // style-only：对话过载（tier=style）达上限 → COMMIT_WITH_STYLE_EXCEPTION，不被例外修复逻辑改变
+  const styleOnly = await t3Setup({ prose: () => T3_HEAVY_DIALOGUE, continuityCheck: t3ContinuityPass, flags: { max_repairs_per_chapter: 1 } })
+  assertEqual(styleOnly.final.status, 'EXPORT_READY', `style-only 应带例外提交（实际 ${styleOnly.final.status}:${styleOnly.final.failure_code || ''}）`)
+  const styleDecisions = styleOnly.store.listDecisions(styleOnly.run.run_id).map((d) => d.decision)
+  assert(styleDecisions.includes('COMMIT_WITH_STYLE_EXCEPTION'), '必须记 COMMIT_WITH_STYLE_EXCEPTION')
+  assert(!styleDecisions.includes('QUALITY_EXCEPTION_REPAIR_GRANTED'), 'style-only 不走 correctness 例外修复')
+  assertEqual(styleOnly.store.getStep(styleOnly.run.run_id, 1, 'COMMIT').detail.auto_fix.exception_repairs, 0, 'exception_repairs=0')
+  // 最坏路径：每次复审都报新 major（有进展）→ 例外修复后第三次复审通过 → 3 次 AI_REVIEW / 2 次修复
+  const qA = '林川把车票压在掌心，纸边被汗浸软。'
+  const qB = '门确实开了。'
+  const REPAIRED1 = SAFE_PROSE.replace(qA, '林川把车票夹在指间，纸边被汗浸软。')
+  const REPAIRED2 = REPAIRED1.replace(qB, '门果然开了。')
+  let reviewCalls = 0
+  let repairCalls = 0
+  const bounded = await t3Setup({
+    prose: SAFE_PROSE,
+    flags: { review_enabled: true, max_repairs_per_chapter: 1 },
+    modelHandler: async (args) => {
+      if (args.stage === 'AI_REVIEW') {
+        reviewCalls += 1
+        const findings = reviewCalls === 1
+          ? [{ quote: qA, issue: '硬伤一：与前文事实冲突', impact: 'x', severity: 'major', ruleId: 'proofreading' }]
+          : (reviewCalls === 2 ? [{ quote: qB, issue: '硬伤二：章界承接矛盾', impact: 'y', severity: 'major', ruleId: 'chapter_boundary' }] : [])
+        return { text: reviewResponse(findings), usage: fakeUsage, finish_reason: 'stop', model: 'deepseek-flash', channel: 'direct', provider: 'fake' }
+      }
+      if (args.stage === 'REPAIRING') {
+        repairCalls += 1
+        return { text: repairCalls === 1 ? REPAIRED1 : REPAIRED2, usage: fakeUsage, finish_reason: 'stop', model: 'deepseek-flash', channel: 'direct', provider: 'fake' }
+      }
+      return undefined
+    },
+  })
+  assertEqual(bounded.final.status, 'EXPORT_READY', `有界最坏路径应完成（实际 ${bounded.final.status}:${bounded.final.failure_code || ''}）`)
+  assertEqual(reviewCalls, 3, 'AI_REVIEW 调用 = 初检 1 + 修复后复核 2 = 3（≤3）')
+  assertEqual(repairCalls, 2, '修复调用 = 常规 1 + 例外 1 = 2（≤2）')
+  assertEqual(bounded.state.committed[0].chars, REPAIRED2.length, '提交第二次修复后的正文')
+  const bCommit = bounded.store.getStep(bounded.run.run_id, 1, 'COMMIT')
+  assertEqual(bCommit.detail.auto_fix.attempts, 2, 'attempts=2')
+  assertEqual(bCommit.detail.auto_fix.exception_repairs, 1, 'exception_repairs=1')
+  assert(bounded.store.listDecisions(bounded.run.run_id).some((d) => d.decision === 'QUALITY_EXCEPTION_REPAIR_GRANTED'), '复审 major 路径同样按进展授予例外')
+  return 'style-only 例外提交不变；最坏路径 AI_REVIEW 3 次 / 修复 2 次'
 })
 
 // ── 汇总 ────────────────────────────────────────────────────────────────

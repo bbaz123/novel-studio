@@ -18,6 +18,7 @@ import { normalizeContract, hashOf as hashOfContract } from './contract.mjs';
 import { stateHashOf } from './hash.mjs';
 import { planApply, reviewProposal, makeSnapshot, parseSnapshot, planRollback } from './proposal.mjs';
 import { normalizeName } from './entities.mjs';
+import { listOrder } from './temporal/order.mjs';
 
 const stmtCache = new Map();
 function prepare(sql) {
@@ -68,9 +69,65 @@ export function chapterIndexOf(chapterId) {
   if (!chapterId) return 0;
   const row = prepare('SELECT work_id FROM chapters WHERE id = ?').get(Number(chapterId));
   if (!row) return 0;
-  const list = prepare('SELECT id FROM chapters WHERE work_id = ? ORDER BY position ASC, id ASC').all(Number(row.work_id));
-  const at = list.findIndex((c) => Number(c.id) === Number(chapterId));
-  return at >= 0 ? at : 0;
+  const order = listOrder(Number(row.work_id));
+  const map = chapterOrderIndexMapOf(order);
+  return map.has(Number(chapterId)) ? map.get(Number(chapterId)) : 0;
+}
+
+/** 权威章序（卷→根章→场景）折成「章节 id → 根章下标」；场景归到其根章。 */
+export function chapterOrderIndexMapOf(order) {
+  const map = new Map();
+  const chapters = Array.isArray(order && order.chapters) ? order.chapters : [];
+  const scenes = (order && order.scenes) || {};
+  for (let i = 0; i < chapters.length; i += 1) {
+    const rootId = Number(chapters[i]);
+    if (!map.has(rootId)) map.set(rootId, i);
+    for (const sid of Array.isArray(scenes[String(rootId)]) ? scenes[String(rootId)] : []) {
+      const id = Number(sid);
+      if (!map.has(id)) map.set(id, i);
+    }
+  }
+  return map;
+}
+
+function sceneIndexOfOrder(order, chapterId) {
+  const row = order && order.byId ? order.byId.get(Number(chapterId)) : null;
+  if (!row || row.parent_id === null || row.parent_id === undefined) return null;
+  const pid = Number(row.parent_id);
+  const list = (order.scenes || {})[String(pid)] || [];
+  const at = list.indexOf(Number(chapterId));
+  return at >= 0 ? at : null;
+}
+
+/** 查询时点：某章在这部作品的权威章序里的根章下标；不存在/不可排序时 found=false。 */
+export function authoritativeChapterIndex(workId, chapterId) {
+  if (chapterId === null || chapterId === undefined || chapterId === '') {
+    return { found: true, chapter_index: 0, scene_index: null };
+  }
+  const order = listOrder(Number(workId) || 0);
+  const map = chapterOrderIndexMapOf(order);
+  const cid = Number(chapterId);
+  if (!map.has(cid)) return { found: false, chapter_index: null, scene_index: null };
+  return { found: true, chapter_index: map.get(cid), scene_index: sceneIndexOfOrder(order, cid) };
+}
+
+/**
+ * 解析任一章节在（本作品）权威章序中的位置与存在状态，供伏笔/事件校验显式诊断：
+ * ok | no_chapter | unorderable（缺章序，如父链成环/不可达）| missing（已删章）| foreign（跨作品）。
+ */
+export function chapterOrderInfoOf(workId, order, chapterId) {
+  if (chapterId === null || chapterId === undefined || chapterId === '') return { chapter_state: 'no_chapter', chapter_index: null };
+  const cid = Number(chapterId);
+  const map = chapterOrderIndexMapOf(order);
+  if (map.has(cid)) {
+    return { chapter_state: 'ok', chapter_index: map.get(cid), scene_index: sceneIndexOfOrder(order, cid) };
+  }
+  if (order && order.byId && order.byId.has(cid)) return { chapter_state: 'unorderable', chapter_index: null };
+  const row = prepare('SELECT id, work_id FROM chapters WHERE id = ?').get(cid);
+  if (row && Number(row.work_id) !== Number(workId)) {
+    return { chapter_state: 'foreign', chapter_index: null, chapter_work_id: Number(row.work_id) };
+  }
+  return { chapter_state: 'missing', chapter_index: null };
 }
 
 export function chapterWork(chapterId) {
@@ -128,12 +185,31 @@ export function readEntities(workId) {
 
 /** 伏笔 = 宿主 story_events 里 kind='foreshadow' 的行（宿主语义不变，只是补上 chapter_index）。 */
 export function readForeshadows(workId) {
-  const rows = prepare(`SELECT e.* FROM story_events e WHERE e.work_id = ? AND e.kind = 'foreshadow' ORDER BY e.id`).all(Number(workId));
-  const events = prepare('SELECT id, work_id, chapter_id, kind, summary, created_at FROM story_events WHERE work_id = ?').all(Number(workId));
+  const w = Number(workId);
+  const rows = prepare(`SELECT e.* FROM story_events e WHERE e.work_id = ? AND e.kind = 'foreshadow' ORDER BY e.id`).all(w);
+  const events = prepare('SELECT id, work_id, chapter_id, kind, summary, created_at FROM story_events WHERE work_id = ?').all(w);
   const eventsById = new Map(events.map((e) => [Number(e.id), e]));
-  // 章序与 chapterIndexOf 同源：按 (position, id) 排序后的**下标**，不是原始 position。
-  const ordered = prepare('SELECT id FROM chapters WHERE work_id = ? ORDER BY position ASC, id ASC').all(Number(workId));
-  const posById = new Map(ordered.map((c, i) => [Number(c.id), i]));
+  // 回收事件 id 可能指向别的作品（错挂）——按 id 补读一次仅用于「跨作品」显式诊断，不扩大查询范围。
+  for (const r of rows) {
+    const rid = r.resolves_event_id === null || r.resolves_event_id === undefined ? null : Number(r.resolves_event_id);
+    if (rid === null || eventsById.has(rid)) continue;
+    const ev = prepare('SELECT id, work_id, chapter_id, kind, summary, created_at FROM story_events WHERE id = ?').get(rid);
+    if (ev) eventsById.set(rid, ev);
+  }
+  // 权威章序：卷→根章→场景（listOrder，唯一章序来源）。旧实现只按 (position,id) 排序，
+  // 既忽略卷序、也不带 chapter_index，导致早于埋设/晚于查询章的检查被静默跳过。
+  const order = listOrder(w);
+  const posById = chapterOrderIndexMapOf(order);
+  for (const [id, ev] of eventsById) {
+    const info = chapterOrderInfoOf(w, order, ev.chapter_id);
+    eventsById.set(id, {
+      ...ev,
+      chapter_index: info.chapter_index,
+      scene_index: info.scene_index === undefined ? null : info.scene_index,
+      chapter_state: info.chapter_state,
+    });
+  }
+  const ownEvents = events.map((e) => eventsById.get(Number(e.id)));
   // 引用索引：一次遍历 story_events，把「摘要提到 #<伏笔id>」的事件按伏笔归组。
   // 为什么不再让每条伏笔对全部事件做 includes（旧实现）：那是 O(伏笔×事件)，而长篇里
   // 伏笔上百、事件上千，且 composition / 快照哈希每次都会读这里。
@@ -141,7 +217,7 @@ export function readForeshadows(workId) {
   //   · `#12` 也命中 id=1（数字串的所有前缀都算命中）；
   //   · `#012` 不命中 id=12（前缀按字符串比较，不能 Number 化后再比）；
   //   · 同一事件里同一 id 只计一次（旧判据是布尔，一个事件只算一次触碰）。
-  const refsById = foreshadowRefIndex(rows, events);
+  const refsById = foreshadowRefIndex(rows, ownEvents);
   const items = rows.map((r) => {
     const refs = refsById.get(Number(r.id)) || [];
     const plantIndex = r.chapter_id === null || r.chapter_id === undefined
@@ -155,11 +231,10 @@ export function readForeshadows(workId) {
     for (const ev of refs) {
       if (Number(ev.id) <= Number(r.id)) continue;
       touchCount += 1;
-      // 未归属章节的事件没有章序，不计入 reinforce_count。
-      if (plantIndex !== null && ev.chapter_id !== null && ev.chapter_id !== undefined) {
-        const evIndex = posById.get(Number(ev.chapter_id));
-        if (Number.isFinite(evIndex) && evIndex > plantIndex) reinforceCount += 1;
-      }
+      // 未归属章节或章节不在权威章序里的事件没有章序，不计入 reinforce_count。
+      const evInfo = eventsById.get(Number(ev.id)) || ev;
+      const evIndex = evInfo.chapter_index === null || evInfo.chapter_index === undefined ? null : Number(evInfo.chapter_index);
+      if (plantIndex !== null && evIndex !== null && evIndex > plantIndex) reinforceCount += 1;
     }
     return {
       id: Number(r.id),
@@ -217,15 +292,25 @@ function targetIndexOf(payload) {
   return t === undefined || t === null || t === '' ? null : num(t);
 }
 
-/** 最近一次"碰到"这条伏笔的章序：埋下、被回收、或被后续事件引用。 */
+/** 最近一次"碰到"这条伏笔的章序：埋下、被回收、或被后续事件引用（只认权威章序里可解析的章节）。 */
 function lastTouchIndex(row, refs, eventsById, posById) {
+  const idxOfEvent = (ev) => {
+    if (!ev) return null;
+    const enriched = eventsById.get(Number(ev.id)) || ev;
+    if (enriched.chapter_index !== null && enriched.chapter_index !== undefined && Number.isFinite(Number(enriched.chapter_index))) {
+      return Number(enriched.chapter_index);
+    }
+    if (ev.chapter_id && posById.has(Number(ev.chapter_id))) return posById.get(Number(ev.chapter_id));
+    return null;
+  };
   let best = row.chapter_id === null || row.chapter_id === undefined ? 0 : num(posById.get(Number(row.chapter_id)));
   if (row.resolves_event_id) {
-    const ev = eventsById.get(Number(row.resolves_event_id));
-    if (ev && ev.chapter_id) best = Math.max(best, num(posById.get(Number(ev.chapter_id))));
+    const idx = idxOfEvent(eventsById.get(Number(row.resolves_event_id)));
+    if (idx !== null) best = Math.max(best, idx);
   }
   for (const ev of refs) {
-    if (ev.chapter_id) best = Math.max(best, num(posById.get(Number(ev.chapter_id))));
+    const idx = idxOfEvent(ev);
+    if (idx !== null) best = Math.max(best, idx);
   }
   return best;
 }

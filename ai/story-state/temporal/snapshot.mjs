@@ -10,6 +10,7 @@ import { db } from '../../../db.js';
 import { prep } from './stmt.mjs';
 import { TEMPORAL_ALGORITHM_VERSION } from './schema.mjs';
 import { stateContentHash, stateFromJson, stateToJson, lineageHash } from './reducer.mjs';
+import { assertRestoreGenerationCurrent } from './restore-fence.mjs';
 
 const now = () => new Date().toISOString();
 
@@ -30,6 +31,7 @@ export function snapshotState(id) {
  * @returns {{id: string, state_content_hash: string, lineage_hash: string, reused: boolean}}
  */
 export function saveSnapshot({ workId, chapterId = null, orderVersionId, cursor, state, commitId = '', revisionIds = [], eventHashes = [], stateHash = null } = {}) {
+  assertRestoreGenerationCurrent(undefined, 'temporal.saveSnapshot');
   const w = Number(workId) || 0;
   if (!w) throw new Error('saveSnapshot: 缺少 work_id');
   if (!(state instanceof Map)) throw new Error('saveSnapshot: state 必须是 Map');
